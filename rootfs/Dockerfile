@@ -22,6 +22,22 @@ RUN --mount=type=bind,from=tools,source=/usr/bin/qemu-arm-static,target=/usr/bin
     dpkg-query -W -f='${binary:Package}\t${Version}\n' > /usr/share/smoke-packages.tsv; \
     weston --version
 
+# Resolve an offline test session against the same Debian system as the image.
+FROM system AS desktop-packages
+RUN --mount=type=bind,from=tools,source=/usr/bin/qemu-arm-static,target=/usr/bin/qemu-arm-static \
+    set -eu; export DEBIAN_FRONTEND=noninteractive; \
+    mkdir -p /offline/partial; \
+    apt-get update; \
+    apt-get -o Dir::Cache::archives=/offline --download-only install -y --no-install-recommends \
+        gnome-shell gnome-session-bin gnome-settings-daemon gsettings-desktop-schemas \
+        dbus-x11 xwayland xterm xdotool mesa-utils libgl1-mesa-dri \
+        python3-gi gir1.2-gtk-3.0 gir1.2-atspi-2.0 at-spi2-core \
+        mutter x11-utils x11-xserver-utils adwaita-icon-theme fonts-cantarell; \
+    cd /offline; rm -rf partial lock; sha256sum ./*.deb > SHA256SUMS
+
+FROM scratch AS gnome
+COPY --from=desktop-packages /offline/ /
+
 FROM tools AS pack
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         e2fsprogs android-sdk-libsparse-utils && rm -rf /var/lib/apt/lists/*
