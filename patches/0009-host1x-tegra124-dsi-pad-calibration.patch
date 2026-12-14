@@ -1,0 +1,84 @@
+From b7df6a8bfd774a49bf52f4adc4b396dbc7b6c30b Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Mon, 14 Dec 2026 19:01:27 +0200
+Subject: [PATCH] gpu: host1x: Map the second DSI link to Tegra124 MIPI pads
+
+The Tegra124 device tree requests pads 7 and 8 for the second DSI
+controller. With only seven entries in the pad table the driver
+starts calibration with no lanes selected and times out.
+
+Map the two pads to CIL C/D data registers at 0x1c and 0x20 and
+clock registers at 0x6c and 0x70. These registers also serve CSI.
+Clear unused pads before programming selected ones so an inactive
+alias cannot undo an earlier selection. Keep the existing completion
+check for all controllers.
+
+Assisted-by: LLM
+---
+ drivers/gpu/host1x/tegra114-mipi.c | 43 ++++++++++++++++++++----------
+ 1 file changed, 29 insertions(+), 14 deletions(-)
+
+diff --git a/drivers/gpu/host1x/tegra114-mipi.c b/drivers/gpu/host1x/tegra114-mipi.c
+index c084a09784d14c13c6afcf8dd04aefe348748a06..71555041e3560adfed1aa3f4470550723e90aec8 100644
+--- a/drivers/gpu/host1x/tegra114-mipi.c
++++ b/drivers/gpu/host1x/tegra114-mipi.c
+@@ -272,23 +272,35 @@ static int tegra114_mipi_start_calibration(struct tegra_mipi_device *mipidev)
+ 	value |= MIPI_CAL_BIAS_PAD_VAUXP(soc->pad_vauxp_level);
+ 	tegra_mipi_writel(mipi, value, MIPI_CAL_BIAS_PAD_CFG2);
+ 
++	/*
++	 * CSI and DSI can share calibration registers. Deselect unused
++	 * pads first so an inactive alias cannot clear a selected lane.
++	 */
+ 	for (i = 0; i < soc->num_pads; i++) {
+-		u32 clk = 0, data = 0;
+-
+-		if (mipidev->pads & BIT(i)) {
+-			data = MIPI_CAL_CONFIG_SELECT |
+-			       MIPI_CAL_CONFIG_HSPDOS(soc->hspdos) |
+-			       MIPI_CAL_CONFIG_HSPUOS(soc->hspuos) |
+-			       MIPI_CAL_CONFIG_TERMOS(soc->termos);
+-			clk = MIPI_CAL_CONFIG_SELECT |
+-			      MIPI_CAL_CONFIG_HSCLKPDOSD(soc->hsclkpdos) |
+-			      MIPI_CAL_CONFIG_HSCLKPUOSD(soc->hsclkpuos);
+-		}
++		if (mipidev->pads & BIT(i))
++			continue;
+ 
+-		tegra_mipi_writel(mipi, data, soc->pads[i].data);
++		tegra_mipi_writel(mipi, 0, soc->pads[i].data);
++		if (soc->has_clk_lane && soc->pads[i].clk)
++			tegra_mipi_writel(mipi, 0, soc->pads[i].clk);
++	}
+ 
+-		if (soc->has_clk_lane && soc->pads[i].clk != 0)
+-			tegra_mipi_writel(mipi, clk, soc->pads[i].clk);
++	for (i = 0; i < soc->num_pads; i++) {
++		if (!(mipidev->pads & BIT(i)))
++			continue;
++
++		value = MIPI_CAL_CONFIG_SELECT |
++			MIPI_CAL_CONFIG_HSPDOS(soc->hspdos) |
++			MIPI_CAL_CONFIG_HSPUOS(soc->hspuos) |
++			MIPI_CAL_CONFIG_TERMOS(soc->termos);
++		tegra_mipi_writel(mipi, value, soc->pads[i].data);
++
++		if (soc->has_clk_lane && soc->pads[i].clk) {
++			value = MIPI_CAL_CONFIG_SELECT |
++				MIPI_CAL_CONFIG_HSCLKPDOSD(soc->hsclkpdos) |
++				MIPI_CAL_CONFIG_HSCLKPUOSD(soc->hsclkpuos);
++			tegra_mipi_writel(mipi, value, soc->pads[i].clk);
++		}
+ 	}
+ 
+ 	value = tegra_mipi_readl(mipi, MIPI_CAL_CTRL);
+@@ -366,6 +378,9 @@ static const struct tegra_mipi_pad tegra124_mipi_pads[] = {
+ 	{ .data = MIPI_CAL_CONFIG_CSIE, .clk = MIPI_CAL_CONFIG_CSIE_CLK  },
+ 	{ .data = MIPI_CAL_CONFIG_DSIA, .clk = MIPI_CAL_CONFIG_DSIA_CLK  },
+ 	{ .data = MIPI_CAL_CONFIG_DSIB, .clk = MIPI_CAL_CONFIG_DSIB_CLK  },
++	/* DSI C and D use the CIL C/D data and clock registers. */
++	{ .data = MIPI_CAL_CONFIG_CSIC, .clk = MIPI_CAL_CONFIG_CSIAB_CLK },
++	{ .data = MIPI_CAL_CONFIG_CSID, .clk = MIPI_CAL_CONFIG_CSICD_CLK },
+ };
+ 
+ static const struct tegra_mipi_soc tegra124_mipi_soc = {
