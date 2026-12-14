@@ -1,0 +1,125 @@
+Subject: [PATCH] tegra: negotiate equivalent NVIDIA block-linear KMS modifiers
+
+Tegra DRM reports legacy block heights while Nouveau offers generic
+uncompressed page kind 0xfe. Translate explicit layout requests at
+the screen boundary and keep the requested spelling for KMS. Do not
+change allocation for implicit or linear-only consumers.
+
+--- a/src/gallium/drivers/tegra/tegra_screen.c
++++ b/src/gallium/drivers/tegra/tegra_screen.c
+@@ -236,6 +236,20 @@
+       resource->screen = pscreen;
+ 
+    return resource;
++}
++
++/* Tegra DRM advertises 16Bx2 block modifiers with an implicit page kind.
++ * Only these exact aliases have the same layout as generic 0xfe surfaces.
++ * Keep sector order, compression and kind-generation bits intact.
++ */
++static uint64_t
++tegra_gpu_modifier(uint64_t modifier)
++{
++   unsigned h = modifier & 0xf;
++
++   if (h <= 5 && modifier == DRM_FORMAT_MOD_NVIDIA_16BX2_BLOCK(h))
++      return drm_fourcc_canonicalize_nvidia_format_mod(modifier);
++   return modifier;
+ }
+ 
+ static struct pipe_resource *
+@@ -251,8 +265,10 @@
+    if (!resource)
+       return NULL;
+ 
++   struct winsys_handle gpu_handle = *handle;
++   gpu_handle.modifier = tegra_gpu_modifier(handle->modifier);
+    resource->gpu = screen->gpu->resource_from_handle(screen->gpu, template,
+-                                                     handle, usage);
++                                                     &gpu_handle, usage);
+    if (!resource->gpu) {
+       free(resource);
+       return NULL;
+@@ -440,10 +456,24 @@
+     */
+    tmpl.bind |= PIPE_BIND_SCANOUT;
+ 
++   uint64_t *converted = NULL;
++   for (int i = 0; i < count; i++) {
++      uint64_t m = tegra_gpu_modifier(modifiers[i]);
++      if (m == modifiers[i])
++         continue;
++      if (!converted) {
++         converted = calloc(count, sizeof(*converted));
++         if (!converted)
++            goto free;
++         memcpy(converted, modifiers, count * sizeof(*converted));
++      }
++      converted[i] = m;
++   }
++
++   const uint64_t *list = converted ? converted : modifiers;
+    resource->gpu = screen->gpu->resource_create_with_modifiers(screen->gpu,
+-                                                               &tmpl,
+-                                                               modifiers,
+-                                                               count);
++                                                               &tmpl, list, count);
++   free(converted);
+    if (!resource->gpu)
+       goto free;
+ 
+@@ -451,6 +481,14 @@
+    if (err < 0)
+       goto destroy;
+ 
++   /* The KMS handle must report a modifier in the caller's list. */
++   for (int i = 0; i < count; i++) {
++      if (tegra_gpu_modifier(modifiers[i]) == resource->modifier) {
++         resource->modifier = modifiers[i];
++         break;
++      }
++   }
++
+    memcpy(&resource->base, resource->gpu, sizeof(*resource->gpu));
+    pipe_reference_init(&resource->base.reference, 1);
+    resource->base.screen = &screen->base;
+@@ -474,6 +512,23 @@
+ 
+    screen->gpu->query_dmabuf_modifiers(screen->gpu, format, max, modifiers,
+                                        external_only, count);
++
++   /* Preserve the native list for dma-buf clients and append only aliases
++    * for formats the GPU can actually allocate and sample.
++    */
++   for (int h = 5; h >= 0 && (!max || *count < max); h--) {
++      uint64_t alias = DRM_FORMAT_MOD_NVIDIA_16BX2_BLOCK(h);
++      bool external = false;
++      if (!screen->gpu->is_dmabuf_modifier_supported(screen->gpu,
++                                                     tegra_gpu_modifier(alias),
++                                                     format, &external))
++         continue;
++      if (max && modifiers)
++         modifiers[*count] = alias;
++      if (max && external_only)
++         external_only[*count] = external;
++      (*count)++;
++   }
+ }
+ 
+ static bool
+@@ -484,6 +539,7 @@
+ {
+    struct tegra_screen *screen = to_tegra_screen(pscreen);
+ 
++   modifier = tegra_gpu_modifier(modifier);
+    return screen->gpu->is_dmabuf_modifier_supported(screen->gpu, modifier,
+                                                     format, external_only);
+ }
+@@ -495,6 +551,7 @@
+ {
+    struct tegra_screen *screen = to_tegra_screen(pscreen);
+ 
++   modifier = tegra_gpu_modifier(modifier);
+    return screen->gpu->get_dmabuf_modifier_planes ?
+       screen->gpu->get_dmabuf_modifier_planes(screen->gpu, modifier, format) :
+       util_format_get_num_planes(format);
