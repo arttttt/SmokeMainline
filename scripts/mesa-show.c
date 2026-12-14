@@ -2,6 +2,7 @@
 /* Animate a lit trefoil on the active DSI output. Keep the console FB alive. */
 #include <errno.h>
 #include <linux/dma-buf.h>
+#include <linux/sync_file.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <math.h>
@@ -24,6 +25,7 @@ static volatile sig_atomic_t stopped;
 
 struct flip_test {
 	unsigned frames, passes, pending, overdue, waits;
+	unsigned writer_pending, writer_late, checked;
 	double max_wait;
 	int explicit_wait, bar_x;
 };
@@ -355,6 +357,33 @@ static int framebuffer(int fd, struct gbm_bo *bo, uint32_t *id)
 }
 
 /* Observe the GPU completion fence without blocking in the implicit run. */
+/* Snapshot the kernel writer fence on the actual scanout BO. The GL
+ * command fence can cover a different portion of the submission. */
+static int writer_fence(struct gbm_bo *bo)
+{
+	struct dma_buf_export_sync_file args = { .flags = DMA_BUF_SYNC_READ };
+	int dma = gbm_bo_get_fd(bo);
+
+	if (dma < 0)
+		return -1;
+	int ret = ioctl(dma, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &args);
+	close(dma);
+	return ret ? -1 : args.fd;
+}
+
+static int sample_writer(int fd, unsigned *pending)
+{
+	struct sync_file_info info = {0};
+
+	if (fd < 0 || ioctl(fd, SYNC_IOC_FILE_INFO, &info) || info.status < 0) {
+		puts("error=scanout-writer-fence");
+		return 0;
+	}
+	if (!info.status)
+		(*pending)++;
+	return 1;
+}
+
 static int ready(EGLDisplay dpy, EGLSync sync, int after)
 {
 	EGLint status = eglClientWaitSync(dpy, sync, 0, 0);
@@ -541,8 +570,12 @@ int show_scene(int fd, EGLDisplay display, EGLSurface surface, struct gbm_surfac
 			       gbm_bo_get_width(next), gbm_bo_get_height(next), gbm_bo_get_bpp(next),
 			       gbm_bo_get_plane_count(next), gbm_bo_get_stride(next), gbm_bo_get_offset(next, 0),
 			       gbm_bo_get_format(next), (unsigned long long)gbm_bo_get_modifier(next));
+		int writer = sync ? writer_fence(next) : -1;
 		if (!framebuffer(fd, next, &id) ||
-		    (sync && !ready(display, sync, 0)) || !flip(fd, id)) {
+		    (sync && !ready(display, sync, 0)) ||
+		    (sync && !sample_writer(writer, &test.writer_pending)) || !flip(fd, id)) {
+			if (writer >= 0)
+				close(writer);
 			if (sync)
 				eglDestroySync(display, sync);
 			if (id)
@@ -551,6 +584,13 @@ int show_scene(int fd, EGLDisplay display, EGLSurface surface, struct gbm_surfac
 			break;
 		}
 		double end = now();
+		int writer_ok = 1;
+		if (writer >= 0) {
+			writer_ok = sample_writer(writer, &test.writer_late);
+			close(writer);
+			if (writer_ok)
+				test.checked++;
+		}
 		record_flip(&timing, end);
 		if (front) {
 			drmModeRmFB(fd, current);
@@ -562,7 +602,7 @@ int show_scene(int fd, EGLDisplay display, EGLSurface surface, struct gbm_surfac
 		if (sync) {
 			int ok = ready(display, sync, 1);
 			eglDestroySync(display, sync);
-			if (!ok)
+			if (!ok || !writer_ok)
 				break;
 		}
 		if (end - sample >= 1. || count == 1) {
@@ -590,12 +630,15 @@ int show_scene(int fd, EGLDisplay display, EGLSurface surface, struct gbm_surfac
 		drmModeRmFB(fd, current);
 		gbm_surface_release_buffer(window, front);
 	}
-	if (test.frames)
+	if (test.frames) {
+		printf("writer_samples=%u pending_before_flip=%u pending_after_event=%u\n",
+		       test.checked, test.writer_pending, test.writer_late);
 		printf("sync=%s passes=%u frames=%u pending=%u waits=%u max_wait_ms=%.2f "
 		       "pending_after_flip=%u span_ms=%.1f max_gap_ms=%.1f gaps_ge_100ms=%u\n",
 		       test.explicit_wait ? "explicit" : "implicit", test.passes, count,
 		       test.pending, test.waits, 1000. * test.max_wait, test.overdue,
 		       1000. * (timing.previous - timing.first), 1000. * timing.longest, timing.pauses);
+	}
 	drmModeFreeCrtc(console);
 	return success;
 }
