@@ -320,7 +320,29 @@ static int framebuffer(int fd, struct gbm_bo *bo, uint32_t *id)
 	return 1;
 }
 
-static int report_frame(int fd, uint32_t id, unsigned count, unsigned fps)
+struct cadence {
+	double first, previous, longest;
+	unsigned pauses;
+};
+
+/* Timestamp consecutive completed flips, including waits inside Mesa. */
+static void record_flip(struct cadence *c, double stamp)
+{
+	if (c->previous) {
+		double gap = stamp - c->previous;
+
+		if (gap > c->longest)
+			c->longest = gap;
+		if (gap >= .1)
+			c->pauses++;
+	} else {
+		c->first = stamp;
+	}
+	c->previous = stamp;
+}
+
+static int report_frame(int fd, uint32_t id, unsigned count, unsigned fps,
+			const struct cadence *c)
 {
 	drmModeCrtc *active = drmModeGetCrtc(fd, console->crtc_id);
 	int ok = active && active->buffer_id == id;
@@ -334,14 +356,17 @@ static int report_frame(int fd, uint32_t id, unsigned count, unsigned fps)
 	FILE *fp = fopen("/mesa-frame.tmp", "w");
 	if (!fp)
 		return 0;
-	fprintf(fp, "flips=%u fps=%u crtc=%u fb=%u size=%ux%u\n", count, fps,
-		console->crtc_id, id, console->mode.hdisplay, console->mode.vdisplay);
+	fprintf(fp, "flips=%u fps=%u crtc=%u fb=%u size=%ux%u "
+		"span_ms=%.0f max_gap_ms=%.1f gaps_ge_100ms=%u\n", count, fps,
+		console->crtc_id, id, console->mode.hdisplay, console->mode.vdisplay,
+		1000. * (c->previous - c->first), 1000. * c->longest, c->pauses);
 	return !fclose(fp) && !rename("/mesa-frame.tmp", "/mesa-frame");
 }
 
 int show_scene(int fd, EGLDisplay display, EGLSurface surface, struct gbm_surface *window,
 	       GLuint (*shader)(GLenum, const char *))
 {
+	struct cadence timing = {0};
 	struct gbm_bo *front = NULL;
 	uint32_t current = 0;
 	unsigned count = 0, last = 0, fps = 0;
@@ -377,6 +402,8 @@ int show_scene(int fd, EGLDisplay display, EGLSurface surface, struct gbm_surfac
 			gbm_surface_release_buffer(window, next);
 			break;
 		}
+		double end = now();
+		record_flip(&timing, end);
 		if (front) {
 			drmModeRmFB(fd, current);
 			gbm_surface_release_buffer(window, front);
@@ -384,11 +411,10 @@ int show_scene(int fd, EGLDisplay display, EGLSurface surface, struct gbm_surfac
 		front = next;
 		current = id;
 		count++;
-		double end = now();
 		if (end - sample >= 1. || count == 1) {
 			if (count > 1)
 				fps = (unsigned)((count - last) / (end - sample) + .5);
-			if (!report_frame(fd, current, count, fps))
+			if (!report_frame(fd, current, count, fps, &timing))
 				break;
 			sample = end;
 			last = count;
