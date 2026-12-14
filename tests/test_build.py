@@ -48,7 +48,8 @@ class InputTests(unittest.TestCase):
 
     def test_menu_uses_cli_actions(self):
         for key, action in [("1", ["--build", "--clean"]), ("2", ["--build"]),
-                            ("3", ["--dtb"]), ("4", []), ("5", ["--check"])]:
+                            ("3", ["--dtb"]), ("4", []), ("5", ["--check"]),
+                            ("6", ["--build", "--boot-img"])]:
             with patch("builtins.input", return_value=key), contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(build.menu(), action)
 
@@ -196,10 +197,19 @@ class WorkflowTests(unittest.TestCase):
         self.cli(code=2, CI="true")
         self.cli("--dtb", "--clean", code=2)
         self.cli("--dtb", "--usb-console", code=2)
+        self.cli("--dtb", "--boot-img", code=2)
         self.cli("--check", "--ref", "HEAD", "--kernel", "v9.1", code=2)
         self.cli("--check", "--kernel", "v9.2", code=3)
         self.git("tag", "v9.1", "HEAD")
         self.cli("--check", code=3)
+
+    def test_boot_image_preflight(self):
+        for action in ("--check", "--build"):
+            error = self.cli(action, "--boot-img", "--ref", "smoke/snapshot", code=3,
+                             MKBOOTIMG="", BUSYBOX="")
+            self.assertIn("MKBOOTIMG", error["error"])
+        self.assertFalse((self.repo / ".smoke").exists())
+        self.assertTrue(build.arguments(["--build", "--boot-img"]).usb_console)
 
     def test_usb_console_build_and_replay(self):
         default = self.cli("--check")

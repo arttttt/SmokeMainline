@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 
+import bootimg
 from recipe import extract
 
 DTB = "nvidia/tegra124-xiaomi-mocha.dtb"
@@ -67,7 +68,7 @@ def checksum(path):
     return digest.hexdigest()
 
 
-def save_outputs(dest, obj, prepared, recipe, action):
+def save_outputs(dest, obj, prepared, recipe, action, tools, temp):
     boot = obj / "arch/arm/boot"
     shutil.copy2(boot / "dts" / DTB, dest)
     if action == "build":
@@ -80,6 +81,8 @@ def save_outputs(dest, obj, prepared, recipe, action):
         if (modules / "build").is_symlink():
             (modules / "build").unlink()
         prepared.info["kernel_release"] = release
+        if tools:
+            bootimg.package(dest, Path(DTB).name, obj, recipe, tools, temp)
     shutil.copy2(obj / ".config", dest)
     if prepared.info["dirty"]:
         snapshot = dest / "inputs"
@@ -99,7 +102,7 @@ def save_outputs(dest, obj, prepared, recipe, action):
     (dest / "build-info.json").write_text(json.dumps(prepared.info, indent=2) + "\n")
 
 
-def build(repo, recipe, prepared, temp, action, clean):
+def build(repo, recipe, prepared, temp, action, clean, tools):
     options, compiler = toolchain()
     jobs = int(os.environ.get("JOBS") or os.cpu_count() or 1)
     if jobs < 1:
@@ -127,9 +130,14 @@ def build(repo, recipe, prepared, temp, action, clean):
         make("mocha_defconfig")
         if prepared.info["usb_console"]:
             config = (obj / ".config").read_text().splitlines()
-            for option in ("USB_CHIPIDEA_UDC", "USB_G_SERIAL", "U_SERIAL_CONSOLE",
-                           "CMDLINE_EXTEND", "VT_CONSOLE", "DRM_FBDEV_EMULATION",
-                           "DRM_CLIENT_DEFAULT_FBDEV", "FRAMEBUFFER_CONSOLE", "FONT_TER16x32"):
+            required = ("USB_CHIPIDEA_UDC", "USB_G_SERIAL", "U_SERIAL_CONSOLE",
+                        "CMDLINE_EXTEND", "VT_CONSOLE", "DRM_FBDEV_EMULATION",
+                        "DRM_CLIENT_DEFAULT_FBDEV", "FRAMEBUFFER_CONSOLE", "FONT_TER16x32")
+            if tools:
+                required += ("BLK_DEV_INITRD", "RD_GZIP", "BINFMT_ELF", "BINFMT_SCRIPT",
+                             "DEVTMPFS", "PROC_FS", "SYSFS", "PRINTK", "DRM_TEGRA",
+                             "DRM_PANEL_SHARP_LQ079L1SX01", "BACKLIGHT_LP855X")
+            for option in required:
                 if f"CONFIG_{option}=y" not in config:
                     raise RuntimeError(f"Debug consoles require built-in CONFIG_{option}")
         if action == "dtb":
@@ -144,7 +152,7 @@ def build(repo, recipe, prepared, temp, action, clean):
             dest = Path(directory)
             if action == "build":
                 make(f"INSTALL_MOD_PATH={dest}", "modules_install")
-            save_outputs(dest, obj, prepared, recipe, action)
+            save_outputs(dest, obj, prepared, recipe, action, tools, temp)
             final = output / (prefix + dest.name.removeprefix(".staging-"))
             dest.rename(final)
             return final

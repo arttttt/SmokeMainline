@@ -2,6 +2,7 @@
 """Interactive and non-interactive entry points for the same build pipeline."""
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -9,12 +10,13 @@ import subprocess
 import sys
 import tempfile
 
+import bootimg
 import kbuild
 from recipe import RecipeError, export_recipe, git, locked_base, prepare, revision
 
 ROOT = Path(__file__).resolve().parents[1]
 ACTIONS = {"1": ["--build", "--clean"], "2": ["--build"], "3": ["--dtb"],
-           "5": ["--check"]}
+           "5": ["--check"], "6": ["--build", "--boot-img"]}
 
 
 def arguments(argv):
@@ -30,14 +32,19 @@ def arguments(argv):
     parser.add_argument("--clean", action="store_true", help="start --build with an empty cache")
     parser.add_argument("--usb-console", action="store_true",
                         help="include the CDC ACM console patch for --check or --build")
+    parser.add_argument("--boot-img", action="store_true",
+                        help="include debug consoles and package a test image with --build, "
+                             "or validate its inputs with --check")
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("--ref", help="run a trusted patch revision (tag or commit)")
     inputs.add_argument("--kernel", help="try a local Linux release tag without changing the lock")
     args = parser.parse_args(argv)
     if args.clean and args.action != "build":
         parser.error("--clean requires --build")
+    if args.boot_img:
+        args.usb_console = True
     if args.usb_console and args.action == "dtb":
-        parser.error("--usb-console changes the kernel and requires --check or --build")
+        parser.error("--usb-console and --boot-img require --check or --build")
     if args.ref == "" or args.kernel == "":
         parser.error("the selected version must not be empty")
     return args
@@ -50,13 +57,14 @@ def menu():
         base, _ = locked_base((ROOT / "kernel.lock").read_text())
         print(f"\nSmokeMainline | {' '.join(selection) or base + ' | working tree'}")
         print("1  Clean build\n2  Incremental build\n3  DTB only\n4  Exit\n5  Check patches")
+        print("6  Build test boot.img with display and USB logs (no device access)")
         print("R  Select patch revision    K  Try Linux version    D  Use defaults")
         print(f"U  USB console for builds and checks [{'on' if usb_console else 'off'}]")
         key = input("Choice: ").strip().lower()
         if key == "4":
             return []
         if key in ACTIONS:
-            extra = ["--usb-console"] if usb_console and key != "3" else []
+            extra = ["--usb-console"] if usb_console and key in ("1", "2", "5") else []
             return ACTIONS[key] + selection + extra
         if key in ("r", "k"):
             prompt = "Trusted tag or commit: " if key == "r" else "Linux release tag: "
@@ -82,7 +90,9 @@ def run_snapshot(repo, ref, args):
         cmd = [str(snapshot / "build.sh"), "--" + args.action]
         if args.clean:
             cmd.append("--clean")
-        if args.usb_console:
+        if args.boot_img:
+            cmd.append("--boot-img")
+        elif args.usb_console:
             cmd.append("--usb-console")
         return subprocess.run(cmd, env=env, cwd=snapshot).returncode
 
@@ -112,6 +122,7 @@ def main(argv):
             return run_snapshot(repo, args.ref or "HEAD", args)
 
         commit = archived or revision(repo, "HEAD")
+        tools = bootimg.inputs() if args.boot_img else None
         dirty = not archived and bool(git(repo, "status", "--porcelain", "--",
                                           "build.sh", "scripts", "series", "patches", "kernel.lock"))
         cache = None
@@ -126,6 +137,11 @@ def main(argv):
             result = prepare(repo, ROOT, temp, args.kernel, usb_console=args.usb_console)
             result.info.update(patches_commit=commit, dirty=bool(dirty),
                                kernel_override=bool(args.kernel))
+            if tools:
+                result.info["boot_image"] = {
+                    "file": "boot-test.img", "cmdline": bootimg.CMDLINE,
+                    "input_sha256": {key: hashlib.sha256(data).hexdigest()
+                                     for key, data in tools.items()}}
             print(f"Linux {result.info['linux']} | source {result.info['source_tree'][:12]}",
                   file=sys.stderr)
             summary = dict(result.info)
@@ -133,7 +149,7 @@ def main(argv):
                 summary.update(status="prepared")
             else:
                 stage = "build"
-                dest = kbuild.build(repo, ROOT, result, temp, args.action, args.clean)
+                dest = kbuild.build(repo, ROOT, result, temp, args.action, args.clean, tools)
                 summary.update(status="built", output=str(dest), action=args.action)
             emit(summary, interactive)
             return 0

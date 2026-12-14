@@ -40,7 +40,7 @@ contains `zImage`, `tegra124-xiaomi-mocha.dtb`, `lib/modules/`, the resolved
 `.config` and `build-info.json`. The latter records the Linux and recipe
 commits, applied patches, toolchain and output checksums. DTB-only builds
 omit the image and modules. Keep the matching modules with the kernel.
-These outputs still need packaging for the target boot environment.
+For a temporary boot on Mocha, use the test image option below.
 
 The builder owns `.smoke/`. It stages sources there and sends Kbuild output to
 a separate object directory. Clean builds clear this cache and keep completed
@@ -77,6 +77,46 @@ boots after a warm reset. Copy `dmesg-ramoops-*` and `console-ramoops-*` from
 `/sys/fs/pstore/` before entering fastboot again. A power cycle or a bootloader
 pass can destroy the records. The logs are plain text and may contain private
 information.
+
+## Package a test image for fastboot
+
+Use the Mocha device tree's Python `prebuilt/mkbootimg` with legacy `--dt`
+support and a trusted, statically linked ARMv7 BusyBox with `ash`, `mount`
+and `sleep`. Set both paths outside the checkout. The build records their
+SHA-256 hashes. The BusyBox binary becomes part of the test image.
+
+```sh
+export MKBOOTIMG=/absolute/path/to/device/xiaomi/mocha/prebuilt/mkbootimg
+export BUSYBOX=/absolute/path/to/armv7/busybox
+./build.sh --check --boot-img
+LLVM=1 ./build.sh --build --boot-img
+```
+
+Menu option **6** runs the second action using the selected toolchain.
+`--boot-img` includes the debug consoles. The check validates the inputs
+and applies the patches. Only a full build generates `initramfs.cpio.gz`
+and `boot-test.img`. No step accesses a tablet.
+
+The kernel's `gen_init_cpio` packages [the diagnostic init](scripts/init).
+It mounts devtmpfs, proc and sysfs, leaves the Android partitions alone
+and writes uptime to the kernel log every five seconds. The boot arguments
+select the 16×32 console font, disable screen blanking and request a reboot
+ten seconds after a kernel panic.
+
+The v0 image contains a standalone zImage, the initramfs and a separate
+Mocha DTB, each aligned to 2048 bytes. The bootloader reads the DT size at
+offset 40. Passing `--dtb` can silently omit the tree. Before publishing
+outputs the builder checks the header, payloads, legacy image ID and 20 MiB
+size limit.
+
+For a one-time test, verify the copied image against `build-info.json`.
+Identify the target again in fastboot mode and set `FASTBOOT_SERIAL` to
+that device's serial on the host. The test image has no Android userspace.
+
+```sh
+fastboot devices -l
+fastboot -s "${FASTBOOT_SERIAL:?}" boot boot-test.img
+```
 
 ## Revisit a build
 

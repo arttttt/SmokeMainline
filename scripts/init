@@ -1,0 +1,23 @@
+#!/bin/busybox ash
+# SPDX-License-Identifier: GPL-2.0-only
+# Report progress even if USB enumeration or panel startup takes several seconds.
+report() {
+    printf '<5>SmokeMainline: %s\n' "$1" > /dev/kmsg ||
+        printf 'SmokeMainline: %s\n' "$1" > /dev/console
+}
+
+report "/init started"
+/bin/busybox mount -t devtmpfs devtmpfs /dev || report "devtmpfs mount failed"
+/bin/busybox mount -t proc proc /proc || report "proc mount failed"
+/bin/busybox mount -t sysfs sysfs /sys || report "sysfs mount failed"
+
+while true
+do
+    if read -r uptime _ < /proc/uptime
+    then
+        report "/init alive, uptime $uptime s"
+    else
+        report "/init alive"
+    fi
+    /bin/busybox sleep 5
+done
