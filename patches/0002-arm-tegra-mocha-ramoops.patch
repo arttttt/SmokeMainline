@@ -1,0 +1,64 @@
+From 51420b3425bb7e821425cd911a0908b3c122111a Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Mon, 14 Dec 2026 16:55:58 +0200
+Subject: [PATCH] ARM: tegra: Preserve crash logs across warm reboots on Xiaomi
+ Mi Pad
+
+Keep the crash records and console at their original offsets in the
+2 MiB region starting at 0xfd400000. Expose only the first 768 KiB
+to ramoops. The rest holds three buffers in a layout that the current
+driver cannot reproduce, so reserve that range separately.
+
+Keep crash records readable as plain text when booting a recovery
+kernel that does not decompress pstore records.
+
+Assisted-by: LLM
+---
+ .../boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 21 +++++++++++++++++++
+ arch/arm/configs/mocha_defconfig              |  1 +
+ 2 files changed, 22 insertions(+)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index 18c9cdf45eca83748b175febda67948015a347f9..9bd1b516a648dbae1964a48f29370e0294262cd9 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -34,6 +34,27 @@
+ 		reg = <0 0x80000000 0 0x80000000>;
+ 	};
+ 
++	reserved-memory {
++		#address-cells = <2>;
++		#size-cells = <2>;
++		ranges;
++
++		/* Four 64 KiB crash records followed by the 512 KiB console. */
++		ramoops@fd400000 {
++			compatible = "ramoops";
++			reg = <0 0xfd400000 0 0xc0000>;
++			record-size = <0x10000>;
++			console-size = <0x80000>;
++			no-map;
++		};
++
++		/* Preserve the ftrace, rtrace and pmsg buffers used by recovery. */
++		reserved@fd4c0000 {
++			reg = <0 0xfd4c0000 0 0x140000>;
++			no-map;
++		};
++	};
++
+ 	host1x@50000000 {
+ 		dsia: dsi@54300000 {
+ 			status = "okay";
+diff --git a/arch/arm/configs/mocha_defconfig b/arch/arm/configs/mocha_defconfig
+index 4eae615bc5cbecabbdb5fc47b698828ae70dfd10..499a2242dbbdc98e3b5bde561fc72e19f25c2b3c 100644
+--- a/arch/arm/configs/mocha_defconfig
++++ b/arch/arm/configs/mocha_defconfig
+@@ -208,6 +208,7 @@ CONFIG_SQUASHFS=y
+ CONFIG_SQUASHFS_LZO=y
+ CONFIG_SQUASHFS_XZ=y
+ CONFIG_PSTORE=y
++# CONFIG_PSTORE_COMPRESS is not set
+ CONFIG_PSTORE_CONSOLE=y
+ CONFIG_PSTORE_RAM=y
+ CONFIG_NFS_FS=y

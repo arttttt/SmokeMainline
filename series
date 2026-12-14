@@ -1,1 +1,2 @@
 patches/0001-arm-mocha-defconfig.patch
+patches/0002-arm-tegra-mocha-ramoops.patch
