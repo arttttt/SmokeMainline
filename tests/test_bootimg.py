@@ -33,7 +33,7 @@ class BootTests(unittest.TestCase):
         self.assertEqual(baseline, bootimg.CMDLINE)
         self.assertNotIn("watchdog", baseline)
         self.assertEqual(diagnostic.split()[len(baseline.split()):],
-                         ["watchdog.handle_boot_enabled=0", "mocha_boot_watchdog=60",
+                         ["watchdog.handle_boot_enabled=0", "tegra_boot_watchdog=60",
                           "ignore_loglevel", "initcall_debug"])
         bootimg.verify(*image_fixture(diagnostic), diagnostic)
         for wrong in (baseline, diagnostic.replace("=60", "=120"),

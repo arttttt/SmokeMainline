@@ -265,7 +265,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotEqual(diag["source_tree"], normal["source_tree"])
         self.assertEqual(diag["patches"][:-1], normal["patches"])
         self.assertEqual(diag["patches"][-1]["file"], BOOT_WATCHDOG_PATCH)
-        self.assertIn("mocha_boot_watchdog=60", diag["boot_image"]["cmdline"])
+        self.assertIn("tegra_boot_watchdog=60", diag["boot_image"]["cmdline"])
         self.assertNotIn("watchdog", normal["boot_image"]["cmdline"])
         extra.write_text("malformed\n")
         self.cli("--check", "--boot-watchdog", code=4, **env)

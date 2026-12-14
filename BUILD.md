@@ -297,7 +297,10 @@ LLVM=1 ./build.sh --build --boot-watchdog
 This mode includes `--boot-img` and applies the [early watchdog
 patch](patches/optional/boot-watchdog.patch) only for this build. The test
 image requests a 60-second Tegra watchdog in `tegra_init_early()`, before
-secondary CPUs start. It disables automatic watchdog keepalives and adds
+secondary CPUs start. The explicit `tegra_boot_watchdog=60` parameter
+requires an enabled Tegra124 timer that matches the watchdog driver and
+the static timer mapping. Only that device inherits the armed counter.
+This image disables automatic watchdog keepalives and adds
 `initcall_debug ignore_loglevel` to show driver initialization. This mode
 increases the ARM command line limit to 2048 bytes so the bootloader
 arguments leave room for the built-in console settings.
@@ -316,7 +319,7 @@ adb -s "$ANDROID_SERIAL" pull /sys/fs/pstore ./pstore-after-test
 adb -s "$ANDROID_SERIAL" shell dmesg | grep -i 'reset source'
 ```
 
-Look for `Mocha boot watchdog armed`, the kernel release and the last
+Look for `Tegra boot watchdog armed`, the kernel release and the last
 completed initcall in `console-ramoops*`. A watchdog reset can leave just
 the console log. There may be no panic record. The timer cannot cover
 failures before it is armed. The console starts recording later, when

@@ -1,26 +1,22 @@
-From 41dff6f1d3a87cdbc03f3b1e61ec7fb06424ae0b Mon Sep 17 00:00:00 2001
+From d1612962b701a6a24084d609ef6d09551ff1a42a Mon Sep 17 00:00:00 2001
 From: arttttt <artem-bambalov@yandex.ru>
-Date: Mon, 14 Dec 2026 17:47:07 +0200
-Subject: [PATCH] ARM: tegra: Arm a diagnostic watchdog early on Xiaomi Mi Pad
+Date: Mon, 14 Dec 2026 22:06:05 +0200
+Subject: [PATCH] watchdog: tegra: Gate the early diagnostic by timer and
+ mapping
 
-Use the timer mapping installed by tegra_map_common_io() to start
-WDT0 before the CPU reset handler and the secondary CPUs. Honor the
-mocha_boot_watchdog parameter only on Mocha with the built-in driver.
-Hand the running timer to the watchdog core at probe. The temporary
-boot image disables automatic keepalives so a stall or even a healthy
-test init leads back to the installed system.
+Require an explicit diagnostic timeout and a matching enabled Tegra124
+timer with the watchdog compatible and the expected register window.
+Hand off only to the same device node. Other timers remain untouched.
 
-Allow 2048 bytes for the ARM command line in this test build. The
-bootloader adds about 880 bytes on this tablet. With the watchdog
-arguments the built-in console list would exceed the 1024-byte limit.
+Keep the extended command line local to the diagnostic image.
 
 Assisted-by: LLM
 ---
  arch/arm/include/uapi/asm/setup.h |  2 +-
- arch/arm/mach-tegra/tegra.c       |  5 ++++
- drivers/watchdog/tegra_wdt.c      | 46 +++++++++++++++++++++++++++++--
- include/soc/tegra/common.h        |  2 ++
- 4 files changed, 52 insertions(+), 3 deletions(-)
+ arch/arm/mach-tegra/tegra.c       |  4 ++
+ drivers/watchdog/tegra_wdt.c      | 73 ++++++++++++++++++++++++++++++-
+ include/soc/tegra/common.h        |  2 +
+ 4 files changed, 78 insertions(+), 3 deletions(-)
 
 diff --git a/arch/arm/include/uapi/asm/setup.h b/arch/arm/include/uapi/asm/setup.h
 index 8e50e034fec73ad23da29514d185a2ec150fda92..11b9f8f2765b76ba28f575cb1cf5a7d1ef3293b2 100644
@@ -36,7 +32,7 @@ index 8e50e034fec73ad23da29514d185a2ec150fda92..11b9f8f2765b76ba28f575cb1cf5a7d1
  /* The list ends with an ATAG_NONE node. */
  #define ATAG_NONE	0x00000000
 diff --git a/arch/arm/mach-tegra/tegra.c b/arch/arm/mach-tegra/tegra.c
-index f324a7e491d85ea526d769e8f2354b0dee293a21..9ac6aeaf87de5815fbf6e43954ed40c7a7a65970 100644
+index f324a7e491d85ea526d769e8f2354b0dee293a21..0e596584b80626b229f6b88ba3853242d7482018 100644
 --- a/arch/arm/mach-tegra/tegra.c
 +++ b/arch/arm/mach-tegra/tegra.c
 @@ -27,6 +27,7 @@
@@ -47,22 +43,25 @@ index f324a7e491d85ea526d769e8f2354b0dee293a21..9ac6aeaf87de5815fbf6e43954ed40c7
  #include <soc/tegra/fuse.h>
  #include <soc/tegra/pmc.h>
  
-@@ -63,6 +64,10 @@ u32 tegra_uart_config[3] = {
+@@ -63,6 +64,9 @@ u32 tegra_uart_config[3] = {
  
  static void __init tegra_init_early(void)
  {
-+	if (IS_BUILTIN(CONFIG_TEGRA_WATCHDOG) &&
-+	    of_machine_is_compatible("xiaomi,mocha"))
-+		tegra_wdt_boot_test(IO_ADDRESS(TEGRA_TMR1_BASE));
++	if (IS_BUILTIN(CONFIG_TEGRA_WATCHDOG))
++		tegra_wdt_boot_test(IO_ADDRESS(TEGRA_TMR1_BASE), TEGRA_TMR1_BASE);
 +
  	of_register_trusted_foundations();
  	tegra_cpu_reset_handler_init();
  	call_firmware_op(l2x0_init);
 diff --git a/drivers/watchdog/tegra_wdt.c b/drivers/watchdog/tegra_wdt.c
-index d5de6c0657a5534c3b6f5507f7fc411130de8986..ea0d9655fb7b8e991ff7d0d49a52b3aa524fd431 100644
+index d5de6c0657a5534c3b6f5507f7fc411130de8986..2fe511d4227f67a3ec6ca5ed49f7f0cac180619a 100644
 --- a/drivers/watchdog/tegra_wdt.c
 +++ b/drivers/watchdog/tegra_wdt.c
-@@ -11,6 +11,8 @@
+@@ -8,9 +8,12 @@
+ #include <linux/interrupt.h>
+ #include <linux/io.h>
+ #include <linux/of.h>
++#include <linux/of_address.h>
  #include <linux/platform_device.h>
  #include <linux/watchdog.h>
  
@@ -71,11 +70,12 @@ index d5de6c0657a5534c3b6f5507f7fc411130de8986..ea0d9655fb7b8e991ff7d0d49a52b3aa
  /* minimum and maximum watchdog trigger timeout, in seconds */
  #define MIN_WDT_TIMEOUT			1
  #define MAX_WDT_TIMEOUT			255
-@@ -118,6 +120,41 @@ static int tegra_wdt_stop(struct watchdog_device *wdd)
+@@ -118,6 +121,62 @@ static int tegra_wdt_stop(struct watchdog_device *wdd)
  	return 0;
  }
  
 +static unsigned int boot_timeout;
++static struct device_node *boot_timer;
 +
 +#ifndef MODULE
 +static int __init tegra_wdt_parse_boot_timeout(char *arg)
@@ -89,35 +89,55 @@ index d5de6c0657a5534c3b6f5507f7fc411130de8986..ea0d9655fb7b8e991ff7d0d49a52b3aa
 +	boot_timeout = timeout;
 +	return 0;
 +}
-+early_param("mocha_boot_watchdog", tegra_wdt_parse_boot_timeout);
++early_param("tegra_boot_watchdog", tegra_wdt_parse_boot_timeout);
 +
 +/* Use the static Tegra timer mapping before SMP and platform probe. */
-+void __init tegra_wdt_boot_test(void __iomem *timer)
++void __init tegra_wdt_boot_test(void __iomem *timer, phys_addr_t base)
 +{
 +	struct tegra_wdt wdt = {
 +		.wdt_regs = timer + WDT_BASE,
 +		.tmr_regs = timer + WDT_TIMER_BASE,
 +	};
++	struct device_node *np;
++	struct resource res;
 +
 +	if (!boot_timeout)
++		return;
++
++	/*
++	 * Match the enabled timer, the watchdog driver and our static map.
++	 * Only Tegra124 has been validated for this early handoff.
++	 */
++	for_each_compatible_node(np, NULL, "nvidia,tegra124-timer") {
++		if (!of_device_is_available(np) ||
++		    !of_device_is_compatible(np, "nvidia,tegra30-timer") ||
++		    of_address_to_resource(np, 0, &res) ||
++		    res.start != base ||
++		    resource_size(&res) < WDT_BASE + WDT_UNLOCK + sizeof(u32))
++			continue;
++
++		boot_timer = np;
++		break;
++	}
++	if (!boot_timer)
 +		return;
 +
 +	wdt.wdd.timeout = boot_timeout;
 +	watchdog_set_drvdata(&wdt.wdd, &wdt);
 +	tegra_wdt_stop(&wdt.wdd);
 +	tegra_wdt_start(&wdt.wdd);
-+	pr_notice("Mocha boot watchdog armed for %u seconds\n", boot_timeout);
++	pr_notice("Tegra boot watchdog armed for %u seconds\n", boot_timeout);
 +}
 +#endif
 +
  static int tegra_wdt_ping(struct watchdog_device *wdd)
  {
  	struct tegra_wdt *wdt = watchdog_get_drvdata(wdd);
-@@ -213,6 +250,11 @@ static int tegra_wdt_probe(struct platform_device *pdev)
+@@ -213,6 +272,11 @@ static int tegra_wdt_probe(struct platform_device *pdev)
  	wdd->max_timeout = MAX_WDT_TIMEOUT;
  	wdd->parent = dev;
  
-+	if (boot_timeout && of_machine_is_compatible("xiaomi,mocha")) {
++	if (boot_timer && dev->of_node == boot_timer) {
 +		wdd->timeout = boot_timeout;
 +		set_bit(WDOG_HW_RUNNING, &wdd->status);
 +	}
@@ -125,8 +145,15 @@ index d5de6c0657a5534c3b6f5507f7fc411130de8986..ea0d9655fb7b8e991ff7d0d49a52b3aa
  	watchdog_set_drvdata(wdd, wdt);
  
  	watchdog_set_nowayout(wdd, nowayout);
-@@ -224,8 +266,8 @@ static int tegra_wdt_probe(struct platform_device *pdev)
+@@ -222,10 +286,15 @@ static int tegra_wdt_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
  
++	if (boot_timer && dev->of_node == boot_timer) {
++		of_node_put(boot_timer);
++		boot_timer = NULL;
++	}
++
  	platform_set_drvdata(pdev, wdt);
  
 -	dev_info(dev, "initialized (heartbeat = %d sec, nowayout = %d)\n",
@@ -137,14 +164,14 @@ index d5de6c0657a5534c3b6f5507f7fc411130de8986..ea0d9655fb7b8e991ff7d0d49a52b3aa
  	return 0;
  }
 diff --git a/include/soc/tegra/common.h b/include/soc/tegra/common.h
-index 8ec1ac07fc85cb6fb84f2f4f24f395fb35a4ca88..0f13a1fa8471681130009ddc82b7b036fd573177 100644
+index 8ec1ac07fc85cb6fb84f2f4f24f395fb35a4ca88..adb169be211c0a498e616fd692ccc205e78fe429 100644
 --- a/include/soc/tegra/common.h
 +++ b/include/soc/tegra/common.h
 @@ -11,6 +11,8 @@
  
  struct device;
  
-+void tegra_wdt_boot_test(void __iomem *timer);
++void tegra_wdt_boot_test(void __iomem *timer, phys_addr_t base);
 +
  /**
   * Tegra SoC core device OPP table configuration

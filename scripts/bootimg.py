@@ -14,7 +14,7 @@ PAGE = 2048
 MAX_SIZE = 20 * 1024 * 1024
 CMDLINE = "rdinit=/init fbcon=font:TER16x32 consoleblank=0 panic=10"
 DEBIAN_ARGS = "rdinit=/init fbcon=font:TER16x32 console=tty0 console=ttyS0,115200n8 consoleblank=0 panic=10"
-WATCHDOG_ARGS = ("watchdog.handle_boot_enabled=0 mocha_boot_watchdog=60 "
+WATCHDOG_ARGS = ("watchdog.handle_boot_enabled=0 tegra_boot_watchdog=60 "
                  "ignore_loglevel initcall_debug")
 
 
