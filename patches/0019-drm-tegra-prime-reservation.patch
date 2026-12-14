@@ -1,0 +1,33 @@
+From b64fd30043b5873668214da22f5c7e8d123c063e Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Mon, 14 Dec 2026 22:51:02 +0200
+Subject: [PATCH] drm/tegra: Share the dma-buf reservation on PRIME import
+
+The custom Tegra import path leaves the GEM object with its empty
+private reservation. drm_gem_plane_helper_prepare_fb() therefore sees
+no implicit writer fence when another device renders into the buffer.
+
+Use the reservation held by the imported dma-buf in both IOMMU paths,
+as drm_gem_prime_import_dev() does. The Tegra BO holds the dma-buf
+reference for the lifetime of the import.
+
+Assisted-by: LLM
+---
+ drivers/gpu/drm/tegra/gem.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/drivers/gpu/drm/tegra/gem.c b/drivers/gpu/drm/tegra/gem.c
+index f76af733ea7939085c4e25fd62327c9916f52946..57978936178b38aff581227577700c90d501c001 100644
+--- a/drivers/gpu/drm/tegra/gem.c
++++ b/drivers/gpu/drm/tegra/gem.c
+@@ -493,8 +493,10 @@ static struct tegra_bo *tegra_bo_import(struct drm_device *drm,
+ 	}
+ 
+ 	get_dma_buf(buf);
+ 	bo->dma_buf = buf;
++	/* Let prepare_fb wait for writes submitted by the exporter. */
++	bo->gem.resv = buf->resv;
+ 
+ 	return bo;
+ 
+ detach:
