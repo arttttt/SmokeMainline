@@ -10,6 +10,53 @@ field() {
     fi
 }
 
+drm_nodes() {
+    for node in /sys/class/drm/card[0-9]* /sys/class/drm/renderD*; do
+        case "$node" in *-*) continue ;; esac
+        [ -c "/dev/dri/${node##*/}" ] || continue
+        driver=$("$bb" readlink "$node/device/driver") || continue
+        reply "data ${node##*/}.driver=${driver##*/}"
+    done
+}
+
+load_gpu() {
+    [ -d /gpu ] || { reply "error gpu-image-required"; return 1; }
+    for file in /gpu/*.ko; do
+        mod=${file##*/}
+        mod=${mod#*-}
+        name=$(printf '%s' "${mod%.ko}" | "$bb" tr - _)
+        [ -d "/sys/module/$name" ] && continue
+        "$bb" insmod "$file" || { reply "error load-$mod"; return 1; }
+    done
+    drm_nodes
+    for node in /sys/class/drm/renderD*; do
+        driver=$("$bb" readlink "$node/device/driver") || continue
+        [ "${driver##*/}" = nouveau ] && return 0
+    done
+    reply "error no-nouveau-render-node"
+    return 1
+}
+
+sample_touch() {
+    for ev in /sys/class/input/event*; do
+        [ -r "$ev/device/name" ] && read -r devname < "$ev/device/name" || continue
+        case "$devname" in *Touchscreen*|*TouchScreen*|*touchscreen*) ;; *) continue ;; esac
+        dev="/dev/input/${ev##*/}"
+        [ -c "$dev" ] || continue
+        reply "data device=$devname"
+        if ! taps=$("$bb" timeout 60 /bin/taps < "$dev"); then
+            reply "error incomplete-touch-sample"
+            return 1
+        fi
+        while read -r x y; do reply "data x=$x y=$y"; done <<EOF
+$taps
+EOF
+        return 0
+    done
+    reply "error no-touchscreen"
+    return 1
+}
+
 serve() {
     while read -r magic unit tag action extra; do
         [ "$magic" = SMOKE1 ] && [ -z "$extra" ] || continue
@@ -26,6 +73,7 @@ serve() {
                 field cpus /sys/devices/system/cpu/online
                 field uptime /proc/uptime
                 field framebuffer /proc/fb
+                drm_nodes
                 for file in /sys/class/udc/*/state /sys/class/usb_role/*/role \
                             /sys/class/drm/card*-*/status /sys/class/drm/card*-*/enabled \
                             /sys/class/graphics/fb*/virtual_size /sys/class/backlight/*/bl_power \
@@ -34,6 +82,8 @@ serve() {
                     field "${dir##*/}.${file##*/}" "$file"
                 done
                 ;;
+            gpu) load_gpu || continue ;;
+            touch) sample_touch || continue ;;
             log)
                 "$bb" dmesg | "$bb" tail -n 64 |
                     "$bb" grep -viE 'command line|bootargs|androidboot|serialno|key=|token=|password=' |

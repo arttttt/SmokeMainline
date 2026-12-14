@@ -29,6 +29,7 @@ dir /sys 0555 0 0
 dir /bin 0755 0 0
 file /bin/busybox busybox 0755 0 0
 file /bin/bootloader bootloader 0755 0 0
+file /bin/taps taps 0755 0 0
 file /bin/control control 0644 0 0
 file /init init 0755 0 0
 """
@@ -47,7 +48,11 @@ def check_busybox(data):
         raise ValueError("BusyBox must run without a dynamic loader")
 
 
-def inputs():
+GK20A = ("fecs_data", "fecs_inst", "gpccs_data", "gpccs_inst",
+         "sw_bundle_init", "sw_ctx", "sw_method_init", "sw_nonctx")
+
+
+def inputs(boot_gpu=False):
     tools = {}
     for key in ("MKBOOTIMG", "BUSYBOX"):
         path = Path(os.environ.get(key, ""))
@@ -57,7 +62,52 @@ def inputs():
     check_busybox(tools["BUSYBOX"])
     if b"'--dt'" not in tools["MKBOOTIMG"] and b'"--dt"' not in tools["MKBOOTIMG"]:
         raise ValueError("MKBOOTIMG must be the Mocha Python tool with --dt support")
+    if boot_gpu:
+        root = Path(os.environ.get("GK20A_FIRMWARE", "/lib/firmware/nvidia/gk20a"))
+        for name in GK20A:
+            path = root / (name + ".bin")
+            if path.is_file():
+                data = path.read_bytes()
+            else:
+                data = subprocess.check_output(["zstd", "-dc", str(path) + ".zst"])
+            if not data:
+                raise ValueError(f"Empty GPU firmware: {name}")
+            tools[path.name] = data
     return tools
+
+
+def gpu_files(modules, work, tools):
+    # Use only the modules installed from this build, in dependency order.
+    deps = {}
+    for line in (modules / "modules.dep").read_text().splitlines():
+        file, required = line.split(":", 1)
+        deps[file] = required.split()
+    targets = [name for name in deps if name.endswith("/nouveau.ko")]
+    if len(targets) != 1:
+        raise ValueError("Expected one uncompressed nouveau.ko in modules.dep")
+    lines = ["dir /gpu 0755 0 0"]
+    loaded = set()
+    strip = os.environ.get("STRIP") or ("llvm-strip" if os.environ.get("LLVM")
+                                        else os.environ.get("CROSS_COMPILE", "arm-linux-gnueabihf-") + "strip")
+
+    def add_module(path):
+        if path in loaded:
+            return
+        for dep in deps[path]:
+            add_module(dep)
+        name = f"{len(loaded):02d}-" + Path(path).name
+        subprocess.run([strip, "--strip-debug", "-o", work / name, modules / path], check=True)
+        lines.append(f"file /gpu/{name} {name} 0644 0 0")
+        loaded.add(path)
+
+    add_module(targets[0])
+    for directory in ("lib", "lib/firmware", "lib/firmware/nvidia", "lib/firmware/nvidia/gk20a"):
+        lines.append(f"dir /{directory} 0755 0 0")
+    for name in GK20A:
+        file = name + ".bin"
+        (work / file).write_bytes(tools[file])
+        lines.append(f"file /lib/firmware/nvidia/gk20a/{file} {file} 0644 0 0")
+    return ("\n".join(lines) + "\n").encode()
 
 
 def validate_payloads(kernel, dt):
@@ -95,7 +145,7 @@ def verify(image, kernel, ramdisk, dt, expected_cmdline=CMDLINE):
         raise ValueError("Unexpected boot image length or ID")
 
 
-def build_bootloader_helper(cc, obj, recipe, work):
+def build_helper(cc, obj, recipe, work, source):
     # Use the same compiler and generated ARM syscall numbers as the kernel.
     src = obj.parent / "src"
     target = ["--target=arm-linux-gnueabihf", "-fuse-ld=lld"] if os.environ.get("LLVM") else []
@@ -103,7 +153,8 @@ def build_bootloader_helper(cc, obj, recipe, work):
                     "-nostdlib", "-static", "-Wl,--build-id=none", "-nostdinc",
                     "-I", src / "arch/arm/include/uapi", "-I", src / "include/uapi",
                     "-I", obj / "arch/arm/include/generated/uapi",
-                    recipe / "scripts/bootloader.S", "-o", work / "bootloader"],
+                    "-O2", "-ffreestanding", "-fomit-frame-pointer", "-fno-stack-protector",
+                    recipe / "scripts" / source, "-o", work / Path(source).stem],
                    check=True, stdout=sys.stderr)
 
 
@@ -114,13 +165,18 @@ def package(dest, dtb, obj, recipe, tools, temp, command_line, cc):
 
     work = temp / "boot"
     work.mkdir()
-    build_bootloader_helper(cc, obj, recipe, work)
+    manifest = MANIFEST
+    if "fecs_data.bin" in tools:
+        release = (obj / "include/config/kernel.release").read_text().strip()
+        manifest += gpu_files(dest / "lib/modules" / release, work, tools)
+    for source in ("bootloader.S", "taps.c"):
+        build_helper(cc, obj, recipe, work, source)
     (work / "control").write_bytes((recipe / "scripts/control").read_bytes())
     (work / "busybox").write_bytes(tools["BUSYBOX"])
     (work / "mkbootimg").write_bytes(tools["MKBOOTIMG"])
     (work / "init").write_bytes((recipe / "scripts/init").read_bytes())
     subprocess.run([obj / "usr/gen_init_cpio", "-t", "0", "-o", "init.cpio", "-"],
-                   cwd=work, input=MANIFEST, check=True, stdout=sys.stderr)
+                   cwd=work, input=manifest, check=True, stdout=sys.stderr)
     ramdisk = gzip.compress((work / "init.cpio").read_bytes(), mtime=0)
     (dest / "initramfs.cpio.gz").write_bytes(ramdisk)
     cmd = [sys.executable, work / "mkbootimg", "--header_version", "0",

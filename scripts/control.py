@@ -12,7 +12,7 @@ import termios
 import time
 import tty
 
-COMMANDS = ("ping", "status", "log", "fastboot")
+COMMANDS = ("ping", "status", "log", "fastboot", "gpu", "touch")
 
 
 def exchange(fd, serial, command, timeout):
@@ -68,9 +68,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--port", required=True, help="USB ACM device path")
     parser.add_argument("--serial", required=True, help="Tablet serial from fastboot")
-    parser.add_argument("--timeout", type=float, default=5, help="Reply timeout in seconds")
+    parser.add_argument("--timeout", type=float, default=None, help="Reply timeout in seconds")
     parser.add_argument("command", choices=COMMANDS)
     args = parser.parse_args()
+    if args.timeout is None:
+        args.timeout = {"touch": 65, "gpu": 20}.get(args.command, 5)
     if not 0 < args.timeout <= 300:
         parser.error("--timeout must be in (0, 300]")
     try:

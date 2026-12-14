@@ -11,6 +11,7 @@ from dataclasses import dataclass
 
 CONFIG = "arch/arm/configs/mocha_defconfig"
 USB_CONSOLE_PATCH = "patches/optional/usb-console.patch"
+GPU_PATCH = "patches/optional/gk20a.patch"
 BOOT_WATCHDOG_PATCH = "patches/optional/boot-watchdog.patch"
 VERSION = re.compile(r"v[0-9]+\.[0-9]+(?:\.[0-9]+)?(?:-rc[0-9]+)?")
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -86,13 +87,14 @@ def linux_base(repo, recipe, override):
     return tag, expected
 
 
-def series(recipe, usb_console=False, boot_watchdog=False):
+def series(recipe, usb_console=False, boot_watchdog=False, boot_gpu=False):
     paths = []
     lines = [line.strip() for line in (recipe / "series").read_text().splitlines()]
     lines = [name for name in lines if name and not name.startswith("#")]
     if not lines:
         raise RecipeError("Empty series: the mocha defconfig patch is required")
     for path, enabled, name in ((USB_CONSOLE_PATCH, usb_console, "USB console"),
+                                (GPU_PATCH, boot_gpu, "GK20A"),
                                 (BOOT_WATCHDOG_PATCH, boot_watchdog, "boot watchdog")):
         if Path(path) in map(Path, lines):
             raise RecipeError(f"Keep the optional {name} patch out of the default series")
@@ -145,10 +147,10 @@ class Prepared:
     patches: dict
 
 
-def prepare(repo, recipe, temp, override=None, usb_console=False, boot_watchdog=False):
+def prepare(repo, recipe, temp, override=None, usb_console=False, boot_watchdog=False, boot_gpu=False):
     tag, base = linux_base(repo, recipe, override)
     validate_version(repo, tag, base)
-    paths = series(recipe, usb_console, boot_watchdog)
+    paths = series(recipe, usb_console, boot_watchdog, boot_gpu)
     env = isolated_index(repo, temp)
     git(repo, "read-tree", base, env=env)
     patches = {}
@@ -165,7 +167,7 @@ def prepare(repo, recipe, temp, override=None, usb_console=False, boot_watchdog=
         raise PatchError(f"The series did not produce {CONFIG}")
     tree = git(repo, "write-tree", env=env)
     info = {"linux": tag, "linux_commit": base, "source_tree": tree,
-            "usb_console": usb_console, "boot_watchdog": boot_watchdog,
+            "usb_console": usb_console, "boot_watchdog": boot_watchdog, "boot_gpu": boot_gpu,
             "config_blob": git(repo, "rev-parse", tree + ":" + CONFIG, env=env),
             "patches": [{"file": name, "sha256": hashlib.sha256(data).hexdigest()}
                         for name, data in patches.items()]}

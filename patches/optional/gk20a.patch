@@ -1,0 +1,26 @@
+From e1ca609f824f2dc8f2815f3407bbf8198f2f2132 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Mon, 14 Dec 2026 19:12:23 +0200
+Subject: [PATCH] ARM: dts: tegra: Enable the GK20A GPU on Mi Pad for testing
+
+The board supplies vdd_gpu but inherits the disabled state from the
+SoC. Enable the platform device for the Nouveau test image. Leave
+regulator constraints, clocks and memory reservations intact.
+
+Assisted-by: LLM
+---
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index 18c9cdf45eca83748b175febda67948015a347f9..e847baf989a7980e95e571d534f2d136d53ef9a1 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -99,6 +99,7 @@
+ 
+ 	gpu@57000000 {
+ 		vdd-supply = <&vdd_gpu>;
++		status = "okay";
+ 	};
+ 
+ 	clock@60006000 {
