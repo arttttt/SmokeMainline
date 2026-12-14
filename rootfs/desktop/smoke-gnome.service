@@ -1,0 +1,23 @@
+[Unit]
+Description=GNOME Shell on the built-in display for local diagnostics
+Requires=smoke-gpu.service
+After=smoke-gpu.service systemd-user-sessions.service systemd-logind.service getty@tty1.service smoke-weston.service
+Conflicts=getty@tty1.service smoke-weston.service
+
+[Service]
+User=smoke
+PAMName=login
+WorkingDirectory=~
+Environment=XDG_SESSION_TYPE=wayland XDG_SESSION_CLASS=user XDG_SEAT=seat0 XDG_VTNR=1
+Environment=XDG_CURRENT_DESKTOP=GNOME XDG_SESSION_DESKTOP=gnome LANG=C.UTF-8
+TTYPath=/dev/tty1
+StandardInput=tty
+StandardOutput=journal
+StandardError=journal
+TTYReset=yes
+TTYVHangup=yes
+ExecStart=/usr/local/sbin/smoke-gnome
+TimeoutStopSec=15s
+
+[Install]
+WantedBy=multi-user.target
