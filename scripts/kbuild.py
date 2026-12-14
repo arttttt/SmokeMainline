@@ -17,7 +17,7 @@ from recipe import extract
 DTB = "nvidia/tegra124-xiaomi-mocha.dtb"
 
 
-def toolchain():
+def compiler_options():
     llvm = os.environ.get("LLVM", "")
     if llvm:
         # Match Kbuild's LLVM=1, LLVM=/path/ and LLVM=-N syntax.
@@ -31,6 +31,11 @@ def toolchain():
         prefix = os.environ.get("CROSS_COMPILE", "arm-linux-gnueabihf-")
         cc = prefix + "gcc"
         options = [f"CROSS_COMPILE={prefix}"]
+    return cc, options
+
+
+def toolchain():
+    cc, options = compiler_options()
     version = subprocess.check_output([cc, "--version"], text=True).splitlines()[0]
     return options, version
 
@@ -83,7 +88,7 @@ def save_outputs(dest, obj, prepared, recipe, action, tools, temp):
         prepared.info["kernel_release"] = release
         if tools:
             bootimg.package(dest, Path(DTB).name, obj, recipe, tools, temp,
-                            prepared.info["boot_image"]["cmdline"])
+                            prepared.info["boot_image"]["cmdline"], compiler_options()[0])
     shutil.copy2(obj / ".config", dest)
     if prepared.info["dirty"]:
         snapshot = dest / "inputs"

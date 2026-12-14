@@ -28,6 +28,8 @@ dir /proc 0555 0 0
 dir /sys 0555 0 0
 dir /bin 0755 0 0
 file /bin/busybox busybox 0755 0 0
+file /bin/bootloader bootloader 0755 0 0
+file /bin/control control 0644 0 0
 file /init init 0755 0 0
 """
 
@@ -93,13 +95,27 @@ def verify(image, kernel, ramdisk, dt, expected_cmdline=CMDLINE):
         raise ValueError("Unexpected boot image length or ID")
 
 
-def package(dest, dtb, obj, recipe, tools, temp, command_line):
+def build_bootloader_helper(cc, obj, recipe, work):
+    # Use the same compiler and generated ARM syscall numbers as the kernel.
+    src = obj.parent / "src"
+    target = ["--target=arm-linux-gnueabihf", "-fuse-ld=lld"] if os.environ.get("LLVM") else []
+    subprocess.run([cc, *target, "-marm", "-march=armv7-a", "-mfpu=vfpv3-d16",
+                    "-nostdlib", "-static", "-Wl,--build-id=none", "-nostdinc",
+                    "-I", src / "arch/arm/include/uapi", "-I", src / "include/uapi",
+                    "-I", obj / "arch/arm/include/generated/uapi",
+                    recipe / "scripts/bootloader.S", "-o", work / "bootloader"],
+                   check=True, stdout=sys.stderr)
+
+
+def package(dest, dtb, obj, recipe, tools, temp, command_line, cc):
     kernel = (dest / "zImage").read_bytes()
     dt = (dest / dtb).read_bytes()
     validate_payloads(kernel, dt)
 
     work = temp / "boot"
     work.mkdir()
+    build_bootloader_helper(cc, obj, recipe, work)
+    (work / "control").write_bytes((recipe / "scripts/control").read_bytes())
     (work / "busybox").write_bytes(tools["BUSYBOX"])
     (work / "mkbootimg").write_bytes(tools["MKBOOTIMG"])
     (work / "init").write_bytes((recipe / "scripts/init").read_bytes())

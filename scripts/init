@@ -11,8 +11,60 @@ report "/init started"
 /bin/busybox mount -t proc proc /proc || report "proc mount failed"
 /bin/busybox mount -t sysfs sysfs /sys || report "sysfs mount failed"
 
+bb=/bin/busybox
+. /bin/control
+
+usb_session() {
+    "$bb" stty raw -echo icanon icrnl || return 1
+    serve
+}
+
+usb_control() {
+    read -r args < /proc/cmdline || return 1
+    case " $args" in
+        *" androidboot.serialno="*)
+            serial=${args#*androidboot.serialno=}
+            serial=${serial%% *}
+            ;;
+        *) report "missing tablet serial, USB commands disabled"; return 1 ;;
+    esac
+    unset args
+    while true; do
+        # A registered UDC can still be waiting for a charger VBUS event.
+        for file in /sys/class/usb_role/*/role; do
+            [ -r "$file" ] && read -r role < "$file" || continue
+            if [ "$role" = none ]; then
+                report "requesting USB device role"
+                printf 'device\n' > "$file" || report "USB role request failed"
+            fi
+        done
+        if [ -c /dev/ttyGS0 ]; then
+            usb_session 0<>/dev/ttyGS0 1>&0
+        fi
+        "$bb" sleep 1
+    done
+}
+
+# Keep PID 1 and the UART heartbeat independent of a disconnected USB peer.
+usb_control &
+last_usb=
+last_role=
 while true
 do
+    for file in /sys/class/usb_role/*/role; do
+        [ -r "$file" ] && read -r role < "$file" || continue
+        if [ "$role" != "$last_role" ]; then
+            report "USB role $role"
+            last_role=$role
+        fi
+    done
+    for file in /sys/class/udc/*/state; do
+        [ -r "$file" ] && read -r state < "$file" || continue
+        if [ "$state" != "$last_usb" ]; then
+            report "USB state $state"
+            last_usb=$state
+        fi
+    done
     if read -r uptime _ < /proc/uptime
     then
         report "/init alive, uptime $uptime s"

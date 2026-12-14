@@ -68,7 +68,8 @@ panel and the backlight. Use `fbcon=font:TER16x32` for larger text.
 
 On macOS, look for a new `/dev/cu.usbmodem*` port on the
 tablet's USB connection. Output starts once the controller and gadget are
-running. Early messages may be lost. This port provides kernel logs only.
+running. Early messages may be lost. With `--usb-console` alone the port
+provides kernel logs. The test image also runs a USB command handler.
 The gadget occupies the controller, so use a normal build for ConfigFS or ADB.
 
 Both configurations reserve space for four 64 KiB crash records and a 512 KiB
@@ -81,8 +82,9 @@ information.
 ## Package a test image for fastboot
 
 Use the Mocha device tree's Python `prebuilt/mkbootimg` with legacy `--dt`
-support and a trusted, statically linked ARMv7 BusyBox with `ash`, `mount`
-and `sleep`. Set both paths outside the checkout. The build records their
+support and a trusted, statically linked ARMv7 BusyBox with `ash`, `mount`,
+`sleep`, `stty`, `dmesg`, `tail` and `grep`. Set both paths outside the
+checkout. The build records their
 SHA-256 hashes. The BusyBox binary becomes part of the test image.
 
 ```sh
@@ -117,6 +119,32 @@ that device's serial on the host. The test image has no Android userspace.
 fastboot devices -l
 fastboot -s "${FASTBOOT_SERIAL:?}" boot boot-test.img
 ```
+
+## Control a running test image over USB
+
+After `/init` starts, set `SMOKE_PORT` to the ACM port on the same physical
+USB connection. Close any other reader of that port. The client needs
+Python 3 on macOS or Linux. Run one command at a time.
+
+```sh
+python3 scripts/control.py --port "${SMOKE_PORT:?}" --serial "${FASTBOOT_SERIAL:?}" ping
+python3 scripts/control.py --port "$SMOKE_PORT" --serial "$FASTBOOT_SERIAL" status
+python3 scripts/control.py --port "$SMOKE_PORT" --serial "$FASTBOOT_SERIAL" log
+python3 scripts/control.py --port "$SMOKE_PORT" --serial "$FASTBOOT_SERIAL" fastboot
+```
+
+`ping` returns `pong`. `status` reports the kernel, online CPUs, uptime and
+available display and USB state. `log` requests the last 64 kernel messages
+with some private fields filtered. Review logs before sharing them.
+`fastboot` acknowledges the request before restarting. Wait for the same
+serial in `fastboot devices -l` before sending another image.
+
+The client exits with an error on rejection or timeout. The serial check
+prevents accidental commands to a different tablet. It provides no
+authentication. Connect only to a trusted host. The test init accepts
+these four commands and runs no interactive shell. If boot stalls before
+`/init` or USB enumeration, use UART for logs and the hardware buttons to
+return to fastboot.
 
 ## Capture a boot log after a watchdog reset
 

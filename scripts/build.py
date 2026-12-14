@@ -153,13 +153,12 @@ def main(argv):
                                      for key, data in tools.items()}}
             print(f"Linux {result.info['linux']} | source {result.info['source_tree'][:12]}",
                   file=sys.stderr)
-            summary = dict(result.info)
             if args.action == "check":
-                summary.update(status="prepared")
+                summary = dict(result.info, status="prepared")
             else:
                 stage = "build"
                 dest = kbuild.build(repo, ROOT, result, temp, args.action, args.clean, tools)
-                summary.update(status="built", output=str(dest), action=args.action)
+                summary = dict(result.info, status="built", output=str(dest), action=args.action)
             emit(summary, interactive)
             return 0
     except (OSError, ValueError, RecipeError, RuntimeError, subprocess.CalledProcessError) as exc:

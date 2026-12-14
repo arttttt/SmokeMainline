@@ -1,0 +1,51 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Sourced by /init. Replies share ttyGS0 with asynchronous kernel messages.
+reply() {
+    printf '\nSMOKE1 %s %s\n' "$tag" "$1"
+}
+
+field() {
+    if [ -r "$2" ] && read -r value < "$2"; then
+        reply "data $1=$value"
+    fi
+}
+
+serve() {
+    while read -r magic unit tag action extra; do
+        [ "$magic" = SMOKE1 ] && [ -z "$extra" ] || continue
+        case "$tag" in ''|*[!0-9a-f]*) continue ;; esac
+        [ "${#tag}" = 8 ] || continue
+        if [ -z "$serial" ] || [ "$unit" != "$serial" ]; then
+            reply "error target"
+            continue
+        fi
+        case "$action" in
+            ping) reply "data pong" ;;
+            status)
+                field kernel /proc/sys/kernel/osrelease
+                field cpus /sys/devices/system/cpu/online
+                field uptime /proc/uptime
+                field framebuffer /proc/fb
+                for file in /sys/class/udc/*/state /sys/class/usb_role/*/role \
+                            /sys/class/drm/card*-*/status; do
+                    dir=${file%/*}
+                    field "${dir##*/}.${file##*/}" "$file"
+                done
+                ;;
+            log)
+                "$bb" dmesg | "$bb" tail -n 64 |
+                    "$bb" grep -viE 'command line|bootargs|androidboot|serialno|key=|token=|password=' |
+                    while IFS= read -r line; do reply "data $line"; done
+                ;;
+            fastboot)
+                reply "data restarting"
+                reply ok
+                "$bb" sleep 1
+                /bin/bootloader || report "bootloader restart failed"
+                continue
+                ;;
+            *) reply "error command"; continue ;;
+        esac
+        reply ok
+    done
+}
