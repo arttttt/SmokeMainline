@@ -1,26 +1,25 @@
-From e4c587d0090e0ec9227eb1c934013d7c058f2f52 Mon Sep 17 00:00:00 2001
+From 16d5726ef86b363e3f654bb785dcf9d51aa342f0 Mon Sep 17 00:00:00 2001
 From: arttttt <artem-bambalov@yandex.ru>
-Date: Mon, 14 Dec 2026 17:14:32 +0200
-Subject: [PATCH] ARM: configs: Enable display and USB logs for Xiaomi Mi Pad
+Date: Mon, 14 Dec 2026 20:30:18 +0200
+Subject: [PATCH] ARM: configs: Enable USB diagnostics on Xiaomi Mi Pad
 
-Register a CDC ACM function when the device controller probes. Route
-messages to the framebuffer console and ttyGS0 as well as UARTD.
-Include a 16x32 font for the 1536x2048 panel. Keep the bootloader
-arguments so the test image can select the font and initial process.
+Route console messages to the panel, CDC ACM and UARTD. Include
+the panel font, keep bootloader arguments and expose watchdog
+health via sysfs for the test init.
 
 Use this configuration only for diagnostics. The serial gadget claims
 the USB controller before userspace can bind a configfs gadget.
 
 Assisted-by: LLM
 ---
- arch/arm/configs/mocha_defconfig | 7 +++++++
- 1 file changed, 7 insertions(+)
+ arch/arm/configs/mocha_defconfig | 8 ++++++++
+ 1 file changed, 8 insertions(+)
 
 diff --git a/arch/arm/configs/mocha_defconfig b/arch/arm/configs/mocha_defconfig
-index 499a2242dbbdc98e3b5bde561fc72e19f25c2b3c..266906eacab498e4fe8adfbb87fd3b24305744e0 100644
+index 24b5e4b89a8c5cb62473684e99d606dd9ed3d81c..69a81e8e77f36e60acc326f2dc790a36abc3ae03 100644
 --- a/arch/arm/configs/mocha_defconfig
 +++ b/arch/arm/configs/mocha_defconfig
-@@ -20,6 +20,8 @@ CONFIG_ARCH_TEGRA=y
+@@ -21,6 +21,8 @@ CONFIG_ARM_PSCI=y
  CONFIG_ARM_ERRATA_798181=y
  CONFIG_SMP=y
  CONFIG_HIGHMEM=y
@@ -29,7 +28,15 @@ index 499a2242dbbdc98e3b5bde561fc72e19f25c2b3c..266906eacab498e4fe8adfbb87fd3b24
  CONFIG_CPU_FREQ=y
  CONFIG_CPU_FREQ_DEFAULT_GOV_ONDEMAND=y
  CONFIG_CPU_FREQ_GOV_USERSPACE=y
-@@ -132,6 +134,9 @@ CONFIG_FB=y
+@@ -111,6 +113,7 @@ CONFIG_CPU_THERMAL=y
+ CONFIG_DEVFREQ_THERMAL=y
+ CONFIG_TEGRA_SOCTHERM=y
+ CONFIG_WATCHDOG=y
++CONFIG_WATCHDOG_SYSFS=y
+ CONFIG_TEGRA_WATCHDOG=y
+ CONFIG_MFD_PALMAS=y
+ CONFIG_REGULATOR=y
+@@ -133,6 +136,9 @@ CONFIG_FB=y
  CONFIG_BACKLIGHT_CLASS_DEVICE=y
  CONFIG_BACKLIGHT_LP855X=y
  CONFIG_FRAMEBUFFER_CONSOLE_ROTATION=y
@@ -39,7 +46,7 @@ index 499a2242dbbdc98e3b5bde561fc72e19f25c2b3c..266906eacab498e4fe8adfbb87fd3b24
  CONFIG_LOGO=y
  CONFIG_SOUND=y
  CONFIG_SND=y
-@@ -155,6 +160,8 @@ CONFIG_USB_CHIPIDEA_HOST=y
+@@ -156,6 +162,8 @@ CONFIG_USB_CHIPIDEA_HOST=y
  # CONFIG_USB_CHIPIDEA_IMX is not set
  # CONFIG_USB_CHIPIDEA_GENERIC is not set
  CONFIG_USB_GADGET=y
