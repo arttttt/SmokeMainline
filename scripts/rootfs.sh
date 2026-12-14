@@ -1,0 +1,16 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Keep the entire rootfs build and filesystem packing inside Docker.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+mkdir -p output
+stage=$(mktemp -d "$PWD/output/.debian.XXXXXXXX")
+trap 'rm -rf "$stage"' EXIT
+docker buildx build --platform linux/arm/v7 --target artifact \
+    --progress plain --output "type=local,dest=$stage" rootfs >&2
+(cd "$stage" && sha256sum --check SHA256SUMS >&2)
+git rev-parse HEAD > "$stage/recipe-commit"
+out="$PWD/output/debian-armhf-${stage##*.}"
+mv "$stage" "$out"
+trap - EXIT
+printf '%s\n' "$out"
