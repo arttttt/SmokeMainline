@@ -83,7 +83,8 @@ information.
 
 Use the Mocha device tree's Python `prebuilt/mkbootimg` with legacy `--dt`
 support and a trusted, statically linked ARMv7 BusyBox with `ash`, `mount`,
-`sleep`, `stty`, `dmesg`, `tail` and `grep`. Set both paths outside the
+`sleep`, `stty`, `dmesg`, `tail`, `grep`, `readlink`, `true` and `timeout`.
+GPU images also use `insmod` and `tr`. Set both paths outside the
 checkout. The build records their
 SHA-256 hashes. The BusyBox binary becomes part of the test image.
 
@@ -144,9 +145,81 @@ serial in `fastboot devices -l` before sending another image.
 The client exits with an error on rejection or timeout. The serial check
 prevents accidental commands to a different tablet. It provides no
 authentication. Connect only to a trusted host. The test init accepts
-these four commands and runs no interactive shell. If boot stalls before
+only the listed commands and runs no interactive shell. If boot stalls before
 `/init` or USB enumeration, use UART for logs and the hardware buttons to
 return to fastboot.
+
+## Run the GK20A and Mesa checks
+
+> [!WARNING]
+> The first two Nouveau loads stopped the tablet before a GPU render node
+> was confirmed. Capture UART before using the GPU commands. If USB stops
+> responding, use Power and Volume Down to return to fastboot. A normal
+> `--boot-img` keeps the GPU node disabled.
+
+Use the same boot image tools as above. Menu option **8** or `--boot-gpu`
+adds the [GPU device tree change](patches/optional/gk20a.patch), the matching
+Nouveau module, its dependencies from `modules.dep` and eight files from
+`linux-firmware`. Set `GK20A_FIRMWARE` to override
+`/lib/firmware/nvidia/gk20a`. The builder runs `zstd` for compressed files.
+The init does not load Nouveau until the host requests it.
+
+```sh
+LLVM=1 ./build.sh --build --boot-gpu
+```
+
+For the optional GLES test, [build Mesa](scripts/mesa.sh) on Linux with
+Clang, LLD, LLVM tools, Meson, Ninja, pkg-config, Bison, Flex, Python with
+Mako, PyYAML, packaging and PLY, curl, xz and patch. The builder uses a
+Debian armhf sysroot with GCC 14 runtime and development files. The tested
+sysroot was built by extracting the following Debian 13 packages without
+running their maintainer scripts. It has `lib` pointing to `usr/lib`.
+
+```text
+libc6 libc6-dev linux-libc-dev libgcc-s1 libgcc-14-dev libstdc++6
+libstdc++-14-dev libatomic1 libdrm-dev libdrm2 libdrm-nouveau2
+zlib1g zlib1g-dev libexpat1 libexpat1-dev libzstd1 libzstd-dev
+libudev-dev libudev1 libelf-dev libelf1t64 libpciaccess0
+```
+
+```sh
+export ARM_SYSROOT="$PWD/.smoke/mesa/sysroot"
+JOBS=8 scripts/mesa.sh
+export MESA_RUNTIME="$PWD/.smoke/mesa/runtime"
+LLVM=1 ./build.sh --build --boot-gpu
+```
+
+The script pins Mesa 26.3.2 and applies
+[upstream fix !45355](https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/45355)
+before cross-compiling the `nouveau` and `tegra` Gallium drivers.
+The runtime stays in the initramfs. `build-info.json` records the input
+hashes. Unset `MESA_RUNTIME` for kernel-only GPU diagnostics.
+
+After a temporary boot, use the USB client from the previous section.
+
+| Command | What it checks |
+| --- | --- |
+| `status` | Lists the DRM nodes and their platform drivers. A Tegra render node alone does not establish GPU support. |
+| `gpu` | Loads Nouveau and checks for its render node. |
+| `gpu-trace` | Requests verbose Nouveau tracing on first load. |
+| `gpu-stages` | Requests the same trace with per-entry TOP messages suppressed. |
+| `mesa` | Uses the Nouveau render node and an offscreen framebuffer. |
+| `mesa-display` | Uses the Tegra DRM card, a GBM window, EGL swap and front-buffer acquisition. |
+
+Choose **one** load command on a fresh boot. Continue to the two Mesa commands
+only after successful Nouveau registration. The [GLES probe](scripts/mesa-probe.c)
+clears a 64 × 64 target red, draws a green triangle and reads the corner and
+center pixels. Expect `edge=255,0,0 center=0,255,0` and `result=pass`.
+The test leaves the console in place. It performs no KMS page flip and uses
+`glFinish`, so it cannot establish that asynchronous presentation is correct.
+
+## Sample touchscreen coordinates
+
+With a test image running, send `touch` using the same USB client. Tap the
+four corners clockwise from the top left, then the center. Lift the finger
+after each contact. The helper reads five single-finger positions from a
+touchscreen evdev node within 60 seconds. It never writes controller settings.
+Other commands wait for the sample to finish.
 
 ## Capture a boot log after a watchdog reset
 
