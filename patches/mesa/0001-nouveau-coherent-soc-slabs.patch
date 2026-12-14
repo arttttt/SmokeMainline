@@ -1,0 +1,28 @@
+Subject: [PATCH] nouveau: request coherent mappings for GART slabs on SoCs
+
+In a slab, the driver synchronizes each allocation independently. A
+buffer object wide CPU_PREP would stall unrelated allocations. Use
+the kernel mapping policy already used for Nouveau fence buffers.
+Keep dedicated allocations, VRAM and discrete GPU mappings unchanged.
+
+--- a/src/gallium/drivers/nouveau/nouveau_mm.c
++++ b/src/gallium/drivers/nouveau/nouveau_mm.c
+@@ -139,7 +139,17 @@
+ 
+    slab->bo = NULL;
+ 
+-   ret = nouveau_bo_new(cache->dev, cache->domain, 0, size, &cache->config,
++   /* Suballocated transfers wait on individual fences, skipping the
++    * whole-BO CPU_PREP that also synchronizes non-coherent CPU caches.
++    * A fence alone does not make device writes visible to a cached map.
++    */
++   uint32_t domain = cache->domain;
++   if ((domain & NOUVEAU_BO_GART) &&
++       cache->dev->info.type == NV_DEVICE_TYPE_SOC &&
++       nouveau_drm(&cache->dev->object)->version >= 0x01000202)
++      domain |= NOUVEAU_BO_COHERENT;
++
++   ret = nouveau_bo_new(cache->dev, domain, 0, size, &cache->config,
+                         &slab->bo);
+    if (ret) {
+       FREE(slab);

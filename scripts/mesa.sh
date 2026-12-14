@@ -26,12 +26,23 @@ fetch "$archive" "https://archive.mesa3d.org/$archive" \
     a517285df253e605b5f5cb3ed600c2b2d44540e32ce46aa118d244bec89b103d
 fetch c4ab.patch "https://gitlab.freedesktop.org/mesa/mesa/-/commit/$fix.patch" \
     cd3e9ec3397c6c2f1f07743ef11d1f19450a2265e1b46a5e7b8cd889fb828af0
-if [[ ! -d $src ]]; then
+patches="$work/../../patches/mesa"
+mapfile -t series < "$patches/series"
+inputs=(c4ab.patch "$patches/series")
+for entry in "${series[@]}"; do inputs+=("$patches/$entry"); done
+digest=$(sha256sum "${inputs[@]}" | sha256sum | cut -d' ' -f1)
+if [[ ! -f $src/.smoke-series || $(<"$src/.smoke-series") != "$digest" ]]; then
     tmp=$(mktemp -d "$work"/unpack.XXXXXXXX)
     tar -xf "$archive" -C "$tmp"
     patch --batch --fuzz=0 -p1 -d "$tmp/mesa-$version" < c4ab.patch
-    mv "$tmp/mesa-$version" "$src"
-    rmdir "$tmp"
+    for entry in "${series[@]}"; do
+        patch --batch --fuzz=0 -p1 -d "$tmp/mesa-$version" < "$patches/$entry"
+    done
+    # Keep timestamps of unchanged sources so Ninja can reuse previous objects.
+    mkdir -p "$src"
+    rsync -rc "$tmp/mesa-$version/" "$src/"
+    printf '%s\n' "$digest" > "$src/.smoke-series"
+    rm -rf -- "$tmp"
 fi
 cat > armhf.ini <<EOF
 [binaries]
