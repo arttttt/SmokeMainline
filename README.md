@@ -10,6 +10,6 @@
 </p>
 
 > [!IMPORTANT]
-> **Early bring-up.** A temporary boot reaches the diagnostic init with four CPUs online and USB control working. The display is still under investigation.
+> **Early bring-up.** The diagnostic image boots with four CPUs online, displays a text console across both halves of the panel and accepts commands over USB.
 
 [Build guide](BUILD.md) · [Driver support](DRIVERS.md) · [Patch series](series)

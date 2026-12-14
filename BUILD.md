@@ -134,7 +134,9 @@ python3 scripts/control.py --port "$SMOKE_PORT" --serial "$FASTBOOT_SERIAL" fast
 ```
 
 `ping` returns `pong`. `status` reports the kernel, online CPUs, uptime and
-available display and USB state. `log` requests the last 64 kernel messages
+USB state. When available, it also shows framebuffer size, connector status,
+output enablement and backlight settings. Check the screen as well. A connected
+DSI panel can still be dark. `log` requests the last 64 kernel messages
 with some private fields filtered. Review logs before sharing them.
 `fastboot` acknowledges the request before restarting. Wait for the same
 serial in `fastboot devices -l` before sending another image.
