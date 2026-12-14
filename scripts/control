@@ -27,7 +27,9 @@ serve() {
                 field uptime /proc/uptime
                 field framebuffer /proc/fb
                 for file in /sys/class/udc/*/state /sys/class/usb_role/*/role \
-                            /sys/class/drm/card*-*/status; do
+                            /sys/class/drm/card*-*/status /sys/class/drm/card*-*/enabled \
+                            /sys/class/graphics/fb*/virtual_size /sys/class/backlight/*/bl_power \
+                            /sys/class/backlight/*/brightness /sys/class/backlight/*/actual_brightness; do
                     dir=${file%/*}
                     field "${dir##*/}.${file##*/}" "$file"
                 done
