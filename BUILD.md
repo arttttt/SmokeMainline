@@ -1,0 +1,99 @@
+# Building SmokeMainline
+
+Start in a full clone of SmokeMainline on the `patches` branch. A shallow or
+single-branch clone may lack the Linux commit recorded in [kernel.lock](kernel.lock).
+If the commit is missing, fetch the corresponding release branch with a full
+history. For the initial release, use `git fetch origin 7.3`.
+
+## Check the series
+
+Git and Python 3.9 or newer are enough to check the patches.
+
+```sh
+./build.sh --check
+```
+
+This applies [series](series) in order in a temporary Git index and checks for
+`arch/arm/configs/mocha_defconfig`. No source checkout or compiler is required.
+A successful check establishes that the patches apply. Compilation and booting
+on the tablet require separate validation.
+
+## Build on Linux
+
+Use a case-sensitive filesystem and a path without spaces. Install the
+[Linux build prerequisites](https://docs.kernel.org/process/changes.html),
+`rsync` and an ARM cross toolchain. The default compiler prefix is
+`arm-linux-gnueabihf-`. Set `CROSS_COMPILE` for another prefix or use
+`LLVM=1` for LLVM. Set `JOBS` to limit parallelism.
+
+Run `./build.sh` in a terminal for the menu, or choose one action directly.
+
+| Command | Result |
+| --- | --- |
+| `./build.sh --build --clean` | Start a full build with an empty build cache |
+| `./build.sh --build` | Reuse compatible build objects |
+| `./build.sh --dtb` | Build only the tablet device tree |
+| `./build.sh --check` | Prepare the patched tree without compiling |
+
+Every successful build has its own directory under `output/`. A full build
+contains `zImage`, `tegra124-xiaomi-mocha.dtb`, `lib/modules/`, the resolved
+`.config` and `build-info.json`. The latter records the Linux and recipe
+commits, applied patches, toolchain and output checksums. DTB-only builds
+omit the image and modules. Keep the matching modules with the kernel.
+These outputs still need packaging for the target boot environment.
+
+The builder owns `.smoke/`. It stages sources there and sends Kbuild output to
+a separate object directory. Clean builds clear this cache and keep completed
+outputs. Local changes to the recipe are allowed. A dirty build saves a copy
+of its inputs alongside the results.
+
+## Revisit a build
+
+A commit on `patches` pins the exact Linux commit, the build scripts and the
+ordered series. If a revision is worth naming, a project tag can point to it.
+Use the recipe commit recorded in `build-info.json` or a trusted tag.
+
+```sh
+./build.sh --check --ref 248edae81950
+```
+
+Use `--build --clean` in place of `--check` to rebuild that revision.
+The selected revision supplies the executable build scripts, so only use refs
+you trust. Neither command moves your checkout. The toolchain and environment
+can still affect the binary output.
+
+## Try another release
+
+Fetch and verify the upstream release tag separately. Use a local release tag
+to try a different base without editing `kernel.lock`.
+
+```sh
+./build.sh --check --kernel v7.3.9
+```
+
+Replace the example tag with the release under test. The `--kernel` option
+overrides the lock for one run and cannot be combined with `--ref`.
+When adopting an update, record its tag and **commit** SHA in `kernel.lock`
+along with any adjusted patches. Keep the original commit reachable through
+the project's Linux release branches.
+
+## Automation
+
+With `CI=true`, the builder uses the committed recipe at HEAD unless a
+different trusted revision is specified. Without a terminal, and in CI,
+an explicit action is required. Pass flags even when an agent has a terminal.
+
+Each action writes one JSON result to standard output. Logs go to standard
+error. The result includes `source_tree` for comparing source contents and
+`output` for successful builds.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | Requested action succeeded |
+| 2 | Invalid or missing arguments |
+| 3 | Missing or invalid recipe, base or inputs |
+| 4 | Patch failure or missing tablet configuration |
+| 5 | Build or output staging failure |
+
+Run `python3 -B -m unittest discover -s tests -v` for the workflow tests.
+They use a small Git fixture and a stand-in for Kbuild.

@@ -11,3 +11,5 @@
 
 > [!IMPORTANT]
 > **Early bring-up.** Booting on the tablet is still unverified. No flashable image is available.
+
+[Build guide](BUILD.md) · [Patch series](series)
