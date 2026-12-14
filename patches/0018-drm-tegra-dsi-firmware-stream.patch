@@ -1,87 +1,35 @@
-From f40ade6a94b8833bba6e985308736cada7fb6fff Mon Sep 17 00:00:00 2001
+From b382c0be7390eab98b7f7a2b010473408d4c169a Mon Sep 17 00:00:00 2001
 From: arttttt <artem-bambalov@yandex.ru>
-Date: Mon, 14 Dec 2026 21:47:30 +0200
-Subject: [PATCH] drm/tegra: dsi: Stop inherited output before calibrating the
- pads
+Date: Mon, 14 Dec 2026 21:56:56 +0200
+Subject: [PATCH] drm/tegra: dsi: Wait for the DC to stop before resetting
+ inherited links
 
-The first modeset can reach pad calibration with a firmware stream
-still enabled. The current handoff check runs after calibration and
-only checks the primary host. A later blank and unblank stops video
-and resets the host before configuring its pads.
+Wait for the DC to latch the stop request before resetting DSI
+or changing the pad configuration. Bound the wait by two refresh
+periods. Save the scanout mode selected by the CRTC and restore it
+at the same time as the DSI route. Do not stop a shared head.
 
-Resume both links first and propagate a secondary resume failure.
-Check the power state of each link, then quiesce inherited output
-using the same stream shutdown as a modeset. Keep the panel sleep
-commands exclusive to the normal disable path.
+Resume both hosts before checking for an inherited stream. If the
+second host cannot resume, release the references on the first.
 
 Assisted-by: LLM
 ---
- drivers/gpu/drm/tegra/dsi.c | 72 ++++++++++++++++++++++++++-----------
- 1 file changed, 51 insertions(+), 21 deletions(-)
+ drivers/gpu/drm/tegra/dsi.c | 85 +++++++++++++++++++++++++++++++------
+ 1 file changed, 72 insertions(+), 13 deletions(-)
 
 diff --git a/drivers/gpu/drm/tegra/dsi.c b/drivers/gpu/drm/tegra/dsi.c
-index cb88aafbd36f20814a3d67c744cdea6187cd1d2e..e98a4d706acd7ae1f814b55b4e581f456f93aa03 100644
+index cb88aafbd36f20814a3d67c744cdea6187cd1d2e..b598c0a05feafd24514ea3afb10af123b8fa002a 100644
 --- a/drivers/gpu/drm/tegra/dsi.c
 +++ b/drivers/gpu/drm/tegra/dsi.c
-@@ -855,19 +855,14 @@ static void tegra_dsi_unprepare(struct tegra_dsi *dsi)
- 	if (err < 0)
- 		dev_err(dsi->dev, "failed to suspend: %d\n", err);
- }
- 
--static void tegra_dsi_encoder_disable(struct drm_encoder *encoder)
-+static void tegra_dsi_stop_stream(struct tegra_dsi *dsi, struct tegra_dc *dc)
- {
--	struct tegra_output *output = encoder_to_output(encoder);
--	struct tegra_dc *dc = to_tegra_dc(encoder->crtc);
--	struct tegra_dsi *dsi = to_dsi(output);
-+	struct tegra_dsi *link;
- 	u32 value;
- 	int err;
- 
--	if (output->panel)
--		drm_panel_disable(output->panel);
--
- 	tegra_dsi_video_disable(dsi);
- 
- 	/*
- 	 * The following accesses registers of the display controller, so make
-@@ -880,13 +875,31 @@ static void tegra_dsi_encoder_disable(struct drm_encoder *encoder)
- 
- 		tegra_dc_commit(dc);
- 	}
- 
--	err = tegra_dsi_wait_idle(dsi, 100);
--	if (err < 0)
--		dev_dbg(dsi->dev, "failed to idle DSI: %d\n", err);
-+	for (link = dsi; link; link = link->slave) {
-+		value = tegra_dsi_readl(link, DSI_POWER_CONTROL);
-+		if (!(value & DSI_POWER_CONTROL_ENABLE))
-+			continue;
-+
-+		err = tegra_dsi_wait_idle(link, 100);
-+		if (err < 0)
-+			dev_dbg(link->dev, "failed to idle DSI: %d\n", err);
-+	}
- 
- 	tegra_dsi_soft_reset(dsi);
-+}
-+
-+static void tegra_dsi_encoder_disable(struct drm_encoder *encoder)
-+{
-+	struct tegra_output *output = encoder_to_output(encoder);
-+	struct tegra_dc *dc = to_tegra_dc(encoder->crtc);
-+	struct tegra_dsi *dsi = to_dsi(output);
-+
-+	if (output->panel)
-+		drm_panel_disable(output->panel);
-+
-+	tegra_dsi_stop_stream(dsi, dc);
- 
- 	if (output->panel)
- 		drm_panel_unprepare(output->panel);
- 
-@@ -909,14 +922,16 @@ static int tegra_dsi_prepare(struct tegra_dsi *dsi)
- 	if (err < 0)
+@@ -7,6 +7,7 @@
+ #include <linux/debugfs.h>
+ #include <linux/delay.h>
+ #include <linux/host1x.h>
++#include <linux/iopoll.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/of_platform.h>
+@@ -910,16 +911,54 @@ static int tegra_dsi_prepare(struct tegra_dsi *dsi)
  		dev_err(dsi->dev, "failed to enable MIPI calibration: %d\n",
  			err);
  
@@ -103,18 +51,55 @@ index cb88aafbd36f20814a3d67c744cdea6187cd1d2e..e98a4d706acd7ae1f814b55b4e581f45
  	return 0;
  }
  
-@@ -926,8 +941,9 @@ static void tegra_dsi_encoder_enable(struct drm_encoder *encoder)
- 	struct tegra_output *output = encoder_to_output(encoder);
++/*
++ * Keep video running until the DC has latched STOP. Disconnecting the
++ * encoder first can remove the frame boundary needed to apply the request.
++ * Save the CRTC mode for the commit that reconnects the DSI route.
++ */
++static u32 tegra_dsi_stop_dc(struct tegra_dc *dc, struct drm_crtc *crtc)
++{
++	unsigned int refresh, timeout;
++	u32 command, value;
++	int err;
++
++	if (hweight32(crtc->state->encoder_mask) != 1)
++		return 0;
++
++	command = tegra_dc_readl(dc, DC_CMD_DISPLAY_COMMAND);
++	if (!(command & DISP_CTRL_MODE_MASK))
++		return 0;
++
++	value = command & ~DISP_CTRL_MODE_MASK;
++	tegra_dc_writel(dc, value, DC_CMD_DISPLAY_COMMAND);
++	value = tegra_dc_readl(dc, DC_DISP_DISP_WIN_OPTIONS);
++	tegra_dc_writel(dc, value & ~DSI_ENABLE, DC_DISP_DISP_WIN_OPTIONS);
++	tegra_dc_commit(dc);
++
++	refresh = drm_mode_vrefresh(&crtc->state->adjusted_mode);
++	timeout = refresh ? DIV_ROUND_UP(2 * USEC_PER_SEC, refresh) : 100000;
++	err = read_poll_timeout(tegra_dc_readl, value, !(value & GENERAL_ACT_REQ),
++				100, timeout, false, dc, DC_CMD_STATE_CONTROL);
++	if (err)
++		dev_warn(dc->dev, "timeout stopping inherited DSI scanout\n");
++	else
++		dev_info_once(dc->dev, "DC latched STOP before DSI calibration\n");
++
++	return command;
++}
++
+ static void tegra_dsi_encoder_enable(struct drm_encoder *encoder)
+ {
+ 	struct drm_display_mode *mode = &encoder->crtc->state->adjusted_mode;
+@@ -927,6 +966,8 @@ static void tegra_dsi_encoder_enable(struct drm_encoder *encoder)
  	struct tegra_dc *dc = to_tegra_dc(encoder->crtc);
  	struct tegra_dsi *dsi = to_dsi(output);
  	struct tegra_dsi_state *state;
 +	struct tegra_dsi *link;
++	u32 command = 0;
  	u32 value;
  	int err;
  
- 	err = tegra_dsi_prepare(dsi);
-@@ -935,16 +951,30 @@ static void tegra_dsi_encoder_enable(struct drm_encoder *encoder)
- 		dev_err(dsi->dev, "failed to prepare: %d\n", err);
+@@ -936,14 +977,29 @@ static void tegra_dsi_encoder_enable(struct drm_encoder *encoder)
  		return;
  	}
  
@@ -128,14 +113,16 @@ index cb88aafbd36f20814a3d67c744cdea6187cd1d2e..e98a4d706acd7ae1f814b55b4e581f45
 +	 * touching the pads or sending panel commands.
  	 */
 -	value = tegra_dsi_readl(dsi, DSI_POWER_CONTROL);
+-
+-	if (value & DSI_POWER_CONTROL_ENABLE)
 +	for (link = dsi; link; link = link->slave) {
 +		value = tegra_dsi_readl(link, DSI_POWER_CONTROL);
 +		if (!(value & DSI_POWER_CONTROL_ENABLE))
 +			continue;
- 
--	if (value & DSI_POWER_CONTROL_ENABLE)
-+		dev_info_once(link->dev, "stopping inherited DSI before pad calibration\n");
-+		tegra_dsi_stop_stream(dsi, dc);
++
++		command = tegra_dsi_stop_dc(dc, encoder->crtc);
++		tegra_dsi_video_disable(dsi);
++		tegra_dsi_soft_reset(dsi);
  		tegra_dsi_disable(dsi);
 +		break;
 +	}
@@ -148,4 +135,15 @@ index cb88aafbd36f20814a3d67c744cdea6187cd1d2e..e98a4d706acd7ae1f814b55b4e581f45
  
  	state = tegra_dsi_get_state(dsi);
  
- 	tegra_dsi_set_timeout(dsi, state->bclk, state->vrefresh);
+@@ -960,7 +1016,10 @@ static void tegra_dsi_encoder_enable(struct drm_encoder *encoder)
+ 
+ 	tegra_dsi_configure(dsi, dc->pipe, mode);
+ 
+-	/* enable display controller */
++	/* Latch the requested scanout mode together with the DSI route. */
++	if (command & DISP_CTRL_MODE_MASK)
++		tegra_dc_writel(dc, command, DC_CMD_DISPLAY_COMMAND);
++
+ 	value = tegra_dc_readl(dc, DC_DISP_DISP_WIN_OPTIONS);
+ 	value |= DSI_ENABLE;
+ 	tegra_dc_writel(dc, value, DC_DISP_DISP_WIN_OPTIONS);
