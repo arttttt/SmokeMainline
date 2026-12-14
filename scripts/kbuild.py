@@ -82,7 +82,8 @@ def save_outputs(dest, obj, prepared, recipe, action, tools, temp):
             (modules / "build").unlink()
         prepared.info["kernel_release"] = release
         if tools:
-            bootimg.package(dest, Path(DTB).name, obj, recipe, tools, temp)
+            bootimg.package(dest, Path(DTB).name, obj, recipe, tools, temp,
+                            prepared.info["boot_image"]["cmdline"])
     shutil.copy2(obj / ".config", dest)
     if prepared.info["dirty"]:
         snapshot = dest / "inputs"
@@ -137,6 +138,9 @@ def build(repo, recipe, prepared, temp, action, clean, tools):
                 required += ("BLK_DEV_INITRD", "RD_GZIP", "BINFMT_ELF", "BINFMT_SCRIPT",
                              "DEVTMPFS", "PROC_FS", "SYSFS", "PRINTK", "DRM_TEGRA",
                              "DRM_PANEL_SHARP_LQ079L1SX01", "BACKLIGHT_LP855X")
+            if prepared.info["boot_watchdog"]:
+                required += ("TEGRA_WATCHDOG", "WATCHDOG_CORE", "PSTORE", "PSTORE_CONSOLE",
+                             "PSTORE_RAM", "PRINTK_TIME", "KALLSYMS")
             for option in required:
                 if f"CONFIG_{option}=y" not in config:
                     raise RuntimeError(f"Debug consoles require built-in CONFIG_{option}")

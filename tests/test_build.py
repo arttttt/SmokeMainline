@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -16,7 +17,7 @@ from unittest.mock import patch
 PROJECT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT / "scripts"))
 import build
-from recipe import RecipeError, USB_CONSOLE_PATCH, locked_base, series
+from recipe import BOOT_WATCHDOG_PATCH, RecipeError, USB_CONSOLE_PATCH, locked_base, series
 
 
 class InputTests(unittest.TestCase):
@@ -45,11 +46,15 @@ class InputTests(unittest.TestCase):
             (root / "series").write_text(USB_CONSOLE_PATCH + "\n")
             with self.assertRaisesRegex(RecipeError, "optional USB console"):
                 series(root)
+            (root / "series").write_text("./" + BOOT_WATCHDOG_PATCH + "\n")
+            with self.assertRaisesRegex(RecipeError, "optional boot watchdog"):
+                series(root)
 
     def test_menu_uses_cli_actions(self):
         for key, action in [("1", ["--build", "--clean"]), ("2", ["--build"]),
                             ("3", ["--dtb"]), ("4", []), ("5", ["--check"]),
-                            ("6", ["--build", "--boot-img"])]:
+                            ("6", ["--build", "--boot-img"]),
+                            ("7", ["--build", "--boot-watchdog"])]:
             with patch("builtins.input", return_value=key), contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(build.menu(), action)
 
@@ -198,6 +203,7 @@ class WorkflowTests(unittest.TestCase):
         self.cli("--dtb", "--clean", code=2)
         self.cli("--dtb", "--usb-console", code=2)
         self.cli("--dtb", "--boot-img", code=2)
+        self.cli("--dtb", "--boot-watchdog", code=2)
         self.cli("--check", "--ref", "HEAD", "--kernel", "v9.1", code=2)
         self.cli("--check", "--kernel", "v9.2", code=3)
         self.git("tag", "v9.1", "HEAD")
@@ -210,6 +216,40 @@ class WorkflowTests(unittest.TestCase):
             self.assertIn("MKBOOTIMG", error["error"])
         self.assertFalse((self.repo / ".smoke").exists())
         self.assertTrue(build.arguments(["--build", "--boot-img"]).usb_console)
+
+    def test_watchdog_check_and_replay(self):
+        mkbootimg = self.repo / "bin/mkbootimg"
+        mkbootimg.write_text("'--dt'\n")
+        busybox = self.repo / "bin/busybox"
+        elf = bytearray(84)
+        elf[:6] = b"\x7fELF\x01\x01"
+        struct.pack_into("<HH", elf, 16, 2, 40)
+        struct.pack_into("<I", elf, 28, 52)
+        struct.pack_into("<HH", elf, 42, 32, 1)
+        struct.pack_into("<I", elf, 52, 1)
+        busybox.write_bytes(elf)
+        env = dict(MKBOOTIMG=str(mkbootimg), BUSYBOX=str(busybox))
+        normal = self.cli("--check", "--boot-img", **env)
+        self.assertFalse(normal["boot_watchdog"])
+        missing = self.cli("--check", "--boot-watchdog", code=3, **env)
+        self.assertIn(BOOT_WATCHDOG_PATCH, missing["error"])
+        extra = self.repo / BOOT_WATCHDOG_PATCH
+        extra.write_text("--- /dev/null\n+++ b/drivers/watchdog/tegra_wdt.c\n"
+                         "@@ -0,0 +1 @@\n+/* watchdog fixture */\n")
+        self.git("add", BOOT_WATCHDOG_PATCH)
+        self.git("commit", "-qm", "Add watchdog fixture")
+        diag = self.cli("--check", "--boot-watchdog", **env)
+        self.assertTrue(diag["boot_watchdog"])
+        self.assertTrue(diag["usb_console"])
+        self.assertNotEqual(diag["source_tree"], normal["source_tree"])
+        self.assertEqual(diag["patches"][:-1], normal["patches"])
+        self.assertEqual(diag["patches"][-1]["file"], BOOT_WATCHDOG_PATCH)
+        self.assertIn("mocha_boot_watchdog=60", diag["boot_image"]["cmdline"])
+        self.assertNotIn("watchdog", normal["boot_image"]["cmdline"])
+        extra.write_text("malformed\n")
+        self.cli("--check", "--boot-watchdog", code=4, **env)
+        self.assertEqual(diag, self.cli("--check", "--boot-watchdog", "--ref", "HEAD", **env))
+        self.assertEqual(normal["source_tree"], self.cli("--check", "--boot-img", **env)["source_tree"])
 
     def test_usb_console_build_and_replay(self):
         default = self.cli("--check")

@@ -16,7 +16,8 @@ from recipe import RecipeError, export_recipe, git, locked_base, prepare, revisi
 
 ROOT = Path(__file__).resolve().parents[1]
 ACTIONS = {"1": ["--build", "--clean"], "2": ["--build"], "3": ["--dtb"],
-           "5": ["--check"], "6": ["--build", "--boot-img"]}
+           "5": ["--check"], "6": ["--build", "--boot-img"],
+           "7": ["--build", "--boot-watchdog"]}
 
 
 def arguments(argv):
@@ -35,16 +36,20 @@ def arguments(argv):
     parser.add_argument("--boot-img", action="store_true",
                         help="include debug consoles and package a test image with --build, "
                              "or validate its inputs with --check")
+    parser.add_argument("--boot-watchdog", action="store_true",
+                        help="include --boot-img and arm a 60-second reset during early boot")
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("--ref", help="run a trusted patch revision (tag or commit)")
     inputs.add_argument("--kernel", help="try a local Linux release tag without changing the lock")
     args = parser.parse_args(argv)
     if args.clean and args.action != "build":
         parser.error("--clean requires --build")
+    if args.boot_watchdog:
+        args.boot_img = True
     if args.boot_img:
         args.usb_console = True
     if args.usb_console and args.action == "dtb":
-        parser.error("--usb-console and --boot-img require --check or --build")
+        parser.error("--usb-console, --boot-img and --boot-watchdog require --check or --build")
     if args.ref == "" or args.kernel == "":
         parser.error("the selected version must not be empty")
     return args
@@ -58,6 +63,7 @@ def menu():
         print(f"\nSmokeMainline | {' '.join(selection) or base + ' | working tree'}")
         print("1  Clean build\n2  Incremental build\n3  DTB only\n4  Exit\n5  Check patches")
         print("6  Build test boot.img with display and USB logs (no device access)")
+        print("7  Build test boot.img with verbose logs and a 60-second watchdog reset")
         print("R  Select patch revision    K  Try Linux version    D  Use defaults")
         print(f"U  USB console for builds and checks [{'on' if usb_console else 'off'}]")
         key = input("Choice: ").strip().lower()
@@ -90,7 +96,9 @@ def run_snapshot(repo, ref, args):
         cmd = [str(snapshot / "build.sh"), "--" + args.action]
         if args.clean:
             cmd.append("--clean")
-        if args.boot_img:
+        if args.boot_watchdog:
+            cmd.append("--boot-watchdog")
+        elif args.boot_img:
             cmd.append("--boot-img")
         elif args.usb_console:
             cmd.append("--usb-console")
@@ -134,12 +142,13 @@ def main(argv):
         with tempfile.TemporaryDirectory(prefix="smoke-prep-", dir=cache) as directory:
             temp = Path(directory)
             stage = "prepare"
-            result = prepare(repo, ROOT, temp, args.kernel, usb_console=args.usb_console)
+            result = prepare(repo, ROOT, temp, args.kernel, usb_console=args.usb_console,
+                             boot_watchdog=args.boot_watchdog)
             result.info.update(patches_commit=commit, dirty=bool(dirty),
                                kernel_override=bool(args.kernel))
             if tools:
                 result.info["boot_image"] = {
-                    "file": "boot-test.img", "cmdline": bootimg.CMDLINE,
+                    "file": "boot-test.img", "cmdline": bootimg.cmdline(args.boot_watchdog),
                     "input_sha256": {key: hashlib.sha256(data).hexdigest()
                                      for key, data in tools.items()}}
             print(f"Linux {result.info['linux']} | source {result.info['source_tree'][:12]}",

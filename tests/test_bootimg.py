@@ -11,14 +11,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import bootimg
 
 
-def image_fixture():
+def image_fixture(command_line=bootimg.CMDLINE):
     kernel = bytes(36) + struct.pack("<III", 0x016f2818, 0, 48)
     dt = struct.pack(">II", 0xd00dfeed, 64) + b"xiaomi,mocha\0".ljust(56, b"\0")
     ramdisk = b"r" * 2048  # Exactly one page: no extra padding.
     header = bytearray(2048)
     struct.pack_into("<8s9I", header, 0, b"ANDROID!", len(kernel), 0x10008000,
                      len(ramdisk), 0x12000000, 0, 0x10f00000, 0x10000100, 2048, len(dt))
-    cmdline = bootimg.CMDLINE.encode()
+    cmdline = command_line.encode()
     header[64:64 + len(cmdline)] = cmdline
     contents = b"".join(p + struct.pack("<I", len(p)) for p in (kernel, ramdisk, b"", dt))
     header[576:596] = hashlib.sha1(contents).digest()
@@ -27,6 +27,22 @@ def image_fixture():
 
 
 class BootTests(unittest.TestCase):
+    def test_watchdog_is_explicit_and_checked_in_the_header(self):
+        baseline = bootimg.cmdline(False)
+        diagnostic = bootimg.cmdline(True)
+        self.assertEqual(baseline, bootimg.CMDLINE)
+        self.assertNotIn("watchdog", baseline)
+        self.assertEqual(diagnostic.split()[len(baseline.split()):],
+                         ["watchdog.handle_boot_enabled=0", "mocha_boot_watchdog=60",
+                          "ignore_loglevel", "initcall_debug"])
+        bootimg.verify(*image_fixture(diagnostic), diagnostic)
+        for wrong in (baseline, diagnostic.replace("=60", "=120"),
+                      diagnostic.replace("enabled=0", "enabled=1")):
+            with self.subTest(wrong=wrong), self.assertRaisesRegex(ValueError, "command line"):
+                bootimg.verify(*image_fixture(wrong), diagnostic)
+        with self.assertRaisesRegex(ValueError, "command line"):
+            bootimg.verify(*image_fixture(diagnostic))
+
     def test_sections_and_legacy_id(self):
         image, kernel, ramdisk, dt = image_fixture()
         bootimg.validate_payloads(kernel, dt)

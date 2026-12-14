@@ -118,6 +118,44 @@ fastboot devices -l
 fastboot -s "${FASTBOOT_SERIAL:?}" boot boot-test.img
 ```
 
+## Capture a boot log after a watchdog reset
+
+Select **7** or use the same tool paths as for the test image above.
+
+```sh
+./build.sh --check --boot-watchdog
+LLVM=1 ./build.sh --build --boot-watchdog
+```
+
+This mode includes `--boot-img` and applies the [early watchdog
+patch](patches/optional/boot-watchdog.patch) only for this build. The test
+image requests a 60-second Tegra watchdog in `tegra_init_early()`, before
+secondary CPUs start. It disables automatic watchdog keepalives and adds
+`initcall_debug ignore_loglevel` to show driver initialization. This mode
+increases the ARM command line limit to 2048 bytes so the bootloader
+arguments leave room for the built-in console settings.
+
+The test init leaves the watchdog alone. **Even a successful boot resets the
+tablet.** Use this image only for a temporary `fastboot boot`. Flashing
+it could put the device in a reboot loop.
+
+Leave the tablet connected and wait for the installed OS to start. A hard
+reset can erase the log. On Android, copy the records as soon as ADB is
+available. Use the serial of the target tablet and a new local directory.
+
+```sh
+adb -s "${ANDROID_SERIAL:?}" shell ls /sys/fs/pstore
+adb -s "$ANDROID_SERIAL" pull /sys/fs/pstore ./pstore-after-test
+adb -s "$ANDROID_SERIAL" shell dmesg | grep -i 'reset source'
+```
+
+Look for `Mocha boot watchdog armed`, the kernel release and the last
+completed initcall in `console-ramoops*`. A watchdog reset can leave just
+the console log. There may be no panic record. The timer cannot cover
+failures before it is armed. The console starts recording later, when
+ramoops registers and replays the kernel log. A reset before that point
+can leave no evidence of the test kernel in pstore.
+
 ## Revisit a build
 
 A commit on `patches` pins the exact Linux commit, the build scripts and the
