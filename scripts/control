@@ -237,6 +237,13 @@ serve() {
                     reply "data watchdog.keepalive=5"
                 fi
                 drm_nodes
+                for rail in /sys/class/regulator/regulator.*; do
+                    [ -r "$rail/name" ] && read -r supply < "$rail/name" || continue
+                    case "$supply" in vdd_gpu|vdd-gpu) ;; *) continue ;; esac
+                    for item in state microvolts num_users; do
+                        field "gpu.supply.$item" "$rail/$item"
+                    done
+                done
                 for light in /sys/class/backlight/*; do
                     field backlight.mode "$light/device/bl_ctl_mode"
                 done

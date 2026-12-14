@@ -97,6 +97,7 @@ def series(recipe, usb_console=False, boot_watchdog=False, boot_gpu=False):
                                 ("patches/optional/lp855x-readback.patch", usb_console,
                                  "LP855x diagnostics"),
                                 (GPU_PATCH, boot_gpu, "GK20A"),
+                                ("patches/optional/gk20a-supply.patch", boot_gpu, "GPU supply"),
                                 ("patches/optional/tegra124-gpu-fuse.patch", boot_gpu, "GPU clock"),
                                 ("patches/optional/nouveau-fuse.patch", boot_gpu, "Nouveau clock"),
                                 ("patches/optional/nouveau-channel-progress.patch", boot_gpu,
