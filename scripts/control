@@ -149,12 +149,24 @@ scene_stop() {
     fi
 }
 
+panel_read() {
+    for light in /sys/class/backlight/*; do
+        [ -d "$light" ] || continue
+        field "$1.requested" "$light/brightness"
+        field "$1.actual" "$light/actual_brightness"
+        field "$1.power" "$light/bl_power"
+    done
+}
+
 panel_cycle() {
     if scene_running; then reply "error stop-scene-first"; return 1; fi
     fb=/sys/class/graphics/fb0/blank
+    panel_read before
     [ -w "$fb" ] && echo 4 > "$fb" || { reply "error blank"; return 1; }
     "$bb" sleep 1
+    panel_read blank
     echo 0 > "$fb" || { reply "error unblank"; return 1; }
+    panel_read after
     reply "data panel=unblanked"
 }
 
@@ -162,11 +174,20 @@ panel_light() {
     for light in /sys/class/backlight/*; do
         [ -r "$light/max_brightness" ] || continue
         read -r max < "$light/max_brightness" || continue
+        read -r old < "$light/brightness" || continue
         level=$((max / 3))
-        if read -r old < "$light/brightness" && [ "$level" -gt "$old" ]; then
+        if [ "$1" = restore ]; then
+            level=$panel_saved
+            [ -n "$level" ] || { reply "error no-saved-brightness"; return 1; }
+        else
+            [ "$old" -lt "$level" ] || level=$old
+            [ -n "$panel_saved" ] || panel_saved=$old
+        fi
+        if [ "$old" != "$level" ]; then
             echo "$level" > "$light/brightness" || { reply "error brightness"; return 1; }
         fi
-        field brightness "$light/actual_brightness"
+        [ "$1" != restore ] || panel_saved=
+        panel_read light
         return 0
     done
     reply "error no-backlight"
@@ -216,6 +237,9 @@ serve() {
                     reply "data watchdog.keepalive=5"
                 fi
                 drm_nodes
+                for light in /sys/class/backlight/*; do
+                    field backlight.mode "$light/device/bl_ctl_mode"
+                done
                 for file in /sys/class/udc/*/state /sys/class/usb_role/*/role \
                             /sys/class/drm/card*-*/status /sys/class/drm/card*-*/enabled \
                             /sys/class/graphics/fb*/virtual_size /sys/class/backlight/*/bl_power \
@@ -231,6 +255,7 @@ serve() {
             mesa-info) scene_info ;;
             mesa-stop) scene_stop || continue ;;
             panel-light) panel_light || continue ;;
+            panel-restore) panel_light restore || continue ;;
             panel-cycle) panel_cycle || continue ;;
             panel-wake) panel_cycle && panel_light || continue ;;
             touch) sample_touch || continue ;;
