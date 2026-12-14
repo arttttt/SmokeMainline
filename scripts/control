@@ -84,6 +84,88 @@ EOF
     return 1
 }
 
+scene_running() {
+    [ -n "$scene_pid" ] && kill -0 "$scene_pid" 2>/dev/null
+}
+
+scene_info() {
+    if [ -f /mesa-show.log ]; then
+        "$bb" tail -n 10 /mesa-show.log | while IFS= read -r line; do
+            reply "data $line"
+        done
+    fi
+    if scene_running; then
+        reply "data scene=running"
+        if [ -r /mesa-frame ] && read -r live < /mesa-frame; then
+            reply "data $live"
+        fi
+    else
+        reply "data scene=stopped"
+    fi
+}
+
+scene_start() {
+    if scene_running; then scene_info; return 0; fi
+    [ -x /bin/probe ] || { reply "error mesa-image-required"; return 1; }
+    for node in /sys/class/drm/card[0-9]*; do
+        case "$node" in *-*) continue ;; esac
+        driver=$("$bb" readlink "$node/device/driver") || continue
+        [ "${driver##*/}" = drm ] || continue
+        dev="/dev/dri/${node##*/}"
+        [ -c "$dev" ] || continue
+        "$bb" rm -f /mesa-frame
+        report "starting mesa-show on $dev"
+        MESA_SHADER_CACHE_DISABLE=true GBM_BACKEND=dri /bin/probe "$dev" --show \
+            </dev/null >/mesa-show.log 2>&1 &
+        scene_pid=$!
+        for n in 1 2 3 4 5 6 7 8; do
+            "$bb" sleep 1
+            scene_running || break
+            if [ -s /mesa-frame ]; then scene_info; return 0; fi
+        done
+        scene_info
+        reply "error no-verified-page-flip"
+        return 1
+    done
+    reply "error missing-display-node"
+    return 1
+}
+
+scene_stop() {
+    if scene_running; then
+        kill -TERM "$scene_pid"
+        for n in 1 2 3 4 5; do
+            "$bb" sleep 1
+            scene_running || break
+        done
+        if scene_running; then reply "error scene-still-running"; return 1; fi
+        wait "$scene_pid"
+        rc=$?
+        scene_pid=
+        scene_info
+        [ "$rc" = 0 ] || { reply "error scene-exit-$rc"; return 1; }
+    else
+        scene_info
+    fi
+}
+
+panel_wake() {
+    if scene_running; then reply "error stop-scene-first"; return 1; fi
+    fb=/sys/class/graphics/fb0/blank
+    [ -w "$fb" ] && echo 4 > "$fb" || { reply "error blank"; return 1; }
+    "$bb" sleep 1
+    echo 0 > "$fb" || { reply "error unblank"; return 1; }
+    for light in /sys/class/backlight/*; do
+        [ -r "$light/max_brightness" ] || continue
+        read -r max < "$light/max_brightness" || continue
+        level=$((max / 3))
+        if read -r old < "$light/brightness" && [ "$level" -gt "$old" ]; then
+            echo "$level" > "$light/brightness" || { reply "error brightness"; return 1; }
+        fi
+        field brightness "$light/actual_brightness"
+    done
+}
+
 sample_touch() {
     for ev in /sys/class/input/event*; do
         [ -r "$ev/device/name" ] && read -r devname < "$ev/device/name" || continue
@@ -130,13 +212,18 @@ serve() {
                 for file in /sys/class/udc/*/state /sys/class/usb_role/*/role \
                             /sys/class/drm/card*-*/status /sys/class/drm/card*-*/enabled \
                             /sys/class/graphics/fb*/virtual_size /sys/class/backlight/*/bl_power \
-                            /sys/class/backlight/*/brightness /sys/class/backlight/*/actual_brightness; do
+                            /sys/class/backlight/*/brightness /sys/class/backlight/*/actual_brightness \
+                            /sys/class/backlight/*/max_brightness; do
                     dir=${file%/*}
                     field "${dir##*/}.${file##*/}" "$file"
                 done
                 ;;
             gpu|gpu-trace|gpu-stages) load_gpu || continue ;;
             mesa|mesa-display) draw_test "$action" || continue ;;
+            mesa-show) scene_start || continue ;;
+            mesa-info) scene_info ;;
+            mesa-stop) scene_stop || continue ;;
+            panel-wake) panel_wake || continue ;;
             touch) sample_touch || continue ;;
             log)
                 "$bb" dmesg | "$bb" tail -n 64 |

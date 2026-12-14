@@ -67,7 +67,8 @@ DESTDIR="$work/stage" meson install -C build --no-rebuild
 clang --target=arm-linux-gnueabihf --sysroot="$sysroot" --gcc-toolchain="$sysroot/usr" \
     -mcpu=cortex-a15 -mfloat-abi=hard -fuse-ld=lld -Os -Wall -Werror -s \
     -Istage/usr/include -Lstage/usr/lib -Wl,-rpath-link,"$work/stage/usr/lib" \
-    "$work/../../scripts/mesa-probe.c" -lEGL -lGLESv2 -lgbm -o stage/probe
+    -I"$sysroot/usr/include/libdrm" "$work/../../scripts/mesa-probe.c" \
+    "$work/../../scripts/mesa-show.c" -lEGL -lGLESv2 -lgbm -ldrm -lm -o stage/probe
 mkdir -p runtime
 cp -L stage/probe stage/usr/lib/{libgbm.so.1,libEGL.so.1,libGLESv2.so.2,libgallium-$version.so,gbm/dri_gbm.so} runtime/
 for lib in ld-linux-armhf.so.3 libc.so.6 libm.so.6 libdrm.so.2 libexpat.so.1 libz.so.1 libgcc_s.so.1 libstdc++.so.6; do

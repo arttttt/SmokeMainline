@@ -13,7 +13,8 @@ import time
 import tty
 
 TIMEOUTS = {"ping": 5, "status": 5, "log": 5, "fastboot": 5, "touch": 65,
-            "gpu": 20, "gpu-trace": 35, "gpu-stages": 35, "mesa": 25, "mesa-display": 25}
+            "gpu": 20, "gpu-trace": 35, "gpu-stages": 35, "mesa": 25, "mesa-display": 25,
+            "mesa-show": 15, "mesa-info": 5, "mesa-stop": 10, "panel-wake": 10}
 COMMANDS = tuple(TIMEOUTS)
 
 

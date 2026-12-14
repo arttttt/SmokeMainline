@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Exercise a render node or a Tegra GBM surface without changing KMS state. */
+/* Check pixels offscreen or opt in to a live DSI demonstration. */
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -9,6 +9,10 @@
 #include <EGL/eglext.h>
 #include <GLES2/gl2.h>
 #include <gbm.h>
+
+int panel_size(int fd, int *width, int *height);
+int show_scene(int fd, EGLDisplay, EGLSurface, struct gbm_surface *,
+               GLuint (*shader)(GLenum, const char *));
 
 #define CHECK(test) do { if (!(test)) { \
 	printf("failed=%s egl=0x%x gl=0x%x\n", #test, eglGetError(), glGetError()); \
@@ -23,6 +27,11 @@ static GLuint shader(GLenum type, const char *src)
 	glShaderSource(id, 1, &src, NULL);
 	glCompileShader(id);
 	glGetShaderiv(id, GL_COMPILE_STATUS, &ok);
+	if (!ok) {
+		char log[512];
+		glGetShaderInfoLog(id, sizeof(log), NULL, log);
+		fprintf(stderr, "shader=%s\n", log);
+	}
 	CHECK(ok);
 	return id;
 }
@@ -80,14 +89,17 @@ int main(int argc, char **argv)
 	EGLDisplay display;
 	EGLContext ctx;
 	GLuint fb, tex;
-	int fd;
+	int fd, width = 64, height = 64, passed = 1;
+	int live = argc == 3 && !strcmp(argv[2], "--show");
 
 	setbuf(stdout, NULL);
-	if (argc != 2)
+	if (!live && argc != 2)
 		return 2;
 	fd = open(argv[1], O_RDWR | O_CLOEXEC);
 	CHECK(fd >= 0);
 	printf("device=%s\n", argv[1]);
+	if (live)
+		CHECK(panel_size(fd, &width, &height));
 	gbm = gbm_create_device(fd);
 	CHECK(gbm);
 	display = eglGetPlatformDisplay(EGL_PLATFORM_GBM_KHR, gbm, NULL);
@@ -105,7 +117,7 @@ int main(int argc, char **argv)
 	ctx = eglCreateContext(display, config, EGL_NO_CONTEXT, es);
 	CHECK(ctx != EGL_NO_CONTEXT);
 	if (!strncmp(argv[1], "/dev/dri/card", 13)) {
-		window = gbm_surface_create(gbm, 64, 64, GBM_FORMAT_XRGB8888,
+		window = gbm_surface_create(gbm, width, height, GBM_FORMAT_XRGB8888,
 					    GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING);
 		CHECK(window);
 		surface = eglCreatePlatformWindowSurface(display, config, window, NULL);
@@ -125,8 +137,13 @@ int main(int argc, char **argv)
 		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
 		CHECK(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
 	}
-	draw();
-	if (window) {
+	if (live) {
+		CHECK(window);
+		passed = show_scene(fd, display, surface, window, shader);
+	} else {
+		draw();
+	}
+	if (!live && window) {
 		struct gbm_bo *bo;
 
 		CHECK(eglSwapBuffers(display, surface));
@@ -144,6 +161,8 @@ int main(int argc, char **argv)
 		gbm_surface_destroy(window);
 	gbm_device_destroy(gbm);
 	close(fd);
+	if (!passed)
+		return 1;
 	puts("result=pass");
 	return 0;
 }
