@@ -8,12 +8,24 @@ FROM debian:trixie-slim AS system
 # The server uses binfmt_misc without the F flag. Keep the interpreter
 # available inside the target container for maintainer scripts too.
 RUN --mount=type=bind,from=tools,source=/usr/bin/qemu-arm-static,target=/usr/bin/qemu-arm-static \
+    --mount=type=bind,from=smokemesa,target=/smokemesa \
     set -eu; test "$(dpkg --print-architecture)" = armhf; \
+    (cd /smokemesa && sha256sum --check SHA256SUMS); \
+    set -- /smokemesa/*.deb; test "$#" -eq 5; \
+    for package do \
+        test "$(dpkg-deb -f "$package" Source)" = smokemesa; \
+        test "$(dpkg-deb -f "$package" Architecture)" = armhf; \
+    done; \
     export DEBIAN_FRONTEND=noninteractive; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
         ca-certificates dbus iproute2 kmod openssh-server procps seatd udev \
-        weston wayland-utils libinput-tools libdrm-tests fonts-dejavu-core; \
+        weston wayland-utils libinput-tools libdrm-tests fonts-dejavu-core \
+        libegl1 libgles2 libgl1 "$@"; \
+    for pkg in libegl-mesa0 libgbm1 libgl1-mesa-dri libglx-mesa0 mesa-libgallium; do \
+        test "$(dpkg-query -W -f='${source:Package}' "$pkg")" = smokemesa; \
+    done; \
+    cmp /smokemesa/revision /usr/share/smokemesa/revision; \
     rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /var/log/*; \
     rm -f /etc/ssh/ssh_host_* /var/lib/dbus/machine-id /usr/sbin/policy-rc.d; \
     : > /etc/machine-id; \
@@ -33,7 +45,11 @@ RUN --mount=type=bind,from=tools,source=/usr/bin/qemu-arm-static,target=/usr/bin
         dbus-x11 xwayland xterm xdotool mesa-utils libgl1-mesa-dri \
         python3-gi gir1.2-gtk-3.0 gir1.2-atspi-2.0 at-spi2-core \
         mutter x11-utils x11-xserver-utils adwaita-icon-theme fonts-cantarell; \
-    cd /offline; rm -rf partial lock; sha256sum ./*.deb > SHA256SUMS
+    cd /offline; rm -rf partial lock; \
+    for deb in ./*.deb; do \
+        case "$(dpkg-deb -f "$deb" Source)" in mesa|mesa\ *) exit 1 ;; esac; \
+    done; \
+    sha256sum ./*.deb > SHA256SUMS
 
 FROM scratch AS gnome
 COPY --from=desktop-packages /offline/ /
