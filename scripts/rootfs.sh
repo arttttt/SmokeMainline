@@ -3,13 +3,16 @@
 # Keep the entire rootfs build and filesystem packing inside Docker.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+revision=$(git rev-parse HEAD)
 mkdir -p output
 stage=$(mktemp -d "$PWD/output/.debian.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
-docker buildx build --platform linux/arm/v7 --target artifact \
-    --build-arg "ROOTFS_MIB=${ROOTFS_MIB:-2048}" --progress plain --output "type=local,dest=$stage" rootfs >&2
+# Use the same committed tree for Docker and the recorded revision.
+git archive "$revision:rootfs" | docker buildx build \
+    --platform linux/arm/v7 --target artifact \
+    --build-arg "ROOTFS_MIB=${ROOTFS_MIB:-2048}" --progress plain --output "type=local,dest=$stage" - >&2
 (cd "$stage" && sha256sum --check SHA256SUMS >&2)
-git rev-parse HEAD > "$stage/recipe-commit"
+printf '%s\n' "$revision" > "$stage/recipe-commit"
 out="$PWD/output/debian-armhf-${stage##*.}"
 mv "$stage" "$out"
 trap - EXIT

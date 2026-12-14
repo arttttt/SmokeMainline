@@ -32,6 +32,8 @@ RUN set -eu; mkdir -p /out /target/etc/systemd/system/multi-user.target.wants; \
     test ! -s /target/usr/bin/qemu-arm-static; \
     test ! -e /target/etc/ssh/ssh_host_ed25519_key; \
     test -s /target/usr/lib/systemd/systemd; \
+    test -L /target/usr/sbin/init; \
+    test -s /target/etc/xdg/weston/weston.ini; \
     test -s /target/usr/lib/systemd/system/ssh.service; \
     test -s /target/usr/lib/systemd/system/seatd.service; \
     chmod 0755 /target/usr/local/sbin/smoke-*; \
@@ -49,7 +51,8 @@ RUN set -eu; mkdir -p /out /target/etc/systemd/system/multi-user.target.wants; \
     img2simg /disk.raw debian-armhf.img 4096; rm /disk.raw; \
     simg2img debian-armhf.img /check.raw; e2fsck -fn /check.raw; \
     debugfs -R 'cat /etc/smokemainline-release' /check.raw | grep -qx smokemainline-armhf-v1; \
-    debugfs -R 'stat /sbin/init' /check.raw; rm /check.raw; \
+    debugfs -R 'cat /etc/xdg/weston/weston.ini' /check.raw | cmp - /target/etc/xdg/weston/weston.ini; \
+    rm /check.raw; \
     sha256sum debian-armhf.img > SHA256SUMS
 
 FROM scratch AS artifact
