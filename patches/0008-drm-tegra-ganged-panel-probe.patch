@@ -1,0 +1,74 @@
+From f3c071af038ad23f230407f5929eeec7a6a0d39b Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Mon, 14 Dec 2026 18:56:17 +0200
+Subject: [PATCH] drm/tegra: Let ganged DSI hosts register before their panel
+
+Both links of a dual-channel panel can point to the same MIPI child
+in the device graph. Its primary host needs the secondary host to
+probe first. The secondary cannot wait for the panel that the primary
+has yet to create.
+
+Allow attachment to resolve the panel only for this topology. Honor
+deferred probe for unrelated bridges and other outputs.
+
+Assisted-by: LLM
+---
+ drivers/gpu/drm/tegra/output.c | 31 ++++++++++++++++++++++++++++++-
+ 1 file changed, 30 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/tegra/output.c b/drivers/gpu/drm/tegra/output.c
+index d0ba3bd0aab8f5bdf6e7606ecea94448f204ed20..84ddfda9cfa8a634c3b8d60afbae69afb9fe8037 100644
+--- a/drivers/gpu/drm/tegra/output.c
++++ b/drivers/gpu/drm/tegra/output.c
+@@ -6,6 +6,7 @@
+ 
+ #include <linux/i2c.h>
+ #include <linux/of.h>
++#include <linux/of_graph.h>
+ 
+ #include <drm/drm_atomic_helper.h>
+ #include <drm/drm_edid.h>
+@@ -94,6 +95,33 @@ static irqreturn_t hpd_irq(int irq, void *data)
+ 	return IRQ_HANDLED;
+ }
+ 
++/*
++ * A panel on a ganged DSI bus can have an endpoint for each host. The
++ * primary creates the panel when registering its MIPI host, after the
++ * secondary has probed. Waiting for the panel here would block both.
++ * tegra_dsi_host_attach() picks it up when the panel attaches.
++ */
++static bool tegra_output_has_ganged_panel(struct device_node *np)
++{
++	struct device_node *remote, *primary, *secondary;
++	bool match;
++
++	remote = of_graph_get_remote_node(np, -1, -1);
++	if (!remote)
++		return false;
++
++	primary = of_get_parent(remote);
++	secondary = of_parse_phandle(primary, "nvidia,ganged-mode", 0);
++	match = secondary && (np == primary || np == secondary) &&
++		of_property_present(remote, "reg");
++
++	of_node_put(secondary);
++	of_node_put(primary);
++	of_node_put(remote);
++
++	return match;
++}
++
+ int tegra_output_probe(struct tegra_output *output)
+ {
+ 	struct device_node *ddc, *panel;
+@@ -106,7 +134,8 @@ int tegra_output_probe(struct tegra_output *output)
+ 
+ 	err = drm_of_find_panel_or_bridge(output->of_node, -1, -1,
+ 					  &output->panel, &output->bridge);
+-	if (err && err != -ENODEV)
++	if (err && err != -ENODEV &&
++	    !(err == -EPROBE_DEFER && tegra_output_has_ganged_panel(output->of_node)))
+ 		return err;
+ 
+ 	panel = of_parse_phandle(output->of_node, "nvidia,panel", 0);
