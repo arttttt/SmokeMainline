@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Animate a lit trefoil on the active DSI output. Keep the console FB alive. */
 #include <errno.h>
+#include <linux/dma-buf.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <math.h>
 #include <poll.h>
 #include <signal.h>
@@ -426,8 +429,9 @@ static int check_bar(int fd, uint32_t id, struct gbm_bo *bo)
 	drmModeCrtc *crtc = drmModeGetCrtc(fd, console->crtc_id);
 	unsigned w = gbm_bo_get_width(bo), h = gbm_bo_get_height(bo);
 	unsigned missing = 0, extra = 0;
-	uint32_t pitch;
-	void *map;
+	uint32_t pitch = gbm_bo_get_stride(bo);
+	size_t size = (size_t)pitch * h;
+	struct dma_buf_sync sync = { .flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ };
 	int active = crtc && crtc->buffer_id == id;
 
 	if (crtc)
@@ -436,9 +440,22 @@ static int check_bar(int fd, uint32_t id, struct gbm_bo *bo)
 		puts("error=unexpected-scanout");
 		return 0;
 	}
-	unsigned char *data = gbm_bo_map(bo, 0, 0, w, h, GBM_BO_TRANSFER_READ, &pitch, &map);
-	if (!data) {
-		perror("gbm_bo_map");
+	if (gbm_bo_get_modifier(bo) != DRM_FORMAT_MOD_LINEAR ||
+	    gbm_bo_get_offset(bo, 0) || pitch < 4 * w) {
+		puts("error=expected-linear-scanout");
+		return 0;
+	}
+	int dma = gbm_bo_get_fd(bo);
+	if (dma < 0) {
+		perror("export");
+		return 0;
+	}
+	unsigned char *data = mmap(NULL, size, PROT_READ, MAP_SHARED, dma, 0);
+	if (data == MAP_FAILED || ioctl(dma, DMA_BUF_IOCTL_SYNC, &sync)) {
+		perror("dma-buf read");
+		if (data != MAP_FAILED)
+			munmap(data, size);
+		close(dma);
 		return 0;
 	}
 	for (unsigned x = 0; x < w; x++) {
@@ -452,7 +469,14 @@ static int check_bar(int fd, uint32_t id, struct gbm_bo *bo)
 		else
 			extra += white == h;
 	}
-	gbm_bo_unmap(bo, map);
+	sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+	int ret = ioctl(dma, DMA_BUF_IOCTL_SYNC, &sync);
+	munmap(data, size);
+	close(dma);
+	if (ret) {
+		perror("dma-buf end read");
+		return 0;
+	}
 	printf("scanout_fb=%u bar_x=%d expected_pixels=%u missing=%u extra_white_columns=%u\n",
 	       id, test.bar_x, h * 30, missing, extra);
 	return !missing && !extra;
