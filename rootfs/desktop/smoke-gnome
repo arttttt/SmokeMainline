@@ -18,4 +18,17 @@ if [ ! -e "$HOME/.config/smoke-initialized" ]; then
     gsettings set org.gnome.shell favorite-apps "['org.gnome.Settings.desktop', 'debian-xterm.desktop']"
     touch "$HOME/.config/smoke-initialized"
 fi
+case ${SMOKE_RENDERER:-system} in
+    system) ;;
+    system-gles) export COGL_DRIVER=gles2 ;;
+    software) export LIBGL_ALWAYS_SOFTWARE=1 ;;
+    test-gles)
+        mesa=${SMOKE_MESA:-/run/smoke/mesa}
+        test -f "$mesa/libEGL.so.1"
+        test -f "$mesa/libGLESv2.so.2"
+        test -f "$mesa/gbm/dri_gbm.so"
+        export LD_LIBRARY_PATH="$mesa" GBM_BACKENDS_PATH="$mesa/gbm" COGL_DRIVER=gles2
+        ;;
+    *) echo "Unsupported SMOKE_RENDERER" >&2; exit 2 ;;
+esac
 exec gnome-shell --wayland --display-server --force-animations --wayland-display=wayland-0

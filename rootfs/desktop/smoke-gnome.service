@@ -10,6 +10,7 @@ PAMName=login
 WorkingDirectory=~
 Environment=XDG_SESSION_TYPE=wayland XDG_SESSION_CLASS=user XDG_SEAT=seat0 XDG_VTNR=1
 Environment=XDG_CURRENT_DESKTOP=GNOME XDG_SESSION_DESKTOP=gnome LANG=C.UTF-8
+EnvironmentFile=-/run/smoke-gnome.env
 TTYPath=/dev/tty1
 StandardInput=tty
 StandardOutput=journal
