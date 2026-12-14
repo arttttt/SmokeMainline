@@ -1,6 +1,6 @@
-From b7df6a8bfd774a49bf52f4adc4b396dbc7b6c30b Mon Sep 17 00:00:00 2001
+From d67a647dc1fc2a45fe84e11ec79e8d9f4a563793 Mon Sep 17 00:00:00 2001
 From: arttttt <artem-bambalov@yandex.ru>
-Date: Mon, 14 Dec 2026 19:01:27 +0200
+Date: Mon, 14 Dec 2026 19:05:20 +0200
 Subject: [PATCH] gpu: host1x: Map the second DSI link to Tegra124 MIPI pads
 
 The Tegra124 device tree requests pads 7 and 8 for the second DSI
@@ -13,16 +13,46 @@ Clear unused pads before programming selected ones so an inactive
 alias cannot undo an earlier selection. Keep the existing completion
 check for all controllers.
 
+Use the Tegra124 DSI pull-up reference of 3 while preserving the
+existing pull-down reference. Leave CSI bias settings unchanged.
+
 Assisted-by: LLM
 ---
- drivers/gpu/host1x/tegra114-mipi.c | 43 ++++++++++++++++++++----------
- 1 file changed, 29 insertions(+), 14 deletions(-)
+ drivers/gpu/host1x/tegra114-mipi.c | 58 +++++++++++++++++++++---------
+ 1 file changed, 42 insertions(+), 16 deletions(-)
 
 diff --git a/drivers/gpu/host1x/tegra114-mipi.c b/drivers/gpu/host1x/tegra114-mipi.c
-index c084a09784d14c13c6afcf8dd04aefe348748a06..71555041e3560adfed1aa3f4470550723e90aec8 100644
+index c084a09784d14c13c6afcf8dd04aefe348748a06..5f5d2f3e268432b04d8e6008bd974ca2367916ac 100644
 --- a/drivers/gpu/host1x/tegra114-mipi.c
 +++ b/drivers/gpu/host1x/tegra114-mipi.c
-@@ -272,23 +272,35 @@ static int tegra114_mipi_start_calibration(struct tegra_mipi_device *mipidev)
+@@ -103,6 +103,8 @@ struct tegra_mipi_soc {
+ 	/* bias pad configuration settings */
+ 	u8 pad_drive_down_ref;
+ 	u8 pad_drive_up_ref;
++	unsigned int dsi_pads;
++	u8 dsi_drive_up_ref;
+ 
+ 	u8 pad_vclamp_level;
+ 	u8 pad_vauxp_level;
+@@ -261,8 +263,15 @@ static int tegra114_mipi_start_calibration(struct tegra_mipi_device *mipidev)
+ 
+ 	mutex_lock(&mipi->lock);
+ 
+-	value = MIPI_CAL_BIAS_PAD_DRV_DN_REF(soc->pad_drive_down_ref) |
+-		MIPI_CAL_BIAS_PAD_DRV_UP_REF(soc->pad_drive_up_ref);
++	if (mipidev->pads & soc->dsi_pads) {
++		/* Tegra124 DSI keeps the existing pull-down reference. */
++		value = tegra_mipi_readl(mipi, MIPI_CAL_BIAS_PAD_CFG1);
++		value &= ~MIPI_CAL_BIAS_PAD_DRV_UP_REF(0x7);
++		value |= MIPI_CAL_BIAS_PAD_DRV_UP_REF(soc->dsi_drive_up_ref);
++	} else {
++		value = MIPI_CAL_BIAS_PAD_DRV_DN_REF(soc->pad_drive_down_ref) |
++			MIPI_CAL_BIAS_PAD_DRV_UP_REF(soc->pad_drive_up_ref);
++	}
+ 	tegra_mipi_writel(mipi, value, MIPI_CAL_BIAS_PAD_CFG1);
+ 
+ 	value = tegra_mipi_readl(mipi, MIPI_CAL_BIAS_PAD_CFG2);
+@@ -272,23 +281,35 @@ static int tegra114_mipi_start_calibration(struct tegra_mipi_device *mipidev)
  	value |= MIPI_CAL_BIAS_PAD_VAUXP(soc->pad_vauxp_level);
  	tegra_mipi_writel(mipi, value, MIPI_CAL_BIAS_PAD_CFG2);
  
@@ -72,7 +102,7 @@ index c084a09784d14c13c6afcf8dd04aefe348748a06..71555041e3560adfed1aa3f447055072
  	}
  
  	value = tegra_mipi_readl(mipi, MIPI_CAL_CTRL);
-@@ -366,6 +378,9 @@ static const struct tegra_mipi_pad tegra124_mipi_pads[] = {
+@@ -366,6 +387,9 @@ static const struct tegra_mipi_pad tegra124_mipi_pads[] = {
  	{ .data = MIPI_CAL_CONFIG_CSIE, .clk = MIPI_CAL_CONFIG_CSIE_CLK  },
  	{ .data = MIPI_CAL_CONFIG_DSIA, .clk = MIPI_CAL_CONFIG_DSIA_CLK  },
  	{ .data = MIPI_CAL_CONFIG_DSIB, .clk = MIPI_CAL_CONFIG_DSIB_CLK  },
@@ -82,3 +112,12 @@ index c084a09784d14c13c6afcf8dd04aefe348748a06..71555041e3560adfed1aa3f447055072
  };
  
  static const struct tegra_mipi_soc tegra124_mipi_soc = {
+@@ -376,6 +400,8 @@ static const struct tegra_mipi_soc tegra124_mipi_soc = {
+ 	.needs_vclamp_ref = true,
+ 	.pad_drive_down_ref = 0x2,
+ 	.pad_drive_up_ref = 0x0,
++	.dsi_pads = GENMASK(8, 5),
++	.dsi_drive_up_ref = 0x3,
+ 	.pad_vclamp_level = 0x0,
+ 	.pad_vauxp_level = 0x0,
+ 	.hspdos = 0x0,
