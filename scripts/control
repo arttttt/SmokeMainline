@@ -149,12 +149,16 @@ scene_stop() {
     fi
 }
 
-panel_wake() {
+panel_cycle() {
     if scene_running; then reply "error stop-scene-first"; return 1; fi
     fb=/sys/class/graphics/fb0/blank
     [ -w "$fb" ] && echo 4 > "$fb" || { reply "error blank"; return 1; }
     "$bb" sleep 1
     echo 0 > "$fb" || { reply "error unblank"; return 1; }
+    reply "data panel=unblanked"
+}
+
+panel_light() {
     for light in /sys/class/backlight/*; do
         [ -r "$light/max_brightness" ] || continue
         read -r max < "$light/max_brightness" || continue
@@ -163,7 +167,10 @@ panel_wake() {
             echo "$level" > "$light/brightness" || { reply "error brightness"; return 1; }
         fi
         field brightness "$light/actual_brightness"
+        return 0
     done
+    reply "error no-backlight"
+    return 1
 }
 
 sample_touch() {
@@ -223,7 +230,9 @@ serve() {
             mesa-show) scene_start || continue ;;
             mesa-info) scene_info ;;
             mesa-stop) scene_stop || continue ;;
-            panel-wake) panel_wake || continue ;;
+            panel-light) panel_light || continue ;;
+            panel-cycle) panel_cycle || continue ;;
+            panel-wake) panel_cycle && panel_light || continue ;;
             touch) sample_touch || continue ;;
             log)
                 "$bb" dmesg | "$bb" tail -n 64 |
