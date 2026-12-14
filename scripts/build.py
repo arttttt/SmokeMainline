@@ -39,7 +39,7 @@ def arguments(argv):
     parser.add_argument("--boot-watchdog", action="store_true",
                         help="include --boot-img and arm a 60-second reset during early boot")
     parser.add_argument("--boot-gpu", action="store_true",
-                        help="include --boot-img, the GK20A DT change, Nouveau and firmware")
+                        help="package --boot-img with Nouveau, GK20A firmware and optional Mesa tools")
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("--ref", help="run a trusted patch revision (tag or commit)")
     inputs.add_argument("--kernel", help="try a local Linux release tag without changing the lock")
@@ -66,7 +66,7 @@ def menu():
         print("1  Clean build\n2  Incremental build\n3  DTB only\n4  Exit\n5  Check patches")
         print("6  Build test boot.img with display and USB logs (no device access)")
         print("7  Build test boot.img with verbose logs and a 60-second watchdog reset")
-        print("8  Build test boot.img with optional Nouveau diagnostics")
+        print("8  Package test boot.img with Nouveau and GPU firmware")
         print("R  Select patch revision    K  Try Linux version    D  Use defaults")
         print(f"U  USB console for builds and checks [{'on' if usb_console else 'off'}]")
         key = input("Choice: ").strip().lower()
@@ -148,9 +148,9 @@ def main(argv):
             temp = Path(directory)
             stage = "prepare"
             result = prepare(repo, ROOT, temp, args.kernel, usb_console=args.usb_console,
-                             boot_watchdog=args.boot_watchdog, boot_gpu=args.boot_gpu)
+                             boot_watchdog=args.boot_watchdog)
             result.info.update(patches_commit=commit, dirty=bool(dirty),
-                               kernel_override=bool(args.kernel))
+                               kernel_override=bool(args.kernel), boot_gpu=args.boot_gpu)
             if tools:
                 result.info["boot_image"] = {
                     "file": "boot-test.img", "cmdline": bootimg.cmdline(args.boot_watchdog),

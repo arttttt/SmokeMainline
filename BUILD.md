@@ -18,6 +18,11 @@ This applies [series](series) in order in a temporary Git index and checks for
 A successful check establishes that the patches apply. Compilation and booting
 on the tablet require separate validation.
 
+Keep device support and driver fixes in the numbered series. Put only
+diagnostics in `patches/optional/`. The USB console and early boot
+watchdog are the two supported diagnostic additions. All modes, including
+`--dtb`, use the same hardware description.
+
 ## Build on Linux
 
 Use a case-sensitive filesystem and a path without spaces. Install the
@@ -153,14 +158,20 @@ return to fastboot.
 
 The tablet ran both the offscreen pixel checks and the animated demo on
 Linux 7.3.9. The demo uses a temporary image and replaces the text console
-until stopped. A normal `--boot-img` keeps the GPU disabled.
+until stopped. All modes use the same [GK20A device tree](patches/0016-arm-tegra-mocha-gk20a.patch)
+settings. Full builds include Nouveau as a module.
 
-Use the same boot image tools as above. Menu option **8** or `--boot-gpu`
-enables the [board GPU](patches/optional/gk20a.patch), describes its
-[FUSE clock](patches/optional/tegra124-gpu-fuse.patch) and
-[holds that clock](patches/optional/nouveau-fuse.patch) while the driver
-is bound. This resolved a timeout during the first GPU memory allocation
-on the test tablet. The image includes the matching
+The [FUSE clock](patches/0012-arm-tegra124-gpu-fuse-clock.patch) stays
+[enabled while Nouveau is bound](patches/0013-drm-nouveau-tegra-fuse-clock.patch).
+The [GPU supply patch](patches/0015-arm-tegra-mocha-gpu-supply.patch)
+requests SMPS45 at boot and allows 600 µs to settle on each enable. Linux
+can still turn the unused supply off about 30 seconds after late init.
+The [channel progress patch](patches/0014-drm-nouveau-coherent-channel-progress.patch)
+requests coherent storage for the word the CPU polls as the GPU consumes
+commands.
+
+Menu option **8** or `--boot-gpu` uses the same kernel sources, configuration
+and DTB as `--boot-img`. It adds diagnostics to the initramfs, including the
 Nouveau module, its dependencies from `modules.dep` and eight files from
 `linux-firmware`. Set `GK20A_FIRMWARE` to override
 `/lib/firmware/nvidia/gk20a`. The builder runs `zstd` for compressed files.
@@ -201,16 +212,19 @@ After a temporary boot, use the USB client from the previous section.
 
 | Command | What it checks |
 | --- | --- |
-| `status` | Lists the DRM nodes and their platform drivers. A Tegra render node alone does not establish GPU support. |
+| `status` | Lists the DRM nodes and their platform drivers. Check `gpu.supply.state`, `gpu.supply.microvolts` and `gpu.supply.num_users` before and after loading Nouveau. |
 | `gpu` | Loads Nouveau and checks for its render node. |
 | `gpu-trace` | Requests verbose Nouveau tracing on first load. |
 | `gpu-stages` | Requests the same trace with per-entry TOP messages suppressed. |
 | `mesa` | Uses the Nouveau render node and an offscreen framebuffer. |
 | `mesa-display` | Uses the Tegra DRM card, a GBM window, EGL swap and front-buffer acquisition. |
 | `mesa-show` | Starts a live GLES scene on the active DSI output. Returns after KMS confirms the first flip. |
-| `mesa-info` | Reports completed flips, approximate FPS and the current CRTC and buffer IDs. |
+| `mesa-info` | Reports completed flips, FPS, CRTC and buffer IDs, elapsed time, the longest interval between flips and the count of intervals of at least 100 ms. |
 | `mesa-stop` | Returns to the original console framebuffer. |
-| `panel-wake` | With the scene stopped, cycles framebuffer blanking and raises the backlight to at least a third of its range for this boot. |
+| `panel-light` | Saves the initial brightness and raises it to at least a third of the maximum. Can run during the scene. |
+| `panel-restore` | Restores the saved brightness and clears the saved level. |
+| `panel-cycle` | With the scene stopped, blanks fb0 for one second and unblanks it at the same requested level. Reports the backlight before, during and after blanking. |
+| `panel-wake` | Runs `panel-cycle` followed by `panel-light`. |
 
 Choose **one** load command on a fresh boot. Continue only after Nouveau
 registers a render node. To see the animation on the tablet, run
@@ -226,7 +240,16 @@ and FPS. It targets 30 FPS to limit load, ends after 15 minutes and can be
 stopped early with `mesa-stop`. Each flip waits for its KMS event before
 recycling the previous buffer. The program checks the active framebuffer
 once per second. Inspect both halves of the panel for visual defects.
-If the panel stays dark, run `mesa-stop`, `panel-wake`, then `mesa-show`.
+Use `span_ms`, `max_gap_ms` and `gaps_ge_100ms` to distinguish a stalled
+render loop from a dark panel with ongoing flips. KMS events alone cannot
+confirm a visible image. For the latter, run `mesa-stop`, `panel-cycle`,
+then `mesa-show`. Use `panel-light` and `panel-restore` separately to
+isolate the effect of brightness.
+
+In register mode the [LP855x driver](patches/0011-backlight-lp855x-register-readback.patch)
+reads the brightness register over I²C. A nonzero value records the controller
+setting. Check the actual light output on the panel. The GPU regulator can similarly retain a
+voltage setting while disabled. Read its state and user count together.
 
 The two [pixel checks](scripts/mesa-probe.c), `mesa` and `mesa-display`,
 leave the currently displayed image in place. They clear a 64 × 64 target

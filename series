@@ -8,3 +8,9 @@ patches/0007-arm-tegra-mocha-pmu-vbus.patch
 patches/0008-drm-tegra-ganged-panel-probe.patch
 patches/0009-host1x-tegra124-dsi-pad-calibration.patch
 patches/0010-drm-panel-sharp-lq079-power-sequence.patch
+patches/0011-backlight-lp855x-register-readback.patch
+patches/0012-arm-tegra124-gpu-fuse-clock.patch
+patches/0013-drm-nouveau-tegra-fuse-clock.patch
+patches/0014-drm-nouveau-coherent-channel-progress.patch
+patches/0015-arm-tegra-mocha-gpu-supply.patch
+patches/0016-arm-tegra-mocha-gk20a.patch

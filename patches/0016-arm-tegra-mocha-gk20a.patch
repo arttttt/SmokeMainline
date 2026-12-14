@@ -1,11 +1,11 @@
 From e1ca609f824f2dc8f2815f3407bbf8198f2f2132 Mon Sep 17 00:00:00 2001
 From: arttttt <artem-bambalov@yandex.ru>
 Date: Mon, 14 Dec 2026 19:12:23 +0200
-Subject: [PATCH] ARM: dts: tegra: Enable the GK20A GPU on Mi Pad for testing
+Subject: [PATCH] ARM: dts: tegra: Enable the GK20A GPU on Mi Pad
 
 The board supplies vdd_gpu but inherits the disabled state from the
-SoC. Enable the platform device for the Nouveau test image. Leave
-regulator constraints, clocks and memory reservations intact.
+SoC. Enable the platform device now that the supply and fuse clock
+are described. Keep Nouveau modular so userspace controls loading.
 
 Assisted-by: LLM
 ---

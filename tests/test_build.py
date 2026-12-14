@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 PROJECT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT / "scripts"))
+import bootimg
 import build
 from recipe import BOOT_WATCHDOG_PATCH, RecipeError, USB_CONSOLE_PATCH, locked_base, series
 
@@ -54,7 +55,8 @@ class InputTests(unittest.TestCase):
         for key, action in [("1", ["--build", "--clean"]), ("2", ["--build"]),
                             ("3", ["--dtb"]), ("4", []), ("5", ["--check"]),
                             ("6", ["--build", "--boot-img"]),
-                            ("7", ["--build", "--boot-watchdog"])]:
+                            ("7", ["--build", "--boot-watchdog"]),
+                            ("8", ["--build", "--boot-gpu"])]:
             with patch("builtins.input", return_value=key), contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(build.menu(), action)
 
@@ -217,7 +219,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertFalse((self.repo / ".smoke").exists())
         self.assertTrue(build.arguments(["--build", "--boot-img"]).usb_console)
 
-    def test_watchdog_check_and_replay(self):
+    def boot_inputs(self):
         mkbootimg = self.repo / "bin/mkbootimg"
         mkbootimg.write_text("'--dt'\n")
         busybox = self.repo / "bin/busybox"
@@ -228,7 +230,26 @@ class WorkflowTests(unittest.TestCase):
         struct.pack_into("<HH", elf, 42, 32, 1)
         struct.pack_into("<I", elf, 52, 1)
         busybox.write_bytes(elf)
-        env = dict(MKBOOTIMG=str(mkbootimg), BUSYBOX=str(busybox))
+        return dict(MKBOOTIMG=str(mkbootimg), BUSYBOX=str(busybox))
+
+    def test_gpu_image_only_adds_payloads(self):
+        env = self.boot_inputs()
+        firmware = self.repo / "bin"
+        for name in bootimg.GK20A:
+            (firmware / (name + ".bin")).write_bytes(b"fixture")
+        normal = self.cli("--check", "--boot-img", **env)
+        gpu = self.cli("--check", "--boot-gpu", GK20A_FIRMWARE=str(firmware),
+                       MESA_RUNTIME="", **env)
+        self.assertFalse(normal["boot_gpu"])
+        self.assertTrue(gpu["boot_gpu"])
+        for key in ("source_tree", "config_blob", "patches"):
+            self.assertEqual(normal[key], gpu[key])
+        self.assertEqual(set(gpu["boot_image"]["input_sha256"]) -
+                         set(normal["boot_image"]["input_sha256"]),
+                         {name + ".bin" for name in bootimg.GK20A})
+
+    def test_watchdog_check_and_replay(self):
+        env = self.boot_inputs()
         normal = self.cli("--check", "--boot-img", **env)
         self.assertFalse(normal["boot_watchdog"])
         missing = self.cli("--check", "--boot-watchdog", code=3, **env)
