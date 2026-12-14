@@ -1,0 +1,162 @@
+From 60fb5a190a4b43db8baa63efc607e6cc48e27a13 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Mon, 14 Dec 2026 20:50:52 +0200
+Subject: [PATCH] drm/panel: sharp-lq079l1sx01: Sequence bias rails and panel
+ reset
+
+An active CRTC can scan out both halves while a panel remains dark
+until its first off/on cycle. A brightness change alone does not
+recover it.
+
+Follow the LCY-W13Z51 initial sequence. Hold reset during power-up,
+separate I/O, positive and negative bias, pulse reset after the rails
+have settled and wait after DISPLAY_ON. Reverse the order at shutdown.
+Unwind regulators if either DSI link reports an error during prepare.
+
+Keep the display mode, DCS brightness settings and DSI clocks intact.
+
+Link: https://www.beyondinfinite.com/lcd/Library/Sharp/LQ079L1SX01.pdf#page=21
+
+Assisted-by: LLM
+---
+ .../gpu/drm/panel/panel-sharp-lq079l1sx01.c   | 84 ++++++++++++++-----
+ 1 file changed, 65 insertions(+), 19 deletions(-)
+
+diff --git a/drivers/gpu/drm/panel/panel-sharp-lq079l1sx01.c b/drivers/gpu/drm/panel/panel-sharp-lq079l1sx01.c
+index 8c00fde1c4a956938f8a2ab38e387f2f11108fc7..8c019bd8781b56fba9a136d4044f002ea330c7e3 100644
+--- a/drivers/gpu/drm/panel/panel-sharp-lq079l1sx01.c
++++ b/drivers/gpu/drm/panel/panel-sharp-lq079l1sx01.c
+@@ -21,9 +21,18 @@
+ #include <drm/drm_panel.h>
+ #include <drm/drm_probe_helper.h>
+ 
++enum sharp_supply {
++	SHARP_AVDD,
++	SHARP_VDDIO,
++	SHARP_VSP,
++	SHARP_VSN,
++};
++
+ static const struct regulator_bulk_data sharp_supplies[] = {
+-	{ .supply = "avdd" }, { .supply = "vddio" },
+-	{ .supply = "vsp" }, { .supply = "vsn" },
++	[SHARP_AVDD] = { .supply = "avdd" },
++	[SHARP_VDDIO] = { .supply = "vddio" },
++	[SHARP_VSP] = { .supply = "vsp" },
++	[SHARP_VSN] = { .supply = "vsn" },
+ };
+ 
+ struct sharp_panel {
+@@ -41,12 +50,52 @@ static inline struct sharp_panel *to_sharp_panel(struct drm_panel *panel)
+ 	return container_of(panel, struct sharp_panel, panel);
+ }
+ 
+-static void sharp_panel_reset(struct sharp_panel *sharp)
++/* LCY-W13Z51, tables 16 and 17. Keep RESET asserted as the bias rails rise. */
++static int sharp_panel_power_off(struct sharp_panel *sharp, unsigned int enabled)
+ {
++	int err, ret = 0;
++
+ 	gpiod_set_value_cansleep(sharp->reset_gpio, 1);
+-	usleep_range(2000, 3000);
+-	gpiod_set_value_cansleep(sharp->reset_gpio, 0);
+-	usleep_range(2000, 3000);
++	while (enabled) {
++		unsigned int i = --enabled;
++
++		if (i >= SHARP_VDDIO)
++			msleep(10);
++		err = regulator_disable(sharp->supplies[i].consumer);
++		if (err && !ret)
++			ret = err;
++	}
++
++	return ret;
++}
++
++static int sharp_panel_power_on(struct sharp_panel *sharp)
++{
++	unsigned int i;
++	int ret;
++
++	gpiod_set_value_cansleep(sharp->reset_gpio, 1);
++	for (i = 0; i < ARRAY_SIZE(sharp_supplies); i++) {
++		ret = regulator_enable(sharp->supplies[i].consumer);
++		if (ret) {
++			sharp_panel_power_off(sharp, i);
++			return ret;
++		}
++		if (i == SHARP_VDDIO || i == SHARP_VSP)
++			msleep(12);
++	}
++
++	msleep(20);
++	if (sharp->reset_gpio) {
++		gpiod_set_value_cansleep(sharp->reset_gpio, 0);
++		msleep(10);
++		gpiod_set_value_cansleep(sharp->reset_gpio, 1);
++		msleep(10);
++		gpiod_set_value_cansleep(sharp->reset_gpio, 0);
++	}
++	msleep(32);
++
++	return 0;
+ }
+ 
+ static int sharp_panel_prepare(struct drm_panel *panel)
+@@ -58,19 +107,12 @@ static int sharp_panel_prepare(struct drm_panel *panel)
+ 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = NULL };
+ 	int ret;
+ 
+-	ret = regulator_bulk_enable(ARRAY_SIZE(sharp_supplies), sharp->supplies);
++	ret = sharp_panel_power_on(sharp);
+ 	if (ret) {
+ 		dev_err(dev, "error enabling regulators (%d)\n", ret);
+ 		return ret;
+ 	}
+ 
+-	msleep(24);
+-
+-	if (sharp->reset_gpio)
+-		sharp_panel_reset(sharp);
+-
+-	msleep(32);
+-
+ 	mipi_dsi_dual_dcs_write_seq_multi(&dsi_ctx, dsi0, dsi1, MIPI_DCS_EXIT_SLEEP_MODE);
+ 	mipi_dsi_msleep(&dsi_ctx, 120);
+ 
+@@ -82,6 +124,13 @@ static int sharp_panel_prepare(struct drm_panel *panel)
+ 					  MIPI_DCS_WRITE_CONTROL_DISPLAY, 0x2c);
+ 
+ 	mipi_dsi_dual_dcs_write_seq_multi(&dsi_ctx, dsi0, dsi1, MIPI_DCS_SET_DISPLAY_ON);
++	if (dsi_ctx.accum_err) {
++		sharp_panel_power_off(sharp, ARRAY_SIZE(sharp_supplies));
++		return dsi_ctx.accum_err;
++	}
++
++	/* Allow the display to settle before the host starts sending pixels. */
++	msleep(150);
+ 
+ 	return 0;
+ }
+@@ -98,10 +147,7 @@ static int sharp_panel_unprepare(struct drm_panel *panel)
+ 	mipi_dsi_dual_dcs_write_seq_multi(&dsi_ctx, dsi0, dsi1, MIPI_DCS_ENTER_SLEEP_MODE);
+ 	mipi_dsi_msleep(&dsi_ctx, 150);
+ 
+-	if (sharp->reset_gpio)
+-		gpiod_set_value_cansleep(sharp->reset_gpio, 1);
+-
+-	return regulator_bulk_disable(ARRAY_SIZE(sharp_supplies), sharp->supplies);
++	return sharp_panel_power_off(sharp, ARRAY_SIZE(sharp_supplies));
+ }
+ 
+ static const struct drm_display_mode default_mode = {
+@@ -150,7 +196,7 @@ static int sharp_panel_probe(struct mipi_dsi_device *dsi)
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "failed to get supplies\n");
+ 
+-	sharp->reset_gpio = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_LOW);
++	sharp->reset_gpio = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_HIGH);
+ 	if (IS_ERR(sharp->reset_gpio))
+ 		return dev_err_probe(dev, PTR_ERR(sharp->reset_gpio),
+ 				     "failed to get reset GPIO\n");
