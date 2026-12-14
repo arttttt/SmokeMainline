@@ -151,14 +151,16 @@ return to fastboot.
 
 ## Run the GK20A and Mesa checks
 
-> [!WARNING]
-> The first two Nouveau loads stopped the tablet before a GPU render node
-> was confirmed. Capture UART before using the GPU commands. If USB stops
-> responding, use Power and Volume Down to return to fastboot. A normal
-> `--boot-img` keeps the GPU node disabled.
+The tablet ran both the offscreen pixel checks and the animated demo on
+Linux 7.3.9. The demo uses a temporary image and replaces the text console
+until stopped. A normal `--boot-img` keeps the GPU disabled.
 
 Use the same boot image tools as above. Menu option **8** or `--boot-gpu`
-adds the [GPU device tree change](patches/optional/gk20a.patch), the matching
+enables the [board GPU](patches/optional/gk20a.patch), describes its
+[FUSE clock](patches/optional/tegra124-gpu-fuse.patch) and
+[holds that clock](patches/optional/nouveau-fuse.patch) while the driver
+is bound. This resolved a timeout during the first GPU memory allocation
+on the test tablet. The image includes the matching
 Nouveau module, its dependencies from `modules.dep` and eight files from
 `linux-firmware`. Set `GK20A_FIRMWARE` to override
 `/lib/firmware/nvidia/gk20a`. The builder runs `zstd` for compressed files.
@@ -205,13 +207,45 @@ After a temporary boot, use the USB client from the previous section.
 | `gpu-stages` | Requests the same trace with per-entry TOP messages suppressed. |
 | `mesa` | Uses the Nouveau render node and an offscreen framebuffer. |
 | `mesa-display` | Uses the Tegra DRM card, a GBM window, EGL swap and front-buffer acquisition. |
+| `mesa-show` | Starts a live GLES scene on the active DSI output. Returns after KMS confirms the first flip. |
+| `mesa-info` | Reports completed flips, approximate FPS and the current CRTC and buffer IDs. |
+| `mesa-stop` | Returns to the original console framebuffer. |
+| `panel-wake` | With the scene stopped, cycles framebuffer blanking and raises the backlight to at least a third of its range for this boot. |
 
-Choose **one** load command on a fresh boot. Continue to the two Mesa commands
-only after successful Nouveau registration. The [GLES probe](scripts/mesa-probe.c)
-clears a 64 × 64 target red, draws a green triangle and reads the corner and
-center pixels. Expect `edge=255,0,0 center=0,255,0` and `result=pass`.
-The test leaves the console in place. It performs no KMS page flip and uses
-`glFinish`, so it cannot establish that asynchronous presentation is correct.
+Choose **one** load command on a fresh boot. Continue only after Nouveau
+registers a render node. To see the animation on the tablet, run
+
+```sh
+python3 scripts/control.py --port "$SMOKE_PORT" --serial "$FASTBOOT_SERIAL" gpu
+python3 scripts/control.py --port "$SMOKE_PORT" --serial "$FASTBOOT_SERIAL" mesa-show
+python3 scripts/control.py --port "$SMOKE_PORT" --serial "$FASTBOOT_SERIAL" mesa-info
+```
+
+The [live scene](scripts/mesa-show.c) draws a rotating knot, a frame counter
+and FPS. It targets 30 FPS to limit load, ends after 15 minutes and can be
+stopped early with `mesa-stop`. Each flip waits for its KMS event before
+recycling the previous buffer. The program checks the active framebuffer
+once per second. Inspect both halves of the panel for visual defects.
+If the panel stays dark, run `mesa-stop`, `panel-wake`, then `mesa-show`.
+
+The two [pixel checks](scripts/mesa-probe.c), `mesa` and `mesa-display`,
+leave the currently displayed image in place. They clear a 64 × 64 target
+red, draw a green triangle and read the corner and center pixels. Expect
+`edge=255,0,0 center=0,255,0` and `result=pass`. Both use `glFinish`.
+The live scene uses KMS page flips without an explicit `glFinish`.
+
+## Recover from a test kernel hang
+
+In regular `--boot-img` and `--boot-gpu` images, the
+[keepalive process](scripts/keepalive.c) starts after devtmpfs is mounted.
+It opens `/dev/watchdog0`, requests 30 seconds and pings every 5 seconds
+independently of USB and the demo. Check `watchdog.state`, `watchdog.timeout`,
+`watchdog.timeleft` and `watchdog.keepalive` in `status`.
+
+If the kernel can no longer schedule the process, the hardware should
+restart the tablet about 30 seconds after the last ping. Expect the
+normal boot path. A stuck app or disconnected cable can leave the timer
+serviced. For a stall before init, use the separate early reset mode below.
 
 ## Sample touchscreen coordinates
 
