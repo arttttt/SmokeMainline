@@ -1,0 +1,40 @@
+From b3d9e30458e9d28582275d3877f82d872483eb02 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Tue, 15 Dec 2026 01:45:29 +0200
+Subject: [PATCH] drm/nouveau/gk20a: Leave PMU load counters to devfreq
+
+The GK20A clock driver uses counter 0 for total cycles and counter 4
+for busy cycles. The older PMU governor uses counter 0 for busy cycles
+and clears it every 100 ms, independently of devfreq sampling. On a
+Tegra124 both paths queue clock work during the same gesture.
+
+Keep the Falcon reference but skip legacy counter setup and alarm
+scheduling when the clock driver builds with devfreq. In this case a
+failed devfreq registration already fails clock initialization. Keep
+the PMU governor for builds without devfreq.
+
+Fixes: 6ca1701cecdb ("drm/nouveau: Support devfreq for Tegra")
+Assisted-by: LLM
+---
+ drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gk20a.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gk20a.c b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gk20a.c
+index 9831d84..2d9cb16 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gk20a.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gk20a.c
+@@ -178,6 +178,14 @@ gk20a_pmu_init(struct nvkm_pmu *pmu)
+ 		return ret;
+ 	}
+ 
++	/*
++	 * With devfreq, the clock driver owns the PMU counters. Its total
++	 * cycle counter is the legacy governor's BUSY_SLOT. Reprogramming
++	 * it here or resetting it from the alarm corrupts the samples.
++	 */
++	if (IS_ENABLED(CONFIG_PM_DEVFREQ))
++		return 0;
++
+ 	/* init pwr perf counter */
+ 	nvkm_falcon_wr32(falcon, 0x504 + (BUSY_SLOT * 0x10), 0x00200001);
+ 	nvkm_falcon_wr32(falcon, 0x50c + (BUSY_SLOT * 0x10), 0x00000002);
