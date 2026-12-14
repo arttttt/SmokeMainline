@@ -22,7 +22,7 @@ static volatile sig_atomic_t stopped;
 struct flip_test {
 	unsigned frames, passes, pending, overdue, waits;
 	double max_wait;
-	int explicit_wait;
+	int explicit_wait, bar_x;
 };
 
 static struct flip_test test;
@@ -262,6 +262,7 @@ static void render(int w, int h, float t, unsigned frame, unsigned fps)
 		/* A high-contrast edge crossing both DSI links. */
 		int x = (w - 30) * (.5 + .49 * sin(t * 3.));
 		glEnable(GL_SCISSOR_TEST);
+		test.bar_x = x;
 		glScissor(x, 0, 30, h);
 		glClearColor(1.f, 1.f, 1.f, 1.f);
 		glClear(GL_COLOR_BUFFER_BIT);
@@ -418,6 +419,45 @@ static int report_frame(int fd, uint32_t id, unsigned count, unsigned fps,
 	return !fclose(fp) && !rename("/mesa-frame.tmp", "/mesa-frame");
 }
 
+/* Read our own last GBM front buffer after all timing samples. A white
+ * frame would pass a simple bar check, so count complete columns too. */
+static int check_bar(int fd, uint32_t id, struct gbm_bo *bo)
+{
+	drmModeCrtc *crtc = drmModeGetCrtc(fd, console->crtc_id);
+	unsigned w = gbm_bo_get_width(bo), h = gbm_bo_get_height(bo);
+	unsigned missing = 0, extra = 0;
+	uint32_t pitch;
+	void *map;
+	int active = crtc && crtc->buffer_id == id;
+
+	if (crtc)
+		drmModeFreeCrtc(crtc);
+	if (!active || gbm_bo_get_format(bo) != GBM_FORMAT_XRGB8888) {
+		puts("error=unexpected-scanout");
+		return 0;
+	}
+	unsigned char *data = gbm_bo_map(bo, 0, 0, w, h, GBM_BO_TRANSFER_READ, &pitch, &map);
+	if (!data) {
+		perror("gbm_bo_map");
+		return 0;
+	}
+	for (unsigned x = 0; x < w; x++) {
+		unsigned white = 0;
+		for (unsigned y = 0; y < h; y++) {
+			uint32_t *row = (uint32_t *)(data + y * pitch);
+			white += (row[x] & 0x00ffffff) == 0x00ffffff;
+		}
+		if (x >= test.bar_x && x < test.bar_x + 30)
+			missing += h - white;
+		else
+			extra += white == h;
+	}
+	gbm_bo_unmap(bo, map);
+	printf("scanout_fb=%u bar_x=%d expected_pixels=%u missing=%u extra_white_columns=%u\n",
+	       id, test.bar_x, h * 30, missing, extra);
+	return !missing && !extra;
+}
+
 int show_scene(int fd, EGLDisplay display, EGLSurface surface, struct gbm_surface *window,
 	       GLuint (*shader)(GLenum, const char *), unsigned frames,
 	       unsigned passes, int explicit_wait)
@@ -442,7 +482,7 @@ int show_scene(int fd, EGLDisplay display, EGLSurface surface, struct gbm_surfac
 		uint32_t id = 0;
 
 		if (test.frames && count == test.frames) {
-			success = 1;
+			success = check_bar(fd, current, front);
 			break;
 		}
 		if (stopped || begin - start >= 900.) {
@@ -461,11 +501,15 @@ int show_scene(int fd, EGLDisplay display, EGLSurface surface, struct gbm_surfac
 		}
 		if (glGetError() != GL_NO_ERROR || !eglSwapBuffers(display, surface)) {
 			printf("error=render egl=0x%x\n", eglGetError());
+			if (sync)
+				eglDestroySync(display, sync);
 			break;
 		}
 		next = gbm_surface_lock_front_buffer(window);
 		if (!next) {
 			puts("error=front-buffer");
+			if (sync)
+				eglDestroySync(display, sync);
 			break;
 		}
 		if (test.frames && !count)
@@ -475,6 +519,8 @@ int show_scene(int fd, EGLDisplay display, EGLSurface surface, struct gbm_surfac
 			       gbm_bo_get_format(next), (unsigned long long)gbm_bo_get_modifier(next));
 		if (!framebuffer(fd, next, &id) ||
 		    (sync && !ready(display, sync, 0)) || !flip(fd, id)) {
+			if (sync)
+				eglDestroySync(display, sync);
 			if (id)
 				drmModeRmFB(fd, id);
 			gbm_surface_release_buffer(window, next);

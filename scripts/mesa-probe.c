@@ -87,6 +87,31 @@ static void check_buffers(void)
 	CHECK(!bad_cpu && !bad_gpu);
 }
 
+static void check_clear(void)
+{
+	GLubyte pixels[64 * 64 * 4];
+	unsigned wrong = 0;
+
+	glClearColor(1, 0, 0, 1);
+	glClear(GL_COLOR_BUFFER_BIT);
+	glEnable(GL_SCISSOR_TEST);
+	glScissor(19, 7, 11, 42);
+	glClearColor(0, 1, 0, 1);
+	glClear(GL_COLOR_BUFFER_BIT);
+	glDisable(GL_SCISSOR_TEST);
+	glReadPixels(0, 0, 64, 64, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+	CHECK(glGetError() == GL_NO_ERROR);
+	for (int y = 0; y < 64; y++)
+		for (int x = 0; x < 64; x++) {
+			int inside = x >= 19 && x < 30 && y >= 7 && y < 49;
+			GLubyte *p = &pixels[4 * (y * 64 + x)];
+			wrong += p[0] != (inside ? 0 : 255) ||
+				 p[1] != (inside ? 255 : 0) || p[2] != 0;
+		}
+	printf("scissor_pixels=4096 wrong=%u\n", wrong);
+	CHECK(!wrong);
+}
+
 static void draw(int stencil)
 {
 	static const GLfloat vertices[] = { -0.8f, -0.8f, 0.8f, -0.8f, 0.0f, 0.8f };
@@ -142,6 +167,7 @@ static void draw(int stencil)
 
 int main(int argc, char **argv)
 {
+	int clear = argc == 3 && !strcmp(argv[2], "--scissor");
 	int buffers = argc == 3 && !strcmp(argv[2], "--buffers");
 	int stencil = argc == 4 && !strcmp(argv[2], "--stencil");
 	const EGLint attrs[] = { EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
@@ -167,7 +193,7 @@ int main(int argc, char **argv)
 	live |= timed;
 	if (stencil && strcmp(argv[3], "linear") && strcmp(argv[3], "block"))
 		return 2;
-	if (!live && !buffers && !stencil && argc != 2)
+	if (!live && !clear && !buffers && !stencil && argc != 2)
 		return 2;
 	fd = open(argv[1], O_RDWR | O_CLOEXEC);
 	CHECK(fd >= 0);
@@ -228,6 +254,8 @@ int main(int argc, char **argv)
 	} else {
 		if (buffers)
 			check_buffers();
+		else if (clear)
+			check_clear();
 		else
 			draw(stencil);
 	}
