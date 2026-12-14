@@ -94,6 +94,8 @@ def series(recipe, usb_console=False, boot_watchdog=False, boot_gpu=False):
     if not lines:
         raise RecipeError("Empty series: the mocha defconfig patch is required")
     for path, enabled, name in ((USB_CONSOLE_PATCH, usb_console, "USB console"),
+                                ("patches/optional/lp855x-readback.patch", usb_console,
+                                 "LP855x diagnostics"),
                                 (GPU_PATCH, boot_gpu, "GK20A"),
                                 ("patches/optional/tegra124-gpu-fuse.patch", boot_gpu, "GPU clock"),
                                 ("patches/optional/nouveau-fuse.patch", boot_gpu, "Nouveau clock"),

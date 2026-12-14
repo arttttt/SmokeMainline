@@ -1,0 +1,42 @@
+From d633a1b6649049758590a947b5aca09e9702a775 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Mon, 14 Dec 2026 20:46:59 +0200
+Subject: [PATCH] backlight: lp855x: Read brightness from devices in register
+ mode
+
+Without a get_brightness callback the backlight core just echoes
+the requested brightness. Read the selected brightness register on
+register-controlled devices and propagate I2C failures. Keep the
+existing brightness property fallback for external PWM control.
+
+Assisted-by: LLM
+---
+ drivers/video/backlight/lp855x_bl.c | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/drivers/video/backlight/lp855x_bl.c b/drivers/video/backlight/lp855x_bl.c
+index 43a2123d3a4dc51b0ced915bceee69e9f57a1ef6..01cad55cf321c0927429e172b2f044917169ec65 100644
+--- a/drivers/video/backlight/lp855x_bl.c
++++ b/drivers/video/backlight/lp855x_bl.c
+@@ -254,9 +254,21 @@ static int lp855x_bl_update_status(struct backlight_device *bl)
+ 	return -EINVAL;
+ }
+ 
++static int lp855x_bl_get_brightness(struct backlight_device *bl)
++{
++	struct lp855x *lp = bl_get_data(bl);
++
++	if (lp->mode == REGISTER_BASED)
++		return i2c_smbus_read_byte_data(lp->client, lp->cfg->reg_brightness);
++
++	/* The register does not track the external PWM duty cycle. */
++	return bl->props.brightness;
++}
++
+ static const struct backlight_ops lp855x_bl_ops = {
+ 	.options = BL_CORE_SUSPENDRESUME,
+ 	.update_status = lp855x_bl_update_status,
++	.get_brightness = lp855x_bl_get_brightness,
+ };
+ 
+ static int lp855x_backlight_register(struct lp855x *lp)
