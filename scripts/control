@@ -26,7 +26,11 @@ load_gpu() {
         mod=${mod#*-}
         name=$(printf '%s' "${mod%.ko}" | "$bb" tr - _)
         [ -d "/sys/module/$name" ] && continue
-        "$bb" insmod "$file" || { reply "error load-$mod"; return 1; }
+        if [ "$mod" = nouveau.ko ] && [ "$action" = gpu-trace ]; then
+            "$bb" insmod "$file" debug=trace
+        else
+            "$bb" insmod "$file"
+        fi || { reply "error load-$mod"; return 1; }
     done
     drm_nodes
     for node in /sys/class/drm/renderD*; do
@@ -108,7 +112,7 @@ serve() {
                     field "${dir##*/}.${file##*/}" "$file"
                 done
                 ;;
-            gpu) load_gpu || continue ;;
+            gpu|gpu-trace) load_gpu || continue ;;
             mesa|mesa-display) draw_test "$action" || continue ;;
             touch) sample_touch || continue ;;
             log)

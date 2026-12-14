@@ -12,7 +12,7 @@ import termios
 import time
 import tty
 
-COMMANDS = ("ping", "status", "log", "fastboot", "gpu", "touch", "mesa", "mesa-display")
+COMMANDS = ("ping", "status", "log", "fastboot", "gpu", "gpu-trace", "touch", "mesa", "mesa-display")
 
 
 def exchange(fd, serial, command, timeout):
@@ -73,7 +73,7 @@ def main():
     parser.add_argument("command", choices=COMMANDS)
     args = parser.parse_args()
     if args.timeout is None:
-        args.timeout = {"touch": 65, "gpu": 20, "mesa": 25, "mesa-display": 25}.get(args.command, 5)
+        args.timeout = {"touch": 65, "gpu": 20, "gpu-trace": 35, "mesa": 25, "mesa-display": 25}.get(args.command, 5)
     if not 0 < args.timeout <= 300:
         parser.error("--timeout must be in (0, 300]")
     try:
