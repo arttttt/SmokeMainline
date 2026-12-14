@@ -1,0 +1,53 @@
+#!/bin/busybox ash
+# SPDX-License-Identifier: GPL-2.0-only
+# Run from initramfs. Never mount an unrecognised system for writing.
+bb=/bin/busybox
+report() { printf '<5>SmokeMainline: %s\n' "$1" > /dev/kmsg; }
+stop_boot() {
+    report "$1, returning to fastboot"
+    "$bb" sleep 3
+    /bin/bootloader
+    exit 1
+}
+"$bb" mount -t devtmpfs devtmpfs /dev || stop_boot "no devtmpfs"
+"$bb" mount -t proc proc /proc || stop_boot "no proc"
+"$bb" mount -t sysfs sysfs /sys || stop_boot "no sysfs"
+report "looking for the Debian installation"
+n=0
+part=
+while [ "$n" -lt 12 ]; do
+    for node in /sys/class/block/mmcblk*p*; do
+        [ -f "$node/partition" ] || continue
+        read -r kind < "$node/../device/type" || continue
+        [ "$kind" = MMC ] || continue
+        "$bb" grep -qx 'PARTNAME=UDA' "$node/uevent" || continue
+        part="/dev/${node##*/}"
+        break
+    done
+    [ -b "$part" ] && break
+    n=$((n + 1))
+    "$bb" sleep 1
+done
+[ -b "$part" ] || stop_boot "no eMMC userdata"
+"$bb" mount -t ext4 -o ro,noload "$part" /debian || stop_boot "cannot inspect userdata"
+if ! "$bb" grep -qx 'smokemainline-armhf-v1' /debian/etc/smokemainline-release; then
+    "$bb" umount /debian
+    stop_boot "no SmokeMainline Debian marker on $part"
+fi
+"$bb" umount /debian || stop_boot "cannot finish userdata check"
+"$bb" mount -t ext4 -o rw,noatime "$part" /debian || stop_boot "cannot mount Debian"
+report "Debian root on $part"
+"$bb" mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /debian/run || stop_boot "no run tmpfs"
+run=/debian/run/smoke
+"$bb" mkdir -p "$run" || stop_boot "no runtime directory"
+"$bb" cp -a /gpu /lib/firmware /bin/bootloader /host.pub "$run/" || stop_boot "missing kernel payloads"
+if [ -x /bin/probe ]; then
+    "$bb" mkdir -p "$run/mesa/gbm"
+    "$bb" cp /usr/lib/gbm/dri_gbm.so "$run/mesa/gbm/"
+    "$bb" cp /lib/libEGL.so.1 /lib/libGLESv2.so.2 /lib/libgbm.so.1 /lib/libgallium-*.so /bin/probe "$run/mesa/" || stop_boot "missing Mesa payloads"
+fi
+report "starting Debian init"
+for dir in sys proc dev; do
+    "$bb" mount -o move "/$dir" "/debian/$dir" || stop_boot "cannot move $dir"
+done
+exec "$bb" switch_root /debian /sbin/init

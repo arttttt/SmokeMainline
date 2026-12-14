@@ -17,7 +17,8 @@ from recipe import RecipeError, export_recipe, git, locked_base, prepare, revisi
 ROOT = Path(__file__).resolve().parents[1]
 ACTIONS = {"1": ["--build", "--clean"], "2": ["--build"], "3": ["--dtb"],
            "5": ["--check"], "6": ["--build", "--boot-img"],
-           "7": ["--build", "--boot-watchdog"], "8": ["--build", "--boot-gpu"]}
+           "7": ["--build", "--boot-watchdog"], "8": ["--build", "--boot-gpu"],
+           "9": ["--build", "--boot-debian"]}
 
 
 def arguments(argv):
@@ -40,17 +41,21 @@ def arguments(argv):
                         help="include --boot-img and arm a 60-second reset during early boot")
     parser.add_argument("--boot-gpu", action="store_true",
                         help="package --boot-img with Nouveau, GK20A firmware and optional Mesa tools")
+    parser.add_argument("--boot-debian", action="store_true",
+                        help="package the normal kernel for a Debian installation on userdata")
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("--ref", help="run a trusted patch revision (tag or commit)")
     inputs.add_argument("--kernel", help="try a local Linux release tag without changing the lock")
     args = parser.parse_args(argv)
     if args.clean and args.action != "build":
         parser.error("--clean requires --build")
+    if args.boot_debian and (args.usb_console or args.boot_watchdog or args.boot_gpu or args.boot_img):
+        parser.error("--boot-debian uses the normal kernel and its own initramfs")
     if args.boot_watchdog or args.boot_gpu:
         args.boot_img = True
     if args.boot_img:
         args.usb_console = True
-    if args.usb_console and args.action == "dtb":
+    if (args.usb_console or args.boot_debian) and args.action == "dtb":
         parser.error("boot images and USB consoles require --check or --build")
     if args.ref == "" or args.kernel == "":
         parser.error("the selected version must not be empty")
@@ -67,6 +72,7 @@ def menu():
         print("6  Build test boot.img with display and USB logs (no device access)")
         print("7  Build test boot.img with verbose logs and a 60-second watchdog reset")
         print("8  Package test boot.img with Nouveau and GPU firmware")
+        print("9  Package Debian boot.img with USB networking and Nouveau")
         print("R  Select patch revision    K  Try Linux version    D  Use defaults")
         print(f"U  USB console for builds and checks [{'on' if usb_console else 'off'}]")
         key = input("Choice: ").strip().lower()
@@ -99,6 +105,8 @@ def run_snapshot(repo, ref, args):
         cmd = [str(snapshot / "build.sh"), "--" + args.action]
         if args.clean:
             cmd.append("--clean")
+        if args.boot_debian:
+            cmd.append("--boot-debian")
         if args.boot_gpu:
             cmd.append("--boot-gpu")
         if args.boot_watchdog:
@@ -135,7 +143,11 @@ def main(argv):
             return run_snapshot(repo, args.ref or "HEAD", args)
 
         commit = archived or revision(repo, "HEAD")
-        tools = bootimg.inputs(args.boot_gpu) if args.boot_img else None
+        if args.boot_debian:
+            tools = bootimg.inputs(True)
+            tools["host.pub"] = bootimg.debian_key()
+        else:
+            tools = bootimg.inputs(args.boot_gpu) if args.boot_img else None
         dirty = not archived and bool(git(repo, "status", "--porcelain", "--",
                                           "build.sh", "scripts", "series", "patches", "kernel.lock"))
         cache = None
@@ -151,9 +163,13 @@ def main(argv):
                              boot_watchdog=args.boot_watchdog)
             result.info.update(patches_commit=commit, dirty=bool(dirty),
                                kernel_override=bool(args.kernel), boot_gpu=args.boot_gpu)
+            if args.boot_debian:
+                result.info["boot_debian"] = True
             if tools:
                 result.info["boot_image"] = {
-                    "file": "boot-test.img", "cmdline": bootimg.cmdline(args.boot_watchdog),
+                    "file": "boot-test.img",
+                    "cmdline": (bootimg.DEBIAN_ARGS if args.boot_debian
+                                else bootimg.cmdline(args.boot_watchdog)),
                     "input_sha256": {key: hashlib.sha256(data).hexdigest()
                                      for key, data in tools.items()}}
             print(f"Linux {result.info['linux']} | source {result.info['source_tree'][:12]}",

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Package a temporary Mocha boot image with a separate legacy DT section."""
 
+import base64
 import gzip
 import hashlib
 import os
@@ -12,6 +13,7 @@ import sys
 PAGE = 2048
 MAX_SIZE = 20 * 1024 * 1024
 CMDLINE = "rdinit=/init fbcon=font:TER16x32 consoleblank=0 panic=10"
+DEBIAN_ARGS = "rdinit=/init console=tty0 console=ttyS0,115200n8 consoleblank=0 panic=10"
 WATCHDOG_ARGS = ("watchdog.handle_boot_enabled=0 mocha_boot_watchdog=60 "
                  "ignore_loglevel initcall_debug")
 
@@ -53,6 +55,20 @@ MESA_FILES = ("probe", "dri_gbm.so", "ld-linux-armhf.so.3", "libc.so.6", "libm.s
               "libEGL.so.1", "libGLESv2.so.2", "libgbm.so.1", "libgallium-26.3.2.so")
 GK20A = ("fecs_data", "fecs_inst", "gpccs_data", "gpccs_inst",
          "sw_bundle_init", "sw_ctx", "sw_method_init", "sw_nonctx")
+
+
+def debian_key():
+    path = Path(os.environ.get("SMOKE_SSH_KEY", ""))
+    if not path.is_absolute() or not path.is_file():
+        raise ValueError("Set SMOKE_SSH_KEY to an absolute Ed25519 public key path")
+    data = path.read_bytes().strip()
+    fields = data.split()
+    if b"\n" in data or len(fields) < 2 or fields[0] != b"ssh-ed25519":
+        raise ValueError("Expected a single Ed25519 public key")
+    blob = base64.b64decode(fields[1], validate=True)
+    if len(blob) != 51 or blob[:19] != struct.pack(">I", 11) + fields[0] + struct.pack(">I", 32):
+        raise ValueError("Malformed Ed25519 public key")
+    return b" ".join(fields[:2]) + b"\n"
 
 
 def inputs(boot_gpu=False):
@@ -185,6 +201,9 @@ def package(dest, dtb, obj, recipe, tools, temp, command_line, cc):
     if "fecs_data.bin" in tools:
         release = (obj / "include/config/kernel.release").read_text().strip()
         manifest += gpu_files(dest / "lib/modules" / release, work, tools)
+    if "host.pub" in tools:
+        (work / "host.pub").write_bytes(tools["host.pub"])
+        manifest += b"dir /debian 0755 0 0\nfile /host.pub host.pub 0600 0 0\n"
     # The early reset diagnostic deliberately leaves its running timer alone.
     if command_line == CMDLINE:
         build_helper(cc, obj, recipe, work, "keepalive.c")
@@ -194,7 +213,8 @@ def package(dest, dtb, obj, recipe, tools, temp, command_line, cc):
     (work / "control").write_bytes((recipe / "scripts/control").read_bytes())
     (work / "busybox").write_bytes(tools["BUSYBOX"])
     (work / "mkbootimg").write_bytes(tools["MKBOOTIMG"])
-    (work / "init").write_bytes((recipe / "scripts/init").read_bytes())
+    init = "init-debian" if "host.pub" in tools else "init"
+    (work / "init").write_bytes((recipe / "scripts" / init).read_bytes())
     subprocess.run([obj / "usr/gen_init_cpio", "-t", "0", "-o", "init.cpio", "-"],
                    cwd=work, input=manifest, check=True, stdout=sys.stderr)
     ramdisk = gzip.compress((work / "init.cpio").read_bytes(), mtime=0)
