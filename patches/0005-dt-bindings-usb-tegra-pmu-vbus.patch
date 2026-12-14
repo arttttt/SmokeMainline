@@ -1,0 +1,49 @@
+From cc452dc2f51e02faba03f590455fda3e19abf317 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Mon, 14 Dec 2026 18:44:44 +0200
+Subject: [PATCH 5/7] dt-bindings: usb: Document PMU VBUS detection on Tegra124
+
+Describe device ports that need the PMU cable state mirrored at the
+UTMI session inputs. Require an external connector for VBUS detection.
+
+Assisted-by: LLM
+---
+ .../devicetree/bindings/usb/ci-hdrc-usb2.yaml  | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/usb/ci-hdrc-usb2.yaml b/Documentation/devicetree/bindings/usb/ci-hdrc-usb2.yaml
+index 620b564914d43c171af1b25768a8b30cf1ab764c..58f55d49af1df204cbe54ee4dc8bec7fdbe1a365 100644
+--- a/Documentation/devicetree/bindings/usb/ci-hdrc-usb2.yaml
++++ b/Documentation/devicetree/bindings/usb/ci-hdrc-usb2.yaml
+@@ -71,6 +71,13 @@ properties:
+     $ref: /schemas/types.yaml#/definitions/phandle
+     deprecated: true
+ 
++  nvidia,enable-pmu-vbus-detection:
++    type: boolean
++    description: |
++      The PMU detects VBUS for the USB device controller. The UTMI PHY
++      requires the controller to supply the session-valid signals from
++      the VBUS provider in the first extcon entry.
++
+   nvidia,needs-double-reset:
+     description: Indicates double reset or not.
+     type: boolean
+@@ -92,6 +99,17 @@ allOf:
+   - $ref: chipidea,usb2-common.yaml#
+   - $ref: usb-hcd.yaml#
+   - $ref: usb-drd.yaml#
++  - if:
++      required:
++        - nvidia,enable-pmu-vbus-detection
++    then:
++      properties:
++        compatible:
++          contains:
++            const: nvidia,tegra124-udc
++      required:
++        - extcon
++
+   - if:
+       properties:
+         compatible:

@@ -2,4 +2,6 @@ patches/0001-arm-mocha-defconfig.patch
 patches/0002-arm-tegra-mocha-ramoops.patch
 patches/0003-arm-tegra-mocha-rtc-supply.patch
 patches/0004-arm-tegra-mocha-psci.patch
-patches/0005-usb-tegra-mocha-vbus.patch
+patches/0005-dt-bindings-usb-tegra-pmu-vbus.patch
+patches/0006-usb-chipidea-tegra-pmu-vbus.patch
+patches/0007-arm-tegra-mocha-pmu-vbus.patch

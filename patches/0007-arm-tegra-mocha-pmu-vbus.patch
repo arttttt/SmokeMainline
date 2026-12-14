@@ -1,0 +1,28 @@
+From c60478d4dc5a17bb66ccd9a1d9094e132cc69c84 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Mon, 14 Dec 2026 18:44:44 +0200
+Subject: [PATCH 7/7] ARM: dts: tegra: Describe PMU VBUS detection on Xiaomi Mi
+ Pad
+
+The charger supplies VBUS events. The controller stays powered
+without enumerating until the UTMI session signals follow them.
+
+Assisted-by: LLM
+---
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index 76bfc3f5dd55ff9c4ef5acbbc87258b1a47ccd9a..99d1a7534649cbbc0e2311f3c0bc92d4ba5b6128 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -2493,8 +2493,9 @@
+ 		srp-disable;
+ 		adp-disable;
+ 
+ 		usb-role-switch;
++		nvidia,enable-pmu-vbus-detection;
+ 		extcon = <&bq24192>, <&palmas_extcon>; /* vbus, id */
+ 		vbus-supply = <&usb_otg_vbus>;
+ 
+ 		port {

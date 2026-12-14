@@ -1,0 +1,122 @@
+From 908b2a80867f1e351f24b49a5afac3b35b39d9ec Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Mon, 14 Dec 2026 18:44:44 +0200
+Subject: [PATCH 6/7] usb: chipidea: Mirror PMU VBUS sessions on Tegra124
+
+Some boards detect cable power through a PMU. Assert the UTMI
+comparator overrides on gadget reset with an active session and
+release them on gadget stop. Require an explicit firmware property
+and a resolved VBUS provider. An ID-only connector is insufficient.
+
+Assisted-by: LLM
+---
+ drivers/usb/chipidea/ci_hdrc_tegra.c | 42 +++++++++++++++++++++++++++-
+ 1 file changed, 41 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/usb/chipidea/ci_hdrc_tegra.c b/drivers/usb/chipidea/ci_hdrc_tegra.c
+index 26225b034d3b21daec4a7f291c0a97de9afe3502..9d1fe22987931299d153bdb8546f77634a8e1a4a 100644
+--- a/drivers/usb/chipidea/ci_hdrc_tegra.c
++++ b/drivers/usb/chipidea/ci_hdrc_tegra.c
+@@ -23,6 +23,12 @@
+ 
+ #include "ci.h"
+ 
++#define TEGRA_USB_PHY_VBUS_SENSORS	0x404
++#define TEGRA_A_VBUS_VLD_SW_EN		BIT(27)
++#define TEGRA_A_VBUS_VLD_SW_VALUE	BIT(28)
++#define TEGRA_A_SESS_VLD_SW_EN		BIT(19)
++#define TEGRA_A_SESS_VLD_SW_VALUE	BIT(20)
++
+ struct tegra_usb {
+ 	struct ci_hdrc_platform_data data;
+ 	struct platform_device *dev;
+@@ -32,12 +38,14 @@ struct tegra_usb {
+ 	struct clk *clk;
+ 
+ 	bool needs_double_reset;
++	bool pmu_vbus;
+ };
+ 
+ struct tegra_usb_soc_info {
+ 	unsigned long flags;
+ 	unsigned int txfifothresh;
+ 	enum usb_dr_mode dr_mode;
++	bool supports_pmu_vbus;
+ };
+ 
+ static const struct tegra_usb_soc_info tegra20_ehci_soc_info = {
+@@ -72,6 +80,15 @@ static const struct tegra_usb_soc_info tegra30_udc_soc_info = {
+ 	.txfifothresh = 16,
+ };
+ 
++static const struct tegra_usb_soc_info tegra124_udc_soc_info = {
++	.flags = CI_HDRC_REQUIRES_ALIGNED_DMA |
++		 CI_HDRC_OVERRIDE_PHY_CONTROL |
++		 CI_HDRC_SUPPORTS_RUNTIME_PM,
++	.dr_mode = USB_DR_MODE_UNKNOWN,
++	.txfifothresh = 16,
++	.supports_pmu_vbus = true,
++};
++
+ static const struct of_device_id tegra_usb_of_match[] = {
+ 	{
+ 		.compatible = "nvidia,tegra20-ehci",
+@@ -90,7 +107,7 @@ static const struct of_device_id tegra_usb_of_match[] = {
+ 		.data = &tegra30_udc_soc_info,
+ 	}, {
+ 		.compatible = "nvidia,tegra124-udc",
+-		.data = &tegra30_udc_soc_info,
++		.data = &tegra124_udc_soc_info,
+ 	}, {
+ 		/* sentinel */
+ 	}
+@@ -150,10 +167,23 @@ static int tegra_usb_reset_controller(struct device *dev)
+ 	return 0;
+ }
+ 
++/*
++ * Mirror the PMU session at the UTMI inputs while the UDC is active.
++ * The VBUS regulator is independent of these comparator overrides.
++ */
++static void tegra_usb_set_session(struct ci_hdrc *ci, bool active)
++{
++	u32 mask = TEGRA_A_VBUS_VLD_SW_EN | TEGRA_A_VBUS_VLD_SW_VALUE |
++		   TEGRA_A_SESS_VLD_SW_EN | TEGRA_A_SESS_VLD_SW_VALUE;
++
++	hw_write_id_reg(ci, TEGRA_USB_PHY_VBUS_SENSORS, mask, active ? mask : 0);
++}
++
+ static int tegra_usb_notify_event(struct ci_hdrc *ci, unsigned int event)
+ {
+ 	struct tegra_usb *usb = dev_get_drvdata(ci->dev->parent);
+ 	struct ehci_hcd *ehci;
++	bool use_pmu = usb->pmu_vbus && !IS_ERR_OR_NULL(ci->platdata->vbus_extcon.edev);
+ 
+ 	switch (event) {
+ 	case CI_HDRC_CONTROLLER_RESET_EVENT:
+@@ -162,8 +192,15 @@ static int tegra_usb_notify_event(struct ci_hdrc *ci, unsigned int event)
+ 			ehci->has_tdi_phy_lpm = false;
+ 			ehci_writel(ehci, usb->soc->txfifothresh << 16,
+ 				    &ehci->regs->txfill_tuning);
++		} else if (use_pmu && ci->vbus_active) {
++			tegra_usb_set_session(ci, true);
++			dev_info_once(ci->dev, "using external VBUS detection\n");
+ 		}
+ 		break;
++	case CI_HDRC_CONTROLLER_STOPPED_EVENT:
++		if (!ci->hcd && use_pmu)
++			tegra_usb_set_session(ci, false);
++		break;
+ 	}
+ 
+ 	return 0;
+@@ -314,6 +351,9 @@ static int tegra_usb_probe(struct platform_device *pdev)
+ 	if (device_property_present(&pdev->dev, "nvidia,needs-double-reset"))
+ 		usb->needs_double_reset = true;
+ 
++	usb->pmu_vbus = soc->supports_pmu_vbus &&
++		device_property_read_bool(&pdev->dev, "nvidia,enable-pmu-vbus-detection");
++
+ 	err = tegra_usb_reset_controller(&pdev->dev);
+ 	if (err) {
+ 		dev_err_probe(&pdev->dev, err, "failed to reset controller");
