@@ -48,11 +48,6 @@ report "Debian root on $part"
 run=/debian/run/smoke
 "$bb" mkdir -p "$run" || stop_boot "no runtime directory"
 "$bb" cp -a /gpu /lib/firmware /bin/bootloader /host.pub "$run/" || stop_boot "missing kernel payloads"
-if [ -x /bin/probe ]; then
-    "$bb" mkdir -p "$run/mesa/gbm"
-    "$bb" cp /usr/lib/gbm/dri_gbm.so "$run/mesa/gbm/"
-    "$bb" cp /lib/libEGL.so.1 /lib/libGLESv2.so.2 /lib/libgbm.so.1 /lib/libgallium-*.so /bin/probe "$run/mesa/" || stop_boot "missing Mesa payloads"
-fi
 report "starting Debian init"
 for dir in sys proc dev; do
     "$bb" mount -o move "/$dir" "/debian/$dir" || stop_boot "cannot move $dir"

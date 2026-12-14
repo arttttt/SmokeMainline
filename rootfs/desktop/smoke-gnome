@@ -1,10 +1,11 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 set -eu
-export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+XDG_RUNTIME_DIR="/run/user/$(id -u)"
+export XDG_RUNTIME_DIR
 export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
 export WAYLAND_DISPLAY=wayland-0
-for i in $(seq 1 50); do
+for _ in $(seq 1 50); do
     [ ! -S "$XDG_RUNTIME_DIR/bus" ] || break
     sleep 0.1
 done
@@ -18,33 +19,11 @@ if [ ! -e "$HOME/.config/smoke-initialized" ]; then
     gsettings set org.gnome.shell favorite-apps "['org.gnome.Settings.desktop', 'debian-xterm.desktop']"
     touch "$HOME/.config/smoke-initialized"
 fi
-mesa=${SMOKE_MESA:-/opt/smokemainline/mesa}
-if [ -z "${SMOKE_RENDERER:-}" ]; then
-    SMOKE_RENDERER=system
-    if [ -f "$mesa/50_mesa.json" ]; then
-        SMOKE_RENDERER=desktop
-    fi
-fi
-case $SMOKE_RENDERER in
-    desktop)
-        test -f "$mesa/libEGL_mesa.so.0"
-        test -f "$mesa/libgbm.so.1"
-        test -f "$mesa/gbm/dri_gbm.so"
-        test -f "$mesa/50_mesa.json"
-        export LD_LIBRARY_PATH="$mesa" GBM_BACKENDS_PATH="$mesa/gbm"
-        export __EGL_VENDOR_LIBRARY_FILENAMES="$mesa/50_mesa.json"
-        export COGL_DRIVER=gles2 MUTTER_DEBUG_USE_KMS_MODIFIERS=1
-        ;;
+# Use the packaged system driver in the shell and all activated clients.
+case ${SMOKE_RENDERER:-system-gles} in
+    system-gles) export COGL_DRIVER=gles2 MUTTER_DEBUG_USE_KMS_MODIFIERS=1 ;;
     system) ;;
-    system-gles) export COGL_DRIVER=gles2 ;;
     software) export LIBGL_ALWAYS_SOFTWARE=1 ;;
-    test-gles)
-        mesa=${SMOKE_MESA:-/run/smoke/mesa}
-        test -f "$mesa/libEGL.so.1"
-        test -f "$mesa/libGLESv2.so.2"
-        test -f "$mesa/gbm/dri_gbm.so"
-        export LD_LIBRARY_PATH="$mesa" GBM_BACKENDS_PATH="$mesa/gbm" COGL_DRIVER=gles2
-        ;;
     *) echo "Unsupported SMOKE_RENDERER" >&2; exit 2 ;;
 esac
 exec gnome-shell --wayland --display-server --force-animations --wayland-display=wayland-0

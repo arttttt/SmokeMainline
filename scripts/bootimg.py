@@ -71,7 +71,7 @@ def debian_key():
     return b" ".join(fields[:2]) + b"\n"
 
 
-def inputs(boot_gpu=False):
+def inputs(boot_gpu=False, *, include_mesa=True):
     tools = {}
     for key in ("MKBOOTIMG", "BUSYBOX"):
         path = Path(os.environ.get(key, ""))
@@ -94,7 +94,7 @@ def inputs(boot_gpu=False):
             if not data:
                 raise ValueError(f"Empty GPU firmware: {name}")
             tools[path.name] = data
-        if os.environ.get("MESA_RUNTIME"):
+        if include_mesa and os.environ.get("MESA_RUNTIME"):
             runtime = Path(os.environ["MESA_RUNTIME"])
             for file in MESA_FILES:
                 tools[file] = (runtime / file).read_bytes()

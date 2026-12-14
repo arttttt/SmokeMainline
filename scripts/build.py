@@ -144,7 +144,7 @@ def main(argv):
 
         commit = archived or revision(repo, "HEAD")
         if args.boot_debian:
-            tools = bootimg.inputs(True)
+            tools = bootimg.inputs(True, include_mesa=False)
             tools["host.pub"] = bootimg.debian_key()
         else:
             tools = bootimg.inputs(args.boot_gpu) if args.boot_img else None
