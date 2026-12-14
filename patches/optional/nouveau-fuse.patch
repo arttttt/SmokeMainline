@@ -1,0 +1,50 @@
+From 7ca2bee4c2308cb67f1e428331629fc22ca92f8b Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Mon, 14 Dec 2026 20:22:13 +0200
+Subject: [PATCH] drm/nouveau/tegra: Hold the DT fuse clock for the driver
+ lifetime
+
+A powered Tegra GPU may stall when the fuse clock is gated. Acquire
+the named clock before powering the GPU and use managed release to
+cover probe failures and unbind. Leave old device trees unchanged.
+
+Test the dependency described by Sasha Levin for the Tegra GPUs.
+
+Link: https://lore.kernel.org/r/20261016160700.3831336-1-sashal@kernel.org
+
+Assisted-by: LLM
+---
+ drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c b/drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c
+index 3c8d0878891adf3a09de5865e2c4629cb8b4cfaf..8fad2cecfff94d8af5563ff46d75e2d2872c3a24 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c
+@@ -22,6 +22,7 @@
+ #include <core/tegra.h>
+ #ifdef CONFIG_NOUVEAU_PLATFORM_DRIVER
+ #include "priv.h"
++#include <linux/property.h>
+ 
+ #if IS_ENABLED(CONFIG_ARM_DMA_USE_IOMMU)
+ #include <asm/dma-iommu.h>
+@@ -308,6 +309,18 @@ nvkm_device_tegra_new(const struct nvkm_device_tegra_func *func,
+ 		goto free;
+ 	}
+ 
++	/* Keep the fuse interface clocked across GPU power-up and teardown.
++	 * Only request it when described, to avoid a legacy clkdev fallback.
++	 */
++	if (device_property_match_string(&pdev->dev, "clock-names", "fuse") >= 0) {
++		struct clk *fuse = devm_clk_get_enabled(&pdev->dev, "fuse");
++
++		if (IS_ERR(fuse)) {
++			ret = PTR_ERR(fuse);
++			goto free;
++		}
++	}
++
+ 	tdev->pmc = devm_tegra_pmc_get(&pdev->dev);
+ 	if (IS_ERR(tdev->pmc)) {
+ 		ret = PTR_ERR(tdev->pmc);

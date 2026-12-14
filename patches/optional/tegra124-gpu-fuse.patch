@@ -1,0 +1,30 @@
+From ab330f44b8a955b24368f736f766b7b517e3d1de Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Mon, 14 Dec 2026 20:22:13 +0200
+Subject: [PATCH] ARM: dts: tegra: Describe the GK20A fuse clock on Tegra124
+
+Expose the clock shared with the fuse controller to the GPU.
+Linux 7.3 already accepts fuse as the third clock on GK20A.
+
+Link: https://lore.kernel.org/r/20261016160700.3831336-1-sashal@kernel.org
+
+Assisted-by: LLM
+---
+ arch/arm/boot/dts/nvidia/tegra124.dtsi | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124.dtsi b/arch/arm/boot/dts/nvidia/tegra124.dtsi
+index ce4efa1de509b7ff59082ce6c0e5678115a38e9a..002acc735723880e561c48ac744679babc861db7 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124.dtsi
++++ b/arch/arm/boot/dts/nvidia/tegra124.dtsi
+@@ -327,7 +327,8 @@
+ 			     <GIC_SPI 158 IRQ_TYPE_LEVEL_HIGH>;
+ 		interrupt-names = "stall", "nonstall";
+ 		clocks = <&tegra_car TEGRA124_CLK_GPU>,
+-			 <&tegra_car TEGRA124_CLK_PLL_P_OUT5>;
+-		clock-names = "gpu", "pwr";
++			 <&tegra_car TEGRA124_CLK_PLL_P_OUT5>,
++			 <&tegra_car TEGRA124_CLK_FUSE>;
++		clock-names = "gpu", "pwr", "fuse";
+ 		resets = <&tegra_car 184>;
+ 		reset-names = "gpu";
