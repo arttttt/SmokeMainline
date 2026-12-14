@@ -120,6 +120,12 @@ serve() {
                 field cpus /sys/devices/system/cpu/online
                 field uptime /proc/uptime
                 field framebuffer /proc/fb
+                for item in identity state timeout timeleft; do
+                    field "watchdog.$item" "/sys/class/watchdog/watchdog0/$item"
+                done
+                if [ -n "$keeper" ] && kill -0 "$keeper" 2>/dev/null; then
+                    reply "data watchdog.keepalive=5"
+                fi
                 drm_nodes
                 for file in /sys/class/udc/*/state /sys/class/usb_role/*/role \
                             /sys/class/drm/card*-*/status /sys/class/drm/card*-*/enabled \

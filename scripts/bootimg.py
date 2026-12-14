@@ -185,6 +185,10 @@ def package(dest, dtb, obj, recipe, tools, temp, command_line, cc):
     if "fecs_data.bin" in tools:
         release = (obj / "include/config/kernel.release").read_text().strip()
         manifest += gpu_files(dest / "lib/modules" / release, work, tools)
+    # The early reset diagnostic deliberately leaves its running timer alone.
+    if command_line == CMDLINE:
+        build_helper(cc, obj, recipe, work, "keepalive.c")
+        manifest += b"file /bin/keepalive keepalive 0755 0 0\n"
     for source in ("bootloader.S", "taps.c"):
         build_helper(cc, obj, recipe, work, source)
     (work / "control").write_bytes((recipe / "scripts/control").read_bytes())

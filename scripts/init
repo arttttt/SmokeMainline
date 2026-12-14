@@ -11,6 +11,16 @@ report "/init started"
 /bin/busybox mount -t proc proc /proc || report "proc mount failed"
 /bin/busybox mount -t sysfs sysfs /sys || report "sysfs mount failed"
 
+# Only this process holds the watchdog open, even when USB disconnects.
+if [ -x /bin/keepalive ]; then
+    if [ -c /dev/watchdog0 ]; then
+        /bin/keepalive > /dev/watchdog0 &
+        keeper=$!
+    else
+        report "watchdog0 unavailable"
+    fi
+fi
+
 bb=/bin/busybox
 . /bin/control
 
@@ -59,6 +69,10 @@ do
             last_usb=$state
         fi
     done
+    if [ -n "$keeper" ] && ! kill -0 "$keeper" 2>/dev/null; then
+        report "watchdog keepalive exited"
+        keeper=
+    fi
     if read -r uptime _ < /proc/uptime
     then
         report "/init alive, uptime $uptime s"
