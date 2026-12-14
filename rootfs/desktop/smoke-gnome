@@ -18,7 +18,23 @@ if [ ! -e "$HOME/.config/smoke-initialized" ]; then
     gsettings set org.gnome.shell favorite-apps "['org.gnome.Settings.desktop', 'debian-xterm.desktop']"
     touch "$HOME/.config/smoke-initialized"
 fi
-case ${SMOKE_RENDERER:-system} in
+mesa=${SMOKE_MESA:-/opt/smokemainline/mesa}
+if [ -z "${SMOKE_RENDERER:-}" ]; then
+    SMOKE_RENDERER=system
+    if [ -f "$mesa/50_mesa.json" ]; then
+        SMOKE_RENDERER=desktop
+    fi
+fi
+case $SMOKE_RENDERER in
+    desktop)
+        test -f "$mesa/libEGL_mesa.so.0"
+        test -f "$mesa/libgbm.so.1"
+        test -f "$mesa/gbm/dri_gbm.so"
+        test -f "$mesa/50_mesa.json"
+        export LD_LIBRARY_PATH="$mesa" GBM_BACKENDS_PATH="$mesa/gbm"
+        export __EGL_VENDOR_LIBRARY_FILENAMES="$mesa/50_mesa.json"
+        export COGL_DRIVER=gles2 MUTTER_DEBUG_USE_KMS_MODIFIERS=1
+        ;;
     system) ;;
     system-gles) export COGL_DRIVER=gles2 ;;
     software) export LIBGL_ALWAYS_SOFTWARE=1 ;;
