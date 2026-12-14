@@ -1,0 +1,29 @@
+From 3f69ee9a387e161480de95387edf00a3815f78cf Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Mon, 14 Dec 2026 21:45:23 +0200
+Subject: [PATCH] ARM: configs: Make the large framebuffer font available on Mi
+ Pad
+
+Keep the fallback 8x16 font and include Terminus 16x32 in normal
+builds. Otherwise fbcon silently falls back to 192 columns on a
+1536-pixel display unless USB serial diagnostics are enabled.
+
+Assisted-by: LLM
+---
+ arch/arm/configs/mocha_defconfig | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/arch/arm/configs/mocha_defconfig b/arch/arm/configs/mocha_defconfig
+index 24b5e4b89a8c5cb62473684e99d606dd9ed3d81c..92749a11f5b9f74657c8b3d56fcd4777680e88a8 100644
+--- a/arch/arm/configs/mocha_defconfig
++++ b/arch/arm/configs/mocha_defconfig
+@@ -133,6 +133,9 @@ CONFIG_FB=y
+ CONFIG_BACKLIGHT_CLASS_DEVICE=y
+ CONFIG_BACKLIGHT_LP855X=y
+ CONFIG_FRAMEBUFFER_CONSOLE_ROTATION=y
++CONFIG_FONTS=y
++CONFIG_FONT_8x16=y
++CONFIG_FONT_TER16x32=y
+ CONFIG_LOGO=y
+ CONFIG_SOUND=y
+ CONFIG_SND=y

@@ -134,6 +134,12 @@ def build(repo, recipe, prepared, temp, action, clean, tools):
             subprocess.run(cmd, check=True, env=environment, stdout=sys.stderr)
 
         make("mocha_defconfig")
+        if prepared.info.get("boot_debian"):
+            config = (obj / ".config").read_text().splitlines()
+            for option in ("FRAMEBUFFER_CONSOLE", "FONT_TER16x32", "USB_CONFIGFS_ECM",
+                           "IPV6", "EXT4_FS", "MMC_BLOCK", "TEGRA_WATCHDOG"):
+                if f"CONFIG_{option}=y" not in config:
+                    raise RuntimeError(f"Debian requires built-in CONFIG_{option}")
         if prepared.info["usb_console"]:
             config = (obj / ".config").read_text().splitlines()
             required = ("USB_CHIPIDEA_UDC", "USB_G_SERIAL", "U_SERIAL_CONSOLE",

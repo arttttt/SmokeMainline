@@ -14,3 +14,4 @@ patches/0013-drm-nouveau-tegra-fuse-clock.patch
 patches/0014-drm-nouveau-coherent-channel-progress.patch
 patches/0015-arm-tegra-mocha-gpu-supply.patch
 patches/0016-arm-tegra-mocha-gk20a.patch
+patches/0017-arm-mocha-console-font.patch
