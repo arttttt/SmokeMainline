@@ -1,0 +1,7 @@
+[Unit]
+Description=Load the matching Nouveau modules from initramfs
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/smoke-gpu
+RemainAfterExit=yes

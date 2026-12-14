@@ -1,0 +1,18 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+set -eu
+echo /run/smoke/firmware > /sys/module/firmware_class/parameters/path
+for ko in /run/smoke/gpu/*.ko; do
+    name=${ko##*/}
+    name=${name#*-}
+    mod=$(printf '%s' "${name%.ko}" | tr - _)
+    if [ ! -d "/sys/module/$mod" ]; then
+        insmod "$ko"
+    fi
+done
+udevadm settle --timeout=10
+for f in /sys/class/drm/renderD*/device/driver; do
+    [ "$(basename "$(readlink "$f")")" != nouveau ] || exit 0
+done
+echo 'Nouveau did not register a render node' >&2
+exit 1

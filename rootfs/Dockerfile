@@ -23,15 +23,34 @@ RUN --mount=type=bind,from=tools,source=/usr/bin/qemu-arm-static,target=/usr/bin
     weston --version
 
 FROM tools AS pack
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        e2fsprogs android-sdk-libsparse-utils && rm -rf /var/lib/apt/lists/*
 COPY --from=system / /target/
-RUN set -eu; mkdir -p /out; \
+COPY files/ /target/
+ARG ROOTFS_MIB=2048
+RUN set -eu; mkdir -p /out /target/etc/systemd/system/multi-user.target.wants; \
     test ! -s /target/usr/bin/qemu-arm-static; \
     test ! -e /target/etc/ssh/ssh_host_ed25519_key; \
-    mksquashfs /target /out/debian-armhf.squashfs -noappend -no-progress \
-        -processors 4 -comp xz -b 256K; \
-    unsquashfs -s /out/debian-armhf.squashfs; \
-    cp /target/usr/share/smoke-packages.tsv /out/packages.tsv; \
-    cd /out; sha256sum debian-armhf.squashfs > SHA256SUMS
+    test -s /target/usr/lib/systemd/systemd; \
+    test -s /target/usr/lib/systemd/system/ssh.service; \
+    test -s /target/usr/lib/systemd/system/seatd.service; \
+    chmod 0755 /target/usr/local/sbin/smoke-*; \
+    cd /target/etc/systemd/system; \
+    ln -sfn ../smoke-usb.service multi-user.target.wants/smoke-usb.service; \
+    ln -sfn /usr/lib/systemd/system/ssh.service multi-user.target.wants/ssh.service; \
+    ln -sfn /usr/lib/systemd/system/multi-user.target default.target; \
+    ln -sfn /dev/null ssh.socket; \
+    rm -f /target/etc/resolv.conf /target/.dockerenv; \
+    touch /target/etc/resolv.conf; \
+    cd /out; cp /target/usr/share/smoke-packages.tsv packages.tsv; \
+    test "$ROOTFS_MIB" -ge 1024 && test "$ROOTFS_MIB" -le 16384; \
+    truncate -s "${ROOTFS_MIB}M" /disk.raw; \
+    mkfs.ext4 -q -F -b 4096 -m 1 -L SmokeDebian -d /target /disk.raw; \
+    img2simg /disk.raw debian-armhf.img 4096; rm /disk.raw; \
+    simg2img debian-armhf.img /check.raw; e2fsck -fn /check.raw; \
+    debugfs -R 'cat /etc/smokemainline-release' /check.raw | grep -qx smokemainline-armhf-v1; \
+    debugfs -R 'stat /sbin/init' /check.raw; rm /check.raw; \
+    sha256sum debian-armhf.img > SHA256SUMS
 
 FROM scratch AS artifact
 COPY --from=pack /out/ /

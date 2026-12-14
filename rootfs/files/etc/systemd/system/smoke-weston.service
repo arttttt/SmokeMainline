@@ -1,0 +1,11 @@
+[Unit]
+Description=Weston on the Tegra DRM display
+Requires=seatd.service smoke-gpu.service
+After=seatd.service smoke-gpu.service
+Conflicts=getty@tty1.service
+
+[Service]
+RuntimeDirectory=smoke-wayland
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+ExecStart=/usr/local/sbin/smoke-weston

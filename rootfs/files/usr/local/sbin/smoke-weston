@@ -1,0 +1,13 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+set -eu
+export XDG_RUNTIME_DIR=/run/smoke-wayland
+export LIBSEAT_BACKEND=seatd
+export WAYLAND_DISPLAY=wayland-0
+if [ -f /run/smoke/mesa/libEGL.so.1 ]; then
+    export LD_LIBRARY_PATH=/run/smoke/mesa
+    export GBM_BACKENDS_PATH=/run/smoke/mesa/gbm
+fi
+exec weston --backend=drm-backend.so --renderer=gl --drm-device=card0 \
+    --socket="$WAYLAND_DISPLAY" --idle-time=0 --continue-without-input \
+    --no-config --log=/run/smoke-wayland/weston.log

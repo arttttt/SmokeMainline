@@ -1,0 +1,32 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+set -eu
+cd /sys/kernel/config/usb_gadget
+mkdir -p smoke
+cd smoke
+if [ ! -d functions/ecm.usb0 ]; then
+    serial=$(sed -n 's/.*androidboot.serialno=\([[:alnum:]_-]*\).*/\1/p' /proc/cmdline)
+    [ -n "$serial" ] || serial=$(cat /etc/machine-id)
+    echo 0x1d6b > idVendor
+    echo 0x0104 > idProduct
+    mkdir -p strings/0x409 configs/c.1/strings/0x409
+    echo "$serial" > strings/0x409/serialnumber
+    echo SmokeMainline > strings/0x409/manufacturer
+    echo 'SmokeMainline Debian' > strings/0x409/product
+    echo 'Debian USB Ethernet' > configs/c.1/strings/0x409/configuration
+    mkdir functions/ecm.usb0
+    suffix=$(printf '%s' "$serial" | sha256sum | cut -c1-8 | sed 's/../:&/g')
+    echo "02:01$suffix" > functions/ecm.usb0/dev_addr
+    echo "02:02$suffix" > functions/ecm.usb0/host_addr
+    ln -s functions/ecm.usb0 configs/c.1/
+fi
+if [ -z "$(cat UDC)" ]; then
+    set -- /sys/class/udc/*
+    [ -d "$1" ] || exit 1
+    echo "${1##*/}" > UDC
+fi
+# Use a scoped link-local address. Other USB interfaces keep their routes.
+nic=$(cat functions/ecm.usb0/ifname)
+ip link set dev "$nic" up
+ip -6 address replace fe80::124/64 dev "$nic" nodad
+echo "SmokeMainline: Debian USB $nic ready" > /dev/kmsg

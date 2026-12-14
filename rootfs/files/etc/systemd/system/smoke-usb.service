@@ -1,0 +1,15 @@
+[Unit]
+Description=SmokeMainline USB Ethernet
+Requires=sys-kernel-config.mount
+After=sys-kernel-config.mount systemd-udevd.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/smoke-usb
+RemainAfterExit=yes
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
