@@ -1,0 +1,65 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Build a small ARMv7 Mesa for the temporary GK20A test environment.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+work="$PWD/.smoke/mesa"
+mkdir -p "$work"
+cd "$work"
+sysroot=$(realpath "${ARM_SYSROOT:-$work/sysroot}")
+test -d "$sysroot/usr/lib/arm-linux-gnueabihf/pkgconfig" || {
+    echo 'Set ARM_SYSROOT to a Debian armhf development sysroot' >&2
+    exit 1
+}
+version=26.3.2
+fix=c4ab4610147ea70bd04a1dd192c67482d59e09c1
+archive=mesa-$version.tar.xz
+src=mesa-$version-tegra
+fetch() {
+    if [[ ! -s $1 ]]; then
+        curl -fLsS --retry 2 "$2" -o "$1.part"
+        mv "$1.part" "$1"
+    fi
+    echo "$3  $1" | sha256sum --check
+}
+fetch "$archive" "https://archive.mesa3d.org/$archive" \
+    a517285df253e605b5f5cb3ed600c2b2d44540e32ce46aa118d244bec89b103d
+fetch c4ab.patch "https://gitlab.freedesktop.org/mesa/mesa/-/commit/$fix.patch" \
+    cd3e9ec3397c6c2f1f07743ef11d1f19450a2265e1b46a5e7b8cd889fb828af0
+if [[ ! -d $src ]]; then
+    tmp=$(mktemp -d "$work"/unpack.XXXXXXXX)
+    tar -xf "$archive" -C "$tmp"
+    patch --batch --fuzz=0 -p1 -d "$tmp/mesa-$version" < c4ab.patch
+    mv "$tmp/mesa-$version" "$src"
+    rmdir "$tmp"
+fi
+cat > armhf.ini <<EOF
+[binaries]
+c = ['clang', '--target=arm-linux-gnueabihf', '--sysroot=$sysroot', '--gcc-toolchain=$sysroot/usr']
+cpp = ['clang++', '--target=arm-linux-gnueabihf', '--sysroot=$sysroot', '--gcc-toolchain=$sysroot/usr']
+c_ld = 'lld'
+cpp_ld = 'lld'
+ar = 'llvm-ar'
+strip = 'llvm-strip'
+pkg-config = 'pkg-config'
+[properties]
+sys_root = '$sysroot'
+pkg_config_libdir = ['$sysroot/usr/lib/arm-linux-gnueabihf/pkgconfig', '$sysroot/usr/share/pkgconfig']
+[host_machine]
+system = 'linux'
+cpu_family = 'arm'
+cpu = 'cortex-a15'
+endian = 'little'
+[built-in options]
+c_args = ['-mcpu=cortex-a15', '-mfloat-abi=hard']
+cpp_args = ['-mcpu=cortex-a15', '-mfloat-abi=hard']
+EOF
+meson setup --reconfigure build "$src" --cross-file armhf.ini --prefix=/usr --libdir=lib \
+    --buildtype=minsize --strip --wrap-mode=nofallback -Db_ndebug=true \
+    -Dplatforms= -Degl-native-platform=surfaceless -Dglx=disabled -Dglvnd=disabled \
+    -Degl=enabled -Dgbm=enabled -Dgles2=enabled -Dgles1=disabled \
+    -Dgallium-drivers=nouveau,tegra -Dvulkan-drivers= -Dllvm=disabled \
+    -Dgallium-va=disabled -Dlibunwind=disabled -Dlmsensors=disabled \
+    -Dzstd=disabled -Dshared-glapi=enabled
+ninja -C build -j "${JOBS:-6}"
+DESTDIR="$work/stage" meson install -C build --no-rebuild
