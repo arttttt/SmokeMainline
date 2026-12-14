@@ -126,10 +126,6 @@ After `/init` starts, set `SMOKE_PORT` to the ACM port on the same physical
 USB connection. Close any other reader of that port. The client needs
 Python 3 on macOS or Linux. Run one command at a time.
 
-If the USB controller stays in the `powered` state for two seconds at
-startup, the init reconnects the gadget once. This leaves the kernel
-running and skips a port that has already enumerated.
-
 ```sh
 python3 scripts/control.py --port "${SMOKE_PORT:?}" --serial "${FASTBOOT_SERIAL:?}" ping
 python3 scripts/control.py --port "$SMOKE_PORT" --serial "$FASTBOOT_SERIAL" status

@@ -20,21 +20,6 @@ usb_session() {
     serve
 }
 
-usb_attach() {
-    # Fastboot can leave the controller powered without a host bus reset.
-    # Retry only once and leave an enumerated link alone.
-    for udc in /sys/class/udc/*; do
-        [ -w "$udc/soft_connect" ] && read -r state < "$udc/state" || continue
-        [ "$state" = powered ] || continue
-        "$bb" sleep 2
-        read -r state < "$udc/state" && [ "$state" = powered ] || continue
-        report "USB still powered, reconnecting ${udc##*/}"
-        printf 'disconnect\n' > "$udc/soft_connect" || continue
-        "$bb" sleep 1
-        printf 'connect\n' > "$udc/soft_connect" || report "USB reconnect failed"
-    done
-}
-
 usb_control() {
     read -r args < /proc/cmdline || return 1
     case " $args" in
@@ -45,16 +30,7 @@ usb_control() {
         *) report "missing tablet serial, USB commands disabled"; return 1 ;;
     esac
     unset args
-    usb_attach
     while true; do
-        # A registered UDC can still be waiting for a charger VBUS event.
-        for file in /sys/class/usb_role/*/role; do
-            [ -r "$file" ] && read -r role < "$file" || continue
-            if [ "$role" = none ]; then
-                report "requesting USB device role"
-                printf 'device\n' > "$file" || report "USB role request failed"
-            fi
-        done
         if [ -c /dev/ttyGS0 ]; then
             usb_session 0<>/dev/ttyGS0 1>&0
         fi
