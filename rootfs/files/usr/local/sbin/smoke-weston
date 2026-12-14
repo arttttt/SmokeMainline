@@ -10,4 +10,4 @@ if [ -f /run/smoke/mesa/libEGL.so.1 ]; then
 fi
 exec weston --backend=drm-backend.so --renderer=gl --drm-device=card0 \
     --socket="$WAYLAND_DISPLAY" --idle-time=0 --continue-without-input \
-    --no-config --log=/run/smoke-wayland/weston.log
+    --config=/etc/xdg/weston/weston.ini --log=/run/smoke-wayland/weston.log
