@@ -1,6 +1,6 @@
-From 60fb5a190a4b43db8baa63efc607e6cc48e27a13 Mon Sep 17 00:00:00 2001
+From 78e77d4aa01a021cb5ee911d60988b26dce4c9a3 Mon Sep 17 00:00:00 2001
 From: arttttt <artem-bambalov@yandex.ru>
-Date: Mon, 14 Dec 2026 20:50:52 +0200
+Date: Mon, 14 Dec 2026 21:10:57 +0200
 Subject: [PATCH] drm/panel: sharp-lq079l1sx01: Sequence bias rails and panel
  reset
 
@@ -13,17 +13,19 @@ separate I/O, positive and negative bias, pulse reset after the rails
 have settled and wait after DISPLAY_ON. Reverse the order at shutdown.
 Unwind regulators if either DSI link reports an error during prepare.
 
-Keep the display mode, DCS brightness settings and DSI clocks intact.
+If the bias supplies are already on, take and release balanced references
+in sequence before starting the panel with reset held. Do not force any
+shared regulator off. Keep the display mode and DSI clocks intact.
 
 Link: https://www.beyondinfinite.com/lcd/Library/Sharp/LQ079L1SX01.pdf#page=21
 
 Assisted-by: LLM
 ---
- .../gpu/drm/panel/panel-sharp-lq079l1sx01.c   | 84 ++++++++++++++-----
- 1 file changed, 65 insertions(+), 19 deletions(-)
+ .../gpu/drm/panel/panel-sharp-lq079l1sx01.c   | 113 +++++++++++++++---
+ 1 file changed, 94 insertions(+), 19 deletions(-)
 
 diff --git a/drivers/gpu/drm/panel/panel-sharp-lq079l1sx01.c b/drivers/gpu/drm/panel/panel-sharp-lq079l1sx01.c
-index 8c00fde1c4a956938f8a2ab38e387f2f11108fc7..8c019bd8781b56fba9a136d4044f002ea330c7e3 100644
+index 8c00fde1c4a956938f8a2ab38e387f2f11108fc7..2e7e6774ab4bbf0b9a522a59c810418d74b6078b 100644
 --- a/drivers/gpu/drm/panel/panel-sharp-lq079l1sx01.c
 +++ b/drivers/gpu/drm/panel/panel-sharp-lq079l1sx01.c
 @@ -21,9 +21,18 @@
@@ -47,7 +49,7 @@ index 8c00fde1c4a956938f8a2ab38e387f2f11108fc7..8c019bd8781b56fba9a136d4044f002e
  };
  
  struct sharp_panel {
-@@ -41,12 +50,52 @@ static inline struct sharp_panel *to_sharp_panel(struct drm_panel *panel)
+@@ -41,12 +50,81 @@ static inline struct sharp_panel *to_sharp_panel(struct drm_panel *panel)
  	return container_of(panel, struct sharp_panel, panel);
  }
  
@@ -74,7 +76,7 @@ index 8c00fde1c4a956938f8a2ab38e387f2f11108fc7..8c019bd8781b56fba9a136d4044f002e
 +	return ret;
 +}
 +
-+static int sharp_panel_power_on(struct sharp_panel *sharp)
++static int sharp_panel_enable_supplies(struct sharp_panel *sharp)
 +{
 +	unsigned int i;
 +	int ret;
@@ -90,6 +92,35 @@ index 8c00fde1c4a956938f8a2ab38e387f2f11108fc7..8c019bd8781b56fba9a136d4044f002e
 +			msleep(12);
 +	}
 +
++	return 0;
++}
++
++static int sharp_panel_power_on(struct sharp_panel *sharp)
++{
++	int ret;
++
++	/*
++	 * Firmware may leave both bias rails active. In that case the
++	 * enable calls alone do not produce the edges in the power-on
++	 * sequence. Balance our references before restarting the panel.
++	 */
++	if (sharp->reset_gpio &&
++	    regulator_is_enabled(sharp->supplies[SHARP_VSP].consumer) > 0 &&
++	    regulator_is_enabled(sharp->supplies[SHARP_VSN].consumer) > 0) {
++		dev_info_once(sharp->panel.dev, "restarting active panel supplies\n");
++		ret = sharp_panel_enable_supplies(sharp);
++		if (ret)
++			return ret;
++		ret = sharp_panel_power_off(sharp, ARRAY_SIZE(sharp_supplies));
++		if (ret)
++			return ret;
++		msleep(20);
++	}
++
++	ret = sharp_panel_enable_supplies(sharp);
++	if (ret)
++		return ret;
++
 +	msleep(20);
 +	if (sharp->reset_gpio) {
 +		gpiod_set_value_cansleep(sharp->reset_gpio, 0);
@@ -104,7 +135,7 @@ index 8c00fde1c4a956938f8a2ab38e387f2f11108fc7..8c019bd8781b56fba9a136d4044f002e
  }
  
  static int sharp_panel_prepare(struct drm_panel *panel)
-@@ -58,19 +107,12 @@ static int sharp_panel_prepare(struct drm_panel *panel)
+@@ -58,19 +136,12 @@ static int sharp_panel_prepare(struct drm_panel *panel)
  	struct mipi_dsi_multi_context dsi_ctx = { .dsi = NULL };
  	int ret;
  
@@ -125,7 +156,7 @@ index 8c00fde1c4a956938f8a2ab38e387f2f11108fc7..8c019bd8781b56fba9a136d4044f002e
  	mipi_dsi_dual_dcs_write_seq_multi(&dsi_ctx, dsi0, dsi1, MIPI_DCS_EXIT_SLEEP_MODE);
  	mipi_dsi_msleep(&dsi_ctx, 120);
  
-@@ -82,6 +124,13 @@ static int sharp_panel_prepare(struct drm_panel *panel)
+@@ -82,6 +153,13 @@ static int sharp_panel_prepare(struct drm_panel *panel)
  					  MIPI_DCS_WRITE_CONTROL_DISPLAY, 0x2c);
  
  	mipi_dsi_dual_dcs_write_seq_multi(&dsi_ctx, dsi0, dsi1, MIPI_DCS_SET_DISPLAY_ON);
@@ -139,7 +170,7 @@ index 8c00fde1c4a956938f8a2ab38e387f2f11108fc7..8c019bd8781b56fba9a136d4044f002e
  
  	return 0;
  }
-@@ -98,10 +147,7 @@ static int sharp_panel_unprepare(struct drm_panel *panel)
+@@ -98,10 +176,7 @@ static int sharp_panel_unprepare(struct drm_panel *panel)
  	mipi_dsi_dual_dcs_write_seq_multi(&dsi_ctx, dsi0, dsi1, MIPI_DCS_ENTER_SLEEP_MODE);
  	mipi_dsi_msleep(&dsi_ctx, 150);
  
@@ -151,7 +182,7 @@ index 8c00fde1c4a956938f8a2ab38e387f2f11108fc7..8c019bd8781b56fba9a136d4044f002e
  }
  
  static const struct drm_display_mode default_mode = {
-@@ -150,7 +196,7 @@ static int sharp_panel_probe(struct mipi_dsi_device *dsi)
+@@ -150,7 +225,7 @@ static int sharp_panel_probe(struct mipi_dsi_device *dsi)
  	if (ret)
  		return dev_err_probe(dev, ret, "failed to get supplies\n");
  
