@@ -1,0 +1,151 @@
+From f40ade6a94b8833bba6e985308736cada7fb6fff Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Mon, 14 Dec 2026 21:47:30 +0200
+Subject: [PATCH] drm/tegra: dsi: Stop inherited output before calibrating the
+ pads
+
+The first modeset can reach pad calibration with a firmware stream
+still enabled. The current handoff check runs after calibration and
+only checks the primary host. A later blank and unblank stops video
+and resets the host before configuring its pads.
+
+Resume both links first and propagate a secondary resume failure.
+Check the power state of each link, then quiesce inherited output
+using the same stream shutdown as a modeset. Keep the panel sleep
+commands exclusive to the normal disable path.
+
+Assisted-by: LLM
+---
+ drivers/gpu/drm/tegra/dsi.c | 72 ++++++++++++++++++++++++++-----------
+ 1 file changed, 51 insertions(+), 21 deletions(-)
+
+diff --git a/drivers/gpu/drm/tegra/dsi.c b/drivers/gpu/drm/tegra/dsi.c
+index cb88aafbd36f20814a3d67c744cdea6187cd1d2e..e98a4d706acd7ae1f814b55b4e581f456f93aa03 100644
+--- a/drivers/gpu/drm/tegra/dsi.c
++++ b/drivers/gpu/drm/tegra/dsi.c
+@@ -855,19 +855,14 @@ static void tegra_dsi_unprepare(struct tegra_dsi *dsi)
+ 	if (err < 0)
+ 		dev_err(dsi->dev, "failed to suspend: %d\n", err);
+ }
+ 
+-static void tegra_dsi_encoder_disable(struct drm_encoder *encoder)
++static void tegra_dsi_stop_stream(struct tegra_dsi *dsi, struct tegra_dc *dc)
+ {
+-	struct tegra_output *output = encoder_to_output(encoder);
+-	struct tegra_dc *dc = to_tegra_dc(encoder->crtc);
+-	struct tegra_dsi *dsi = to_dsi(output);
++	struct tegra_dsi *link;
+ 	u32 value;
+ 	int err;
+ 
+-	if (output->panel)
+-		drm_panel_disable(output->panel);
+-
+ 	tegra_dsi_video_disable(dsi);
+ 
+ 	/*
+ 	 * The following accesses registers of the display controller, so make
+@@ -880,13 +875,31 @@ static void tegra_dsi_encoder_disable(struct drm_encoder *encoder)
+ 
+ 		tegra_dc_commit(dc);
+ 	}
+ 
+-	err = tegra_dsi_wait_idle(dsi, 100);
+-	if (err < 0)
+-		dev_dbg(dsi->dev, "failed to idle DSI: %d\n", err);
++	for (link = dsi; link; link = link->slave) {
++		value = tegra_dsi_readl(link, DSI_POWER_CONTROL);
++		if (!(value & DSI_POWER_CONTROL_ENABLE))
++			continue;
++
++		err = tegra_dsi_wait_idle(link, 100);
++		if (err < 0)
++			dev_dbg(link->dev, "failed to idle DSI: %d\n", err);
++	}
+ 
+ 	tegra_dsi_soft_reset(dsi);
++}
++
++static void tegra_dsi_encoder_disable(struct drm_encoder *encoder)
++{
++	struct tegra_output *output = encoder_to_output(encoder);
++	struct tegra_dc *dc = to_tegra_dc(encoder->crtc);
++	struct tegra_dsi *dsi = to_dsi(output);
++
++	if (output->panel)
++		drm_panel_disable(output->panel);
++
++	tegra_dsi_stop_stream(dsi, dc);
+ 
+ 	if (output->panel)
+ 		drm_panel_unprepare(output->panel);
+ 
+@@ -909,14 +922,16 @@ static int tegra_dsi_prepare(struct tegra_dsi *dsi)
+ 	if (err < 0)
+ 		dev_err(dsi->dev, "failed to enable MIPI calibration: %d\n",
+ 			err);
+ 
+-	err = tegra_dsi_pad_calibrate(dsi);
+-	if (err < 0)
+-		dev_err(dsi->dev, "MIPI calibration failed: %d\n", err);
+-
+-	if (dsi->slave)
+-		tegra_dsi_prepare(dsi->slave);
++	if (dsi->slave) {
++		err = tegra_dsi_prepare(dsi->slave);
++		if (err < 0) {
++			tegra_mipi_disable(dsi->mipi);
++			host1x_client_suspend(&dsi->client);
++			return err;
++		}
++	}
+ 
+ 	return 0;
+ }
+ 
+@@ -926,8 +941,9 @@ static void tegra_dsi_encoder_enable(struct drm_encoder *encoder)
+ 	struct tegra_output *output = encoder_to_output(encoder);
+ 	struct tegra_dc *dc = to_tegra_dc(encoder->crtc);
+ 	struct tegra_dsi *dsi = to_dsi(output);
+ 	struct tegra_dsi_state *state;
++	struct tegra_dsi *link;
+ 	u32 value;
+ 	int err;
+ 
+ 	err = tegra_dsi_prepare(dsi);
+@@ -935,16 +951,30 @@ static void tegra_dsi_encoder_enable(struct drm_encoder *encoder)
+ 		dev_err(dsi->dev, "failed to prepare: %d\n", err);
+ 		return;
+ 	}
+ 
+-	/* If the bootloader enabled DSI it needs to be disabled
+-	 * in order for the panel initialization commands to be
+-	 * properly sent.
++	/*
++	 * Firmware can leave a stream running on either half of a ganged
++	 * output. Both hosts must be accessible before stopping the stream.
++	 * Put the links in the same state as after a modeset disable before
++	 * touching the pads or sending panel commands.
+ 	 */
+-	value = tegra_dsi_readl(dsi, DSI_POWER_CONTROL);
++	for (link = dsi; link; link = link->slave) {
++		value = tegra_dsi_readl(link, DSI_POWER_CONTROL);
++		if (!(value & DSI_POWER_CONTROL_ENABLE))
++			continue;
+ 
+-	if (value & DSI_POWER_CONTROL_ENABLE)
++		dev_info_once(link->dev, "stopping inherited DSI before pad calibration\n");
++		tegra_dsi_stop_stream(dsi, dc);
+ 		tegra_dsi_disable(dsi);
++		break;
++	}
++
++	for (link = dsi; link; link = link->slave) {
++		err = tegra_dsi_pad_calibrate(link);
++		if (err < 0)
++			dev_err(link->dev, "MIPI calibration failed: %d\n", err);
++	}
+ 
+ 	state = tegra_dsi_get_state(dsi);
+ 
+ 	tegra_dsi_set_timeout(dsi, state->bclk, state->vrefresh);
