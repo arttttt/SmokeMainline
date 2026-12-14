@@ -19,6 +19,14 @@
 
 static volatile sig_atomic_t stopped;
 
+struct flip_test {
+	unsigned frames, passes, pending, overdue, waits;
+	double max_wait;
+	int explicit_wait;
+};
+
+static struct flip_test test;
+
 static void stop(int sig)
 {
 	stopped = 1;
@@ -195,6 +203,15 @@ static void setup(GLuint (*shader)(GLenum, const char *))
 		puts("error=depth-target");
 		exit(1);
 	}
+	if (test.frames) {
+		GLint bits, samples;
+
+		glGetIntegerv(GL_DEPTH_BITS, &bits);
+		glGetIntegerv(GL_SAMPLES, &samples);
+		printf("offscreen=%dx%d depth_bits=%d samples=%d\n", SIZE, SIZE, bits, samples);
+		if (bits != 16 || glGetError() != GL_NO_ERROR)
+			exit(1);
+	}
 	glEnableVertexAttribArray(0);
 }
 
@@ -217,7 +234,11 @@ static void render(int w, int h, float t, unsigned frame, unsigned fps)
 	glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(*mesh), &mesh[0].p);
 	glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(*mesh), &mesh[0].n);
 	glVertexAttribPointer(2, 1, GL_FLOAT, GL_FALSE, sizeof(*mesh), &mesh[0].along);
-	glDrawElements(GL_TRIANGLES, RINGS*SIDES*6, GL_UNSIGNED_SHORT, indices);
+	for (unsigned i = 0; i < test.passes; i++) {
+		if (i)
+			glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+		glDrawElements(GL_TRIANGLES, RINGS*SIDES*6, GL_UNSIGNED_SHORT, indices);
+	}
 	glDisableVertexAttribArray(1);
 	glDisableVertexAttribArray(2);
 	glDisable(GL_DEPTH_TEST);
@@ -237,6 +258,15 @@ static void render(int w, int h, float t, unsigned frame, unsigned fps)
 	label("GK20A / MESA", .132f*h, floorf(side/177.f), w, h);
 	snprintf(stats, sizeof(stats), "FRAME %06u  /  %02u FPS", frame, fps);
 	label(stats, .903f*h, floorf(side/190.f), w, h);
+	if (test.frames) {
+		/* A high-contrast edge crossing both DSI links. */
+		int x = (w - 30) * (.5 + .49 * sin(t * 3.));
+		glEnable(GL_SCISSOR_TEST);
+		glScissor(x, 0, 30, h);
+		glClearColor(1.f, 1.f, 1.f, 1.f);
+		glClear(GL_COLOR_BUFFER_BIT);
+		glDisable(GL_SCISSOR_TEST);
+	}
 }
 
 static drmModeCrtc *console;
@@ -320,6 +350,31 @@ static int framebuffer(int fd, struct gbm_bo *bo, uint32_t *id)
 	return 1;
 }
 
+/* Observe the GPU completion fence without blocking in the implicit run. */
+static int ready(EGLDisplay dpy, EGLSync sync, int after)
+{
+	EGLint status = eglClientWaitSync(dpy, sync, 0, 0);
+	if (status == EGL_CONDITION_SATISFIED)
+		return 1;
+	if (status != EGL_TIMEOUT_EXPIRED)
+		return 0;
+	if (after) {
+		test.overdue++;
+		return 1;
+	}
+	test.pending++;
+	if (test.explicit_wait) {
+		double start = now();
+		status = eglClientWaitSync(dpy, sync, 0, 1000000000ULL);
+		double wait = now() - start;
+		test.waits++;
+		if (wait > test.max_wait)
+			test.max_wait = wait;
+		return status == EGL_CONDITION_SATISFIED;
+	}
+	return 1;
+}
+
 struct cadence {
 	double first, previous, longest;
 	unsigned pauses;
@@ -364,7 +419,8 @@ static int report_frame(int fd, uint32_t id, unsigned count, unsigned fps,
 }
 
 int show_scene(int fd, EGLDisplay display, EGLSurface surface, struct gbm_surface *window,
-	       GLuint (*shader)(GLenum, const char *))
+	       GLuint (*shader)(GLenum, const char *), unsigned frames,
+	       unsigned passes, int explicit_wait)
 {
 	struct cadence timing = {0};
 	struct gbm_bo *front = NULL;
@@ -372,6 +428,9 @@ int show_scene(int fd, EGLDisplay display, EGLSurface surface, struct gbm_surfac
 	unsigned count = 0, last = 0, fps = 0;
 	int success = 0;
 
+	test.frames = frames;
+	test.passes = passes;
+	test.explicit_wait = explicit_wait;
 	signal(SIGTERM, stop);
 	signal(SIGINT, stop);
 	setup(shader);
@@ -382,11 +441,24 @@ int show_scene(int fd, EGLDisplay display, EGLSurface surface, struct gbm_surfac
 		struct gbm_bo *next;
 		uint32_t id = 0;
 
+		if (test.frames && count == test.frames) {
+			success = 1;
+			break;
+		}
 		if (stopped || begin - start >= 900.) {
-			success = count > 0;
+			success = !test.frames && count > 0;
 			break;
 		}
 		render(console->mode.hdisplay, console->mode.vdisplay, begin - start, count, fps);
+		EGLSync sync = EGL_NO_SYNC;
+		if (test.frames) {
+			sync = eglCreateSync(display, EGL_SYNC_FENCE, NULL);
+			if (sync == EGL_NO_SYNC) {
+				printf("error=create-fence egl=0x%x\n", eglGetError());
+				break;
+			}
+			glFlush();
+		}
 		if (glGetError() != GL_NO_ERROR || !eglSwapBuffers(display, surface)) {
 			printf("error=render egl=0x%x\n", eglGetError());
 			break;
@@ -396,7 +468,13 @@ int show_scene(int fd, EGLDisplay display, EGLSurface surface, struct gbm_surfac
 			puts("error=front-buffer");
 			break;
 		}
-		if (!framebuffer(fd, next, &id) || !flip(fd, id)) {
+		if (test.frames && !count)
+			printf("scanout=%ux%u bpp=%u planes=%d stride=%u offset=%u format=%08x modifier=%llx\n",
+			       gbm_bo_get_width(next), gbm_bo_get_height(next), gbm_bo_get_bpp(next),
+			       gbm_bo_get_plane_count(next), gbm_bo_get_stride(next), gbm_bo_get_offset(next, 0),
+			       gbm_bo_get_format(next), (unsigned long long)gbm_bo_get_modifier(next));
+		if (!framebuffer(fd, next, &id) ||
+		    (sync && !ready(display, sync, 0)) || !flip(fd, id)) {
 			if (id)
 				drmModeRmFB(fd, id);
 			gbm_surface_release_buffer(window, next);
@@ -411,10 +489,16 @@ int show_scene(int fd, EGLDisplay display, EGLSurface surface, struct gbm_surfac
 		front = next;
 		current = id;
 		count++;
+		if (sync) {
+			int ok = ready(display, sync, 1);
+			eglDestroySync(display, sync);
+			if (!ok)
+				break;
+		}
 		if (end - sample >= 1. || count == 1) {
 			if (count > 1)
 				fps = (unsigned)((count - last) / (end - sample) + .5);
-			if (!report_frame(fd, current, count, fps, &timing))
+			if (!test.frames && !report_frame(fd, current, count, fps, &timing))
 				break;
 			sample = end;
 			last = count;
@@ -436,6 +520,12 @@ int show_scene(int fd, EGLDisplay display, EGLSurface surface, struct gbm_surfac
 		drmModeRmFB(fd, current);
 		gbm_surface_release_buffer(window, front);
 	}
+	if (test.frames)
+		printf("sync=%s passes=%u frames=%u pending=%u waits=%u max_wait_ms=%.2f "
+		       "pending_after_flip=%u span_ms=%.1f max_gap_ms=%.1f gaps_ge_100ms=%u\n",
+		       test.explicit_wait ? "explicit" : "implicit", test.passes, count,
+		       test.pending, test.waits, 1000. * test.max_wait, test.overdue,
+		       1000. * (timing.previous - timing.first), 1000. * timing.longest, timing.pauses);
 	drmModeFreeCrtc(console);
 	return success;
 }

@@ -12,7 +12,7 @@
 
 int panel_size(int fd, int *width, int *height);
 int show_scene(int fd, EGLDisplay, EGLSurface, struct gbm_surface *,
-               GLuint (*shader)(GLenum, const char *));
+               GLuint (*shader)(GLenum, const char *), unsigned, unsigned, int);
 
 #define CHECK(test) do { if (!(test)) { \
 	printf("failed=%s egl=0x%x gl=0x%x\n", #test, eglGetError(), glGetError()); \
@@ -93,6 +93,11 @@ int main(int argc, char **argv)
 	int live = argc == 3 && !strcmp(argv[2], "--show");
 
 	setbuf(stdout, NULL);
+	int timed = argc == 5 && !strcmp(argv[2], "--sync");
+	if (timed && ((strcmp(argv[3], "implicit") && strcmp(argv[3], "explicit")) ||
+		      (strcmp(argv[4], "light") && strcmp(argv[4], "heavy"))))
+		return 2;
+	live |= timed;
 	if (!live && argc != 2)
 		return 2;
 	fd = open(argv[1], O_RDWR | O_CLOEXEC);
@@ -139,7 +144,9 @@ int main(int argc, char **argv)
 	}
 	if (live) {
 		CHECK(window);
-		passed = show_scene(fd, display, surface, window, shader);
+		passed = show_scene(fd, display, surface, window, shader, timed ? 240 : 0,
+				    timed && !strcmp(argv[4], "heavy") ? 5 : 1,
+				    timed && !strcmp(argv[3], "explicit"));
 	} else {
 		draw();
 	}
