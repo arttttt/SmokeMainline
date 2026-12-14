@@ -52,6 +52,13 @@ a separate object directory. Clean builds clear this cache and keep completed
 outputs. Local changes to the recipe are allowed. A dirty build saves a copy
 of its inputs alongside the results.
 
+## Boot Debian from eMMC
+
+Follow the [Debian guide](DEBIAN.md) for the Docker rootfs, menu option
+**9** (`--boot-debian`), SSH over USB and hardware-accelerated Weston.
+The console font is included in the standard series. This mode leaves
+the USB controller available for Ethernet.
+
 ## Diagnose a boot without UART
 
 Press `U` in the menu before selecting a check or a full build. The equivalent
