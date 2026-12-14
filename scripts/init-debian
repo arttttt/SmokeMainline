@@ -29,12 +29,19 @@ while [ "$n" -lt 12 ]; do
     "$bb" sleep 1
 done
 [ -b "$part" ] || stop_boot "no eMMC userdata"
+# A read-only ext4 mount can still clean up orphan inodes. Protect the
+# block device itself until the marker has been checked and unmounted.
+[ "$("$bb" blockdev --getro "$part")" = 0 ] || stop_boot "userdata unavailable for writes"
+"$bb" blockdev --setro "$part" || stop_boot "cannot protect userdata"
+[ "$("$bb" blockdev --getro "$part")" = 1 ] || stop_boot "userdata still writable"
 "$bb" mount -t ext4 -o ro,noload "$part" /debian || stop_boot "cannot inspect userdata"
-if ! "$bb" grep -qx 'smokemainline-armhf-v1' /debian/etc/smokemainline-release; then
+if [ ! -f /debian/etc/smokemainline-release ] ||
+        ! "$bb" grep -qx 'smokemainline-armhf-v1' /debian/etc/smokemainline-release; then
     "$bb" umount /debian
     stop_boot "no SmokeMainline Debian marker on $part"
 fi
 "$bb" umount /debian || stop_boot "cannot finish userdata check"
+"$bb" blockdev --setrw "$part" || stop_boot "cannot enable Debian writes"
 "$bb" mount -t ext4 -o rw,noatime "$part" /debian || stop_boot "cannot mount Debian"
 report "Debian root on $part"
 "$bb" mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /debian/run || stop_boot "no run tmpfs"
