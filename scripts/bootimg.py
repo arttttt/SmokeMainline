@@ -48,6 +48,9 @@ def check_busybox(data):
         raise ValueError("BusyBox must run without a dynamic loader")
 
 
+MESA_FILES = ("probe", "dri_gbm.so", "ld-linux-armhf.so.3", "libc.so.6", "libm.so.6",
+              "libgcc_s.so.1", "libstdc++.so.6", "libdrm.so.2", "libexpat.so.1", "libz.so.1",
+              "libEGL.so.1", "libGLESv2.so.2", "libgbm.so.1", "libgallium-26.3.2.so")
 GK20A = ("fecs_data", "fecs_inst", "gpccs_data", "gpccs_inst",
          "sw_bundle_init", "sw_ctx", "sw_method_init", "sw_nonctx")
 
@@ -73,6 +76,10 @@ def inputs(boot_gpu=False):
             if not data:
                 raise ValueError(f"Empty GPU firmware: {name}")
             tools[path.name] = data
+        if os.environ.get("MESA_RUNTIME"):
+            runtime = Path(os.environ["MESA_RUNTIME"])
+            for file in MESA_FILES:
+                tools[file] = (runtime / file).read_bytes()
     return tools
 
 
@@ -107,6 +114,13 @@ def gpu_files(modules, work, tools):
         file = name + ".bin"
         (work / file).write_bytes(tools[file])
         lines.append(f"file /lib/firmware/nvidia/gk20a/{file} {file} 0644 0 0")
+    if "probe" in tools:
+        for directory in ("usr", "usr/lib", "usr/lib/gbm"):
+            lines.append(f"dir /{directory} 0755 0 0")
+        for file in MESA_FILES:
+            folder = {"probe": "bin", "dri_gbm.so": "usr/lib/gbm"}.get(file, "lib")
+            (work / file).write_bytes(tools[file])
+            lines.append(f"file /{folder}/{file} {file} 0755 0 0")
     return ("\n".join(lines) + "\n").encode()
 
 

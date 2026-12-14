@@ -37,6 +37,32 @@ load_gpu() {
     return 1
 }
 
+draw_test() {
+    [ -x /bin/probe ] || { reply "error mesa-image-required"; return 1; }
+    case "$1" in
+        mesa) nodes=/sys/class/drm/renderD*; want=nouveau ;;
+        mesa-display) nodes=/sys/class/drm/card[0-9]*; want=drm ;;
+    esac
+    for node in $nodes; do
+        case "$node" in *-*) continue ;; esac
+        driver=$("$bb" readlink "$node/device/driver") || continue
+        [ "${driver##*/}" = "$want" ] || continue
+        dev="/dev/dri/${node##*/}"
+        [ -c "$dev" ] || continue
+        report "starting $1 on $dev"
+        result=$(MESA_SHADER_CACHE_DISABLE=true GBM_BACKEND=dri \
+            "$bb" timeout 20 /bin/probe "$dev" 2>&1)
+        rc=$?
+        while IFS= read -r line; do reply "data $line"; done <<EOF
+$result
+EOF
+        [ "$rc" = 0 ] || { reply "error probe-exit-$rc"; return 1; }
+        return 0
+    done
+    reply "error missing-$want-node"
+    return 1
+}
+
 sample_touch() {
     for ev in /sys/class/input/event*; do
         [ -r "$ev/device/name" ] && read -r devname < "$ev/device/name" || continue
@@ -83,6 +109,7 @@ serve() {
                 done
                 ;;
             gpu) load_gpu || continue ;;
+            mesa|mesa-display) draw_test "$action" || continue ;;
             touch) sample_touch || continue ;;
             log)
                 "$bb" dmesg | "$bb" tail -n 64 |
