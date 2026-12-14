@@ -10,6 +10,15 @@ field() {
     fi
 }
 
+# BusyBox 1.27 requires -t. Newer releases take a positional duration.
+bounded() {
+    if "$bb" timeout -t 1 "$bb" true 2>/dev/null; then
+        "$bb" timeout -t "$@"
+    else
+        "$bb" timeout "$@"
+    fi
+}
+
 drm_nodes() {
     for node in /sys/class/drm/card[0-9]* /sys/class/drm/renderD*; do
         case "$node" in *-*) continue ;; esac
@@ -55,7 +64,7 @@ draw_test() {
         [ -c "$dev" ] || continue
         report "starting $1 on $dev"
         result=$(MESA_SHADER_CACHE_DISABLE=true GBM_BACKEND=dri \
-            "$bb" timeout 20 /bin/probe "$dev" 2>&1)
+            bounded 20 /bin/probe "$dev" 2>&1)
         rc=$?
         while IFS= read -r line; do reply "data $line"; done <<EOF
 $result
@@ -74,7 +83,7 @@ sample_touch() {
         dev="/dev/input/${ev##*/}"
         [ -c "$dev" ] || continue
         reply "data device=$devname"
-        if ! taps=$("$bb" timeout 60 /bin/taps < "$dev"); then
+        if ! taps=$(bounded 60 /bin/taps < "$dev"); then
             reply "error incomplete-touch-sample"
             return 1
         fi
