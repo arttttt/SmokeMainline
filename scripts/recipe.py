@@ -10,6 +10,7 @@ import sys
 from dataclasses import dataclass
 
 CONFIG = "arch/arm/configs/mocha_defconfig"
+USB_CONSOLE_PATCH = "patches/optional/usb-console.patch"
 VERSION = re.compile(r"v[0-9]+\.[0-9]+(?:\.[0-9]+)?(?:-rc[0-9]+)?")
 SHA = re.compile(r"[0-9a-f]{40}")
 
@@ -84,12 +85,17 @@ def linux_base(repo, recipe, override):
     return tag, expected
 
 
-def series(recipe):
+def series(recipe, usb_console=False):
     paths = []
-    for line in (recipe / "series").read_text().splitlines():
-        name = line.strip()
-        if not name or name.startswith("#"):
-            continue
+    lines = [line.strip() for line in (recipe / "series").read_text().splitlines()]
+    lines = [name for name in lines if name and not name.startswith("#")]
+    if not lines:
+        raise RecipeError("Empty series: the mocha defconfig patch is required")
+    if USB_CONSOLE_PATCH in lines:
+        raise RecipeError("Keep the optional USB console patch out of the default series")
+    if usb_console:
+        lines.append(USB_CONSOLE_PATCH)
+    for name in lines:
         rel = Path(name)
         if (rel.is_absolute() or ".." in rel.parts or rel.suffix != ".patch"
                 or rel.parts[0] != "patches"
@@ -100,8 +106,6 @@ def series(recipe):
         if not (recipe / rel).is_file():
             raise RecipeError(f"Missing patch: {name}")
         paths.append(rel)
-    if not paths:
-        raise RecipeError("Empty series: the mocha defconfig patch is required")
     return paths
 
 
@@ -138,10 +142,10 @@ class Prepared:
     patches: dict
 
 
-def prepare(repo, recipe, temp, override=None):
+def prepare(repo, recipe, temp, override=None, usb_console=False):
     tag, base = linux_base(repo, recipe, override)
     validate_version(repo, tag, base)
-    paths = series(recipe)
+    paths = series(recipe, usb_console)
     env = isolated_index(repo, temp)
     git(repo, "read-tree", base, env=env)
     patches = {}
@@ -158,6 +162,7 @@ def prepare(repo, recipe, temp, override=None):
         raise PatchError(f"The series did not produce {CONFIG}")
     tree = git(repo, "write-tree", env=env)
     info = {"linux": tag, "linux_commit": base, "source_tree": tree,
+            "usb_console": usb_console,
             "config_blob": git(repo, "rev-parse", tree + ":" + CONFIG, env=env),
             "patches": [{"file": name, "sha256": hashlib.sha256(data).hexdigest()}
                         for name, data in patches.items()]}

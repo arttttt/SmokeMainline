@@ -28,12 +28,16 @@ def arguments(argv):
         modes.add_argument("--" + name, dest="action", action="store_const",
                            const=name, help=description)
     parser.add_argument("--clean", action="store_true", help="start --build with an empty cache")
+    parser.add_argument("--usb-console", action="store_true",
+                        help="include the CDC ACM console patch for --check or --build")
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("--ref", help="run a trusted patch revision (tag or commit)")
     inputs.add_argument("--kernel", help="try a local Linux release tag without changing the lock")
     args = parser.parse_args(argv)
     if args.clean and args.action != "build":
         parser.error("--clean requires --build")
+    if args.usb_console and args.action == "dtb":
+        parser.error("--usb-console changes the kernel and requires --check or --build")
     if args.ref == "" or args.kernel == "":
         parser.error("the selected version must not be empty")
     return args
@@ -41,37 +45,45 @@ def arguments(argv):
 
 def menu():
     selection = []
+    usb_console = False
     while True:
         base, _ = locked_base((ROOT / "kernel.lock").read_text())
         print(f"\nSmokeMainline | {' '.join(selection) or base + ' | working tree'}")
         print("1  Clean build\n2  Incremental build\n3  DTB only\n4  Exit\n5  Check patches")
         print("R  Select patch revision    K  Try Linux version    D  Use defaults")
+        print(f"U  USB console for builds and checks [{'on' if usb_console else 'off'}]")
         key = input("Choice: ").strip().lower()
         if key == "4":
             return []
         if key in ACTIONS:
-            return ACTIONS[key] + selection
+            extra = ["--usb-console"] if usb_console and key != "3" else []
+            return ACTIONS[key] + selection + extra
         if key in ("r", "k"):
             prompt = "Trusted tag or commit: " if key == "r" else "Linux release tag: "
             value = input(prompt).strip()
             if value:
                 selection = ["--ref" if key == "r" else "--kernel", value]
+        elif key == "u":
+            usb_console = not usb_console
         elif key == "d":
             selection = []
+            usb_console = False
         else:
             print("Unknown choice", file=sys.stderr)
 
 
-def run_snapshot(repo, ref, action, clean):
+def run_snapshot(repo, ref, args):
     # A historical build must use the historical scripts too.
     commit = revision(repo, ref)
     print(f"Using patch revision {commit}", file=sys.stderr)
     with tempfile.TemporaryDirectory(prefix="smoke-recipe-") as directory:
         snapshot = export_recipe(repo, commit, Path(directory))
         env = dict(os.environ, SMOKE_REPO=str(repo), SMOKE_REVISION=commit)
-        cmd = [str(snapshot / "build.sh"), "--" + action]
-        if clean:
+        cmd = [str(snapshot / "build.sh"), "--" + args.action]
+        if args.clean:
             cmd.append("--clean")
+        if args.usb_console:
+            cmd.append("--usb-console")
         return subprocess.run(cmd, env=env, cwd=snapshot).returncode
 
 
@@ -97,7 +109,7 @@ def main(argv):
         repo = Path(os.environ.get("SMOKE_REPO", ROOT)).resolve()
         archived = os.environ.get("SMOKE_REVISION")
         if args.ref or (ci and not archived):
-            return run_snapshot(repo, args.ref or "HEAD", args.action, args.clean)
+            return run_snapshot(repo, args.ref or "HEAD", args)
 
         commit = archived or revision(repo, "HEAD")
         dirty = not archived and bool(git(repo, "status", "--porcelain", "--",
@@ -111,7 +123,7 @@ def main(argv):
         with tempfile.TemporaryDirectory(prefix="smoke-prep-", dir=cache) as directory:
             temp = Path(directory)
             stage = "prepare"
-            result = prepare(repo, ROOT, temp, args.kernel)
+            result = prepare(repo, ROOT, temp, args.kernel, usb_console=args.usb_console)
             result.info.update(patches_commit=commit, dirty=bool(dirty),
                                kernel_override=bool(args.kernel))
             print(f"Linux {result.info['linux']} | source {result.info['source_tree'][:12]}",

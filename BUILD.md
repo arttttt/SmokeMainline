@@ -47,6 +47,34 @@ a separate object directory. Clean builds clear this cache and keep completed
 outputs. Local changes to the recipe are allowed. A dirty build saves a copy
 of its inputs alongside the results.
 
+## Diagnose a boot without UART
+
+Press `U` in the menu before selecting a check or a full build. The equivalent
+commands for an LLVM build are
+
+```sh
+./build.sh --check --usb-console
+LLVM=1 ./build.sh --build --usb-console
+```
+
+The option applies [the USB console patch](patches/optional/usb-console.patch)
+after the normal series. This changes the source tree ID and the kernel release.
+To reproduce the build, use the same flag with `--ref`. The selection is recorded
+in `build-info.json`. A DTB-only build cannot enable the console.
+
+The debug kernel registers a CDC ACM serial gadget and sends kernel messages to
+`ttyGS0` and UARTD. On macOS, look for a new `/dev/cu.usbmodem*` port on the
+tablet's USB connection. Output starts once the controller and gadget are
+running. Early messages may be lost. This port provides kernel logs only.
+The gadget occupies the controller, so use a normal build for ConfigFS or ADB.
+
+Both configurations reserve space for four 64 KiB crash records and a 512 KiB
+console log. After a crash, check the first compatible system or recovery that
+boots after a warm reset. Copy `dmesg-ramoops-*` and `console-ramoops-*` from
+`/sys/fs/pstore/` before entering fastboot again. A power cycle or a bootloader
+pass can destroy the records. The logs are plain text and may contain private
+information.
+
 ## Revisit a build
 
 A commit on `patches` pins the exact Linux commit, the build scripts and the

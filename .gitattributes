@@ -1,2 +1,2 @@
 # A unified diff prefixes context with one space. Check the actual source with git apply.
-patches/*.patch whitespace=-blank-at-eol,-space-before-tab
+patches/**/*.patch whitespace=-blank-at-eol,-space-before-tab

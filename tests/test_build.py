@@ -16,7 +16,7 @@ from unittest.mock import patch
 PROJECT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT / "scripts"))
 import build
-from recipe import RecipeError, locked_base, series
+from recipe import RecipeError, USB_CONSOLE_PATCH, locked_base, series
 
 
 class InputTests(unittest.TestCase):
@@ -37,12 +37,27 @@ class InputTests(unittest.TestCase):
                     series(root)
             (root / "series").write_text("# config\n\npatches/a.patch\n")
             self.assertEqual(series(root), [Path("patches/a.patch")])
+            with self.assertRaisesRegex(RecipeError, "Missing patch"):
+                series(root, usb_console=True)
+            (root / "series").write_text("# empty\n")
+            with self.assertRaisesRegex(RecipeError, "Empty series"):
+                series(root, usb_console=True)
+            (root / "series").write_text(USB_CONSOLE_PATCH + "\n")
+            with self.assertRaisesRegex(RecipeError, "optional USB console"):
+                series(root)
 
     def test_menu_uses_cli_actions(self):
         for key, action in [("1", ["--build", "--clean"]), ("2", ["--build"]),
                             ("3", ["--dtb"]), ("4", []), ("5", ["--check"])]:
             with patch("builtins.input", return_value=key), contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(build.menu(), action)
+
+    def test_usb_console_selection(self):
+        for keys, expected in [("u5", ["--check", "--usb-console"]),
+                               ("u1", ["--build", "--clean", "--usb-console"]),
+                               ("ud2", ["--build"]), ("u3", ["--dtb"])]:
+            with patch("builtins.input", side_effect=keys), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(build.menu(), expected)
 
 
 # Validate the actual arguments, staging paths and handoff between invocations.
@@ -53,14 +68,21 @@ args = sys.argv[1:]
 def value(name):
     return next(x.split('=', 1)[1] for x in args if x.startswith(name+'='))
 assert value('ARCH') == 'arm'
-assert value('CROSS_COMPILE') == 'fake-'
+if os.getenv('LLVM'):
+    assert value('LLVM') == '1'
+    assert not any(x.startswith('CROSS_COMPILE=') for x in args)
+else:
+    assert value('CROSS_COMPILE') == 'fake-'
 src, obj = Path(args[args.index('-C')+1]), Path(value('O'))
 assert (src / 'arch/arm/configs/mocha_defconfig').is_file()
 assert src != obj
 if os.getenv('SIMULATE_FAILURE'):
     sys.exit(1)
 if 'mocha_defconfig' in args:
-    (obj / '.config').write_text('CONFIG_MODULES=y')
+    config = (src / 'arch/arm/configs/mocha_defconfig').read_text()
+    if os.getenv('DROP_USB'):
+        config = config.replace('CONFIG_U_SERIAL_CONSOLE=y', '')
+    (obj / '.config').write_text(config + 'CONFIG_MODULES=y\\n')
 elif 'modules_install' in args:
     mods = Path(value('INSTALL_MOD_PATH')) / 'lib/modules/test'
     mods.mkdir(parents=True)
@@ -91,7 +113,8 @@ class WorkflowTests(unittest.TestCase):
         self.repo = Path(tmp.name).resolve()
         tools = self.repo / "bin"
         tools.mkdir()
-        for name, script in [("make", FAKE_MAKE), ("fake-gcc", "#!/bin/sh\necho test\n")]:
+        for name, script in [("make", FAKE_MAKE), ("fake-gcc", "#!/bin/sh\necho test\n"),
+                             ("clang", "#!/bin/sh\necho fixture-llvm\n")]:
             (tools / name).write_text(script)
             (tools / name).chmod(0o755)
         self.env = {k: v for k, v in os.environ.items()
@@ -117,6 +140,13 @@ class WorkflowTests(unittest.TestCase):
         (self.repo / "patches/0001.patch").write_text(
             "--- /dev/null\n+++ b/arch/arm/configs/mocha_defconfig\n"
             "@@ -0,0 +1,2 @@\n+CONFIG_SYSVIPC=y\n+CONFIG_NO_HZ_IDLE=y\n")
+        usb = self.repo / USB_CONSOLE_PATCH
+        usb.parent.mkdir()
+        usb.write_text(
+            "--- a/arch/arm/configs/mocha_defconfig\n+++ b/arch/arm/configs/mocha_defconfig\n"
+            "@@ -1,2 +1,6 @@\n CONFIG_SYSVIPC=y\n CONFIG_NO_HZ_IDLE=y\n"
+            "+CONFIG_USB_G_SERIAL=y\n+CONFIG_U_SERIAL_CONSOLE=y\n"
+            "+CONFIG_USB_CHIPIDEA_UDC=y\n+CONFIG_CMDLINE_EXTEND=y\n")
         (self.repo / "kernel.lock").write_text(f"v9.1 {self.base}\n")
         self.git("add", "build.sh", "scripts", "series", "patches", "kernel.lock", ".gitignore")
         self.git("commit", "-qm", "Patch fixture")
@@ -162,10 +192,37 @@ class WorkflowTests(unittest.TestCase):
     def test_options_and_invalid_base(self):
         self.cli(code=2, CI="true")
         self.cli("--dtb", "--clean", code=2)
+        self.cli("--dtb", "--usb-console", code=2)
         self.cli("--check", "--ref", "HEAD", "--kernel", "v9.1", code=2)
         self.cli("--check", "--kernel", "v9.2", code=3)
         self.git("tag", "v9.1", "HEAD")
         self.cli("--check", code=3)
+
+    def test_usb_console_build_and_replay(self):
+        default = self.cli("--check")
+        debug = self.cli("--check", "--usb-console", CI="true")
+        self.assertFalse(default["usb_console"])
+        self.assertTrue(debug["usb_console"])
+        self.assertNotEqual(default["source_tree"], debug["source_tree"])
+        self.assertNotEqual(default["config_blob"], debug["config_blob"])
+        self.assertEqual(debug["patches"][:-1], default["patches"])
+        self.assertEqual(debug["patches"][-1]["file"], USB_CONSOLE_PATCH)
+        failed = self.cli("--build", "--usb-console", DROP_USB="1", code=5)
+        self.assertIn("CONFIG_U_SERIAL_CONSOLE", failed["error"])
+        self.assertFalse((self.repo / "output").exists())
+        (self.repo / USB_CONSOLE_PATCH).write_text("broken\n")
+        self.cli("--check", "--usb-console", code=4)
+        out = self.cli("--build", "--usb-console", "--ref", "smoke/snapshot",
+                       LLVM="1", CROSS_COMPILE="")
+        result = Path(out["output"])
+        info = json.loads((result / "build-info.json").read_text())
+        self.assertEqual(info["source_tree"], debug["source_tree"])
+        self.assertTrue(info["usb_console"])
+        self.assertEqual(info["toolchain"], ["LLVM=1"])
+        self.assertEqual(info["compiler"], "fixture-llvm")
+        self.assertIn("CONFIG_USB_G_SERIAL=y", (result / ".config").read_text())
+        normal = Path(self.cli("--build")["output"])
+        self.assertNotIn("CONFIG_USB_G_SERIAL", (normal / ".config").read_text())
 
     def test_build_cache_and_outputs(self):
         full = Path(self.cli("--build", "--clean")["output"])
