@@ -211,7 +211,10 @@ LLVM=1 ./build.sh --build --boot-gpu
 
 The script pins Mesa 26.3.2 and applies
 [upstream fix !45355](https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/45355)
-before cross-compiling the `nouveau` and `tegra` Gallium drivers.
+and the ordered [local Mesa patches](patches/mesa/series) before
+cross-compiling the `nouveau` and `tegra` Gallium drivers. Install
+`rsync` on the build host. The [GNOME build](DEBIAN.md#native-gnome-shell)
+uses a separate build directory with Wayland and GLVND.
 The runtime stays in the initramfs. `build-info.json` records the input
 hashes. Unset `MESA_RUNTIME` for kernel-only GPU diagnostics.
 
