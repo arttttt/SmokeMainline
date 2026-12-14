@@ -54,15 +54,39 @@ endian = 'little'
 c_args = ['-mcpu=cortex-a15', '-mfloat-abi=hard']
 cpp_args = ['-mcpu=cortex-a15', '-mfloat-abi=hard']
 EOF
-meson setup --reconfigure build "$src" --cross-file armhf.ini --prefix=/usr --libdir=lib \
+build=build
+stage=stage
+platform=
+glvnd=disabled
+case ${1:-} in
+    '') ;;
+    --desktop)
+        build=build-desktop
+        stage=stage-desktop
+        platform=wayland
+        glvnd=enabled
+        ;;
+    *) echo "Usage: $0 [--desktop]" >&2; exit 2 ;;
+esac
+meson setup --reconfigure "$build" "$src" --cross-file armhf.ini --prefix=/usr --libdir=lib \
     --buildtype=minsize --strip --wrap-mode=nofallback -Db_ndebug=true \
-    -Dplatforms= -Degl-native-platform=surfaceless -Dglx=disabled -Dglvnd=disabled \
+    -Dplatforms="$platform" -Degl-native-platform=surfaceless -Dglx=disabled -Dglvnd="$glvnd" \
     -Degl=enabled -Dgbm=enabled -Dgles2=enabled -Dgles1=disabled \
     -Dgallium-drivers=nouveau,tegra -Dvulkan-drivers= -Dllvm=disabled \
     -Dgallium-va=disabled -Dlibunwind=disabled -Dlmsensors=disabled \
     -Dzstd=disabled -Dshared-glapi=enabled
-ninja -C build -j "${JOBS:-6}"
-DESTDIR="$work/stage" meson install -C build --no-rebuild
+ninja -C "$build" -j "${JOBS:-6}"
+DESTDIR="$work/$stage" meson install -C "$build" --no-rebuild
+if [[ $glvnd == enabled ]]; then
+    out=$(mktemp -d "$work"/desktop.XXXXXXXX)
+    mkdir "$out/gbm"
+    cp -L "$stage"/usr/lib/{libgbm.so.1,libEGL_mesa.so.0,libgallium-$version.so} "$out/"
+    cp -L "$stage/usr/lib/gbm/dri_gbm.so" "$out/gbm/"
+    cp "$stage/usr/share/glvnd/egl_vendor.d/50_mesa.json" "$out/"
+    (cd "$out"; sha256sum ./*.so* gbm/*.so 50_mesa.json > SHA256SUMS)
+    echo "Desktop Mesa: $out"
+    exit 0
+fi
 # Collect the ARM runtime only. The kernel, module and firmware stay separate.
 clang --target=arm-linux-gnueabihf --sysroot="$sysroot" --gcc-toolchain="$sysroot/usr" \
     -mcpu=cortex-a15 -mfloat-abi=hard -fuse-ld=lld -Os -Wall -Werror -s \
