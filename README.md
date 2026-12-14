@@ -10,6 +10,6 @@
 </p>
 
 > [!IMPORTANT]
-> **Early bring-up.** Booting on the tablet is still unverified. No flashable image is available.
+> **Early bring-up.** A temporary boot reaches the diagnostic init with four CPUs online and USB control working. The display is still under investigation.
 
-[Build guide](BUILD.md) · [Patch series](series)
+[Build guide](BUILD.md) · [Driver support](DRIVERS.md) · [Patch series](series)
