@@ -71,8 +71,10 @@ def inputs(boot_gpu=False):
             path = root / (name + ".bin")
             if path.is_file():
                 data = path.read_bytes()
-            else:
+            elif Path(str(path) + ".zst").is_file():
                 data = subprocess.check_output(["zstd", "-dc", str(path) + ".zst"])
+            else:
+                raise ValueError(f"Missing GK20A firmware: {path} or {path}.zst")
             if not data:
                 raise ValueError(f"Empty GPU firmware: {name}")
             tools[path.name] = data

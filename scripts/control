@@ -34,12 +34,20 @@ load_gpu() {
         mod=${file##*/}
         mod=${mod#*-}
         name=$(printf '%s' "${mod%.ko}" | "$bb" tr - _)
-        [ -d "/sys/module/$name" ] && continue
-        if [ "$mod" = nouveau.ko ] && [ "$action" = gpu-trace ]; then
-            "$bb" insmod "$file" debug=trace
-        else
-            "$bb" insmod "$file"
-        fi || { reply "error load-$mod"; return 1; }
+        if [ -d "/sys/module/$name" ]; then
+            if [ "$mod" = nouveau.ko ] && [ "$action" != gpu ]; then
+                reply "error trace-requires-fresh-boot"
+                return 1
+            fi
+            continue
+        fi
+        case "$mod:$action" in
+            nouveau.ko:gpu-trace) set -- debug=trace ;;
+            # Preserve the stages around TOP without printing every table entry.
+            nouveau.ko:gpu-stages) set -- debug=trace,top=info ;;
+            *) set -- ;;
+        esac
+        "$bb" insmod "$file" "$@" || { reply "error load-$mod"; return 1; }
     done
     drm_nodes
     for node in /sys/class/drm/renderD*; do
@@ -121,7 +129,7 @@ serve() {
                     field "${dir##*/}.${file##*/}" "$file"
                 done
                 ;;
-            gpu|gpu-trace) load_gpu || continue ;;
+            gpu|gpu-trace|gpu-stages) load_gpu || continue ;;
             mesa|mesa-display) draw_test "$action" || continue ;;
             touch) sample_touch || continue ;;
             log)

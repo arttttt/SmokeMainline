@@ -12,7 +12,9 @@ import termios
 import time
 import tty
 
-COMMANDS = ("ping", "status", "log", "fastboot", "gpu", "gpu-trace", "touch", "mesa", "mesa-display")
+TIMEOUTS = {"ping": 5, "status": 5, "log": 5, "fastboot": 5, "touch": 65,
+            "gpu": 20, "gpu-trace": 35, "gpu-stages": 35, "mesa": 25, "mesa-display": 25}
+COMMANDS = tuple(TIMEOUTS)
 
 
 def exchange(fd, serial, command, timeout):
@@ -49,7 +51,9 @@ def exchange(fd, serial, command, timeout):
                 result.append(reply[5:])
 
 
-def request(port, serial, command, timeout=5):
+def request(port, serial, command, timeout=None):
+    if timeout is None:
+        timeout = TIMEOUTS.get(command, 5)
     fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
     try:
         original = termios.tcgetattr(fd)
@@ -73,7 +77,7 @@ def main():
     parser.add_argument("command", choices=COMMANDS)
     args = parser.parse_args()
     if args.timeout is None:
-        args.timeout = {"touch": 65, "gpu": 20, "gpu-trace": 35, "mesa": 25, "mesa-display": 25}.get(args.command, 5)
+        args.timeout = TIMEOUTS[args.command]
     if not 0 < args.timeout <= 300:
         parser.error("--timeout must be in (0, 300]")
     try:
