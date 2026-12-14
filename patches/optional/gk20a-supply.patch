@@ -1,15 +1,17 @@
-From 9b4417c7f7d3e37ecb42a9299861d201320111bc Mon Sep 17 00:00:00 2001
+From 83c6b985c9c0595b2fdc58082cba9ba622266f25 Mon Sep 17 00:00:00 2001
 From: arttttt <artem-bambalov@yandex.ru>
-Date: Mon, 14 Dec 2026 21:04:42 +0200
-Subject: [PATCH] ARM: dts: tegra: Request SMPS45 at boot for the Mi Pad GPU
- test
+Date: Mon, 14 Dec 2026 21:07:54 +0200
+Subject: [PATCH] ARM: dts: tegra: Allow SMPS45 to settle before accessing
+ GK20A
 
-GK20A can stall during initial register access even with FUSE clocked.
-Test a rail that is ready before Nouveau binds, as described by the
-board power tree. Keep the regulator free to shut down when unused.
-Do not change voltage limits or enable the GPU in normal images.
+GK20A can hang in Nouveau probe after enabling its Palmas supply.
+Powering it early avoids the failure, but leaves a dependency on when
+Nouveau loads relative to late regulator cleanup.
 
-Link: https://lkml.iu.edu/2509.1/07682.html
+Give the rail the settling time used for SMPS outputs on this platform
+at every enable. Leave the voltage and idle policy under DVFS control.
+
+Link: https://github.com/arttttt/SmokeR24.1-kernel/commit/8a53d2ce0265b1c6584cc21dc286248c2571a62b
 
 Assisted-by: LLM
 ---
@@ -17,14 +19,14 @@ Assisted-by: LLM
  1 file changed, 1 insertion(+)
 
 diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
-index 18c9cdf45eca83748b175febda67948015a347f9..cb01ce346bcd6e31e092d1f5d89360572f9589ab 100644
+index 18c9cdf45eca83748b175febda67948015a347f9..5d3d411f128e9896488830a08ed7a979a44d3fc1 100644
 --- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
 +++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
 @@ -1342,6 +1342,7 @@
  						regulator-name = "vdd_gpu";
  						regulator-min-microvolt = <700000>;
  						regulator-max-microvolt = <1400000>;
-+						regulator-boot-on;
++						regulator-enable-ramp-delay = <600>;
  					};
  
  					vddio_ddr: smps6 {
