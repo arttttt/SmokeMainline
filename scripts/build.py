@@ -1,0 +1,140 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Interactive and non-interactive entry points for the same build pipeline."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+import kbuild
+from recipe import RecipeError, export_recipe, git, locked_base, prepare, revision
+
+ROOT = Path(__file__).resolve().parents[1]
+ACTIONS = {"1": ["--build", "--clean"], "2": ["--build"], "3": ["--dtb"],
+           "5": ["--check"]}
+
+
+def arguments(argv):
+    parser = argparse.ArgumentParser(prog="./build.sh", description=__doc__, allow_abbrev=False)
+    modes = parser.add_mutually_exclusive_group(required=True)
+    for name, description in (
+        ("build", "build the kernel, DTB and modules"),
+        ("dtb", "build only the tablet DTB"),
+        ("check", "apply the patch series without compiling"),
+    ):
+        modes.add_argument("--" + name, dest="action", action="store_const",
+                           const=name, help=description)
+    parser.add_argument("--clean", action="store_true", help="start --build with an empty cache")
+    inputs = parser.add_mutually_exclusive_group()
+    inputs.add_argument("--ref", help="run a trusted patch revision (tag or commit)")
+    inputs.add_argument("--kernel", help="try a local Linux release tag without changing the lock")
+    args = parser.parse_args(argv)
+    if args.clean and args.action != "build":
+        parser.error("--clean requires --build")
+    if args.ref == "" or args.kernel == "":
+        parser.error("the selected version must not be empty")
+    return args
+
+
+def menu():
+    selection = []
+    while True:
+        base, _ = locked_base((ROOT / "kernel.lock").read_text())
+        print(f"\nSmokeMainline | {' '.join(selection) or base + ' | working tree'}")
+        print("1  Clean build\n2  Incremental build\n3  DTB only\n4  Exit\n5  Check patches")
+        print("R  Select patch revision    K  Try Linux version    D  Use defaults")
+        key = input("Choice: ").strip().lower()
+        if key == "4":
+            return []
+        if key in ACTIONS:
+            return ACTIONS[key] + selection
+        if key in ("r", "k"):
+            prompt = "Trusted tag or commit: " if key == "r" else "Linux release tag: "
+            value = input(prompt).strip()
+            if value:
+                selection = ["--ref" if key == "r" else "--kernel", value]
+        elif key == "d":
+            selection = []
+        else:
+            print("Unknown choice", file=sys.stderr)
+
+
+def run_snapshot(repo, ref, action, clean):
+    # A historical build must use the historical scripts too.
+    commit = revision(repo, ref)
+    print(f"Using patch revision {commit}", file=sys.stderr)
+    with tempfile.TemporaryDirectory(prefix="smoke-recipe-") as directory:
+        snapshot = export_recipe(repo, commit, Path(directory))
+        env = dict(os.environ, SMOKE_REPO=str(repo), SMOKE_REVISION=commit)
+        cmd = [str(snapshot / "build.sh"), "--" + action]
+        if clean:
+            cmd.append("--clean")
+        return subprocess.run(cmd, env=env, cwd=snapshot).returncode
+
+
+def emit(data, interactive):
+    if interactive:
+        print(f"{data['status']} | {data['linux']} | {data['source_tree'][:12]}")
+        if "output" in data:
+            print(data["output"])
+    else:
+        print(json.dumps(data, separators=(",", ":")))
+
+
+def main(argv):
+    ci = os.environ.get("CI", "").lower() not in ("", "0", "no", "false")
+    interactive = not argv and not ci and sys.stdin.isatty() and sys.stdout.isatty()
+    stage = "inputs"
+    try:
+        if interactive:
+            argv = menu()
+            if not argv:
+                return 0
+        args = arguments(argv)
+        repo = Path(os.environ.get("SMOKE_REPO", ROOT)).resolve()
+        archived = os.environ.get("SMOKE_REVISION")
+        if args.ref or (ci and not archived):
+            return run_snapshot(repo, args.ref or "HEAD", args.action, args.clean)
+
+        commit = archived or revision(repo, "HEAD")
+        dirty = not archived and bool(git(repo, "status", "--porcelain", "--",
+                                          "build.sh", "scripts", "series", "patches", "kernel.lock"))
+        cache = None
+        if args.action != "check":
+            cache = repo / ".smoke"
+            if cache.is_symlink() or (repo / "output").is_symlink():
+                raise RecipeError("Build directories cannot be symlinks")
+            cache.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="smoke-prep-", dir=cache) as directory:
+            temp = Path(directory)
+            stage = "prepare"
+            result = prepare(repo, ROOT, temp, args.kernel)
+            result.info.update(patches_commit=commit, dirty=bool(dirty),
+                               kernel_override=bool(args.kernel))
+            print(f"Linux {result.info['linux']} | source {result.info['source_tree'][:12]}",
+                  file=sys.stderr)
+            summary = dict(result.info)
+            if args.action == "check":
+                summary.update(status="prepared")
+            else:
+                stage = "build"
+                dest = kbuild.build(repo, ROOT, result, temp, args.action, args.clean)
+                summary.update(status="built", output=str(dest), action=args.action)
+            emit(summary, interactive)
+            return 0
+    except (OSError, ValueError, RecipeError, RuntimeError, subprocess.CalledProcessError) as exc:
+        code = exc.code if isinstance(exc, RecipeError) else (5 if stage == "build" else 3)
+        print(f"{stage}: {exc}", file=sys.stderr)
+        if not interactive:
+            print(json.dumps({"status": "error", "stage": stage, "code": code, "error": str(exc)}))
+        return code
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except (KeyboardInterrupt, EOFError):
+        sys.exit(130)

@@ -1,0 +1,182 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Integration checks use a tiny Linux fixture, never a kernel compiler."""
+
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+PROJECT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT / "scripts"))
+import build
+from recipe import RecipeError, locked_base, series
+
+
+class InputTests(unittest.TestCase):
+    def test_bad_lock(self):
+        for text in ("", "v7.3.9 deadbeef", "7.3 " + "1" * 40, "v7.3 " + "g" * 40):
+            with self.subTest(text=text), self.assertRaises(RecipeError):
+                locked_base(text)
+
+    def test_paths_and_order(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "patches").mkdir()
+            (root / "patches/a.patch").touch()
+            for value in ("", "/etc/test.patch", "patches/../a.patch", "patches/n.patch",
+                          "patches/a.patch\npatches/a.patch"):
+                (root / "series").write_text(value)
+                with self.subTest(value=value), self.assertRaises(RecipeError):
+                    series(root)
+            (root / "series").write_text("# config\n\npatches/a.patch\n")
+            self.assertEqual(series(root), [Path("patches/a.patch")])
+
+    def test_menu_uses_cli_actions(self):
+        for key, action in [("1", ["--build", "--clean"]), ("2", ["--build"]),
+                            ("3", ["--dtb"]), ("4", []), ("5", ["--check"])]:
+            with patch("builtins.input", return_value=key), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(build.menu(), action)
+
+
+# Validate the actual arguments, staging paths and handoff between invocations.
+FAKE_MAKE = """#!/usr/bin/env python3
+from pathlib import Path
+import os, sys
+args = sys.argv[1:]
+def value(name):
+    return next(x.split('=', 1)[1] for x in args if x.startswith(name+'='))
+assert value('ARCH') == 'arm'
+assert value('CROSS_COMPILE') == 'fake-'
+src, obj = Path(args[args.index('-C')+1]), Path(value('O'))
+assert (src / 'arch/arm/configs/mocha_defconfig').is_file()
+assert src != obj
+if os.getenv('SIMULATE_FAILURE'):
+    sys.exit(1)
+if 'mocha_defconfig' in args:
+    (obj / '.config').write_text('CONFIG_MODULES=y')
+elif 'modules_install' in args:
+    mods = Path(value('INSTALL_MOD_PATH')) / 'lib/modules/test'
+    mods.mkdir(parents=True)
+    (mods / 'wifi.ko').touch()
+    (mods / 'build').symlink_to(obj)
+else:
+    target = 'nvidia/tegra124-xiaomi-mocha.dtb'
+    assert target in args
+    dtb = obj / 'arch/arm/boot/dts' / target
+    dtb.parent.mkdir(parents=True, exist_ok=True)
+    dtb.touch()
+    if 'zImage' in args:
+        assert 'modules' in args
+        (obj / 'arch/arm/boot/zImage').touch()
+        (obj / 'include/config').mkdir(parents=True, exist_ok=True)
+        (obj / 'include/config/kernel.release').write_text('test')
+"""
+
+
+class WorkflowTests(unittest.TestCase):
+    def git(self, *args):
+        return subprocess.check_output(["git", *args], env=self.env, cwd=self.repo,
+                                       text=True).strip()
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.repo = Path(tmp.name).resolve()
+        tools = self.repo / "bin"
+        tools.mkdir()
+        for name, script in [("make", FAKE_MAKE), ("fake-gcc", "#!/bin/sh\necho test\n")]:
+            (tools / name).write_text(script)
+            (tools / name).chmod(0o755)
+        self.env = {k: v for k, v in os.environ.items()
+                    if not k.startswith(("GIT_", "SMOKE_"))}
+        self.env.update(PATH=str(tools) + os.pathsep + os.environ["PATH"], CI="false",
+                        LLVM="", CROSS_COMPILE="fake-", GIT_CONFIG_GLOBAL=os.devnull,
+                        GIT_CONFIG_NOSYSTEM="1")
+        self.git("init", "-q")
+        self.git("config", "user.name", "Fixture")
+        self.git("config", "user.email", "fixture@example.invalid")
+        (self.repo / "Makefile").write_text(
+            "VERSION = 9\nPATCHLEVEL = 1\nSUBLEVEL = 0\nEXTRAVERSION =\n")
+        self.git("add", "Makefile")
+        self.git("commit", "-qm", "Linux fixture")
+        self.base = self.git("rev-parse", "HEAD")
+        for name in ("build.sh", "series", ".gitignore"):
+            shutil.copy2(PROJECT / name, self.repo)
+        for folder in ("scripts", "patches"):
+            shutil.copytree(PROJECT / folder, self.repo / folder,
+                            ignore=shutil.ignore_patterns("__pycache__"))
+        (self.repo / "kernel.lock").write_text(f"v9.1 {self.base}\n")
+        self.git("add", "build.sh", "scripts", "series", "patches", "kernel.lock", ".gitignore")
+        self.git("commit", "-qm", "Patch fixture")
+        self.head = self.git("rev-parse", "HEAD")
+        self.git("tag", "smoke/snapshot")
+
+    def cli(self, *args, code=0, **env):
+        result = subprocess.run(["./build.sh", *args], cwd=self.repo, env={**self.env, **env},
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, code, result.stderr)
+        if code != 2:
+            return json.loads(result.stdout)
+
+    def test_check_and_historical_inputs(self):
+        original = self.cli("--check")
+        self.assertEqual(original["linux_commit"], self.base)
+        self.assertFalse(original["dirty"])
+        self.assertFalse((self.repo / ".smoke").exists())
+        (self.repo / "series").write_text("patches/bad.patch\n")
+        self.cli("--check", code=3)
+        (self.repo / "patches/bad.patch").write_text("broken\n")
+        self.cli("--check", code=4)
+        self.assertEqual(original, self.cli("--check", "--ref", "smoke/snapshot"))
+        self.assertEqual(original, self.cli("--check", CI="true"))
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.head)
+        self.assertEqual((self.repo / "series").read_text(), "patches/bad.patch\n")
+
+    def test_series_depends_on_previous_patch(self):
+        second = self.repo / "patches/0002.patch"
+        path = "arch/arm/configs/mocha_defconfig"
+        second.write_text(f"--- a/{path}\n+++ b/{path}\n@@ -1,2 +1,3 @@\n"
+                          "+# fixture\n CONFIG_SYSVIPC=y\n CONFIG_NO_HZ_IDLE=y\n")
+        original = self.cli("--check")
+        order = self.repo / "series"
+        first = order.read_text()
+        order.write_text(first + "patches/0002.patch\n")
+        modified = self.cli("--check")
+        self.assertNotEqual(original["source_tree"], modified["source_tree"])
+        self.assertTrue(modified["dirty"])
+        order.write_text("patches/0002.patch\n" + first)
+        self.cli("--check", code=4)
+
+    def test_options_and_invalid_base(self):
+        self.cli(code=2, CI="true")
+        self.cli("--dtb", "--clean", code=2)
+        self.cli("--check", "--ref", "HEAD", "--kernel", "v9.1", code=2)
+        self.cli("--check", "--kernel", "v9.2", code=3)
+        self.git("tag", "v9.1", "HEAD")
+        self.cli("--check", code=3)
+
+    def test_build_cache_and_outputs(self):
+        full = Path(self.cli("--build", "--clean")["output"])
+        self.assertTrue((full / "zImage").exists())
+        self.assertTrue((full / "lib/modules/test/wifi.ko").exists())
+        self.assertFalse((full / "lib/modules/test/build").is_symlink())
+        info = json.loads((full / "build-info.json").read_text())
+        self.assertIn("tegra124-xiaomi-mocha.dtb", info["sha256"])
+        marker = self.repo / ".smoke/obj/keep"
+        marker.touch()
+        dtb = Path(self.cli("--dtb")["output"])
+        self.assertTrue(marker.exists())
+        self.assertTrue((dtb / "tegra124-xiaomi-mocha.dtb").exists())
+        self.assertFalse((dtb / "zImage").exists())
+        self.assertFalse((dtb / "lib").exists())
+        self.cli("--build", "--clean", code=5, SIMULATE_FAILURE="1")
+        self.assertFalse(marker.exists())
+        self.assertEqual(set((self.repo / "output").iterdir()), {full, dtb})
+        self.assertFalse(self.git("status", "--porcelain", "--untracked-files=no"))
