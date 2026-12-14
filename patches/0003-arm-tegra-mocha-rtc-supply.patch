@@ -1,0 +1,28 @@
+From 73151e1ca5e0a9cda4fb139e256a8c8b837e0978 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Mon, 14 Dec 2026 18:06:50 +0200
+Subject: [PATCH] ARM: dts: tegra: Keep the Mocha RTC supply at a fixed 950 mV
+
+The working Mi Pad configuration uses a fixed RTC voltage.
+The Palmas driver changes LDO8 tracking before
+programming the new selector. Avoid switching modes on this live
+supply during probe. Preserve the existing voltage constraints and
+the always-on and boot-on flags.
+
+Assisted-by: LLM
+---
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 1 -
+ 1 file changed, 1 deletion(-)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index 9bd1b516a648dbae1964a48f29370e0294262cd9..3f9cf0b534be889a99383e4d35c0aa91fab91448 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -1468,7 +1468,6 @@
+ 						regulator-max-microvolt = <950000>;
+ 						regulator-always-on;
+ 						regulator-boot-on;
+-						ti,enable-ldo8-tracking;
+ 					};
+ 
+ 					vddio_usd: ldo9 {
