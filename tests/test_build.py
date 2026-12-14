@@ -107,11 +107,16 @@ class WorkflowTests(unittest.TestCase):
         self.git("add", "Makefile")
         self.git("commit", "-qm", "Linux fixture")
         self.base = self.git("rev-parse", "HEAD")
-        for name in ("build.sh", "series", ".gitignore"):
+        for name in ("build.sh", ".gitignore"):
             shutil.copy2(PROJECT / name, self.repo)
-        for folder in ("scripts", "patches"):
-            shutil.copytree(PROJECT / folder, self.repo / folder,
-                            ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(PROJECT / "scripts", self.repo / "scripts",
+                        ignore=shutil.ignore_patterns("__pycache__"))
+        # This fixture has no board sources. Give it its own matching series.
+        (self.repo / "patches").mkdir()
+        (self.repo / "series").write_text("patches/0001.patch\n")
+        (self.repo / "patches/0001.patch").write_text(
+            "--- /dev/null\n+++ b/arch/arm/configs/mocha_defconfig\n"
+            "@@ -0,0 +1,2 @@\n+CONFIG_SYSVIPC=y\n+CONFIG_NO_HZ_IDLE=y\n")
         (self.repo / "kernel.lock").write_text(f"v9.1 {self.base}\n")
         self.git("add", "build.sh", "scripts", "series", "patches", "kernel.lock", ".gitignore")
         self.git("commit", "-qm", "Patch fixture")
