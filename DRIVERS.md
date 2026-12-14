@@ -23,6 +23,30 @@ a patch. Check the [existing drivers](#existing-drivers) before starting a port.
 | [Debian on eMMC](DEBIAN.md) | With [the block device check](https://github.com/arttttt/SmokeMainline/commit/9ad26640bd5b1f559b759a8b613612279ec70a6e), kernel `7.3.9-smoke-dd57505cff7e` started Debian 13 armhf both from a temporary boot image and from the installed boot partition. The USB ECM interface provided SSH. systemd reported a 30-second hardware watchdog. |
 | [Weston](rootfs/files/usr/local/sbin/smoke-weston) | Weston 14.0.2 used EGL 1.5, OpenGL ES 3.2 and Mesa 26.3.2 with renderer `tegra`. Both Weston and `weston-simple-egl` had the GK20A render node open. The client loaded Debian Mesa 25.0.7. The rotating triangle was visible. [Scale 2](rootfs/files/etc/xdg/weston/weston.ini) yields 768 × 1024 logical pixels at 1536 × 2048, 60 Hz. |
 | Sharp startup regression | The panel stayed dark on two temporary boots despite active bias detection. In one case even a colored console pattern was invisible before starting Nouveau. Blanking and unblanking restored the picture with brightness 31. The installed image also showed a readable console on a separate boot. This does not isolate a boot method as the cause. |
+| [Initial DSI handoff experiment](https://github.com/arttttt/SmokeMainline/commit/41a74f59313bc0e1b964c9d3dbd206e5adfaf48d) | On `7.3.9-smoke-53f032892269` the first powered DSI host was detected. Disconnecting video before calibration still left the panel dark. Cycling only LP8556 from 31 to 0 and back with DSI active did not restore the test pattern. |
+| [DC stop request](https://github.com/arttttt/SmokeMainline/commit/37f4c17d45ce2861d70566bf2aed9debfabc8f76) | With the same DTB, kernel config and init as [the control](https://github.com/arttttt/SmokeMainline/commit/ee233b127a4776b924d71f903f45945353d53818), `7.3.9-smoke-c486775ad866` cleared `GENERAL_ACT_REQ` before calibration on two boots. A temporary boot displayed console stripes on both halves. The installed boot showed Weston at scale 2, also on both halves. Neither run needed a manual blank. The control was visible once too. More boots are needed to measure reliability. |
+
+## Frame timing at display startup
+
+There are two distinct synchronization points in the reference code.
+
+* [Mocha requests a flip when registering fbdev](https://github.com/arttttt/SmokeR24.1-kernel/blob/ab205e8e377d892bcc24982de8aa510f8ca33546/arch/arm/boot/dts/tegra124-mocha.dts#L125).
+  The [framebuffer registration](https://github.com/arttttt/SmokeR24.1-kernel/blob/ab205e8e377d892bcc24982de8aa510f8ca33546/drivers/video/tegra/fb.c#L1135-L1140)
+  waits for the pending window update. In continuous mode the
+  [frame-end handler](https://github.com/arttttt/SmokeR24.1-kernel/blob/ab205e8e377d892bcc24982de8aa510f8ca33546/drivers/video/tegra/dc/dc.c#L4325-L4346)
+  calls [the window completion check](https://github.com/arttttt/SmokeR24.1-kernel/blob/ab205e8e377d892bcc24982de8aa510f8ca33546/drivers/video/tegra/dc/window.c#L1292-L1328).
+* During [full DSI initialization](https://github.com/arttttt/SmokeR24.1-kernel/blob/ab205e8e377d892bcc24982de8aa510f8ca33546/drivers/video/tegra/dc/dsi.c#L2846-L2859),
+  the [stop sequence](https://github.com/arttttt/SmokeR24.1-kernel/blob/ab205e8e377d892bcc24982de8aa510f8ca33546/drivers/video/tegra/dc/dsi.c#L1831-L1847)
+  checks when the DC consumes the stop request, with a two-frame timeout.
+  [The already initialized path](https://github.com/arttttt/SmokeR24.1-kernel/blob/ab205e8e377d892bcc24982de8aa510f8ca33546/drivers/video/tegra/dc/dsi.c#L4276-L4341)
+  can keep the existing stream and recalibrate pads.
+
+[Patch 0018](patches/0018-drm-tegra-dsi-firmware-stream.patch) addresses the
+second case. An enabled DSI host does not establish that the bootloader
+stream survived. The [Linux DC probe](https://github.com/arttttt/SmokeMainline/blob/d88db0afbbce4f1e9d73fcd16ec4ed872b6a5bc5/drivers/gpu/drm/tegra/dc.c#L3322-L3352)
+already resets the head before its first modeset. Check active DC mode
+and idle state on each DSI host if the problem recurs. Keep the visual
+result separate from the log confirming that the request cleared.
 
 ## Open driver gaps
 
