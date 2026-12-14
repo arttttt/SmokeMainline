@@ -127,9 +127,11 @@ def build(repo, recipe, prepared, temp, action, clean):
         make("mocha_defconfig")
         if prepared.info["usb_console"]:
             config = (obj / ".config").read_text().splitlines()
-            for option in ("USB_CHIPIDEA_UDC", "USB_G_SERIAL", "U_SERIAL_CONSOLE", "CMDLINE_EXTEND"):
+            for option in ("USB_CHIPIDEA_UDC", "USB_G_SERIAL", "U_SERIAL_CONSOLE",
+                           "CMDLINE_EXTEND", "VT_CONSOLE", "DRM_FBDEV_EMULATION",
+                           "DRM_CLIENT_DEFAULT_FBDEV", "FRAMEBUFFER_CONSOLE", "FONT_TER16x32"):
                 if f"CONFIG_{option}=y" not in config:
-                    raise RuntimeError(f"USB console requires built-in CONFIG_{option}")
+                    raise RuntimeError(f"Debug consoles require built-in CONFIG_{option}")
         if action == "dtb":
             make(DTB)
         else:

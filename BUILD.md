@@ -62,8 +62,11 @@ after the normal series. This changes the source tree ID and the kernel release.
 To reproduce the build, use the same flag with `--ref`. The selection is recorded
 in `build-info.json`. A DTB-only build cannot enable the console.
 
-The debug kernel registers a CDC ACM serial gadget and sends kernel messages to
-`ttyGS0` and UARTD. On macOS, look for a new `/dev/cu.usbmodem*` port on the
+The debug kernel sends messages to the tablet display (`tty0`), CDC ACM
+(`ttyGS0`) and UARTD. Screen output depends on the Tegra DRM driver, the DSI
+panel and the backlight. Use `fbcon=font:TER16x32` for larger text.
+
+On macOS, look for a new `/dev/cu.usbmodem*` port on the
 tablet's USB connection. Output starts once the controller and gadget are
 running. Early messages may be lost. This port provides kernel logs only.
 The gadget occupies the controller, so use a normal build for ConfigFS or ADB.

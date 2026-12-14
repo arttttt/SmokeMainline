@@ -80,8 +80,8 @@ if os.getenv('SIMULATE_FAILURE'):
     sys.exit(1)
 if 'mocha_defconfig' in args:
     config = (src / 'arch/arm/configs/mocha_defconfig').read_text()
-    if os.getenv('DROP_USB'):
-        config = config.replace('CONFIG_U_SERIAL_CONSOLE=y', '')
+    if os.getenv('DROP_CONFIG'):
+        config = config.replace('CONFIG_' + os.environ['DROP_CONFIG'] + '=y', '')
     (obj / '.config').write_text(config + 'CONFIG_MODULES=y\\n')
 elif 'modules_install' in args:
     mods = Path(value('INSTALL_MOD_PATH')) / 'lib/modules/test'
@@ -144,9 +144,12 @@ class WorkflowTests(unittest.TestCase):
         usb.parent.mkdir()
         usb.write_text(
             "--- a/arch/arm/configs/mocha_defconfig\n+++ b/arch/arm/configs/mocha_defconfig\n"
-            "@@ -1,2 +1,6 @@\n CONFIG_SYSVIPC=y\n CONFIG_NO_HZ_IDLE=y\n"
+            "@@ -1,2 +1,11 @@\n CONFIG_SYSVIPC=y\n CONFIG_NO_HZ_IDLE=y\n"
             "+CONFIG_USB_G_SERIAL=y\n+CONFIG_U_SERIAL_CONSOLE=y\n"
-            "+CONFIG_USB_CHIPIDEA_UDC=y\n+CONFIG_CMDLINE_EXTEND=y\n")
+            "+CONFIG_USB_CHIPIDEA_UDC=y\n+CONFIG_CMDLINE_EXTEND=y\n"
+            "+CONFIG_VT_CONSOLE=y\n+CONFIG_DRM_FBDEV_EMULATION=y\n"
+            "+CONFIG_DRM_CLIENT_DEFAULT_FBDEV=y\n+CONFIG_FRAMEBUFFER_CONSOLE=y\n"
+            "+CONFIG_FONT_TER16x32=y\n")
         (self.repo / "kernel.lock").write_text(f"v9.1 {self.base}\n")
         self.git("add", "build.sh", "scripts", "series", "patches", "kernel.lock", ".gitignore")
         self.git("commit", "-qm", "Patch fixture")
@@ -207,8 +210,9 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotEqual(default["config_blob"], debug["config_blob"])
         self.assertEqual(debug["patches"][:-1], default["patches"])
         self.assertEqual(debug["patches"][-1]["file"], USB_CONSOLE_PATCH)
-        failed = self.cli("--build", "--usb-console", DROP_USB="1", code=5)
-        self.assertIn("CONFIG_U_SERIAL_CONSOLE", failed["error"])
+        for option in ("U_SERIAL_CONSOLE", "FRAMEBUFFER_CONSOLE"):
+            failed = self.cli("--build", "--usb-console", DROP_CONFIG=option, code=5)
+            self.assertIn("CONFIG_" + option, failed["error"])
         self.assertFalse((self.repo / "output").exists())
         (self.repo / USB_CONSOLE_PATCH).write_text("broken\n")
         self.cli("--check", "--usb-console", code=4)

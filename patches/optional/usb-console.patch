@@ -1,36 +1,45 @@
-From 6f623a89cd504226b9cc20f0e154b57c4612ad94 Mon Sep 17 00:00:00 2001
+From e4c587d0090e0ec9227eb1c934013d7c058f2f52 Mon Sep 17 00:00:00 2001
 From: arttttt <artem-bambalov@yandex.ru>
-Date: Mon, 14 Dec 2026 17:00:19 +0200
-Subject: [PATCH] ARM: configs: Enable USB console output for Xiaomi Mi Pad
- bring-up
+Date: Mon, 14 Dec 2026 17:14:32 +0200
+Subject: [PATCH] ARM: configs: Enable display and USB logs for Xiaomi Mi Pad
 
 Register a CDC ACM function when the device controller probes. Route
-kernel output to ttyGS0 and keep UARTD as the preferred console. Extend
-the boot arguments so that the bootloader can still pass the root
-device and initramfs options.
+messages to the framebuffer console and ttyGS0 as well as UARTD.
+Include a 16x32 font for the 1536x2048 panel. Keep the bootloader
+arguments so the test image can select the font and initial process.
 
 Use this configuration only for diagnostics. The serial gadget claims
 the USB controller before userspace can bind a configfs gadget.
 
 Assisted-by: LLM
 ---
- arch/arm/configs/mocha_defconfig | 4 ++++
- 1 file changed, 4 insertions(+)
+ arch/arm/configs/mocha_defconfig | 7 +++++++
+ 1 file changed, 7 insertions(+)
 
 diff --git a/arch/arm/configs/mocha_defconfig b/arch/arm/configs/mocha_defconfig
-index 499a2242dbbdc98e3b5bde561fc72e19f25c2b3c..5cd4dc1679ed6c650fbf0bd7ed79a60aae136634 100644
+index 499a2242dbbdc98e3b5bde561fc72e19f25c2b3c..266906eacab498e4fe8adfbb87fd3b24305744e0 100644
 --- a/arch/arm/configs/mocha_defconfig
 +++ b/arch/arm/configs/mocha_defconfig
 @@ -20,6 +20,8 @@ CONFIG_ARCH_TEGRA=y
  CONFIG_ARM_ERRATA_798181=y
  CONFIG_SMP=y
  CONFIG_HIGHMEM=y
-+CONFIG_CMDLINE="console=ttyGS0 console=ttyS0,115200n8 log_buf_len=1M loglevel=7"
++CONFIG_CMDLINE="console=tty0 console=ttyGS0 console=ttyS0,115200n8 log_buf_len=1M loglevel=7"
 +CONFIG_CMDLINE_EXTEND=y
  CONFIG_CPU_FREQ=y
  CONFIG_CPU_FREQ_DEFAULT_GOV_ONDEMAND=y
  CONFIG_CPU_FREQ_GOV_USERSPACE=y
-@@ -155,6 +157,8 @@ CONFIG_USB_CHIPIDEA_HOST=y
+@@ -132,6 +134,9 @@ CONFIG_FB=y
+ CONFIG_BACKLIGHT_CLASS_DEVICE=y
+ CONFIG_BACKLIGHT_LP855X=y
+ CONFIG_FRAMEBUFFER_CONSOLE_ROTATION=y
++CONFIG_FONTS=y
++CONFIG_FONT_8x16=y
++CONFIG_FONT_TER16x32=y
+ CONFIG_LOGO=y
+ CONFIG_SOUND=y
+ CONFIG_SND=y
+@@ -155,6 +160,8 @@ CONFIG_USB_CHIPIDEA_HOST=y
  # CONFIG_USB_CHIPIDEA_IMX is not set
  # CONFIG_USB_CHIPIDEA_GENERIC is not set
  CONFIG_USB_GADGET=y
