@@ -1,0 +1,52 @@
+From 6988bbaaa6634c8798b74a1db633794acc2b710d Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Mon, 14 Dec 2026 20:44:14 +0200
+Subject: [PATCH] drm/nouveau: Request coherent system memory for channel
+ progress
+
+The CPU polls the semaphore written at the end of each batch without
+an intervening buffer ownership transfer. A cached mapping on a
+non-coherent machine can retain old GET values until cache eviction.
+On GK20A this coincides with repeated nv50cal_space timeouts during
+a sustained GLES workload.
+
+Share the system-memory policy of the DMA push buffer. Keep progress
+in system memory even when the push buffer itself is placed in VRAM.
+
+Fixes: 862450a85b85 ("drm/nouveau/gf100-: track chan progress with non-WFI semaphore release")
+
+Assisted-by: LLM
+---
+ drivers/gpu/drm/nouveau/nouveau_chan.c | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/gpu/drm/nouveau/nouveau_chan.c b/drivers/gpu/drm/nouveau/nouveau_chan.c
+index f142f6310596662bbd91519df8cbb315d5627850..8cdb127beb5be8f80f596fb8d1d8dd043482acb6 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_chan.c
++++ b/drivers/gpu/drm/nouveau/nouveau_chan.c
+@@ -149,6 +149,7 @@ static int
+ nouveau_channel_prep(struct nouveau_cli *cli,
+ 		     u32 size, struct nouveau_channel **pchan)
+ {
++	const u32 coherent_gart = NOUVEAU_GEM_DOMAIN_GART | NOUVEAU_GEM_DOMAIN_COHERENT;
+ 	struct nouveau_drm *drm = cli->drm;
+ 	struct nvif_device *device = &cli->device;
+ 	struct nv_dma_v0 args = {};
+@@ -165,7 +166,7 @@ nouveau_channel_prep(struct nouveau_cli *cli,
+ 	atomic_set(&chan->killed, 0);
+ 
+ 	/* allocate memory for dma push buffer */
+-	target = NOUVEAU_GEM_DOMAIN_GART | NOUVEAU_GEM_DOMAIN_COHERENT;
++	target = coherent_gart;
+ 	if (nouveau_vram_pushbuf)
+ 		target = NOUVEAU_GEM_DOMAIN_VRAM;
+ 
+@@ -199,6 +200,7 @@ nouveau_channel_prep(struct nouveau_cli *cli,
+ 		chan->push.addr = chan->push.vma->addr;
+ 
+ 		if (device->info.family >= NV_DEVICE_INFO_V0_FERMI) {
+-			return nouveau_bo_new_map_gpu(cli, NOUVEAU_GEM_DOMAIN_GART, PAGE_SIZE,
++			/* CPU polls GET and GP_GET written by the GPU without a DMA sync. */
++			return nouveau_bo_new_map_gpu(cli, coherent_gart, PAGE_SIZE,
+ 						      &chan->sema.bo, &chan->sema.vma);
+ 		}

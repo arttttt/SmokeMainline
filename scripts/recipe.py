@@ -97,6 +97,8 @@ def series(recipe, usb_console=False, boot_watchdog=False, boot_gpu=False):
                                 (GPU_PATCH, boot_gpu, "GK20A"),
                                 ("patches/optional/tegra124-gpu-fuse.patch", boot_gpu, "GPU clock"),
                                 ("patches/optional/nouveau-fuse.patch", boot_gpu, "Nouveau clock"),
+                                ("patches/optional/nouveau-channel-progress.patch", boot_gpu,
+                                 "Nouveau channel progress"),
                                 (BOOT_WATCHDOG_PATCH, boot_watchdog, "boot watchdog")):
         if Path(path) in map(Path, lines):
             raise RecipeError(f"Keep the optional {name} patch out of the default series")
