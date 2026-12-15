@@ -1,5 +1,7 @@
 # Debian on Mi Pad
 
+See the [installation guide](INSTALL.md) for the GNOME image. The instructions below describe the USB development system unless explicitly marked public.
+
 Use the `patches` branch. The tablet boots from eMMC and exposes SSH over
 USB Ethernet. The kernel, DTB, GPU modules and firmware travel together
 in `boot-test.img`. SmokeMesa lives in Debian. You can test another kernel with
@@ -243,3 +245,42 @@ systemctl start smoke-weston
 
 Record whether the picture returned. This sequence stops the active
 Wayland session and affects any clients connected to it.
+
+## Build a public GNOME candidate
+
+Build on the Linux server inside Docker. Use the same MKBOOTIMG,
+BUSYBOX, GK20A firmware and SMOKE_MESA_DEBS inputs as above. Point
+SMOKE_WIRELESS at the Mi Pad wireless directory of the Android vendor
+tree. The HCD goes in the boot image for the built-in Bluetooth driver.
+The rootfs uses the board NVRAM and the paired SDIO firmware and CLM
+in Debian. Check distribution permissions before sharing device files.
+
+```sh
+unset SMOKE_SSH_KEY
+export SMOKE_WIRELESS=/path/to/vendor/nvidia/shield/mocha/wireless
+LLVM=1 ./build.sh --build --boot-debian
+./scripts/release.sh /absolute/path/to/the/output/directory
+```
+
+The last command takes the output directory from the build summary.
+It verifies the boot and module inputs, reads the committed recipe,
+builds GNOME in Docker and checks the sparse ext4 round trip. It prints
+a local candidate directory with the two images, package list, revisions,
+installation guide and checksums. There is no upload or flash step.
+
+### Package maintenance
+
+APT pins Debian Mesa and generic kernel replacements below zero.
+Holds protect the installed five SmokeMesa binaries and
+`smokemainline-kernel`. A pre-install hook checks the actual package
+archives, including explicit local files. This is a guard against
+unintentional replacement. An administrator with root access can still
+use dpkg directly or change the policy.
+
+For a coordinated update, build and test a new pair using the intended
+SmokeMesa directory and the modules from the same boot build. On a
+development tablet only, stage the verified local packages, keep the old
+boot image and modules available for rollback, update the local packages
+together with dpkg, restore the six holds, and test the matched kernel
+temporarily before replacing boot. The public installation guide only
+describes fresh installs. Do not use a userdata flash as an in-place update.

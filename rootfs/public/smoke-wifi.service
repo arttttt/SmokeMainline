@@ -6,6 +6,7 @@ Before=NetworkManager.service
 
 [Service]
 Type=oneshot
+ExecStart=/usr/sbin/iw reg reload
 ExecStart=/usr/sbin/modprobe brcmfmac-wcc
 RemainAfterExit=yes
 
