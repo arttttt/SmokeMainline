@@ -1,0 +1,372 @@
+Subject: [PATCH] drm/nouveau: allow GPU caching until native GART leaves GPU ownership
+
+Negotiate a downstream GEM_NEW hint for legacy Kepler SoCs. Preserve
+ordinary GART placement, mmap offsets and PRIME. No policy is inferred
+from tiling. Moving a hinted object to system placement through TTM
+retires its cached GPU mapping before exposing it to other users.
+
+Drain before TT -> SYSTEM and before a still-bound TT returns pages to
+the pool, including volatile bindings after first use. Fail a move on
+LTC timeout. If final teardown times out twice, retain the affected
+pages until reboot instead of reusing them with an unknown cache state.
+
+Reference: SmokeR24.1 26efd3919ce, mm_gk20a.c (mapping and unmapping)
+
+--- a/drivers/gpu/drm/nouveau/nouveau_bo.c
++++ b/drivers/gpu/drm/nouveau/nouveau_bo.c
+@@ -665,6 +665,44 @@
+ 	return 0;
+ }
+ 
++/* Relinquish GPU-only ownership through TTM. TT -> SYSTEM keeps the
++ * pages, drops all GART PTEs and drains L2. Next validation rebinds
++ * the same GPU address as volatile. Never re-enable after exposure.
++ */
++int
++nouveau_bo_make_visible_locked(struct nouveau_bo *nvbo)
++{
++	struct ttm_operation_ctx ctx = { .interruptible = true };
++	struct ttm_place place = { .mem_type = TTM_PL_SYSTEM };
++	struct ttm_placement sys = { .num_placement = 1, .placement = &place };
++	int ret;
++
++	dma_resv_assert_held(nvbo->bo.base.resv);
++	if (!nvbo->gart_l2)
++		return 0;
++
++	ret = ttm_bo_validate(&nvbo->bo, &sys, &ctx);
++	if (!ret)
++		smp_store_release(&nvbo->gart_l2, false);
++	return ret;
++}
++
++int
++nouveau_bo_make_visible(struct nouveau_bo *nvbo)
++{
++	int ret;
++
++	if (!smp_load_acquire(&nvbo->gart_l2))
++		return 0;
++
++	ret = ttm_bo_reserve(&nvbo->bo, true, false, NULL);
++	if (ret)
++		return ret;
++	ret = nouveau_bo_make_visible_locked(nvbo);
++	ttm_bo_unreserve(&nvbo->bo);
++	return ret;
++}
++
+ int
+ nouveau_bo_map(struct nouveau_bo *nvbo)
+ {
+@@ -674,7 +712,10 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = ttm_bo_kmap(&nvbo->bo, 0, PFN_UP(nvbo->bo.base.size), &nvbo->kmap);
++	ret = nouveau_bo_make_visible_locked(nvbo);
++	if (!ret)
++		ret = ttm_bo_kmap(&nvbo->bo, 0, PFN_UP(nvbo->bo.base.size),
++				  &nvbo->kmap);
+ 
+ 	ttm_bo_unreserve(&nvbo->bo);
+ 	return ret;
+@@ -1189,6 +1230,12 @@
+ 
+ 	if (old_reg->mem_type == TTM_PL_TT &&
+ 	    new_reg->mem_type == TTM_PL_SYSTEM) {
++		/* Swapout copies to shmem before unpopulate. On failure
++		 * keep the binding and restore the old GPU mappings.
++		 */
++		ret = nouveau_sgdma_drain(bo->bdev, bo->ttm);
++		if (ret)
++			goto out_ntfy;
+ 		nouveau_ttm_tt_unbind(bo->bdev, bo->ttm);
+ 		ttm_resource_free(bo, &bo->resource);
+ 		ttm_bo_assign_mem(bo, new_reg);
+@@ -1444,15 +1491,24 @@
+ nouveau_ttm_tt_unpopulate(struct ttm_device *bdev,
+ 			  struct ttm_tt *ttm)
+ {
+-	struct nouveau_drm *drm;
+-	bool slave = !!(ttm->page_flags & TTM_TT_FLAG_EXTERNAL);
+-
+-	if (slave)
++	struct nouveau_drm *drm = nouveau_bdev(bdev);
++	int ret;
++
++	if (ttm->page_flags & TTM_TT_FLAG_EXTERNAL)
+ 		return;
+ 
++	ret = nouveau_sgdma_drain(bdev, ttm);
++	if (ret)
++		ret = nouveau_sgdma_drain(bdev, ttm);
+ 	nouveau_ttm_tt_unbind(bdev, ttm);
+-
+-	drm = nouveau_bdev(bdev);
++	if (ret) {
++		/* Final destruction cannot fail. Keep the affected pages
++		 * out of the allocator after a persistent hardware fault.
++		 */
++		NV_ERROR(drm, "retaining %lu pages after L2 timeout\n",
++			 (unsigned long)ttm->num_pages);
++		return;
++	}
+ 
+ 	return ttm_pool_free(&drm->ttm.bdev.pool, ttm);
+ }
+--- a/include/uapi/drm/nouveau_drm.h
++++ b/include/uapi/drm/nouveau_drm.h
+@@ -75,6 +75,11 @@
+  */
+ #define NOUVEAU_GETPARAM_HAS_VMA_TILEMODE 20
+ 
++/* Downstream GETPARAM "SML2". Returns the supported GEM_NEW hint bit
++ * or zero. Query before use, as old drivers may ignore domain bits.
++ */
++#define NOUVEAU_GETPARAM_GART_L2 0x534d4c32
++
+ struct drm_nouveau_getparam {
+ 	__u64 param;
+ 	__u64 value;
+@@ -132,6 +137,10 @@
+ #define NOUVEAU_GEM_DOMAIN_COHERENT  (1 << 4)
+ /* The BO will never be shared via import or export. */
+ #define NOUVEAU_GEM_DOMAIN_NO_SHARE  (1 << 5)
++/* Native legacy GART | COHERENT only. Prefer GPU cache until an actual
++ * CPU mapping or PRIME export. No new placement or submission domain.
++ */
++#define NOUVEAU_GEM_DOMAIN_GART_L2   (1 << 29)
+ 
+ #define NOUVEAU_GEM_TILE_COMP        0x00030000 /* nv50-only */
+ #define NOUVEAU_GEM_TILE_LAYOUT_MASK 0x0000ff00
+--- a/drivers/gpu/drm/nouveau/nouveau_drv.h
++++ b/drivers/gpu/drm/nouveau/nouveau_drv.h
+@@ -246,6 +246,8 @@
+ 		int type_vram;
+ 		int type_host[2];
+ 		int type_ncoh[2];
++		bool gart_l2_used;
++		bool gart_l2_failed;
+ 		struct mutex io_reserve_mutex;
+ 		struct list_head io_reserve_lru;
+ 	} ttm;
+@@ -394,6 +396,18 @@
+ 	return drm->nvkm;
+ }
+ 
++static inline bool
++nouveau_gart_l2_supported(struct nouveau_drm *drm)
++{
++	const struct nvif_device *dev = &drm->client.device;
++
++	return dev->info.platform == NV_DEVICE_INFO_V0_SOC &&
++	       dev->info.family == NV_DEVICE_INFO_V0_KEPLER &&
++	       nvxx_device(drm) && nvxx_device(drm)->ltc &&
++	       !nouveau_drm_use_coherent_gpu_mapping(drm) &&
++	       !READ_ONCE(drm->ttm.gart_l2_failed);
++}
++
+ #define nvxx_bios(a) nvxx_device(a)->bios
+ #define nvxx_fb(a) nvxx_device(a)->fb
+ #define nvxx_gpio(a) nvxx_device(a)->gpio
+--- a/drivers/gpu/drm/nouveau/nouveau_abi16.c
++++ b/drivers/gpu/drm/nouveau/nouveau_abi16.c
+@@ -322,6 +322,10 @@
+ 		getparam->value = (u64)ttm_resource_manager_usage(vram_mgr);
+ 		break;
+ 	}
++	case NOUVEAU_GETPARAM_GART_L2:
++		getparam->value = nouveau_gart_l2_supported(drm) ?
++				  NOUVEAU_GEM_DOMAIN_GART_L2 : 0;
++		break;
+ 	case NOUVEAU_GETPARAM_HAS_VMA_TILEMODE:
+ 		getparam->value = 1;
+ 		break;
+--- a/drivers/gpu/drm/nouveau/nouveau_bo.h
++++ b/drivers/gpu/drm/nouveau/nouveau_bo.h
+@@ -17,6 +17,7 @@
+ 	u32 valid_domains;
+ 	struct ttm_place placements[3];
+ 	bool force_coherent;
++	bool gart_l2; /* Cleared once under the reservation lock. */
+ 	struct ttm_bo_kmap_obj kmap;
+ 	struct list_head head;
+ 	struct list_head io_reserve_lru;
+@@ -76,6 +77,8 @@
+ int  nouveau_bo_pin(struct nouveau_bo *, u32 flags, bool contig);
+ int  nouveau_bo_unpin(struct nouveau_bo *);
+ int  nouveau_bo_map(struct nouveau_bo *);
++int  nouveau_bo_make_visible_locked(struct nouveau_bo *);
++int  nouveau_bo_make_visible(struct nouveau_bo *);
+ void nouveau_bo_unmap(struct nouveau_bo *);
+ void nouveau_bo_placement_set(struct nouveau_bo *, u32 type, u32 busy);
+ void nouveau_bo_wr16(struct nouveau_bo *, unsigned index, u16 val);
+--- a/drivers/gpu/drm/nouveau/nouveau_mem.h
++++ b/drivers/gpu/drm/nouveau/nouveau_mem.h
+@@ -11,6 +11,7 @@
+ 	struct nouveau_drm *drm;
+ 	u8 kind;
+ 	u8 comp;
++	bool gart_l2;
+ 	struct nvif_mem mem;
+ 	struct nvif_vma vma[2];
+ };
+--- a/drivers/gpu/drm/nouveau/nouveau_ttm.c
++++ b/drivers/gpu/drm/nouveau/nouveau_ttm.c
+@@ -110,6 +110,7 @@
+ 	if (ret)
+ 		return ret;
+ 
++	nouveau_mem(*res)->gart_l2 = nvbo->gart_l2;
+ 	ttm_resource_init(bo, place, *res);
+ 	(*res)->start = 0;
+ 	return 0;
+--- a/drivers/gpu/drm/nouveau/nouveau_mem.c
++++ b/drivers/gpu/drm/nouveau/nouveau_mem.c
+@@ -58,7 +58,7 @@
+ 	case NVIF_CLASS_VMM_GM200:
+ 	case NVIF_CLASS_VMM_GP100:
+ 		args.gf100.version = 0;
+-		if (mem->mem.type & NVIF_MEM_VRAM)
++		if ((mem->mem.type & NVIF_MEM_VRAM) || mem->gart_l2)
+ 			args.gf100.vol = 0;
+ 		else
+ 			args.gf100.vol = 1;
+--- a/drivers/gpu/drm/nouveau/nouveau_gem.c
++++ b/drivers/gpu/drm/nouveau/nouveau_gem.c
+@@ -126,7 +126,7 @@
+ 	if (!nouveau_cli_uvmm(cli))
+ 		ret = nouveau_vma_new(nvbo, vmm, &vma);
+ 	else
+-		ret = 0;
++		ret = nouveau_bo_make_visible_locked(nvbo);
+ 	pm_runtime_mark_last_busy(dev);
+ 	pm_runtime_put_autosuspend(dev);
+ out:
+@@ -214,6 +214,22 @@
+ 	ttm_bo_unreserve(&nvbo->bo);
+ }
+ 
++static int
++nouveau_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma)
++{
++	int ret = nouveau_bo_make_visible(nouveau_gem_object(obj));
++
++	return ret ?: drm_gem_ttm_mmap(obj, vma);
++}
++
++static int
++nouveau_gem_vmap(struct drm_gem_object *obj, struct iosys_map *map)
++{
++	int ret = nouveau_bo_make_visible_locked(nouveau_gem_object(obj));
++
++	return ret ?: drm_gem_ttm_vmap(obj, map);
++}
++
+ const struct drm_gem_object_funcs nouveau_gem_object_funcs = {
+ 	.free = nouveau_gem_object_del,
+ 	.open = nouveau_gem_object_open,
+@@ -222,9 +238,9 @@
+ 	.pin = nouveau_gem_prime_pin,
+ 	.unpin = nouveau_gem_prime_unpin,
+ 	.get_sg_table = nouveau_gem_prime_get_sg_table,
+-	.vmap = drm_gem_ttm_vmap,
++	.vmap = nouveau_gem_vmap,
+ 	.vunmap = drm_gem_ttm_vunmap,
+-	.mmap = drm_gem_ttm_mmap,
++	.mmap = nouveau_gem_mmap,
+ 	.vm_ops = &nouveau_ttm_vm_ops,
+ };
+ 
+@@ -236,8 +252,16 @@
+ 	struct nouveau_drm *drm = cli->drm;
+ 	struct nouveau_uvmm *uvmm = nouveau_cli_uvmm(cli);
+ 	struct dma_resv *resv = NULL;
++	bool l2 = domain & NOUVEAU_GEM_DOMAIN_GART_L2;
+ 	struct nouveau_bo *nvbo;
+ 	int ret;
++
++	if (l2) {
++		domain &= ~NOUVEAU_GEM_DOMAIN_GART_L2;
++		if (domain != (NOUVEAU_GEM_DOMAIN_GART | NOUVEAU_GEM_DOMAIN_COHERENT) ||
++		    uvmm || !nouveau_gart_l2_supported(drm))
++			return -EINVAL;
++	}
+ 
+ 	if (domain & NOUVEAU_GEM_DOMAIN_NO_SHARE) {
+ 		if (unlikely(!uvmm))
+@@ -256,6 +280,10 @@
+ 
+ 	nvbo->bo.base.funcs = &nouveau_gem_object_funcs;
+ 	nvbo->no_share = domain & NOUVEAU_GEM_DOMAIN_NO_SHARE;
++	if (l2) {
++		WRITE_ONCE(drm->ttm.gart_l2_used, true);
++		nvbo->gart_l2 = true;
++	}
+ 
+ 	/* Initialize the embedded gem-object. We return a single gem-reference
+ 	 * to the caller, instead of a normal nouveau_bo ttm reference. */
+--- a/drivers/gpu/drm/nouveau/nouveau_prime.c
++++ b/drivers/gpu/drm/nouveau/nouveau_prime.c
+@@ -120,6 +120,10 @@
+ 	if (nvbo->no_share)
+ 		return ERR_PTR(-EPERM);
+ 
++	ret = nouveau_bo_make_visible(nvbo);
++	if (ret)
++		return ERR_PTR(ret);
++
+ 	ret = ttm_bo_setup_export(&nvbo->bo, &ctx);
+ 	if (ret)
+ 		return ERR_PTR(ret);
+--- a/drivers/gpu/drm/nouveau/nouveau_ttm.h
++++ b/drivers/gpu/drm/nouveau/nouveau_ttm.h
+@@ -22,6 +22,7 @@
+ void nouveau_ttm_global_release(struct nouveau_drm *);
+ 
+ int nouveau_sgdma_bind(struct ttm_device *bdev, struct ttm_tt *ttm, struct ttm_resource *reg);
++int nouveau_sgdma_drain(struct ttm_device *bdev, struct ttm_tt *ttm);
+ void nouveau_sgdma_unbind(struct ttm_device *bdev, struct ttm_tt *ttm);
+ void nouveau_sgdma_destroy(struct ttm_device *bdev, struct ttm_tt *ttm);
+ #endif
+--- a/drivers/gpu/drm/nouveau/nouveau_sgdma.c
++++ b/drivers/gpu/drm/nouveau/nouveau_sgdma.c
+@@ -7,6 +7,7 @@
+ #include "nouveau_mem.h"
+ #include "nouveau_ttm.h"
+ #include "nouveau_bo.h"
++#include <subdev/ltc.h>
+ 
+ struct nouveau_sgdma_be {
+ 	/* this has to be the first field so populate/unpopulated in
+@@ -54,6 +55,29 @@
+ 	return 0;
+ }
+ 
++/* A native page can move between volatile and cacheable objects.
++ * Cover every live native binding once L2 has been used, including
++ * the last volatile user. The TT owns the DMA mapping until unbind.
++ */
++int
++nouveau_sgdma_drain(struct ttm_device *bdev, struct ttm_tt *ttm)
++{
++	struct nouveau_sgdma_be *nvbe = (struct nouveau_sgdma_be *)ttm;
++	struct nouveau_drm *drm = nouveau_bdev(bdev);
++	int ret;
++
++	if (!READ_ONCE(drm->ttm.gart_l2_used) ||
++	    (ttm->page_flags & TTM_TT_FLAG_EXTERNAL) || !nvbe->mem)
++		return 0;
++
++	ret = nvkm_ltc_drain(nvxx_device(drm)->ltc);
++	if (ret) {
++		WRITE_ONCE(drm->ttm.gart_l2_failed, true);
++		NV_ERROR(drm, "GART L2 drain failed (%d), disabling new hints\n", ret);
++	}
++	return ret;
++}
++
+ void
+ nouveau_sgdma_unbind(struct ttm_device *bdev, struct ttm_tt *ttm)
+ {

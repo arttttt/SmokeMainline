@@ -19,3 +19,6 @@ patches/0018-drm-tegra-dsi-firmware-stream.patch
 patches/0019-drm-tegra-prime-reservation.patch
 patches/0020-drm-nouveau-gk20a-pmu-devfreq.patch
 patches/0021-drm-nouveau-devfreq-shared-request.patch
+patches/0022-drm-nouveau-wait-before-changing-placement.patch
+patches/0023-drm-nouveau-serialize-ltc-drain.patch
+patches/0024-drm-nouveau-gart-l2-ownership.patch
