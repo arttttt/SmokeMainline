@@ -30,3 +30,4 @@ patches/0029-drm-nouveau-gk20a-devfreq-cooling.patch
 patches/0030-arm-dts-tegra124-mocha-passive-cooling.patch
 patches/0031-thermal-step-wise-avoid-underflow.patch
 patches/0032-arm-dts-tegra124-mocha-thermal-limits.patch
+patches/0033-drm-nouveau-gk20a-gr-gating.patch
