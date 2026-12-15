@@ -188,35 +188,25 @@ The init does not load Nouveau until the host requests it.
 LLVM=1 ./build.sh --build --boot-gpu
 ```
 
-For the optional GLES test, [build Mesa](scripts/mesa.sh) on Linux with
-Clang, LLD, LLVM tools, Meson, Ninja, pkg-config, Bison, Flex, Python with
-Mako, PyYAML, packaging and PLY, curl, xz and patch. The builder uses a
-Debian armhf sysroot with GCC 14 runtime and development files. The tested
-sysroot was built by extracting the following Debian 13 packages without
-running their maintainer scripts. It has `lib` pointing to `usr/lib`.
-
-```text
-libc6 libc6-dev linux-libc-dev libgcc-s1 libgcc-14-dev libstdc++6
-libstdc++-14-dev libatomic1 libdrm-dev libdrm2 libdrm-nouveau2
-zlib1g zlib1g-dev libexpat1 libexpat1-dev libzstd1 libzstd-dev
-libudev-dev libudev1 libelf-dev libelf1t64 libpciaccess0
-```
+For the optional GLES test, check out
+[SmokeMesa](https://github.com/arttttt/SmokeMesa/tree/patches) next to
+SmokeMainline on the Linux build host. Set `SMOKE_MESA` if it lives elsewhere.
+Follow the [armhf build prerequisites](https://github.com/arttttt/SmokeMesa/blob/patches/README.md#build-for-debian-armhf).
+The [wrapper](scripts/mesa.sh) supplies the kernel checkout containing the
+diagnostic clients. SmokeMesa builds its committed [patch series](https://github.com/arttttt/SmokeMesa/blob/patches/series)
+for both the initramfs and [Debian](DEBIAN.md#native-gnome-shell).
 
 ```sh
-export ARM_SYSROOT="$PWD/.smoke/mesa/sysroot"
+export ARM_SYSROOT="$PWD/../SmokeMesa/.smoke/armhf-deb"
 JOBS=8 scripts/mesa.sh
-export MESA_RUNTIME="$PWD/.smoke/mesa/runtime"
+# Set MESA_RUNTIME to the runtime directory printed by SmokeMesa.
+export MESA_RUNTIME=/path/to/runtime
 LLVM=1 ./build.sh --build --boot-gpu
 ```
 
-The script pins Mesa 26.3.2 and applies
-[upstream fix !45355](https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/45355)
-and the ordered [local Mesa patches](patches/mesa/series) before
-cross-compiling the `nouveau` and `tegra` Gallium drivers. Install
-`rsync` on the build host. The [GNOME build](DEBIAN.md#native-gnome-shell)
-uses a separate build directory with Wayland and GLVND.
-The runtime stays in the initramfs. `build-info.json` records the input
-hashes. Unset `MESA_RUNTIME` for kernel-only GPU diagnostics.
+The boot runtime stays in the initramfs. The builder records the input
+hashes in `build-info.json`. Unset `MESA_RUNTIME` for kernel-only diagnostics.
+Use `scripts/mesa.sh --desktop` for a standalone Wayland build.
 
 After a temporary boot, use the USB client from the previous section.
 

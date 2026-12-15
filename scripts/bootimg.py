@@ -5,6 +5,7 @@ import base64
 import gzip
 import hashlib
 import os
+import re
 from pathlib import Path
 import struct
 import subprocess
@@ -52,9 +53,16 @@ def check_busybox(data):
 
 MESA_FILES = ("probe", "dri_gbm.so", "ld-linux-armhf.so.3", "libc.so.6", "libm.so.6",
               "libgcc_s.so.1", "libstdc++.so.6", "libdrm.so.2", "libexpat.so.1", "libz.so.1",
-              "libEGL.so.1", "libGLESv2.so.2", "libgbm.so.1", "libgallium-26.3.2.so")
+              "libEGL.so.1", "libGLESv2.so.2", "libgbm.so.1")
 GK20A = ("fecs_data", "fecs_inst", "gpccs_data", "gpccs_inst",
          "sw_bundle_init", "sw_ctx", "sw_method_init", "sw_nonctx")
+
+
+def mesa_files(names):
+    gallium = [name for name in names if re.fullmatch(r"libgallium-[0-9]+[.][0-9]+[.][0-9]+[.]so", name)]
+    if len(gallium) != 1:
+        raise ValueError("Expected one versioned libgallium library from SmokeMesa")
+    return (*MESA_FILES, gallium[0])
 
 
 def debian_key():
@@ -96,7 +104,7 @@ def inputs(boot_gpu=False, *, include_mesa=True):
             tools[path.name] = data
         if include_mesa and os.environ.get("MESA_RUNTIME"):
             runtime = Path(os.environ["MESA_RUNTIME"])
-            for file in MESA_FILES:
+            for file in mesa_files(p.name for p in runtime.iterdir()):
                 tools[file] = (runtime / file).read_bytes()
     return tools
 
@@ -135,7 +143,7 @@ def gpu_files(modules, work, tools):
     if "probe" in tools:
         for directory in ("usr", "usr/lib", "usr/lib/gbm"):
             lines.append(f"dir /{directory} 0755 0 0")
-        for file in MESA_FILES:
+        for file in mesa_files(tools):
             folder = {"probe": "bin", "dri_gbm.so": "usr/lib/gbm"}.get(file, "lib")
             (work / file).write_bytes(tools[file])
             lines.append(f"file /{folder}/{file} {file} 0755 0 0")
