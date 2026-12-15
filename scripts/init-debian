@@ -51,6 +51,8 @@ run=/debian/run/smoke
 if [ -f /host.pub ]; then
     "$bb" cp -a /host.pub "$run/" || stop_boot "cannot copy development key"
 fi
+# The firmware directory will be visible at this path after switch_root.
+echo /run/smoke/firmware > /sys/module/firmware_class/parameters/path || stop_boot "cannot set firmware path"
 report "starting Debian init"
 for dir in sys proc dev; do
     "$bb" mount -o move "/$dir" "/debian/$dir" || stop_boot "cannot move $dir"

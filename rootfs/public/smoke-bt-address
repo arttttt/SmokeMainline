@@ -1,0 +1,46 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Program the Mi Pad UART controller through BlueZ before bluetoothd starts."""
+from pathlib import Path
+import re
+import subprocess
+import time
+
+
+def output(*args):
+    result = subprocess.run(args, capture_output=True, timeout=5)
+    return result.stdout.lower() if result.returncode == 0 else b""
+
+
+def controller():
+    for path in Path("/sys/class/bluetooth").glob("hci[0-9]*"):
+        if (path / "device/driver").resolve().name == "hci_uart_bcm":
+            return path.name
+    return None
+
+
+def configure(address):
+    # On a fresh boot the HCI auto-off timer can leave HCI_UP set after
+    # management already reports Powered=false. Wait for the real DOWN.
+    deadline = time.monotonic() + 25
+    sent = False
+    while time.monotonic() < deadline:
+        dev = controller()
+        if dev:
+            state = output("hciconfig", dev)
+            info = output("btmgmt", "-i", dev[3:], "info")
+            if address in info and address in state:
+                return
+            if not sent and info and re.search(rb"(?m)^\s*down\b", state):
+                result = subprocess.run(["btmgmt", "-i", dev[3:], "public-addr",
+                                         address.decode("ascii")], capture_output=True, timeout=8)
+                if result.returncode:
+                    raise SystemExit("BlueZ rejected the Bluetooth address")
+                # The management index is removed and added again.
+                sent = True
+        time.sleep(0.25)
+    raise SystemExit("Bluetooth controller did not confirm the requested address")
+
+
+if __name__ == "__main__":
+    configure(Path("/run/smoke/firmware/brcm/bdaddr").read_bytes().strip())

@@ -1,0 +1,12 @@
+[Unit]
+Description=Prepare the Mi Pad radio addresses and SDIO calibration
+Before=NetworkManager.service
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/usr/local/libexec/conn_init
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
