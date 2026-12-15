@@ -1,0 +1,85 @@
+Subject: [PATCH] ARM: dts: tegra124: use Mi Pad thermal limits
+
+Use the Mocha SoCTHERM CPU and GPU hot and shutdown trips. GPU
+and MEM share THERMTRIP_GPUMEM, so set both to 93 C. Keep the
+unbound MEM hot trip below its shutdown point. Lower the external
+diode threshold to 83 C and use 47 C conservatively on the local
+board sensor. The latter is not the downstream skin estimator.
+
+Reference: https://github.com/arttttt/SmokeR24.1-kernel/commit/eace63d04da12435a50c233d436e1dc3291e7427
+Link: https://github.com/arttttt/SmokeR24.1-kernel/blob/26efd3919ce/arch/arm/boot/dts/tegra124-platforms/tegra124-mocha-Tboard-Tdiode.dtsi
+
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -2746,6 +2746,14 @@
+ 			polling-delay = <500>;
+ 
+ 			trips {
++				cpu-shutdown-trip {
++					temperature = <97000>;
++				};
++
++				throttle-trip {
++					temperature = <94000>;
++				};
++
+ 				cpu_passive: cpu-passive {
+ 					temperature = <85000>;
+ 					hysteresis = <2000>;
+@@ -2764,11 +2772,32 @@
+ 			};
+ 		};
+ 
++		/* Tegra124 shares one hardware shutdown threshold for GPU and MEM. */
++		mem-thermal {
++			trips {
++				mem-shutdown-trip {
++					temperature = <93000>;
++				};
++
++				mem-throttle-trip {
++					temperature = <91000>;
++				};
++			};
++		};
++
+ 		gpu-thermal {
+ 			polling-delay-passive = <250>;
+ 			polling-delay = <500>;
+ 
+ 			trips {
++				gpu-shutdown-trip {
++					temperature = <93000>;
++				};
++
++				throttle-trip {
++					temperature = <91000>;
++				};
++
+ 				gpu_passive: gpu-passive {
+ 					temperature = <81000>;
+ 					hysteresis = <2000>;
+@@ -2806,8 +2835,8 @@
+ 
+ 			trips {
+ 				skip_alert_trip: skin-alert {
+-					/* throttle at 50C until temperature drops to 49.5C */
+-					temperature = <50000>;
++					/* Local board temperature, not an estimated skin value */
++					temperature = <47000>;
+ 					hysteresis = <500>;
+ 					type = "passive";
+ 				};
+@@ -2839,8 +2868,8 @@
+ 
+ 			trips {
+ 				cpu_alert_trip: cpu-alert {
+-					/* throttle at 85C until temperature drops to 84.5C */
+-					temperature = <85000>;
++					/* External CPU diode */
++					temperature = <83000>;
+ 					hysteresis = <500>;
+ 					type = "passive";
+ 				};
+-- 
+2.51.0
