@@ -110,6 +110,16 @@ def inputs(boot_gpu=False, *, include_mesa=True):
     return tools
 
 
+def bluetooth_patchram(board, checksums):
+    expected = {name: digest for digest, name in
+                (line.split() for line in checksums.read_text().splitlines())}
+    path = board / "bcm4350.hcd"
+    blob = path.read_bytes()
+    if not blob or hashlib.sha256(blob).hexdigest() != expected[path.name]:
+        raise ValueError("Unexpected Mi Pad Bluetooth patchram")
+    return blob
+
+
 def gpu_files(modules, work, tools):
     # Use only the modules installed from this build, in dependency order.
     deps = {}
@@ -215,6 +225,10 @@ def package(dest, dtb, obj, recipe, tools, temp, command_line, cc):
     if "fecs_data.bin" in tools:
         release = (obj / "include/config/kernel.release").read_text().strip()
         manifest += gpu_files(dest / "lib/modules" / release, work, tools)
+    if "bcm4350.hcd" in tools:
+        (work / "bcm4350.hcd").write_bytes(tools["bcm4350.hcd"])
+        manifest += b"dir /lib/firmware/brcm 0755 0 0\n"
+        manifest += b"file /lib/firmware/brcm/BCM4354.xiaomi,mocha.hcd bcm4350.hcd 0644 0 0\n"
     if "host.pub" in tools:
         (work / "host.pub").write_bytes(tools["host.pub"])
         manifest += b"dir /debian 0755 0 0\nfile /host.pub host.pub 0600 0 0\n"
