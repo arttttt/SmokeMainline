@@ -19,17 +19,13 @@ A successful check establishes that the patches apply. Compilation and booting
 on the tablet require separate validation.
 
 Keep device support and driver fixes in the numbered series. Put only
-diagnostics in `patches/optional/`. The USB console, early boot watchdog
-and Nouveau L2 counters are independent of normal device support.
-
-Use `./build.sh --check --l2-stats` to validate the diagnostic patch and
-`LLVM=1 ./build.sh --build --boot-debian --l2-stats` to build a temporary image.
-Read `/sys/module/nouveau/parameters/l2_stats` as root before and after each
-workload. Counts include cached tiled and linear bindings, successful drains,
-TT to SYSTEM moves and returns, handoffs to shared access, and rebindings
-of pages previously returned by cached objects. The page tracker covers the
-first 2²⁰ page frames on this 32-bit target. Counts are global and cumulative.
-A handoff can itself cause a move. Stop the desktop to isolate eviction tests.
+diagnostics in `patches/optional/`. For a one-off GART trace, append
+`patches/optional/l2-stats.patch` to `series` on a temporary Git branch.
+Commit the selection, build that revision with the usual Debian command
+and read `/sys/module/nouveau/parameters/l2_stats` before and after the
+workload. Counts are global. A handoff can itself cause a move. Keep
+the counter patch out of the default series and delete the test branch
+once the results and any fixes are in Git.
 
 ## Build on Linux
 
