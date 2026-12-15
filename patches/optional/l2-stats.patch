@@ -114,8 +114,7 @@ Subject: [PATCH] diagnostic: count GART transitions without logging addresses
  }
  
  int
-@@ -1223,8 +1225,10 @@
- 	}
+@@ -1282,12 +1282,16 @@
  
  	if (old_reg->mem_type == TTM_PL_SYSTEM &&
  	    new_reg->mem_type == TTM_PL_TT) {
@@ -125,17 +124,13 @@ Subject: [PATCH] diagnostic: count GART transitions without logging addresses
  		goto out;
  	}
  
-@@ -1235,8 +1239,10 @@
- 		 */
- 		ret = nouveau_sgdma_drain(bo->bdev, bo->ttm);
- 		if (ret)
- 			goto out_ntfy;
+ 	if (old_reg->mem_type == TTM_PL_TT &&
+ 	    new_reg->mem_type == TTM_PL_SYSTEM) {
 +		if (nvbo->gart_l2)
 +			nouveau_l2_move(-1);
  		nouveau_ttm_tt_unbind(bo->bdev, bo->ttm);
  		ttm_resource_free(bo, &bo->resource);
  		ttm_bo_assign_mem(bo, new_reg);
- 		goto out;
 @@ -1509,8 +1515,9 @@
  			 (unsigned long)ttm->num_pages);
  		return;
