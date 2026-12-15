@@ -36,3 +36,5 @@ patches/0035-memory-tegra124-emc-preserve-calibration.patch
 patches/0036-arm-dts-tegra124-mocha-samsung-2gb.patch
 patches/0037-clk-tegra-dfll-range-step.patch
 patches/0038-memory-tegra124-gpu-latency.patch
+patches/0039-bluetooth-bcm4354-rts.patch
+patches/0040-power-bq24190-charge-enable.patch
