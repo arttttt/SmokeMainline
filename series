@@ -24,3 +24,4 @@ patches/0023-drm-nouveau-serialize-ltc-drain.patch
 patches/0024-drm-nouveau-gart-l2-ownership.patch
 patches/0025-drm-ttm-sync-streaming-swap.patch
 patches/0026-drm-nouveau-gart-rollback.patch
+patches/0027-drm-nouveau-cpu-access.patch
