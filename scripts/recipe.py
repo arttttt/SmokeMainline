@@ -11,7 +11,6 @@ from dataclasses import dataclass
 
 CONFIG = "arch/arm/configs/mocha_defconfig"
 USB_CONSOLE_PATCH = "patches/optional/usb-console.patch"
-L2_STATS_PATCH = "patches/optional/l2-stats.patch"
 BOOT_WATCHDOG_PATCH = "patches/optional/boot-watchdog.patch"
 VERSION = re.compile(r"v[0-9]+\.[0-9]+(?:\.[0-9]+)?(?:-rc[0-9]+)?")
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -87,15 +86,14 @@ def linux_base(repo, recipe, override):
     return tag, expected
 
 
-def series(recipe, usb_console=False, boot_watchdog=False, l2_stats=False):
+def series(recipe, usb_console=False, boot_watchdog=False):
     paths = []
     lines = [line.strip() for line in (recipe / "series").read_text().splitlines()]
     lines = [name for name in lines if name and not name.startswith("#")]
     if not lines:
         raise RecipeError("Empty series: the mocha defconfig patch is required")
     for path, enabled, name in ((USB_CONSOLE_PATCH, usb_console, "USB console"),
-                                (BOOT_WATCHDOG_PATCH, boot_watchdog, "boot watchdog"),
-                                (L2_STATS_PATCH, l2_stats, "L2 stats")):
+                                (BOOT_WATCHDOG_PATCH, boot_watchdog, "boot watchdog")):
         if Path(path) in map(Path, lines):
             raise RecipeError(f"Keep the optional {name} patch out of the default series")
         if enabled:
@@ -147,10 +145,10 @@ class Prepared:
     patches: dict
 
 
-def prepare(repo, recipe, temp, override=None, usb_console=False, boot_watchdog=False, l2_stats=False):
+def prepare(repo, recipe, temp, override=None, usb_console=False, boot_watchdog=False):
     tag, base = linux_base(repo, recipe, override)
     validate_version(repo, tag, base)
-    paths = series(recipe, usb_console, boot_watchdog, l2_stats)
+    paths = series(recipe, usb_console, boot_watchdog)
     env = isolated_index(repo, temp)
     git(repo, "read-tree", base, env=env)
     patches = {}
@@ -167,7 +165,7 @@ def prepare(repo, recipe, temp, override=None, usb_console=False, boot_watchdog=
         raise PatchError(f"The series did not produce {CONFIG}")
     tree = git(repo, "write-tree", env=env)
     info = {"linux": tag, "linux_commit": base, "source_tree": tree,
-            "usb_console": usb_console, "boot_watchdog": boot_watchdog, "l2_stats": l2_stats,
+            "usb_console": usb_console, "boot_watchdog": boot_watchdog,
             "config_blob": git(repo, "rev-parse", tree + ":" + CONFIG, env=env),
             "patches": [{"file": name, "sha256": hashlib.sha256(data).hexdigest()}
                         for name, data in patches.items()]}

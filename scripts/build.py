@@ -34,8 +34,6 @@ def arguments(argv):
     parser.add_argument("--clean", action="store_true", help="start --build with an empty cache")
     parser.add_argument("--usb-console", action="store_true",
                         help="include the CDC ACM console patch for --check or --build")
-    parser.add_argument("--l2-stats", action="store_true",
-                        help="include diagnostic Nouveau GART counters for --check or --build")
     parser.add_argument("--boot-img", action="store_true",
                         help="include debug consoles and package a test image with --build, "
                              "or validate its inputs with --check")
@@ -59,8 +57,6 @@ def arguments(argv):
         args.usb_console = True
     if (args.usb_console or args.boot_debian) and args.action == "dtb":
         parser.error("boot images and USB consoles require --check or --build")
-    if args.l2_stats and args.action == "dtb":
-        parser.error("--l2-stats requires --check or --build")
     if args.ref == "" or args.kernel == "":
         parser.error("the selected version must not be empty")
     return args
@@ -109,8 +105,6 @@ def run_snapshot(repo, ref, args):
         cmd = [str(snapshot / "build.sh"), "--" + args.action]
         if args.clean:
             cmd.append("--clean")
-        if args.l2_stats:
-            cmd.append("--l2-stats")
         if args.boot_debian:
             cmd.append("--boot-debian")
         if args.boot_gpu:
@@ -166,7 +160,7 @@ def main(argv):
             temp = Path(directory)
             stage = "prepare"
             result = prepare(repo, ROOT, temp, args.kernel, usb_console=args.usb_console,
-                             boot_watchdog=args.boot_watchdog, l2_stats=args.l2_stats)
+                             boot_watchdog=args.boot_watchdog)
             result.info.update(patches_commit=commit, dirty=bool(dirty),
                                kernel_override=bool(args.kernel), boot_gpu=args.boot_gpu)
             if args.boot_debian:
