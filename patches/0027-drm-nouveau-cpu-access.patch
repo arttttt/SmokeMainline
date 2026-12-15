@@ -1,0 +1,76 @@
+Subject: [PATCH] drm/nouveau: synchronize live pages only after successful CPU_PREP
+
+On GK20A a busy NOWAIT request still runs dma_sync_single_for_cpu on
+the entire BO while the GPU can be writing to it. A 12 MiB linear
+surface took 1.85 ms per failed poll. Skip the sync on all wait errors.
+
+Serialize the page walk against TTM unpopulation in PREP and FINI.
+Do not walk a swapped-out TT. The CPU fault path restores the data
+through the pool's swap-in synchronization. Keep NOWAIT nonblocking
+and avoid changing the LRU order just to poll a fence.
+
+--- a/drivers/gpu/drm/nouveau/nouveau_bo.c
++++ b/drivers/gpu/drm/nouveau/nouveau_bo.c
+@@ -737,7 +737,7 @@
+ 	struct ttm_tt *ttm_dma = (struct ttm_tt *)nvbo->bo.ttm;
+ 	int i, j;
+ 
+-	if (!ttm_dma || !ttm_dma->dma_address)
++	if (!ttm_dma || !ttm_dma->dma_address || !ttm_tt_is_populated(ttm_dma))
+ 		return;
+ 	if (!ttm_dma->pages) {
+ 		NV_DEBUG(drm, "ttm_dma 0x%p: pages NULL\n", ttm_dma);
+@@ -773,7 +773,7 @@
+ 	struct ttm_tt *ttm_dma = (struct ttm_tt *)nvbo->bo.ttm;
+ 	int i, j;
+ 
+-	if (!ttm_dma || !ttm_dma->dma_address)
++	if (!ttm_dma || !ttm_dma->dma_address || !ttm_tt_is_populated(ttm_dma))
+ 		return;
+ 	if (!ttm_dma->pages) {
+ 		NV_DEBUG(drm, "ttm_dma 0x%p: pages NULL\n", ttm_dma);
+--- a/drivers/gpu/drm/nouveau/nouveau_gem.c
++++ b/drivers/gpu/drm/nouveau/nouveau_gem.c
+@@ -1032,6 +1032,15 @@
+ 		return -ENOENT;
+ 	nvbo = nouveau_gem_object(gem);
+ 
++	/* Keep the fence set and the backing pages stable through cache
++	 * maintenance. A coherent BO only needs the original fence wait.
++	 */
++	if (!nvbo->force_coherent) {
++		ret = ttm_bo_reserve(&nvbo->bo, true, no_wait, NULL);
++		if (ret)
++			goto out;
++	}
++
+ 	lret = dma_resv_wait_timeout(nvbo->bo.base.resv,
+ 				     dma_resv_usage_rw(write), true,
+ 				     no_wait ? 0 : 30 * HZ);
+@@ -1042,7 +1051,12 @@
+ 	else
+ 		ret = lret;
+ 
+-	nouveau_bo_sync_for_cpu(nvbo);
++	if (!nvbo->force_coherent) {
++		if (!ret)
++			nouveau_bo_sync_for_cpu(nvbo);
++		dma_resv_unlock(gem->resv);
++	}
++out:
+ 	drm_gem_object_put(gem);
+ 
+ 	return ret;
+@@ -1061,7 +1075,11 @@
+ 		return -ENOENT;
+ 	nvbo = nouveau_gem_object(gem);
+ 
+-	nouveau_bo_sync_for_device(nvbo);
++	if (!nvbo->force_coherent) {
++		dma_resv_lock(gem->resv, NULL);
++		nouveau_bo_sync_for_device(nvbo);
++		dma_resv_unlock(gem->resv);
++	}
+ 	drm_gem_object_put(gem);
+ 	return 0;
+ }
