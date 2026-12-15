@@ -6,18 +6,60 @@ being retired, not the contents of the shared L2 cache. to_l2 and
 from_l2 count observed page reuse across opposite cache policies.
 Read deltas with the GPU otherwise idle.
 
+--- /dev/null
++++ b/drivers/gpu/drm/nouveau/nouveau_gart_trace.h
+@@ -0,0 +1,36 @@
++/* SPDX-License-Identifier: MIT */
++#undef TRACE_SYSTEM
++#define TRACE_SYSTEM nouveau_gart
++
++#if !defined(NOUVEAU_GART_TRACE_H) || defined(TRACE_HEADER_MULTI_READ)
++#define NOUVEAU_GART_TRACE_H
++#include <linux/tracepoint.h>
++
++TRACE_EVENT(nouveau_l2_drain,
++	TP_PROTO(int policy, bool move, unsigned long pages, u64 ns, int result),
++	TP_ARGS(policy, move, pages, ns, result),
++	TP_STRUCT__entry(
++		__field(int, policy)
++		__field(bool, move)
++		__field(unsigned long, pages)
++		__field(u64, ns)
++		__field(int, result)
++	),
++	TP_fast_assign(
++		__entry->policy = policy;
++		__entry->move = move;
++		__entry->pages = pages;
++		__entry->ns = ns;
++		__entry->result = result;
++	),
++	TP_printk("policy=%d move=%d pages=%lu ns=%llu ret=%d",
++		  __entry->policy, __entry->move, __entry->pages,
++		  __entry->ns, __entry->result)
++);
++#endif
++
++#undef TRACE_INCLUDE_PATH
++#define TRACE_INCLUDE_PATH .
++#undef TRACE_INCLUDE_FILE
++#define TRACE_INCLUDE_FILE nouveau_gart_trace
++#include <trace/define_trace.h>
 --- a/drivers/gpu/drm/nouveau/nouveau_sgdma.c
 +++ b/drivers/gpu/drm/nouveau/nouveau_sgdma.c
-@@ -8,6 +8,8 @@
+@@ -8,6 +8,11 @@
  #include "nouveau_ttm.h"
  #include "nouveau_bo.h"
  #include <subdev/ltc.h>
 +#include <linux/moduleparam.h>
 +#include <linux/bitmap.h>
++
++#define CREATE_TRACE_POINTS
++#include "nouveau_gart_trace.h"
  
  struct nouveau_sgdma_be {
  	/* this has to be the first field so populate/unpopulated in
-@@ -15,7 +17,52 @@
+@@ -15,7 +20,52 @@
  	 */
  	struct ttm_tt ttm;
  	struct nouveau_mem *mem;
@@ -70,7 +112,7 @@ Read deltas with the GPU otherwise idle.
  
  void
  nouveau_sgdma_destroy(struct ttm_device *bdev, struct ttm_tt *ttm)
-@@ -51,6 +98,27 @@
+@@ -51,6 +101,27 @@
  		}
  	}
  
@@ -98,13 +140,18 @@ Read deltas with the GPU otherwise idle.
  	nvbe->mem = mem;
  	return 0;
  }
-@@ -64,13 +132,20 @@
+@@ -60,17 +131,26 @@
+  * the last volatile user. The TT owns the DMA mapping until unbind.
+  */
+ int
+-nouveau_sgdma_drain(struct ttm_device *bdev, struct ttm_tt *ttm)
++nouveau_sgdma_drain(struct ttm_device *bdev, struct ttm_tt *ttm, bool move)
  {
  	struct nouveau_sgdma_be *nvbe = (struct nouveau_sgdma_be *)ttm;
  	struct nouveau_drm *drm = nouveau_bdev(bdev);
 -	int ret;
 +	int ret, k;
-+	u64 begin;
++	u64 begin, ns;
  
  	if (!READ_ONCE(drm->ttm.gart_l2_used) ||
  	    (ttm->page_flags & TTM_TT_FLAG_EXTERNAL) || !nvbe->mem)
@@ -113,7 +160,9 @@ Read deltas with the GPU otherwise idle.
 +	k = !nvbe->mem->gart_l2 ? 0 : nvbe->mem->kind ? 1 : 2;
 +	begin = ktime_get_ns();
  	ret = nvkm_ltc_drain(nvxx_device(drm)->ltc);
-+	atomic64_add(ktime_get_ns() - begin, &ns_total[k]);
++	ns = ktime_get_ns() - begin;
++	trace_nouveau_l2_drain(k, move, ttm->num_pages, ns, ret);
++	atomic64_add(ns, &ns_total[k]);
 +	atomic_inc(&by_type[k]);
 +	if (!ret)
 +		atomic_inc(&drains);
@@ -122,10 +171,12 @@ Read deltas with the GPU otherwise idle.
  		NV_ERROR(drm, "GART L2 drain failed (%d), disabling new hints\n", ret);
 --- a/drivers/gpu/drm/nouveau/nouveau_ttm.h
 +++ b/drivers/gpu/drm/nouveau/nouveau_ttm.h
-@@ -23,6 +23,8 @@
+@@ -22,7 +22,9 @@
+ void nouveau_ttm_global_release(struct nouveau_drm *);
  
  int nouveau_sgdma_bind(struct ttm_device *bdev, struct ttm_tt *ttm, struct ttm_resource *reg);
- int nouveau_sgdma_drain(struct ttm_device *bdev, struct ttm_tt *ttm);
+-int nouveau_sgdma_drain(struct ttm_device *bdev, struct ttm_tt *ttm);
++int nouveau_sgdma_drain(struct ttm_device *bdev, struct ttm_tt *ttm, bool move);
  void nouveau_sgdma_unbind(struct ttm_device *bdev, struct ttm_tt *ttm);
 +void nouveau_l2_move(int dir);
 +void nouveau_l2_mark(struct ttm_tt *ttm);
@@ -133,8 +184,7 @@ Read deltas with the GPU otherwise idle.
  #endif
 --- a/drivers/gpu/drm/nouveau/nouveau_bo.c
 +++ b/drivers/gpu/drm/nouveau/nouveau_bo.c
-@@ -683,8 +683,10 @@
- 
+@@ -684,6 +684,8 @@
  	ret = ttm_bo_validate(&nvbo->bo, &sys, &ctx);
  	if (!ret)
  		smp_store_release(&nvbo->gart_l2, false);
@@ -143,8 +193,16 @@ Read deltas with the GPU otherwise idle.
  	return ret;
  }
  
- int
-@@ -1282,12 +1282,16 @@
+@@ -1232,7 +1234,7 @@
+ 	 */
+ 	if (old_reg && old_reg->mem_type == TTM_PL_TT &&
+ 	    new_reg->mem_type == TTM_PL_SYSTEM) {
+-		ret = nouveau_sgdma_drain(bo->bdev, bo->ttm);
++		ret = nouveau_sgdma_drain(bo->bdev, bo->ttm, true);
+ 		if (ret)
+ 			return ret;
+ 	}
+@@ -1282,12 +1284,16 @@
  
  	if (old_reg->mem_type == TTM_PL_SYSTEM &&
  	    new_reg->mem_type == TTM_PL_TT) {
@@ -161,8 +219,20 @@ Read deltas with the GPU otherwise idle.
  		nouveau_ttm_tt_unbind(bo->bdev, bo->ttm);
  		ttm_resource_free(bo, &bo->resource);
  		ttm_bo_assign_mem(bo, new_reg);
-@@ -1509,8 +1515,9 @@
- 			 (unsigned long)ttm->num_pages);
+@@ -1549,9 +1555,9 @@
+ 	if (ttm->page_flags & TTM_TT_FLAG_EXTERNAL)
+ 		return;
+ 
+-	ret = nouveau_sgdma_drain(bdev, ttm);
+-	if (ret)
+-		ret = nouveau_sgdma_drain(bdev, ttm);
++	ret = nouveau_sgdma_drain(bdev, ttm, false);
++	if (ret)
++		ret = nouveau_sgdma_drain(bdev, ttm, false);
+ 	nouveau_ttm_tt_unbind(bdev, ttm);
+ 	if (ret) {
+ 		/* Final destruction cannot fail. Keep the affected pages
+@@ -1562,7 +1568,8 @@
  		return;
  	}
  
