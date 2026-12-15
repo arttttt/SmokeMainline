@@ -140,6 +140,13 @@ def build(repo, recipe, prepared, temp, action, clean, tools):
                            "IPV6", "EXT4_FS", "MMC_BLOCK", "TEGRA_WATCHDOG"):
                 if f"CONFIG_{option}=y" not in config:
                     raise RuntimeError(f"Debian requires built-in CONFIG_{option}")
+            if prepared.info.get("public"):
+                for option in ("DEBUG_LL", "TEGRA_DEBUG_UARTD", "EARLY_PRINTK",
+                               "SERIAL_8250_CONSOLE", "CMDLINE_EXTEND"):
+                    if f"CONFIG_{option}=y" in config:
+                        raise RuntimeError(f"Unexpected CONFIG_{option} in public kernel")
+                if "CONFIG_SERIAL_TEGRA=y" not in config:
+                    raise RuntimeError("The Bluetooth UART needs CONFIG_SERIAL_TEGRA")
         if prepared.info["usb_console"]:
             config = (obj / ".config").read_text().splitlines()
             required = ("USB_CHIPIDEA_UDC", "USB_G_SERIAL", "U_SERIAL_CONSOLE",

@@ -47,7 +47,10 @@ report "Debian root on $part"
 "$bb" mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /debian/run || stop_boot "no run tmpfs"
 run=/debian/run/smoke
 "$bb" mkdir -p "$run" || stop_boot "no runtime directory"
-"$bb" cp -a /gpu /lib/firmware /bin/bootloader /host.pub "$run/" || stop_boot "missing kernel payloads"
+"$bb" cp -a /gpu /lib/firmware /bin/bootloader "$run/" || stop_boot "missing kernel payloads"
+if [ -f /host.pub ]; then
+    "$bb" cp -a /host.pub "$run/" || stop_boot "cannot copy development key"
+fi
 report "starting Debian init"
 for dir in sys proc dev; do
     "$bb" mount -o move "/$dir" "/debian/$dir" || stop_boot "cannot move $dir"

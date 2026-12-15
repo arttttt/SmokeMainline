@@ -14,6 +14,7 @@ import sys
 PAGE = 2048
 MAX_SIZE = 20 * 1024 * 1024
 CMDLINE = "rdinit=/init fbcon=font:TER16x32 consoleblank=0 panic=10"
+PUBLIC_ARGS = CMDLINE + " console=tty0 quiet"
 DEBIAN_ARGS = "rdinit=/init fbcon=font:TER16x32 console=tty0 console=ttyS0,115200n8 consoleblank=0 panic=10"
 WATCHDOG_ARGS = ("watchdog.handle_boot_enabled=0 tegra_boot_watchdog=60 "
                  "ignore_loglevel initcall_debug")
@@ -205,7 +206,12 @@ def package(dest, dtb, obj, recipe, tools, temp, command_line, cc):
 
     work = temp / "boot"
     work.mkdir()
+    public = command_line == PUBLIC_ARGS
     manifest = MANIFEST
+    if public:
+        manifest = manifest.split(b"file /bin/taps ")[0] + b"file /init init 0755 0 0\ndir /debian 0755 0 0\n"
+        if "host.pub" in tools or "probe" in tools:
+            raise ValueError("Unexpected development payload in public image")
     if "fecs_data.bin" in tools:
         release = (obj / "include/config/kernel.release").read_text().strip()
         manifest += gpu_files(dest / "lib/modules" / release, work, tools)
@@ -216,12 +222,13 @@ def package(dest, dtb, obj, recipe, tools, temp, command_line, cc):
     if command_line == CMDLINE:
         build_helper(cc, obj, recipe, work, "keepalive.c")
         manifest += b"file /bin/keepalive keepalive 0755 0 0\n"
-    for source in ("bootloader.S", "taps.c"):
-        build_helper(cc, obj, recipe, work, source)
-    (work / "control").write_bytes((recipe / "scripts/control").read_bytes())
+    build_helper(cc, obj, recipe, work, "bootloader.S")
+    if not public:
+        build_helper(cc, obj, recipe, work, "taps.c")
+        (work / "control").write_bytes((recipe / "scripts/control").read_bytes())
     (work / "busybox").write_bytes(tools["BUSYBOX"])
     (work / "mkbootimg").write_bytes(tools["MKBOOTIMG"])
-    init = "init-debian" if "host.pub" in tools else "init"
+    init = "init-debian" if public or "host.pub" in tools else "init"
     (work / "init").write_bytes((recipe / "scripts" / init).read_bytes())
     subprocess.run([obj / "usr/gen_init_cpio", "-t", "0", "-o", "init.cpio", "-"],
                    cwd=work, input=manifest, check=True, stdout=sys.stderr)

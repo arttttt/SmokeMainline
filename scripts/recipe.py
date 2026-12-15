@@ -145,10 +145,13 @@ class Prepared:
     patches: dict
 
 
-def prepare(repo, recipe, temp, override=None, usb_console=False, boot_watchdog=False):
+def prepare(repo, recipe, temp, override=None, usb_console=False, boot_watchdog=False,
+            public=False):
     tag, base = linux_base(repo, recipe, override)
     validate_version(repo, tag, base)
     paths = series(recipe, usb_console, boot_watchdog)
+    if public:
+        paths.append(Path("patches/public/quiet-uart.patch"))
     env = isolated_index(repo, temp)
     git(repo, "read-tree", base, env=env)
     patches = {}
