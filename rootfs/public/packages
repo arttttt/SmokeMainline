@@ -1,0 +1,10 @@
+systemd-sysv systemd-timesyncd udev dbus-user-session dbus-x11 accountsservice sudo
+locales ca-certificates kmod iproute2 procps e2fsprogs util-linux tzdata less nano
+libegl1 libgles2 libgl1 gdm3 gnome-initial-setup gnome-session gnome-shell
+gnome-settings-daemon gnome-control-center gnome-keyring libpam-gnome-keyring
+gnome-session-bin gsettings-desktop-schemas xwayland xkb-data at-spi2-core
+fonts-dejavu-core fonts-cantarell fonts-noto-color-emoji adwaita-icon-theme
+network-manager wpasupplicant bluez wireless-regdb firmware-brcm80211 iw rfkill
+gnome-bluetooth-sendto udisks2 gvfs-backends xdg-desktop-portal-gnome
+pipewire-audio wireplumber nautilus gnome-console gnome-calculator
+gnome-text-editor evince loupe epiphany-browser

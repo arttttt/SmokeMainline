@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: GPL-2.0-only
+FROM --platform=$BUILDPLATFORM debian:bookworm-slim AS tools
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        qemu-user-static e2fsprogs android-sdk-libsparse-utils binutils-arm-linux-gnueabihf kmod \
+        && rm -rf /var/lib/apt/lists/*
+
+FROM debian:trixie-slim AS desktop
+COPY public/apt-preferences /etc/apt/preferences.d/smokemainline
+COPY public/packages /usr/share/smokemainline/desktop
+RUN --mount=type=bind,from=tools,source=/usr/bin/qemu-arm-static,target=/usr/bin/qemu-arm-static \
+    --mount=type=bind,from=smokemesa,target=/smokemesa \
+    set -eu; export DEBIAN_FRONTEND=noninteractive; \
+    test "$(dpkg --print-architecture)" = armhf; \
+    (cd /smokemesa && sha256sum --check SHA256SUMS); \
+    set -- /smokemesa/*.deb; test "$#" -eq 5; \
+    for pkg do test "$(dpkg-deb -f "$pkg" Source)" = smokemesa; done; \
+    sed -i 's/^Components: main$/Components: main non-free-firmware/' /etc/apt/sources.list.d/debian.sources; \
+    apt-get -o Acquire::Retries=3 update; \
+    apt-get install -y --no-install-recommends "$@" $(cat /usr/share/smokemainline/desktop); \
+    cmp /smokemesa/revision /usr/share/smokemesa/revision; \
+    rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*

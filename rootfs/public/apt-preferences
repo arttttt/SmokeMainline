@@ -1,0 +1,10 @@
+# The installed local packages have Source: smokemesa, even where binary
+# names overlap. Exclude all Debian Mesa builds for every architecture.
+Package: src:mesa:any
+Pin: version *
+Pin-Priority: -1
+
+# Mocha boots the matched Android boot partition and modules.
+Package: linux-image-*:any linux-image:any flash-kernel:any
+Pin: version *
+Pin-Priority: -1
