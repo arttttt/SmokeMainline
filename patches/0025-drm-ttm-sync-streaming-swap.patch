@@ -1,0 +1,139 @@
+Subject: [PATCH] drm/ttm: synchronize streaming DMA for shmem swap copies
+
+The pool maps pages before ttm_tt_swapin() restores them with copy_highpage().
+On a non-coherent device the CPU may leave the restored tail in its cache.
+The reverse copy on eviction must likewise see the latest GPU writes.
+
+Remember the pool only for its streaming DMA mappings. Bracket shmem CPU
+access with the original DMA direction and allocation boundaries. This
+also pairs transitions on error without relying on driver bind order.
+Imported objects, coherent allocations and the submit path are unchanged.
+
+--- a/include/drm/ttm/ttm_tt.h
++++ b/include/drm/ttm/ttm_tt.h
+@@ -38,6 +38,7 @@
+ struct ttm_resource;
+ struct ttm_buffer_object;
+ struct ttm_operation_ctx;
++struct ttm_pool;
+ struct ttm_pool_tt_restore;
+ 
+ /**
+@@ -110,6 +111,8 @@
+ 	struct sg_table *sg;
+ 	/** @dma_address: The DMA (bus) addresses of the pages. */
+ 	dma_addr_t *dma_address;
++	/** @dma_pool: Pool owning streaming DMA mappings during shmem swap. */
++	struct ttm_pool *dma_pool;
+ 	/** @swap_storage: Pointer to shmem struct file for swap storage. */
+ 	struct file *swap_storage;
+ 	/**
+--- a/drivers/gpu/drm/ttm/ttm_pool_internal.h
++++ b/drivers/gpu/drm/ttm/ttm_pool_internal.h
+@@ -30,4 +30,6 @@
+  */
+ bool ttm_backup_fault_inject_folio(void);
+ 
++void ttm_pool_sync_swap(struct ttm_tt *tt, bool for_cpu);
++
+ #endif
+--- a/drivers/gpu/drm/ttm/ttm_pool.c
++++ b/drivers/gpu/drm/ttm/ttm_pool.c
+@@ -895,15 +895,43 @@
+ 		   struct ttm_operation_ctx *ctx)
+ {
+ 	struct ttm_pool_alloc_state alloc;
++	int ret;
+ 
+ 	if (WARN_ON(ttm_tt_is_backed_up(tt)))
+ 		return -EINVAL;
+ 
+ 	ttm_pool_alloc_state_init(tt, &alloc);
+ 
+-	return __ttm_pool_alloc(pool, tt, ctx, &alloc, NULL);
++	ret = __ttm_pool_alloc(pool, tt, ctx, &alloc, NULL);
++	if (!ret && tt->dma_address && !ttm_pool_uses_dma_alloc(pool) &&
++	    !(tt->page_flags & TTM_TT_FLAG_EXTERNAL) &&
++	    dma_dev_need_sync(pool->dev))
++		tt->dma_pool = pool;
++	return ret;
+ }
+ EXPORT_SYMBOL(ttm_pool_alloc);
++
++/* Use the same ranges as ttm_pool_map(), even across adjacent mappings. */
++void ttm_pool_sync_swap(struct ttm_tt *tt, bool for_cpu)
++{
++	struct ttm_pool *pool = tt->dma_pool;
++	unsigned long i, nr;
++
++	if (!pool)
++		return;
++
++	for (i = 0; i < tt->num_pages; i += nr) {
++		dma_addr_t addr = tt->dma_address[i];
++
++		nr = 1UL << ttm_pool_page_order(pool, tt->pages[i]);
++		if (for_cpu)
++			dma_sync_single_for_cpu(pool->dev, addr, nr << PAGE_SHIFT,
++						DMA_BIDIRECTIONAL);
++		else
++			dma_sync_single_for_device(pool->dev, addr, nr << PAGE_SHIFT,
++						   DMA_BIDIRECTIONAL);
++	}
++}
+ 
+ /**
+  * ttm_pool_restore_and_alloc - Fill a ttm_tt, restoring previously backed-up
+@@ -980,6 +1008,7 @@
+ {
+ 	int nid = ttm_pool_nid(pool);
+ 
++	tt->dma_pool = NULL;
+ 	ttm_pool_free_range(pool, tt, tt->caching, 0, tt->num_pages);
+ 
+ 	while (atomic_long_read(&allocated_pages[nid]) > pool_node_limit[nid]) {
+--- a/drivers/gpu/drm/ttm/ttm_tt.c
++++ b/drivers/gpu/drm/ttm/ttm_tt.c
+@@ -159,6 +159,7 @@
+ 	ttm->num_pages = (PAGE_ALIGN(bo->base.size) >> PAGE_SHIFT) + extra_pages;
+ 	ttm->page_flags = page_flags;
+ 	ttm->dma_address = NULL;
++	ttm->dma_pool = NULL;
+ 	ttm->swap_storage = NULL;
+ 	ttm->sg = bo->sg;
+ 	ttm->caching = caching;
+@@ -338,6 +339,8 @@
+ 	swap_space = swap_storage->f_mapping;
+ 	gfp_flags &= mapping_gfp_mask(swap_space);
+ 
++	ttm_pool_sync_swap(ttm, true);
++
+ 	for (i = 0; i < ttm->num_pages; ++i) {
+ 		from_page = ttm->pages[i];
+ 		if (unlikely(from_page == NULL))
+@@ -354,6 +357,7 @@
+ 		put_page(to_page);
+ 	}
+ 
++	ttm_pool_sync_swap(ttm, false);
+ 	ttm_tt_unpopulate(bdev, ttm);
+ 	ttm->swap_storage = swap_storage;
+ 	ttm->page_flags |= TTM_TT_FLAG_SWAPPED;
+@@ -361,6 +365,7 @@
+ 	return ttm->num_pages;
+ 
+ out_err:
++	ttm_pool_sync_swap(ttm, false);
+ 	fput(swap_storage);
+ 
+ 	return ret;
+@@ -406,7 +411,9 @@
+ 	ttm->page_flags |= TTM_TT_FLAG_PRIV_POPULATED;
+ 	ttm->page_flags &= ~TTM_TT_FLAG_BACKED_UP;
+ 	if (unlikely(ttm->page_flags & TTM_TT_FLAG_SWAPPED)) {
++		ttm_pool_sync_swap(ttm, true);
+ 		ret = ttm_tt_swapin(ttm);
++		ttm_pool_sync_swap(ttm, false);
+ 		if (unlikely(ret != 0)) {
+ 			ttm_tt_unpopulate(bdev, ttm);
+ 			return ret;
