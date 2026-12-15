@@ -40,3 +40,44 @@ COPY public/configure /tmp/configure
 RUN --mount=type=bind,from=tools,source=/usr/bin/qemu-arm-static,target=/usr/bin/qemu-arm-static \
     --mount=type=bind,from=kernel,source=/smokemainline-kernel.deb,target=/smokemainline-kernel.deb \
     sh /tmp/configure && rm /tmp/configure
+
+FROM configured AS radio
+COPY public/smoke-radio.service public/smoke-wifi.service public/smoke-bt-address.service /etc/systemd/system/
+COPY public/bluetooth.conf /etc/systemd/system/bluetooth.service.d/address.conf
+COPY --chmod=0755 public/conn_init public/smoke-bt-address /usr/local/libexec/
+COPY public/wireless.sha256 /usr/share/smokemainline/
+RUN --mount=type=bind,from=tools,source=/usr/bin/qemu-arm-static,target=/usr/bin/qemu-arm-static \
+    --mount=type=bind,from=wireless,target=/board \
+    set -eu; cd /usr/share/smokemainline; \
+    awk '$2 == "nvram.txt"' wireless.sha256 | (cd /board && sha256sum --check -); \
+    install -Dm644 /board/nvram.txt wireless/nvram.txt; \
+    test -e /usr/lib/firmware/brcm/brcmfmac4354-sdio.bin; \
+    test -e /usr/lib/firmware/brcm/brcmfmac4354-sdio.clm_blob; \
+    test -x /usr/bin/hciconfig; test -x /usr/sbin/modprobe; \
+    cd /etc/systemd/system/multi-user.target.wants; \
+    ln -s ../smoke-wifi.service smoke-wifi.service; \
+    ln -s ../smoke-radio.service smoke-radio.service
+
+FROM tools AS pack
+COPY --from=radio / /target/
+RUN set -eu; mkdir -p /out; \
+    test ! -s /target/usr/bin/qemu-arm-static; \
+    test ! -s /target/etc/machine-id; \
+    test ! -e /target/root/.ssh; \
+    test ! -s /target/usr/sbin/sshd; \
+    test ! -e /target/run/smoke/firmware/brcm/bdaddr; \
+    rm -f /target/etc/resolv.conf /target/.dockerenv; touch /target/etc/resolv.conf; \
+    printf '127.0.0.1 localhost\n127.0.1.1 smokemainline\n::1 localhost ip6-localhost\n' > /target/etc/hosts; \
+    cd /out; cp /target/usr/share/smokemainline/packages.tsv packages.tsv; \
+    cp /target/usr/share/smokemainline/kernel-release kernel-release; \
+    cp /target/usr/share/smokemesa/revision mesa-revision; \
+    truncate -s 4096M /disk.raw; \
+    mkfs.ext4 -q -F -b 4096 -m 1 -L SmokeDebian -d /target /disk.raw; \
+    img2simg /disk.raw debian-armhf.img 4096; rm /disk.raw; \
+    simg2img debian-armhf.img /check.raw; e2fsck -fn /check.raw; \
+    debugfs -R 'cat /etc/smokemainline-release' /check.raw | grep -qx smokemainline-armhf-v1; \
+    debugfs -R 'cat /usr/local/libexec/conn_init' /check.raw | cmp - /target/usr/local/libexec/conn_init; \
+    rm /check.raw
+
+FROM scratch AS artifact
+COPY --from=pack /out/ /

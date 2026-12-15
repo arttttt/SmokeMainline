@@ -1,0 +1,10 @@
+[Unit]
+Description=Set the Mi Pad Bluetooth controller address
+Requires=smoke-radio.service
+After=smoke-radio.service
+Before=bluetooth.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/smoke-bt-address
+RemainAfterExit=yes

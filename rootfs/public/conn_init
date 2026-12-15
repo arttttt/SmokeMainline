@@ -6,7 +6,6 @@
 import hashlib
 from pathlib import Path
 import re
-import sys
 
 VENDOR = Path("/usr/share/smokemainline/wireless")
 RUNTIME = Path("/run/smoke/firmware/brcm")
@@ -14,6 +13,7 @@ RUNTIME = Path("/run/smoke/firmware/brcm")
 
 def read_bkb():
     # Ignore identically labelled partitions on external media.
+    # UDA is mounted by initramfs, so the eMMC has been partition-scanned.
     for block in Path("/sys/class/block").glob("mmcblk*p*"):
         try:
             if (block / "../device/type").read_text().strip() != "MMC":
@@ -21,7 +21,8 @@ def read_bkb():
             if "PARTNAME=BKB" not in (block / "uevent").read_text().splitlines():
                 continue
             with (Path("/dev") / block.name).open("rb", buffering=0) as disk:
-                return disk.read(44)
+                records = disk.read(44)
+                return records if len(records) == 44 else b""
         except OSError:
             continue
     return b""
@@ -56,8 +57,6 @@ def prepare(vendor, runtime, wifi, bt):
              if not line.strip().startswith(b"macaddr=")]
     lines.append(b"macaddr=" + wifi.encode("ascii"))
     (runtime / "brcmfmac4354-sdio.xiaomi,mocha.txt").write_bytes(b"\n".join(lines) + b"\n")
-    (runtime / "brcmfmac4354-sdio.bin").write_bytes((vendor / "fw_bcmdhd.bin").read_bytes())
-    (runtime / "BCM4354.xiaomi,mocha.hcd").write_bytes((vendor / "bcm4350.hcd").read_bytes())
     (runtime / "bdaddr").write_text(bt + "\n")
 
 
@@ -65,8 +64,6 @@ def main():
     cmdline = Path("/proc/cmdline").read_bytes()
     match = re.search(rb"(?:^|\s)androidboot\.serialno=(\S+)", cmdline)
     wifi, bt = addresses(read_bkb(), match[1] if match else None)
-    if len(sys.argv) != 1:
-        raise SystemExit("Usage: smoke-radio")
     prepare(VENDOR, RUNTIME, wifi, bt)
 
 

@@ -1,0 +1,13 @@
+[Unit]
+Description=Start the calibrated Mi Pad SDIO radio
+Requires=smoke-radio.service
+After=smoke-radio.service
+Before=NetworkManager.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/modprobe brcmfmac-wcc
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
