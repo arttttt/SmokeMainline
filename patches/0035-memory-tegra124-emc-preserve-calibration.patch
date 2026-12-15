@@ -1,0 +1,38 @@
+Subject: [PATCH] memory: tegra124-emc: preserve calibration across the first rate change
+
+The first timing change queues AUTO_CAL_CONFIG with only START
+set. Clear that trigger instead, retaining the actual calibration
+settings. For example, 0xa1430000 should become 0x21430000.
+
+Sample the boot ZCAL_INTERVAL along with the burst registers. Only
+issue long ZQ commands when periodic calibration is being enabled,
+not on every first transition from an already calibrated state.
+
+Follow the Tegra124 sequence from R24.1. The related Tegra114 change
+addresses a different table format and is not applied here.
+
+Reference: https://github.com/arttttt/SmokeR24.1-kernel/commit/59eb59f592fc813ed294048aff408ed7f9d39a9e
+Related: https://github.com/torvalds/linux/commit/3b8f59b6feda47ea37ddfd29f4352f4990e9b9d9
+
+--- a/drivers/memory/tegra/tegra124-emc.c
++++ b/drivers/memory/tegra/tegra124-emc.c
+@@ -699,7 +699,8 @@
+ 
+ 	if (timing->emc_auto_cal_config != last->emc_auto_cal_config) {
+ 		val = timing->emc_auto_cal_config;
+-		val &= EMC_AUTO_CAL_CONFIG_AUTO_CAL_START;
++		/* Keep the calibration parameters without forcing a new run. */
++		val &= ~EMC_AUTO_CAL_CONFIG_AUTO_CAL_START;
+ 		emc_ccfifo_writel(emc, val, EMC_AUTO_CAL_CONFIG);
+ 	}
+ 
+@@ -871,6 +872,7 @@
+ 
+ 	timing->emc_cfg = readl(emc->regs + EMC_CFG);
+ 
++	timing->emc_zcal_interval = readl(emc->regs + EMC_ZCAL_INTERVAL);
+ 	timing->emc_auto_cal_interval = 0;
+ 	timing->emc_zcal_cnt_long = 0;
+ 	timing->emc_mode_1 = 0;
+-- 
+2.51.0
