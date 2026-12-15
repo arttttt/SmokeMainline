@@ -1,0 +1,24 @@
+#!/bin/sh
+# Produce a metadata and modules package for the exact kernel in boot.img.
+set -eu
+set -- /modules/*
+[ "$#" -eq 1 ] && [ -f "$1/modules.order" ]
+release=${1##*/}
+case "$release" in [0-9]*-smoke-*) ;; *) exit 1 ;; esac
+test -n "$(find "$1" -name 'brcmfmac.ko')"
+test -n "$(find "$1" -name 'brcmfmac-wcc.ko')"
+mkdir -p /pkg/DEBIAN /pkg/usr/lib/modules /pkg/usr/share/smokemainline
+cp -a "$1" /pkg/usr/lib/modules/
+find /pkg/usr/lib/modules -name '*.ko' -exec arm-linux-gnueabihf-strip --strip-debug {} +
+ln -s usr/lib /pkg/lib
+depmod -b /pkg "$release"
+unlink /pkg/lib
+echo "$release" >/pkg/usr/share/smokemainline/kernel-release
+cat >/pkg/DEBIAN/control <<EOF
+Package: smokemainline-kernel
+Version: $release
+Architecture: armhf
+Maintainer: SmokeMainline <noreply@users.noreply.github.com>
+Description: Matching Mi Pad kernel modules for the separately flashed boot image
+EOF
+dpkg-deb --root-owner-group -Zxz -z3 --build /pkg /smokemainline-kernel.deb

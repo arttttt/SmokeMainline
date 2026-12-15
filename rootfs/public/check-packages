@@ -1,0 +1,19 @@
+#!/bin/sh
+# APT protocol 1 supplies one .deb path per line, including explicit versions.
+set -eu
+while IFS= read -r archive; do
+    fields=$(dpkg-deb --show --showformat='${Package} ${Source}' "$archive")
+    pkg=${fields%% *}
+    src=${fields#* }
+    src=${src%% *}
+    case "${src:-$pkg}" in
+        mesa) ;;
+        *)
+            case "$pkg" in
+                libegl-mesa0|libgbm1|libgl1-mesa-dri|libglx-mesa0|mesa-libgallium|smokemainline-kernel|linux-image|linux-image-*|flash-kernel) ;;
+                *) continue ;;
+            esac ;;
+    esac
+    echo "SmokeMainline protects the graphics stack and boot image. Refusing $pkg. Use the matched release update." >&2
+    exit 1
+done
