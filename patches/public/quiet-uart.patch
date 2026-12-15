@@ -1,0 +1,50 @@
+Subject: [PATCH] ARM: mocha: Keep UART-D silent in the public Debian build
+
+Remove the console alias and chosen output, disable UART-D and omit
+the ARM early debug path. Keep the high-speed UART-C for Bluetooth.
+
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -22,12 +22,10 @@
+ 		rtc0 = &palmas;
+ 		rtc1 = "/rtc@7000e000";
+ 
+-		serial0 = &uartd; /* Console */
+ 		serial1 = &uartc; /* Bluetooth */
+ 	};
+ 
+ 	chosen {
+-		stdout-path = "serial0:115200n8";
+ 	};
+ 
+ 	memory@80000000 {
+@@ -955,9 +953,7 @@
+ 	uartd: serial@70006300 {
+ 		/delete-property/ dmas;
+ 		/delete-property/ dma-names;
+-		status = "okay";
+-
+-		/* Console */
++		status = "disabled";
+ 	};
+ 
+ 	pwm@7000a000 {
+--- a/arch/arm/configs/mocha_defconfig
++++ b/arch/arm/configs/mocha_defconfig
+@@ -86,7 +86,7 @@
+ # CONFIG_SERIO is not set
+ # CONFIG_LEGACY_PTYS is not set
+ CONFIG_SERIAL_8250=y
+-CONFIG_SERIAL_8250_CONSOLE=y
++# CONFIG_SERIAL_8250_CONSOLE is not set
+ # CONFIG_SERIAL_8250_PCI is not set
+ # CONFIG_SERIAL_8250_EXAR is not set
+ # CONFIG_SERIAL_8250_MOXA_PCIE is not set
+@@ -226,6 +226,4 @@
+ CONFIG_SCHEDSTATS=y
+ CONFIG_DEBUG_MUTEXES=y
+ CONFIG_DEBUG_SG=y
+-CONFIG_DEBUG_LL=y
+-CONFIG_TEGRA_DEBUG_UARTD=y
+-CONFIG_EARLY_PRINTK=y
++# CONFIG_DEBUG_LL is not set

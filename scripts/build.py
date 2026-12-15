@@ -143,9 +143,11 @@ def main(argv):
             return run_snapshot(repo, args.ref or "HEAD", args)
 
         commit = archived or revision(repo, "HEAD")
+        public = args.boot_debian and not os.environ.get("SMOKE_SSH_KEY")
         if args.boot_debian:
             tools = bootimg.inputs(True, include_mesa=False)
-            tools["host.pub"] = bootimg.debian_key()
+            if not public:
+                tools["host.pub"] = bootimg.debian_key()
         else:
             tools = bootimg.inputs(args.boot_gpu) if args.boot_img else None
         dirty = not archived and bool(git(repo, "status", "--porcelain", "--",
@@ -160,15 +162,17 @@ def main(argv):
             temp = Path(directory)
             stage = "prepare"
             result = prepare(repo, ROOT, temp, args.kernel, usb_console=args.usb_console,
-                             boot_watchdog=args.boot_watchdog)
+                             boot_watchdog=args.boot_watchdog, public=public)
             result.info.update(patches_commit=commit, dirty=bool(dirty),
                                kernel_override=bool(args.kernel), boot_gpu=args.boot_gpu)
             if args.boot_debian:
                 result.info["boot_debian"] = True
+                result.info["public"] = public
             if tools:
                 result.info["boot_image"] = {
                     "file": "boot-test.img",
-                    "cmdline": (bootimg.DEBIAN_ARGS if args.boot_debian
+                    "cmdline": (bootimg.PUBLIC_ARGS if public else
+                                bootimg.DEBIAN_ARGS if args.boot_debian
                                 else bootimg.cmdline(args.boot_watchdog)),
                     "input_sha256": {key: hashlib.sha256(data).hexdigest()
                                      for key, data in tools.items()}}
