@@ -32,3 +32,4 @@ patches/0031-thermal-step-wise-avoid-underflow.patch
 patches/0032-arm-dts-tegra124-mocha-thermal-limits.patch
 patches/0033-drm-nouveau-gk20a-gr-gating.patch
 patches/0034-drm-nouveau-gk20a-emc-vote.patch
+patches/0035-memory-tegra124-emc-preserve-calibration.patch
