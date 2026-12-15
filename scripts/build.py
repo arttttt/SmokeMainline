@@ -146,6 +146,12 @@ def main(argv):
         public = args.boot_debian and not os.environ.get("SMOKE_SSH_KEY")
         if args.boot_debian:
             tools = bootimg.inputs(True, include_mesa=False)
+            board = os.environ.get("SMOKE_WIRELESS")
+            if board:
+                tools["bcm4350.hcd"] = bootimg.bluetooth_patchram(
+                    Path(board), ROOT / "rootfs/public/wireless.sha256")
+            elif public:
+                raise ValueError("Set SMOKE_WIRELESS to the Mi Pad wireless firmware directory")
             if not public:
                 tools["host.pub"] = bootimg.debian_key()
         else:

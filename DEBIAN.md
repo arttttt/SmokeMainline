@@ -37,6 +37,8 @@ Provide one Ed25519 **public** key to
 the server. Keep the private key on the workstation.
 
 ```sh
+# Pass the Android Mi Pad wireless directory to load the board HCD at probe.
+export SMOKE_WIRELESS=/path/to/vendor/nvidia/shield/mocha/wireless
 export SMOKE_SSH_KEY="$PWD/.smoke/debian/host.pub"
 LLVM=1 ./build.sh --build --boot-debian
 ```

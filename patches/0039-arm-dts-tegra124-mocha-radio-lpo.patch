@@ -1,0 +1,40 @@
+Subject: [PATCH] ARM: dts: tegra124: Describe the shared BCM4354 LPO on Mi Pad
+
+Palmas GPIO5 is muxed to CLK32KGAUDIO. Reference that output from
+both radio functions so the two drivers share its enable count.
+Keep the independent CLK32KG output and UART settings untouched.
+
+Reference: wh1ter0z3/milux-kernel@bc43d8ae489b779c7cbd6ce773fb321feff75ca3
+
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -937,7 +937,7 @@
+ 			compatible = "brcm,bcm43540-bt";
+ 			max-speed = <4000000>;
+ 
+-			clocks = <&clk32k_pmic>;
++			clocks = <&clk32k_radio>;
+ 			clock-names = "lpo";
+ 
+ 			interrupt-parent = <&gpio>;
+@@ -1255,6 +1255,11 @@
+ 
+ 			clk32k_pmic: palmas-clk32k@0 {
+ 				compatible = "ti,palmas-clk32kg";
++				#clock-cells = <0>;
++			};
++
++			clk32k_radio: palmas-clk32k@1 {
++				compatible = "ti,palmas-clk32kgaudio";
+ 				#clock-cells = <0>;
+ 			};
+ 
+@@ -2399,7 +2404,7 @@
+ 			compatible = "brcm,bcm4354-fmac", "brcm,bcm4329-fmac";
+ 			reg = <1>;
+ 
+-			clocks = <&clk32k_pmic>;
++			clocks = <&clk32k_radio>;
+ 			clock-names = "lpo";
+ 
+ 			interrupt-parent = <&gpio>;
