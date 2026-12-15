@@ -1,9 +1,14 @@
-Subject: [PATCH] diagnostic: count GART transitions without logging addresses
+Subject: [PATCH] diagnostic: measure GART transitions without logging addresses
+
+ordinary, image and static each report calls/total nanoseconds in
+nvkm_ltc_drain, including lock contention. They classify the binding
+being retired, not the contents of the shared L2 cache. to_l2 and
+from_l2 count observed page reuse across opposite cache policies.
+Read deltas with the GPU otherwise idle.
 
 --- a/drivers/gpu/drm/nouveau/nouveau_sgdma.c
 +++ b/drivers/gpu/drm/nouveau/nouveau_sgdma.c
-@@ -7,16 +7,52 @@
- #include "nouveau_mem.h"
+@@ -8,6 +8,8 @@
  #include "nouveau_ttm.h"
  #include "nouveau_bo.h"
  #include <subdev/ltc.h>
@@ -12,7 +17,7 @@ Subject: [PATCH] diagnostic: count GART transitions without logging addresses
  
  struct nouveau_sgdma_be {
  	/* this has to be the first field so populate/unpopulated in
- 	 * nouve_bo.c works properly, otherwise have to move them here
+@@ -15,7 +17,52 @@
  	 */
  	struct ttm_tt ttm;
  	struct nouveau_mem *mem;
@@ -21,13 +26,24 @@ Subject: [PATCH] diagnostic: count GART transitions without logging addresses
 +
 +static DECLARE_BITMAP(retired, 1 << 20);
 +static atomic_t reuse, tiled, linear, drains, restore, evictions, handoff;
++static DECLARE_BITMAP(plain, 1 << 20);
++static atomic_t to_l2, from_l2;
++static atomic64_t ns_total[3];
++static atomic_t by_type[3];
++
 +static int l2_stats(char *buf, const struct kernel_param *kp)
 +{
 +	return scnprintf(buf, PAGE_SIZE,
-+		"tiled=%d linear=%d reused_pages=%d drains=%d moves=%d restores=%d handoff=%d\n",
++		"tiled=%d linear=%d reused_pages=%d drains=%d moves=%d restores=%d handoff=%d "
++		"ordinary=%d/%lld image=%d/%lld static=%d/%lld "
++		"to_l2=%d from_l2=%d\n",
 +		atomic_read(&tiled), atomic_read(&linear), atomic_read(&reuse),
 +		atomic_read(&drains), atomic_read(&evictions),
-+		atomic_read(&restore), atomic_read(&handoff));
++		atomic_read(&restore), atomic_read(&handoff),
++		atomic_read(&by_type[0]), atomic64_read(&ns_total[0]),
++		atomic_read(&by_type[1]), atomic64_read(&ns_total[1]),
++		atomic_read(&by_type[2]), atomic64_read(&ns_total[2]),
++		atomic_read(&to_l2), atomic_read(&from_l2));
 +}
 +static const struct kernel_param_ops stats_ops = { .get = l2_stats };
 +module_param_cb(l2_stats, &stats_ops, NULL, 0400);
@@ -37,13 +53,13 @@ Subject: [PATCH] diagnostic: count GART transitions without logging addresses
 +	struct nouveau_sgdma_be *be = (void *)ttm;
 +	unsigned int i;
 +
-+	if (!be->cached || !ttm->pages)
++	if (!ttm->pages)
 +		return;
 +	for (i = 0; i < ttm->num_pages; i++) {
 +		unsigned long pfn = page_to_pfn(ttm->pages[i]);
 +
 +		if (pfn < (1 << 20))
-+			set_bit(pfn, retired);
++			set_bit(pfn, be->cached ? retired : plain);
 +	}
 +}
 +
@@ -54,22 +70,26 @@ Subject: [PATCH] diagnostic: count GART transitions without logging addresses
  
  void
  nouveau_sgdma_destroy(struct ttm_device *bdev, struct ttm_tt *ttm)
- {
-@@ -50,8 +86,23 @@
- 			return ret;
+@@ -51,6 +98,27 @@
  		}
  	}
  
 +	if (!(ttm->page_flags & TTM_TT_FLAG_EXTERNAL) && ttm->pages) {
 +		unsigned int i;
-+		int count = 0;
++		int count = 0, prev = 0;
 +
 +		for (i = 0; i < ttm->num_pages; i++) {
 +			unsigned long pfn = page_to_pfn(ttm->pages[i]);
 +
 +			if (pfn < (1 << 20) && test_and_clear_bit(pfn, retired))
 +				count++;
++			if (pfn < (1 << 20) && test_and_clear_bit(pfn, plain))
++				prev++;
 +		}
++		if (mem->gart_l2)
++			atomic_add(prev, &to_l2);
++		else
++			atomic_add(count, &from_l2);
 +		atomic_add(count, &reuse);
 +		nvbe->cached = mem->gart_l2;
 +		if (mem->gart_l2)
@@ -78,18 +98,28 @@ Subject: [PATCH] diagnostic: count GART transitions without logging addresses
  	nvbe->mem = mem;
  	return 0;
  }
+@@ -64,13 +132,20 @@
+ {
+ 	struct nouveau_sgdma_be *nvbe = (struct nouveau_sgdma_be *)ttm;
+ 	struct nouveau_drm *drm = nouveau_bdev(bdev);
+-	int ret;
++	int ret, k;
++	u64 begin;
  
-@@ -70,8 +121,10 @@
+ 	if (!READ_ONCE(drm->ttm.gart_l2_used) ||
  	    (ttm->page_flags & TTM_TT_FLAG_EXTERNAL) || !nvbe->mem)
  		return 0;
  
++	k = !nvbe->mem->gart_l2 ? 0 : nvbe->mem->kind ? 1 : 2;
++	begin = ktime_get_ns();
  	ret = nvkm_ltc_drain(nvxx_device(drm)->ltc);
++	atomic64_add(ktime_get_ns() - begin, &ns_total[k]);
++	atomic_inc(&by_type[k]);
 +	if (!ret)
 +		atomic_inc(&drains);
  	if (ret) {
  		WRITE_ONCE(drm->ttm.gart_l2_failed, true);
  		NV_ERROR(drm, "GART L2 drain failed (%d), disabling new hints\n", ret);
- 	}
 --- a/drivers/gpu/drm/nouveau/nouveau_ttm.h
 +++ b/drivers/gpu/drm/nouveau/nouveau_ttm.h
 @@ -23,6 +23,8 @@
