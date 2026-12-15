@@ -1,0 +1,74 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (C) 2017-2018 Artyom Bambalov
+# Linux adaptation of the BKB reader and serial fallback in Android conn_init.c
+# arttttt/android_device_xiaomi_mocha@cc7776e7f2b8217052b995abd4c2b51d01d27601
+import hashlib
+from pathlib import Path
+import re
+import sys
+
+VENDOR = Path("/usr/share/smokemainline/wireless")
+RUNTIME = Path("/run/smoke/firmware/brcm")
+
+
+def read_bkb():
+    # Ignore identically labelled partitions on external media.
+    for block in Path("/sys/class/block").glob("mmcblk*p*"):
+        try:
+            if (block / "../device/type").read_text().strip() != "MMC":
+                continue
+            if "PARTNAME=BKB" not in (block / "uevent").read_text().splitlines():
+                continue
+            with (Path("/dev") / block.name).open("rb", buffering=0) as disk:
+                return disk.read(44)
+        except OSError:
+            continue
+    return b""
+
+
+def addresses(data, serial):
+    def lookup(offset, tag, prefix, indices):
+        record = data[offset:offset + 22]
+        value = record[9:15][::-1]
+        if (len(record) == 22 and record.startswith(tag)
+                and value not in (bytes(6), b"\xff" * 6)
+                and (offset == 0 or not value[0] & 1)):
+            return value.hex(":")
+        if not serial:
+            raise SystemExit("Missing both a valid BKB record and the boot serial")
+        # MD5 is only the legacy address mapping. Indices count hex digits.
+        digest = hashlib.md5(serial, usedforsecurity=False).hexdigest()
+        value = bytearray(prefix)
+        value.extend(int(digest[i:i + 2], 16) for i in indices)
+        value[0] = (value[0] & 0xfe) | 2
+        return value.hex(":")
+
+    bt = lookup(0, b"XIAOMIBT!", b"", (3, 16, 17, 9, 11, 13))
+    wifi = lookup(22, b"XIAOMIWF!", b"\x0c\x1d", (7, 9, 11, 14))
+    return wifi, bt
+
+
+def prepare(vendor, runtime, wifi, bt):
+    runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
+    template = (vendor / "nvram.txt").read_bytes()
+    lines = [line for line in template.splitlines()
+             if not line.strip().startswith(b"macaddr=")]
+    lines.append(b"macaddr=" + wifi.encode("ascii"))
+    (runtime / "brcmfmac4354-sdio.xiaomi,mocha.txt").write_bytes(b"\n".join(lines) + b"\n")
+    (runtime / "brcmfmac4354-sdio.bin").write_bytes((vendor / "fw_bcmdhd.bin").read_bytes())
+    (runtime / "BCM4354.xiaomi,mocha.hcd").write_bytes((vendor / "bcm4350.hcd").read_bytes())
+    (runtime / "bdaddr").write_text(bt + "\n")
+
+
+def main():
+    cmdline = Path("/proc/cmdline").read_bytes()
+    match = re.search(rb"(?:^|\s)androidboot\.serialno=(\S+)", cmdline)
+    wifi, bt = addresses(read_bkb(), match[1] if match else None)
+    if len(sys.argv) != 1:
+        raise SystemExit("Usage: smoke-radio")
+    prepare(VENDOR, RUNTIME, wifi, bt)
+
+
+if __name__ == "__main__":
+    main()
