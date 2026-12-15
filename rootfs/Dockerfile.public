@@ -19,3 +19,24 @@ RUN --mount=type=bind,from=tools,source=/usr/bin/qemu-arm-static,target=/usr/bin
     apt-get install -y --no-install-recommends "$@" $(cat /usr/share/smokemainline/desktop); \
     cmp /smokemesa/revision /usr/share/smokemesa/revision; \
     rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*
+
+FROM tools AS kernel
+COPY --from=smokekernel / /modules/
+COPY public/kernel-package /kernel-package
+RUN sh /kernel-package
+
+FROM desktop AS configured
+COPY files/etc/hostname files/etc/smokemainline-release /etc/
+COPY files/etc/systemd/system.conf.d/watchdog.conf /etc/systemd/system.conf.d/
+COPY files/etc/systemd/system/smoke-gpu.service /etc/systemd/system/
+COPY --chmod=0755 files/usr/local/sbin/smoke-gpu /usr/local/sbin/
+COPY public/graphics.conf /etc/systemd/system/gdm.service.d/graphics.conf
+COPY public/gnome.gschema.override /usr/share/glib-2.0/schemas/99_mocha.gschema.override
+COPY public/gnome.env /etc/environment
+COPY public/gnome.env /etc/environment.d/90-mocha.conf
+COPY --chmod=0755 public/check-packages /usr/local/libexec/smoke-check-packages
+COPY public/guard.conf /etc/apt/apt.conf.d/90smokemainline
+COPY public/configure /tmp/configure
+RUN --mount=type=bind,from=tools,source=/usr/bin/qemu-arm-static,target=/usr/bin/qemu-arm-static \
+    --mount=type=bind,from=kernel,source=/smokemainline-kernel.deb,target=/smokemainline-kernel.deb \
+    sh /tmp/configure && rm /tmp/configure
