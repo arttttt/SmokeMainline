@@ -1,0 +1,132 @@
+Subject: [PATCH] drm/nouveau/ltc: serialize writeback and invalidate and report timeouts
+
+Use the existing NVKM commands. Provide a checked pair for ownership
+transfers and serialize it against the individual operations used by
+Tegra instance memory. Never issue invalidate after a failed writeback.
+
+Reference: SmokeR24.1 26efd3919ce, mm_gk20a.c, gk20a_mm_l2_flush()
+Upstream: a0a49bac2fe18375b7ccb9de4671960531294470
+Upstream: 69c4938249fb48aeed32fd76c67972e71f471cd2
+
+--- a/drivers/gpu/drm/nouveau/include/nvkm/subdev/ltc.h
++++ b/drivers/gpu/drm/nouveau/include/nvkm/subdev/ltc.h
+@@ -15,6 +15,7 @@
+ 	u32 lts_nr;
+ 
+ 	struct mutex mutex; /* serialises CBC operations */
++	struct mutex cache_lock; /* writeback and invalidation */
+ 	u32 num_tags;
+ 	u32 tag_base;
+ 	struct nvkm_memory *tag_ram;
+@@ -36,6 +37,7 @@
+ 
+ void nvkm_ltc_invalidate(struct nvkm_ltc *);
+ void nvkm_ltc_flush(struct nvkm_ltc *);
++int nvkm_ltc_drain(struct nvkm_ltc *);
+ 
+ int gf100_ltc_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_ltc **);
+ int gk104_ltc_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_ltc **);
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/ltc/priv.h
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/ltc/priv.h
+@@ -22,8 +22,8 @@
+ 	void (*zbc_clear_depth)(struct nvkm_ltc *, int, const u32);
+ 	void (*zbc_clear_stencil)(struct nvkm_ltc *, int, const u32);
+ 
+-	void (*invalidate)(struct nvkm_ltc *);
+-	void (*flush)(struct nvkm_ltc *);
++	int (*invalidate)(struct nvkm_ltc *);
++	int (*flush)(struct nvkm_ltc *);
+ };
+ 
+ int gf100_ltc_oneinit(struct nvkm_ltc *);
+@@ -33,8 +33,8 @@
+ void gf100_ltc_cbc_wait(struct nvkm_ltc *);
+ void gf100_ltc_zbc_clear_color(struct nvkm_ltc *, int, const u32[4]);
+ void gf100_ltc_zbc_clear_depth(struct nvkm_ltc *, int, const u32);
+-void gf100_ltc_invalidate(struct nvkm_ltc *);
+-void gf100_ltc_flush(struct nvkm_ltc *);
++int gf100_ltc_invalidate(struct nvkm_ltc *);
++int gf100_ltc_flush(struct nvkm_ltc *);
+ extern const struct nvkm_bitfield gf100_ltc_lts_intr_name[];
+ 
+ void gm107_ltc_intr(struct nvkm_ltc *);
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/ltc/gf100.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/ltc/gf100.c
+@@ -122,7 +122,7 @@
+ 	}
+ }
+ 
+-void
++int
+ gf100_ltc_invalidate(struct nvkm_ltc *ltc)
+ {
+ 	struct nvkm_device *device = ltc->subdev.device;
+@@ -133,9 +133,10 @@
+ 
+ 	if (taken > 0)
+ 		nvkm_debug(&ltc->subdev, "LTC invalidate took %lld ns\n", taken);
+-}
+-
+-void
++	return taken < 0 ? -ETIMEDOUT : 0;
++}
++
++int
+ gf100_ltc_flush(struct nvkm_ltc *ltc)
+ {
+ 	struct nvkm_device *device = ltc->subdev.device;
+@@ -146,6 +147,7 @@
+ 
+ 	if (taken > 0)
+ 		nvkm_debug(&ltc->subdev, "LTC flush took %lld ns\n", taken);
++	return taken < 0 ? -ETIMEDOUT : 0;
+ }
+ 
+ /* TODO: Figure out tag memory details and drop the over-cautious allocation.
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/ltc/base.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/ltc/base.c
+@@ -66,15 +66,36 @@
+ void
+ nvkm_ltc_invalidate(struct nvkm_ltc *ltc)
+ {
++	mutex_lock(&ltc->cache_lock);
+ 	if (ltc->func->invalidate)
+ 		ltc->func->invalidate(ltc);
++	mutex_unlock(&ltc->cache_lock);
+ }
+ 
+ void
+ nvkm_ltc_flush(struct nvkm_ltc *ltc)
+ {
++	mutex_lock(&ltc->cache_lock);
+ 	if (ltc->func->flush)
+ 		ltc->func->flush(ltc);
++	mutex_unlock(&ltc->cache_lock);
++}
++
++/* Exclude instance-memory operations between the two commands. */
++int
++nvkm_ltc_drain(struct nvkm_ltc *ltc)
++{
++	int ret;
++
++	if (!ltc->func->flush || !ltc->func->invalidate)
++		return -EOPNOTSUPP;
++
++	mutex_lock(&ltc->cache_lock);
++	ret = ltc->func->flush(ltc);
++	if (!ret)
++		ret = ltc->func->invalidate(ltc);
++	mutex_unlock(&ltc->cache_lock);
++	return ret;
+ }
+ 
+ static void
+@@ -139,6 +160,7 @@
+ 	nvkm_subdev_ctor(&nvkm_ltc, device, type, inst, &ltc->subdev);
+ 	ltc->func = func;
+ 	mutex_init(&ltc->mutex);
++	mutex_init(&ltc->cache_lock);
+ 	ltc->zbc_color_min = 1; /* reserve 0 for disabled */
+ 	ltc->zbc_color_max = min(func->zbc_color, NVKM_LTC_MAX_ZBC_COLOR_CNT) - 1;
+ 	ltc->zbc_depth_min = 1; /* reserve 0 for disabled */

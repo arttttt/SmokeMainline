@@ -1,0 +1,87 @@
+Subject: [PATCH] drm/nouveau: preserve the old mapping on a failed move
+
+Wait for the whole reservation before binding the new TT or notifying
+GPUVM. This honors no_wait_gpu and prevents a failed wait from removing
+live mappings. Keep the existing rollback for later failures. Reserve
+VA from the BO when opening an evicted object without NVIF storage.
+
+Related report: https://github.com/wh1ter0z3/milux-kernel/commit/5f4c1806517b515208f1bab9eed4064106f65ab8
+
+--- a/drivers/gpu/drm/nouveau/nouveau_bo.c
++++ b/drivers/gpu/drm/nouveau/nouveau_bo.c
+@@ -1069,9 +1069,8 @@
+ {
+ 	struct nouveau_mem *mem = new_reg ? nouveau_mem(new_reg) : NULL;
+ 	struct nouveau_bo *nvbo = nouveau_bo(bo);
+ 	struct nouveau_vma *vma;
+-	long ret;
+ 
+ 	/* ttm can now (stupidly) pass the driver bos it didn't create... */
+ 	if (bo->destroy != nouveau_bo_del_ttm)
+ 		return;
+@@ -1084,15 +1083,13 @@
+ 			nouveau_vma_map(vma, mem);
+ 		}
+ 		nouveau_uvmm_bo_map_all(nvbo, mem);
+ 	} else {
+-		list_for_each_entry(vma, &nvbo->vma_list, head) {
+-			ret = dma_resv_wait_timeout(bo->base.resv,
+-						    DMA_RESV_USAGE_BOOKKEEP,
+-						    false, 15 * HZ);
+-			WARN_ON(ret <= 0);
++		/* The move caller waited once for all VMAs. TTM also
++		 * waits before calling delete_mem_notify on final release.
++		 */
++		list_for_each_entry(vma, &nvbo->vma_list, head)
+ 			nouveau_vma_unmap(vma);
+-		}
+ 		nouveau_uvmm_bo_unmap_all(nvbo);
+ 	}
+ 
+ 	if (new_reg)
+@@ -1153,19 +1150,24 @@
+ 	struct ttm_resource *old_reg = bo->resource;
+ 	struct nouveau_drm_tile *new_tile = NULL;
+ 	int ret = 0;
+ 
++	/* Leave both the old PTEs and the sgdma binding intact on a
++	 * no-wait request, signal or timeout. Notification changes both
++	 * the GPU address space and the software view of the resource.
++	 */
++	ret = ttm_bo_wait_ctx(bo, ctx);
++	if (ret)
++		return ret;
++
+ 	if (new_reg->mem_type == TTM_PL_TT) {
+ 		ret = nouveau_ttm_tt_bind(bo->bdev, bo->ttm, new_reg);
+ 		if (ret)
+ 			return ret;
+ 	}
+ 
+ 	drm_gpuvm_bo_gem_evict(obj, evict);
+ 	nouveau_bo_move_ntfy(bo, new_reg);
+-	ret = ttm_bo_wait_ctx(bo, ctx);
+-	if (ret)
+-		goto out_ntfy;
+ 
+ 	if (drm->client.device.info.family < NV_DEVICE_INFO_V0_TESLA) {
+ 		ret = nouveau_bo_vm_bind(bo, new_reg, &new_tile);
+ 		if (ret)
+--- a/drivers/gpu/drm/nouveau/nouveau_vmm.c
++++ b/drivers/gpu/drm/nouveau/nouveau_vmm.c
+@@ -105,10 +105,13 @@
+ 
+ 		vma->addr = tmp.addr;
+ 		ret = nouveau_vma_map(vma, mem);
+ 	} else {
+-		ret = nvif_vmm_get(&vmm->vmm, PTES, false, mem->mem.page, 0,
+-				   mem->mem.size, &tmp);
++		/* SYSTEM resources have no nouveau_mem backing. Reserve
++		 * the address from the BO's immutable layout instead.
++		 */
++		ret = nvif_vmm_get(&vmm->vmm, PTES, false, nvbo->page, 0,
++				   nvbo->bo.base.size, &tmp);
+ 		if (ret)
+ 			goto done;
+ 
+ 		vma->addr = tmp.addr;
