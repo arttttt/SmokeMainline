@@ -1,9 +1,17 @@
-Subject: [PATCH] power: supply: bq24190: Honor the optional charge enable GPIO
+Subject: [PATCH] power: supply: bq24190: Honor CE when input power is valid
 
-Some boards leave /CE deasserted at boot. In this state even a
-valid source and REG01 configured for charging leave the battery idle.
-Assert the optional line after initialization, with polarity supplied
-by firmware. Keep the existing current, voltage and fault handling.
+The binding describes an optional active-low charge enable. With the
+pin high on a warm boot, REG01 requests charging but REG08 reports
+idle even on a valid input.
+
+Acquire the optional line before publishing the supplies. Keep it
+inactive until hardware initialization succeeds. Follow power good
+and boost status at probe, on status changes and on resume. The
+existing register controls still govern charge mode and limits.
+Release the enable on teardown.
+
+See Insei/linux 6a8a442aa650, drivers/regulator/bq2419x-regulator.c,
+for the earlier cable and host role handling on this hardware.
 
 --- a/drivers/power/supply/bq24190_charger.c
 +++ b/drivers/power/supply/bq24190_charger.c
@@ -15,25 +23,87 @@ by firmware. Keep the existing current, voltage and fault handling.
  #include <linux/pm_runtime.h>
  #include <linux/pm_wakeirq.h>
  #include <linux/power_supply.h>
-@@ -2059,6 +2060,7 @@
- 	struct device *dev = &client->dev;
- 	struct power_supply_config charger_cfg = {}, battery_cfg = {};
- 	struct bq24190_dev_info *bdi;
-+	struct gpio_desc *ce;
- 	int ret;
+@@ -225,6 +226,7 @@
+ 	struct i2c_client		*client;
+ 	struct device			*dev;
+ 	struct extcon_dev		*edev;
++	struct gpio_desc		*ce;
+ 	struct power_supply		*charger;
+ 	struct power_supply		*battery;
+ 	struct delayed_work		input_current_limit_work;
+@@ -1738,6 +1740,24 @@
+ 	.property_is_writeable	= bq24190_battery_property_is_writeable,
+ };
  
- 	if (!i2c_check_functionality(adapter, I2C_FUNC_SMBUS_BYTE_DATA)) {
-@@ -2177,6 +2179,13 @@
- 	if (ret < 0)
- 		goto out_charger;
++/* Charge needs a valid input. VBUS_STAT = 11 means we source VBUS. */
++static int bq24190_update_ce(struct bq24190_dev_info *bdi, u8 status)
++{
++	bool boost = (status & BQ24190_REG_SS_VBUS_STAT_MASK) ==
++		     BQ24190_REG_SS_VBUS_STAT_MASK;
++
++	if (!bdi->ce)
++		return 0;
++
++	return gpiod_set_value_cansleep(bdi->ce,
++			!boost && (status & BQ24190_REG_SS_PG_STAT_MASK));
++}
++
++static void bq24190_disable_ce(void *data)
++{
++	gpiod_set_value_cansleep(data, 0);
++}
++
+ static int bq24190_configure_usb_otg(struct bq24190_dev_info *bdi, u8 ss_reg)
+ {
+ 	bool otg_enabled;
+@@ -1800,6 +1820,10 @@
+ 	}
  
-+	/* REG01 can only enable charging when the external CE is asserted. */
-+	ce = devm_gpiod_get_optional(dev, "ce", GPIOD_OUT_HIGH);
-+	if (IS_ERR(ce)) {
-+		ret = dev_err_probe(dev, PTR_ERR(ce), "Failed to request CE GPIO\n");
-+		goto out_charger;
+ 	if (ss_reg != bdi->ss_reg) {
++		ret = bq24190_update_ce(bdi, ss_reg);
++		if (ret)
++			dev_err_ratelimited(bdi->dev, "CE update failed: %d\n", ret);
++
+ 		/*
+ 		 * The device is in host mode so when PG_STAT goes from 1->0
+ 		 * (i.e., power removed) HIZ needs to be disabled.
+@@ -2093,6 +2117,17 @@
+ 		return -EINVAL;
+ 	}
+ 
++	/* Keep charging inhibited until the first valid status after init. */
++	bdi->ce = devm_gpiod_get_optional(dev, "ce", GPIOD_OUT_LOW);
++	if (IS_ERR(bdi->ce))
++		return dev_err_probe(dev, PTR_ERR(bdi->ce), "Failed to get CE GPIO\n");
++
++	if (bdi->ce) {
++		ret = devm_add_action_or_reset(dev, bq24190_disable_ce, bdi->ce);
++		if (ret)
++			return ret;
 +	}
 +
- 	pm_runtime_put_autosuspend(dev);
+ 	bdi->edev = devm_extcon_dev_allocate(dev, bq24190_usb_extcon_cable);
+ 	if (IS_ERR(bdi->edev))
+ 		return PTR_ERR(bdi->edev);
+@@ -2152,6 +2187,10 @@
+ 		goto out_charger;
+ 	}
  
- 	return 0;
++	ret = bq24190_update_ce(bdi, bdi->ss_reg);
++	if (ret)
++		goto out_charger;
++
+ 	ret = bq24190_configure_usb_otg(bdi, bdi->ss_reg);
+ 	if (ret < 0)
+ 		goto out_charger;
+@@ -2271,7 +2310,9 @@
+ 	 * and covers a part that did somehow fall back to default mode.
+ 	 */
+ 	bq24190_set_config(bdi);
+-	bq24190_read(bdi, BQ24190_REG_SS, &bdi->ss_reg);
++	if (!bq24190_read(bdi, BQ24190_REG_SS, &bdi->ss_reg) &&
++	    bq24190_update_ce(bdi, bdi->ss_reg))
++		dev_err(bdi->dev, "Failed to restore CE after resume\n");
+ 
+ 	if (error >= 0) {
+ 		pm_runtime_put_autosuspend(bdi->dev);
