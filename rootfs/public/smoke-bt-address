@@ -7,8 +7,17 @@ import subprocess
 import time
 
 
+def bluez(*args, timeout=5):
+    # btmgmt watches stdin with epoll. A system service inherits /dev/null,
+    # which cannot be registered there. Supply an empty pipe for batch use.
+    try:
+        return subprocess.run(args, input=b"", capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise SystemExit(f"{args[0]} timed out while configuring Bluetooth") from None
+
+
 def output(*args):
-    result = subprocess.run(args, capture_output=True, timeout=5)
+    result = bluez(*args)
     return result.stdout.lower() if result.returncode == 0 else b""
 
 
@@ -32,8 +41,8 @@ def configure(address):
             if address in info and address in state:
                 return
             if not sent and info and re.search(rb"(?m)^\s*down\b", state):
-                result = subprocess.run(["btmgmt", "-i", dev[3:], "public-addr",
-                                         address.decode("ascii")], capture_output=True, timeout=8)
+                result = bluez("btmgmt", "-i", dev[3:], "public-addr",
+                               address.decode("ascii"), timeout=8)
                 if result.returncode:
                     raise SystemExit("BlueZ rejected the Bluetooth address")
                 # The management index is removed and added again.
