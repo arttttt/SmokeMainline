@@ -1,0 +1,253 @@
+From d93482d551e4f50a434f5122ea2ba9d68be1ccbe Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Wed, 16 Dec 2026 23:03:48 +0200
+Subject: [PATCH] ARM: tegra: Use the DDR pad groups in IO_DPD3 for Tegra124
+ LP1
+
+The original IO_DPD bits for the DDR clock, address and data pads
+are defunct on Tegra124. Follow the SoC sequence for COMP, functional
+pads, VTTGEN and bias and reverse the order before leaving self-refresh.
+Wait for the requested transitions since consecutive requests can be
+dropped. Keep pad groups already in DPD untouched, including the two
+bits observed set at boot on a dual-rank LPDDR3 system.
+
+Save and restore the EMC selector and POR control instead of assuming
+their initial values. Set only the defined enable bits in SEL_DPD_CTRL.
+Keep the separate Tegra30 and Tegra114 pad paths and skip the LP1 pad
+requests when the PMC selects LP0.
+
+See Tegra K1 TRM sections 9.2.111, 9.2.152, 9.2.211-212 and 16.7.2.152.
+Adapted from the Tegra124 sequence and final EMC delay in SmokeR24.1:
+dd4acfb6481778438794835ee05e26ecd57c452a
+d96f95fc3f5fb4c35e4a6a60b1002c87aba3de19
+
+Assisted-by: LLM
+---
+ arch/arm/mach-tegra/sleep-tegra30.S | 122 ++++++++++++++++++++++++++--
+ 1 file changed, 114 insertions(+), 8 deletions(-)
+
+diff --git a/arch/arm/mach-tegra/sleep-tegra30.S b/arch/arm/mach-tegra/sleep-tegra30.S
+index cf3e429c53e13a25d418302c1570b539981da027..bf48b5d02a56a06472f0975f5af60a857328bc9d 100644
+--- a/arch/arm/mach-tegra/sleep-tegra30.S
++++ b/arch/arm/mach-tegra/sleep-tegra30.S
+@@ -34,6 +34,9 @@
+ #define EMC_XM2VTTGENPADCTRL		0x310
+ #define EMC_XM2VTTGENPADCTRL2		0x314
+ 
++#define EMC_SEL_DPD_CTRL		0x3d8
++#define EMC_SEL_DPD_DDR			0x13c	/* DATA, ODT, RESET, CA, CLK */
++
+ #define PMC_CTRL			0x0
+ #define PMC_CTRL_SIDE_EFFECT_LP0 (1 << 14) /* enter LP0 when CPU pwr gated */
+ 
+@@ -41,6 +44,21 @@
+ #define PMC_IO_DPD_REQ			0x1b8
+ #define PMC_IO_DPD_STATUS		0x1bc
+ 
++#define PMC_POR_DPD_CTRL		0x264
++#define PMC_POR_DPD_DDR			0x80000003	/* hold CKE and select clocks */
++#define PMC_IO_DPD3_REQ			0x45c
++#define PMC_IO_DPD3_STATUS		0x460
++
++#define DPD_COMP			(1 << 22)
++#define DPD3_DDR_FUNCTION		0x030dffff
++#define DPD3_DDR_VTTGEN			0x0cd00000
++#define DPD3_DDR_BIAS			(1 << 17)
++
++#define SAVED_DPD			0x14
++#define SAVED_DPD3			0x20
++#define SAVED_POR_DPD			0x24
++#define SAVED_SEL_DPD			0x28
++
+ #define CLK_RESET_CCLK_BURST		0x20
+ #define CLK_RESET_CCLK_DIVIDER		0x24
+ #define CLK_RESET_SCLK_BURST		0x28
+@@ -103,14 +121,23 @@
+ 	tst	\rd, #\test_mask
+ .endm
+ 
++/* ARM STR has a 12-bit displacement even when ADR cannot encode it. */
++.macro save_pll_state_word, rd, tmp
++#ifdef CONFIG_THUMB2_KERNEL
++	adr	\tmp, tegra_pll_state
++	str	\rd, [\tmp]
++#else
++	str	\rd, tegra_pll_state
++#endif
++.endm
++
+ .macro store_pll_state, rd, tmp, r_car_base, pll_base, pll_mask
+ 	ldr	\rd, [\r_car_base, #\pll_base]
+ 	tst	\rd, #(1 << 30)
+ 	ldr	\rd, tegra_pll_state
+ 	biceq	\rd, \rd, #\pll_mask
+ 	orrne	\rd, \rd, #\pll_mask
+-	adr	\tmp, tegra_pll_state
+-	str	\rd, [\tmp]
++	save_pll_state_word \rd, \tmp
+ .endm
+ 
+ .macro store_pllm_pmc_state, rd, tmp, pmc_base
+@@ -119,8 +146,7 @@
+ 	ldr	\rd, tegra_pll_state
+ 	biceq	\rd, \rd, #PLLM_PMC_STORE_MASK
+ 	orrne	\rd, \rd, #PLLM_PMC_STORE_MASK
+-	adr	\tmp, tegra_pll_state
+-	str	\rd, [\tmp]
++	save_pll_state_word \rd, \tmp
+ .endm
+ 
+ .macro pllm_pmc_enable, rd, pmc_base
+@@ -454,6 +480,9 @@ _pll_m_c_x_done:
+ 	movt	r4, #:upper16:((1 << 28) | (0x4))
+ 	str	r4, [r0, #CLK_RESET_CCLK_BURST]
+ 
++	cmp	r10, #TEGRA124
++	beq	.Lt124_dpd_exit
++
+ 	/* Restore pad power state to normal */
+ 	ldr	r1, [r5, #0x14]		@ PMC_IO_DPD_STATUS
+ 	mvn	r1, r1
+@@ -467,9 +496,6 @@ _pll_m_c_x_done:
+ 	cmp	r10, #TEGRA114
+ 	movweq	r0, #:lower16:TEGRA_EMC0_BASE
+ 	movteq	r0, #:upper16:TEGRA_EMC0_BASE
+-	cmp	r10, #TEGRA124
+-	movweq	r0, #:lower16:TEGRA124_EMC_BASE
+-	movteq	r0, #:upper16:TEGRA124_EMC_BASE
+ 
+ exit_self_refresh:
+ 	ldr	r1, [r5, #0xC]		@ restore EMC_XM2VTTGENPADCTRL
+@@ -565,6 +591,9 @@ emc_lpddr2:
+ 	wait_until r2, r7, r3
+ 
+ zcal_done:
++	cmp	r10, #TEGRA124
++	ldreq	r1, [r5, #SAVED_SEL_DPD]
++	streq	r1, [r0, #EMC_SEL_DPD_CTRL]
+ 	mov	r1, #0			@ unstall all transactions
+ 	str	r1, [r0, #EMC_REQ_CTRL]
+ 	ldr	r1, [r5, #0x4]		@ restore EMC_ZCAL_INTERVAL
+@@ -574,6 +603,13 @@ zcal_done:
+ 
+ 	emc_timing_update r1, r0
+ 
++	/* Allow the restored EMC settings to settle before executing in DRAM. */
++	cmp	r10, #TEGRA124
++	bne	1f
++	ldr	r2, [r7]
++	add	r2, r2, #5
++	wait_until r2, r7, r3
++1:
+ 	/* Tegra114 had dual EMC channel, now config the other one */
+ 	cmp	r10, #TEGRA114
+ 	bne	__no_dual_emc_chanl
+@@ -626,8 +662,14 @@ tegra124_sdram_pad_address:
+ 	.word	TEGRA_PMC_BASE + PMC_IO_DPD_STATUS			@0x14
+ 	.word	TEGRA_CLK_RESET_BASE + CLK_RESET_CLK_SOURCE_MSELECT	@0x18
+ 	.word	TEGRA_CLK_RESET_BASE + CLK_RESET_SCLK_BURST		@0x1c
++	.word	TEGRA_PMC_BASE + PMC_IO_DPD3_STATUS			@0x20
++	.word	TEGRA_PMC_BASE + PMC_POR_DPD_CTRL			@0x24
++	.word	TEGRA124_EMC_BASE + EMC_SEL_DPD_CTRL			@0x28
+ tegra124_sdram_pad_address_end:
+ 
++tegra124_sdram_pad_size:
++	.word	tegra124_sdram_pad_address_end - tegra124_sdram_pad_address
++
+ tegra30_sdram_pad_size:
+ 	.word	tegra30_sdram_pad_address_end - tegra30_sdram_pad_address
+ 
+@@ -806,7 +848,7 @@ tegra30_sdram_self_refresh:
+ 	ldreq	r3, tegra114_sdram_pad_size
+ 	cmp	r10, #TEGRA124
+ 	adreq	r2, tegra124_sdram_pad_address
+-	ldreq	r3, tegra30_sdram_pad_size
++	ldreq	r3, tegra124_sdram_pad_size
+ 
+ 	mov	r9, #0
+ 
+@@ -831,6 +873,15 @@ padsave_done:
+ 	ldreq	r0, =TEGRA124_EMC_BASE
+ 
+ enter_self_refresh:
++	cmp	r10, #TEGRA124
++	bne	1f
++	ldr	r1, [r4, #PMC_CTRL]
++	tst	r1, #PMC_CTRL_SIDE_EFFECT_LP0
++	bne	1f
++	ldr	r1, [r8, #SAVED_SEL_DPD]
++	orr	r1, r1, #EMC_SEL_DPD_DDR
++	str	r1, [r0, #EMC_SEL_DPD_CTRL]
++1:
+ 	cmp	r10, #TEGRA30
+ 	mov	r1, #0
+ 	str	r1, [r0, #EMC_ZCAL_INTERVAL]
+@@ -895,6 +946,8 @@ no_dual_emc_chanl:
+ 	ldr	r1, [r4, #PMC_CTRL]
+ 	tst	r1, #PMC_CTRL_SIDE_EFFECT_LP0
+ 	bne	pmc_io_dpd_skip
++	cmp	r10, #TEGRA124
++	beq	.Lt124_dpd_enter
+ 	/*
+ 	 * Put DDR_DATA, DISC_ADDR_CMD, DDR_ADDR_CMD, POP_ADDR_CMD, POP_CLK
+ 	 * and COMP in the lowest power mode when LP1.
+@@ -939,6 +992,59 @@ tegra124_stop_mc_clk:
+ 	b	tegra30_sdram_self_refresh
+ #endif
+ 
++/*
++ * Tegra124 moved DDR pads from IO_DPD to IO_DPD3. The PMC drops a
++ * request if the preceding one has not completed (K1 TRM 9.2.111).
++ * Only toggle pads which were active at entry. These routines run out
++ * of IRAM with DRAM stalled, so they cannot touch a stack or call C.
++ * r4 = PMC, r8 = saved state. Clobbers r0, r1 and r3.
++ */
++.macro tegra124_dpd, req, status, saved, group, on
++	mov32	r0, \group
++	ldr	r1, [r8, #\saved]
++	bics	r0, r0, r1
++	beq	2f
++	.if	\on
++	orr	r1, r0, #(2 << 30)
++	.else
++	orr	r1, r0, #(1 << 30)
++	.endif
++	str	r1, [r4, #\req]
++1:	ldr	r3, [r4, #\status]
++	.if	\on
++	and	r3, r3, r0
++	cmp	r3, r0
++	.else
++	tst	r3, r0
++	.endif
++	bne	1b
++2:
++.endm
++
++.Lt124_dpd_enter:
++	ldr	r1, [r8, #SAVED_POR_DPD]
++	orr	r1, r1, #PMC_POR_DPD_DDR
++	str	r1, [r4, #PMC_POR_DPD_CTRL]
++
++	tegra124_dpd PMC_IO_DPD_REQ, PMC_IO_DPD_STATUS, SAVED_DPD, DPD_COMP, 1
++	tegra124_dpd PMC_IO_DPD3_REQ, PMC_IO_DPD3_STATUS, SAVED_DPD3, DPD3_DDR_FUNCTION, 1
++	tegra124_dpd PMC_IO_DPD3_REQ, PMC_IO_DPD3_STATUS, SAVED_DPD3, DPD3_DDR_VTTGEN, 1
++	tegra124_dpd PMC_IO_DPD3_REQ, PMC_IO_DPD3_STATUS, SAVED_DPD3, DPD3_DDR_BIAS, 1
++	b	pmc_io_dpd_skip
++
++.Lt124_dpd_exit:
++	mov	r4, r2
++	mov	r8, r5
++	tegra124_dpd PMC_IO_DPD3_REQ, PMC_IO_DPD3_STATUS, SAVED_DPD3, DPD3_DDR_BIAS, 0
++	tegra124_dpd PMC_IO_DPD3_REQ, PMC_IO_DPD3_STATUS, SAVED_DPD3, DPD3_DDR_VTTGEN, 0
++	tegra124_dpd PMC_IO_DPD3_REQ, PMC_IO_DPD3_STATUS, SAVED_DPD3, DPD3_DDR_FUNCTION, 0
++	tegra124_dpd PMC_IO_DPD_REQ, PMC_IO_DPD_STATUS, SAVED_DPD, DPD_COMP, 0
++
++	ldr	r1, [r8, #SAVED_POR_DPD]
++	str	r1, [r4, #PMC_POR_DPD_CTRL]
++	mov32	r0, TEGRA124_EMC_BASE
++	b	exit_self_refresh
++
+ /* dummy symbol for end of IRAM */
+ 	.align L1_CACHE_SHIFT
+ 	.global tegra30_iram_end
