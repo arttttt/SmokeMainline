@@ -89,7 +89,7 @@ def validate_changes(changes):
 
 
 def read_changes(tag, path=None, interactive=False):
-    default = Path(__file__).resolve().parents[1] / 'releases' / (tag + '.json')
+    default = Path(__file__).resolve().parents[1] / 'rootfs/apps/mipad-manager/history' / (tag + '.json')
     if not path and not default.exists():
         if interactive:
             return validate_changes({lang: [input(f'{tag} — what changed ({lang})? ').strip()]

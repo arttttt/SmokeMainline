@@ -112,8 +112,10 @@ If an application requires an incompatible Mesa version, save the dependency
 error message.
 
 Open **MiPad Manager** and select **Check for updates**. You can update
-the kernel, SmokeMesa and the manager independently. Save your work and
-connect power before updating the kernel or graphics stack. These updates
+the kernel, SmokeMesa, System and the manager independently. System
+lists the device packages to install, update or remove. The first release
+adds USB charging support. Review the list, save your work and connect
+power before updating the kernel, graphics stack or System. These updates
 restart the tablet. Updating the manager only restarts the app.
 
 **Reinstalling the full ZIP erases your files and user accounts.**

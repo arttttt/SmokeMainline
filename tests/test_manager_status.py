@@ -53,9 +53,9 @@ int main(int, char **args) {
             record.write_text('available 1 2026.12.16\n')
             self.assertEqual(read('2026.12.16.1'), 'unknown|2026.12.16.1|')
             record.write_text('[release]\nstate=available\nsequence=2\ninstalled=2026.12.16\n'
-                              'version=2026.12.16.1\ntag=manager-2026.12.16.1\nen=English\nru=Русский\n')
+                              'version=2026.12.16.1\ntag=manager-2026.12.16.1\nen=English\nru=Localized\n')
             self.assertEqual(read('2026.12.16'), 'available|2026.12.16|English')
-            self.assertEqual(read('2026.12.16', 'ru'), 'available|2026.12.16|Русский')
+            self.assertEqual(read('2026.12.16', 'ru'), 'available|2026.12.16|Localized')
             for version in ('2026.12.16.1', '2026.12.16.2', ''):
                 self.assertEqual(read(version), f'unknown|{version}|')
             record.write_text('[release]\nstate=available\nsequence=2\ninstalled=v\nversion=v\n')

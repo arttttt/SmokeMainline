@@ -220,3 +220,12 @@ msgstr "Не удалось перезагрузить планшет"
 
 msgid "action.close"
 msgstr "Закрыть"
+
+msgid "component.system"
+msgstr "Система"
+
+msgid "status.not_installed"
+msgstr "Не установлено"
+
+msgid "action.install"
+msgstr "Установить"

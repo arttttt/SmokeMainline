@@ -113,7 +113,7 @@ class ReleaseTest(unittest.TestCase):
         subprocess.run(['openssl', 'pkey', '-in', key, '-pubout', '-out', pub], check=True)
         self.api = FakeGitHub()
         self.notes = root / "notes.json"
-        self.notes.write_text(json.dumps({"en": ["Version details"], "ru": ["Сведения о версии"]}))
+        self.notes.write_text(json.dumps({"en": ["Version details"], "ru": ["Localized details"]}))
         read = pkg.read_changes
         self.enterContext(patch.object(pkg, "read_changes", lambda tag, path=None, interactive=False: read(tag, path or self.notes, interactive)))
         self.builds = 0
@@ -165,8 +165,10 @@ class ReleaseTest(unittest.TestCase):
         data = (publish.STATE / plan['id'] / 'latest.json').read_bytes()
         doc = pkg.verify_catalog(data, 'manager')
         self.assertEqual(doc['changes'], expected)
-        for entries in expected.values():
-            self.assertIn(entries[0], self.api.items[1]['body'])
+        self.assertIn(expected['en'][0], self.api.items[1]['body'])
+        self.assertNotIn(expected['ru'][0], self.api.items[1]['body'])
+        with self.assertRaises(ValueError):
+            publish.release_text({'en': ['\u0422\u0435\u0441\u0442']})
         with self.assertRaises(subprocess.CalledProcessError):
             pkg.verify_catalog(data.replace(b'Version details', b'Changed details'), 'manager')
         self.api.items[1]['body'] = 'edited outside publisher'
