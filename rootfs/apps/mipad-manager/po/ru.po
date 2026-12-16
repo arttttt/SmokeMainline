@@ -11,118 +11,134 @@ msgstr ""
 "Content-Type: text/plain; charset=UTF-8\n"
 "Content-Transfer-Encoding: 8bit\n"
 
-msgid "Unavailable"
+msgid "common.unavailable"
 msgstr "Нет данных"
 
-msgid "Battery"
+msgid "battery.title"
 msgstr "Батарея"
 
-msgid "Charging"
+msgid "battery.charging"
 msgstr "Заряд"
 
-msgid "Discharging"
+msgid "battery.discharging"
 msgstr "Разряд"
 
-#, c-format
-msgid "%s mA"
+msgid "unit.milliamps"
 msgstr "%s мА"
 
-#, c-format
-msgid "%s MHz"
+msgid "unit.megahertz"
 msgstr "%s МГц"
 
-#, c-format
-msgid "%s GHz"
+msgid "unit.gigahertz"
 msgstr "%s ГГц"
 
-#, c-format
-msgid "%s \u00b0C"
+msgid "unit.celsius"
 msgstr "%s °C"
 
-#, c-format
-msgid "%s GiB"
+msgid "unit.gibibytes"
 msgstr "%s ГиБ"
 
-msgid "Overview"
+msgid "tab.overview"
 msgstr "Обзор"
 
-msgid "Processor"
+msgid "device.processor"
 msgstr "Процессор"
 
-msgid "Graphics"
+msgid "device.graphics"
 msgstr "Графика"
 
-msgid "Memory"
+msgid "device.memory"
 msgstr "Память"
 
-msgid "Storage"
+msgid "device.storage"
 msgstr "Накопитель"
 
-msgid "Available"
+msgid "memory.available"
 msgstr "Доступно"
 
-msgid "Free"
+msgid "storage.free"
 msgstr "Свободно"
 
-msgid "About tablet"
+msgid "device.about"
 msgstr "О планшете"
 
-msgid "Kernel"
+msgid "component.kernel"
 msgstr "Ядро"
 
-msgid "Updates"
+msgid "tab.updates"
 msgstr "Обновления"
 
-msgid "Update available"
+msgid "status.available"
 msgstr "Есть обновление"
 
-msgid "Updates available"
+msgid "updates.available"
 msgstr "Доступны обновления"
 
-msgid "Check failed"
+msgid "status.failed"
 msgstr "Ошибка проверки"
 
-msgid "Not checked"
+msgid "status.unknown"
 msgstr "Не проверено"
 
-msgid "Up to date"
+msgid "status.current"
 msgstr "Нет обновлений"
 
-msgid "Could not check for updates"
+msgid "updates.failed"
 msgstr "Не удалось проверить обновления"
 
-msgid "Update"
+msgid "action.update"
 msgstr "Обновить"
 
-msgid "Cancel"
+msgid "action.cancel"
 msgstr "Отмена"
 
-msgid "Open updates"
+msgid "action.open_updates"
 msgstr "Открыть обновления"
 
-msgid "Check for updates"
+msgid "action.check"
 msgstr "Проверить обновления"
 
-msgid "Check your connection and try again."
+msgid "updates.network_error"
 msgstr "Проверьте подключение и повторите попытку."
 
-msgid "Restarting\u2026"
+msgid "updates.restarting"
 msgstr "Перезагрузка…"
 
-msgid "Update cancelled or failed. Check power and storage."
+msgid "updates.install_error"
 msgstr "Обновление отменено или прервано. Проверьте питание и свободное место."
 
-msgid "Could not start the update service."
+msgid "updates.launch_error"
 msgstr "Не удалось запустить службу обновлений."
 
-msgid "Checking\u2026"
+msgid "updates.checking"
 msgstr "Проверка…"
 
-msgid "Downloading and verifying\u2026"
+msgid "updates.downloading"
 msgstr "Загрузка и проверка…"
 
-msgid "MiPad Manager will restart. Your tablet will stay on."
+msgid "updates.confirm_manager"
 msgstr "MiPad Manager перезапустится. Планшет останется включённым."
 
-msgid "Save your work. The tablet will restart to install this update. Keep power connected."
+msgid "updates.confirm_system"
 msgstr "Сохраните изменения. Для установки планшет перезагрузится. Оставьте питание подключённым."
+
+msgid "app.name"
+msgstr "MiPad Manager"
+
+msgid "component.mesa"
+msgstr "Mesa"
+
+msgid "device.model"
+msgstr "Xiaomi Mi Pad"
+
+msgid "device.soc"
+msgstr "NVIDIA Tegra K1"
+
+msgid "device.fallback_os"
+msgstr "Debian"
+
+msgid "device.kernel_name"
+msgstr "SmokeMainline"
+
+msgid "device.mesa_name"
+msgstr "SmokeMesa"

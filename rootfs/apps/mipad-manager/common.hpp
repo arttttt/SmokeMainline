@@ -20,12 +20,25 @@ constexpr std::array<const char *, 3> components{"kernel", "mesa", "manager"};
 
 inline void language() {
     setlocale(LC_ALL, "");
+    // Both translations use message IDs. The C locale disables gettext.
+    const auto *languages = g_get_language_names();
+    bool russian = false;
+    for (auto p = languages; *p; ++p) {
+        if (g_str_has_prefix(*p, "ru")) { russian = true; break; }
+        if (g_str_has_prefix(*p, "en")) break;
+    }
+    g_setenv("LANGUAGE", russian ? "ru:en" : "en", true);
+    auto messages = setlocale(LC_MESSAGES, nullptr);
+    if (!messages || messages[0] == 'C' || g_str_equal(messages, "POSIX")) {
+        g_setenv("LC_MESSAGES", "en_US.UTF-8", true);
+        setlocale(LC_MESSAGES, "en_US.UTF-8");
+    }
     bindtextdomain("mipad-manager", "/usr/share/locale");
     bind_textdomain_codeset("mipad-manager", "UTF-8");
     textdomain("mipad-manager");
 }
 inline string label(const string &id) {
-    return id == "kernel" ? _("Kernel") : id == "mesa" ? "Mesa" : "MiPad Manager";
+    return id == "kernel" ? _("component.kernel") : id == "mesa" ? _("component.mesa") : _("app.name");
 }
 inline string line(const fs::path &path) {
     std::ifstream in(path);

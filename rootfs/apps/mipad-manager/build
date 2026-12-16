@@ -5,7 +5,7 @@ version=0.1.0
 app=com.github.arttttt.MiPadManager
 usr=/pkg/usr
 mkdir -p /pkg/DEBIAN "$usr/bin" "$usr/libexec" "$usr/share/applications" \
-    "$usr/share/icons/hicolor/scalable/apps" "$usr/share/locale/ru/LC_MESSAGES" \
+    "$usr/share/icons/hicolor/scalable/apps" \
     "$usr/share/mipad-manager" "$usr/lib/systemd/user/graphical-session.target.wants" \
     "$usr/lib/systemd/system/system-update.target.wants"
 compile() {
@@ -16,6 +16,13 @@ compile() {
         -D_FILE_OFFSET_BITS=64 -D_TIME_BITS=64 "-DMANAGER_VERSION=\"$version\"" \
         -Wl,-z,relro,-z,now -s "$src.cpp" -o "$usr/$dst" $(pkg-config --cflags --libs "$@")
 }
+xgettext --language=C++ --from-code=UTF-8 --keyword=_ -o /tmp/messages.pot *.cpp *.hpp
+for lang in en ru; do
+    msgcmp --no-fuzzy-matching "po/$lang.po" /tmp/messages.pot
+    dest="$usr/share/locale/$lang/LC_MESSAGES"
+    mkdir -p "$dest"
+    msgfmt --check -o "$dest/mipad-manager.mo" "po/$lang.po"
+done
 compile main bin/mipad-manager libadwaita-1 &
 ui=$!
 compile indicator libexec/mipad-indicator gio-2.0 &
@@ -23,7 +30,6 @@ tray=$!
 compile update libexec/mipad-update gio-2.0 json-glib-1.0 libcurl openssl libarchive
 wait "$ui"
 wait "$tray"
-msgfmt --check -o "$usr/share/locale/ru/LC_MESSAGES/mipad-manager.mo" po/ru.po
 cp "$app.desktop" "$usr/share/applications/"
 icons="$usr/share/icons/hicolor/scalable/apps"
 cp "$app.svg" "$icons/"

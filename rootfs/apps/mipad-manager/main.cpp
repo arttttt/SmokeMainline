@@ -37,10 +37,10 @@ static string memory() {
     string key, tail;
     long long kib;
     while (in >> key >> kib) {
-        if (key == "MemAvailable:") return units(_("%s GiB"), kib / 1048576., 2);
+        if (key == "MemAvailable:") return units(_("unit.gibibytes"), kib / 1048576., 2);
         std::getline(in, tail);
     }
-    return _("Unavailable");
+    return _("common.unavailable");
 }
 
 static string mesa() {
@@ -48,7 +48,7 @@ static string mesa() {
     int rc = -1;
     g_spawn_command_line_sync("dpkg-query -W '-f=${Version}' mesa-libgallium",
                               &version, nullptr, &rc, nullptr);
-    if (!version || rc != 0) return _("Unavailable");
+    if (!version || rc != 0) return _("common.unavailable");
     string v = version;
     return v.substr(0, v.find('-'));
 }
@@ -87,23 +87,23 @@ static void add(GtkWidget *parent, GtkWidget *child) {
 static gboolean refresh(gpointer) {
     const auto amps = sensor("power_supply", "Battery", "current_now");
     int ma = amps ? std::lround(*amps / 1000.) : 0;
-    set(power_title, ma > 0 ? _("Charging") : ma < 0 ? _("Discharging") : _("Battery"));
-    set(current, amps ? units(_("%s mA"), std::abs(ma)) : _("Unavailable"));
+    set(power_title, ma > 0 ? _("battery.charging") : ma < 0 ? _("battery.discharging") : _("battery.title"));
+    set(current, amps ? units(_("unit.milliamps"), std::abs(ma)) : _("common.unavailable"));
     auto khz = number("/sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq");
     auto hz = sensor("devfreq", ".gpu", "cur_freq");
-    set(cpu, khz ? (*khz >= 1000000 ? units(_("%s GHz"), *khz / 1e6, 2)
-                                    : units(_("%s MHz"), *khz / 1e3)) : _("Unavailable"));
-    set(gpu, hz ? units(_("%s MHz"), *hz / 1e6) : _("Unavailable"));
+    set(cpu, khz ? (*khz >= 1000000 ? units(_("unit.gigahertz"), *khz / 1e6, 2)
+                                    : units(_("unit.megahertz"), *khz / 1e3)) : _("common.unavailable"));
+    set(gpu, hz ? units(_("unit.megahertz"), *hz / 1e6) : _("common.unavailable"));
     auto temp = [](const char *name) {
         auto t = sensor("thermal", name, "temp");
-        return t ? units(_("%s °C"), *t / 1000., 1) : _("Unavailable");
+        return t ? units(_("unit.celsius"), *t / 1000., 1) : _("common.unavailable");
     };
     set(cpu_temp, temp("cpu-thermal"));
     set(gpu_temp, temp("gpu-thermal"));
     set(ram, memory());
     struct statvfs v{};
-    set(disk, statvfs("/", &v) ? _("Unavailable") :
-        units(_("%s GiB"), double(v.f_bavail) * v.f_frsize / 1073741824., 2));
+    set(disk, statvfs("/", &v) ? _("common.unavailable") :
+        units(_("unit.gibibytes"), double(v.f_bavail) * v.f_frsize / 1073741824., 2));
     return G_SOURCE_CONTINUE;
 }
 static void schedule(GObject *, GParamSpec *, gpointer) {
@@ -137,9 +137,9 @@ static GtkWidget *tile(GtkWidget *grid, int i, const char *image, const char *ti
 static GtkWidget *overview() {
     auto page = box(GTK_ORIENTATION_VERTICAL, 13);
     auto model = line("/proc/device-tree/model");
-    add(page, caption(model.empty() ? "Xiaomi Mi Pad" : model, "title-1"));
+    add(page, caption(model.empty() ? _("device.model") : model, "title-1"));
     g_autofree auto os = g_get_os_info(G_OS_INFO_KEY_PRETTY_NAME);
-    add(page, caption(string("NVIDIA Tegra K1 · ") + (os ? os : "Debian"), "dim-label"));
+    add(page, caption(string(_("device.soc")) + " · " + (os ? os : _("device.fallback_os")), "dim-label"));
     auto battery = box(GTK_ORIENTATION_HORIZONTAL, 10);
     gtk_widget_add_css_class(battery, "card");
     gtk_widget_add_css_class(battery, "reading");
@@ -154,13 +154,13 @@ static GtkWidget *overview() {
     gtk_grid_set_column_homogeneous(GTK_GRID(grid), true);
     gtk_grid_set_column_spacing(GTK_GRID(grid), 12);
     gtk_grid_set_row_spacing(GTK_GRID(grid), 12);
-    cpu_temp = tile(grid, 0, "system-run-symbolic", _("Processor"), cpu, "");
-    gpu_temp = tile(grid, 1, "video-display-symbolic", _("Graphics"), gpu, "");
-    tile(grid, 2, "computer-symbolic", _("Memory"), ram, _("Available"));
-    tile(grid, 3, "drive-harddisk-symbolic", _("Storage"), disk, _("Free"));
+    cpu_temp = tile(grid, 0, "system-run-symbolic", _("device.processor"), cpu, "");
+    gpu_temp = tile(grid, 1, "video-display-symbolic", _("device.graphics"), gpu, "");
+    tile(grid, 2, "computer-symbolic", _("device.memory"), ram, _("memory.available"));
+    tile(grid, 3, "drive-harddisk-symbolic", _("device.storage"), disk, _("storage.free"));
     add(page, grid);
     auto group = ADW_PREFERENCES_GROUP(adw_preferences_group_new());
-    adw_preferences_group_set_title(group, _("About tablet"));
+    adw_preferences_group_set_title(group, _("device.about"));
     auto info = [group](const char *title, string text) {
         auto row = adw_action_row_new();
         adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), title);
@@ -170,9 +170,9 @@ static GtkWidget *overview() {
     struct utsname kernel{};
     uname(&kernel);
     string release = kernel.release;
-    info(_("Kernel"), "SmokeMainline " + release.substr(0, release.find("-smoke-")));
-    info(_("Graphics"), "SmokeMesa " + mesa());
-    info("MiPad Manager", MANAGER_VERSION);
+    info(_("component.kernel"), string(_("device.kernel_name")) + " " + release.substr(0, release.find("-smoke-")));
+    info(_("device.graphics"), string(_("device.mesa_name")) + " " + mesa());
+    info(_("app.name"), MANAGER_VERSION);
     add(page, GTK_WIDGET(group));
     refresh(nullptr);
     return page;
@@ -186,14 +186,14 @@ static void display_status() {
         available += s.available();
         failed |= s.state == "error";
         unknown |= s.state == "unknown";
-        set(states[i], s.available() ? _("Update available") :
-            s.state == "current" ? _("Up to date") :
-            s.state == "error" ? _("Check failed") : _("Not checked"));
+        set(states[i], s.available() ? _("status.available") :
+            s.state == "current" ? _("status.current") :
+            s.state == "error" ? _("status.failed") : _("status.unknown"));
         gtk_widget_set_visible(buttons[i], s.available());
         gtk_widget_set_sensitive(buttons[i], !busy);
     }
-    set(headline, available ? _("Updates available") : failed ? _("Could not check for updates")
-        : unknown ? _("Updates") : _("Up to date"));
+    set(headline, available ? _("updates.available") : failed ? _("updates.failed")
+        : unknown ? _("tab.updates") : _("status.current"));
     gtk_widget_set_sensitive(check_button, !busy);
     gtk_spinner_set_spinning(GTK_SPINNER(spinner), busy);
     gtk_widget_set_visible(spinner, busy);
@@ -213,9 +213,9 @@ static void finished(GObject *source, GAsyncResult *result, gpointer data) {
     }
     display_status();
     if (index < 0)
-        set(note, ok ? "" : _("Check your connection and try again."));
+        set(note, ok ? "" : _("updates.network_error"));
     else
-        set(note, ok ? _("Restarting…") : _("Update cancelled or failed. Check power and storage."));
+        set(note, ok ? _("updates.restarting") : _("updates.install_error"));
 }
 static void run(int index) {
     if (busy) return;
@@ -228,10 +228,10 @@ static void run(int index) {
         task = g_subprocess_new(G_SUBPROCESS_FLAGS_NONE, nullptr, helper, "fetch",
                                 components[index], std::to_string(s.sequence).c_str(), nullptr);
     }
-    if (!task) { set(note, _("Could not start the update service.")); return; }
+    if (!task) { set(note, _("updates.launch_error")); return; }
     busy = true;
     gtk_window_set_deletable(window, false);
-    set(note, index < 0 ? _("Checking…") : _("Downloading and verifying…"));
+    set(note, index < 0 ? _("updates.checking") : _("updates.downloading"));
     display_status();
     g_subprocess_wait_check_async(task, nullptr, finished, GINT_TO_POINTER(index));
 }
@@ -241,10 +241,10 @@ static void confirm(GtkButton *, gpointer data) {
     auto s = status(components[i]);
     if (!s.available()) return;
     auto title = label(components[i]);
-    auto msg = i == 2 ? _("MiPad Manager will restart. Your tablet will stay on.") :
-        _("Save your work. The tablet will restart to install this update. Keep power connected.");
+    auto msg = i == 2 ? _("updates.confirm_manager") :
+        _("updates.confirm_system");
     auto d = ADW_ALERT_DIALOG(adw_alert_dialog_new(title.c_str(), msg));
-    adw_alert_dialog_add_responses(d, "cancel", _("Cancel"), "update", _("Update"), nullptr);
+    adw_alert_dialog_add_responses(d, "cancel", _("action.cancel"), "update", _("action.update"), nullptr);
     adw_alert_dialog_set_response_appearance(d, "update", ADW_RESPONSE_SUGGESTED);
     adw_alert_dialog_set_close_response(d, "cancel");
     g_signal_connect(d, "response", G_CALLBACK(+[](AdwAlertDialog *, const char *id, gpointer index) {
@@ -270,7 +270,7 @@ static GtkWidget *updates() {
         adw_action_row_add_prefix(ADW_ACTION_ROW(row), icon(icons[i]));
         states[i] = caption("", "dim-label");
         adw_action_row_add_suffix(ADW_ACTION_ROW(row), states[i]);
-        auto button = buttons[i] = gtk_button_new_with_label(_("Update"));
+        auto button = buttons[i] = gtk_button_new_with_label(_("action.update"));
         gtk_widget_set_valign(button, GTK_ALIGN_CENTER);
         gtk_widget_add_css_class(button, "suggested-action");
         adw_action_row_add_suffix(ADW_ACTION_ROW(row), button);
@@ -278,7 +278,7 @@ static GtkWidget *updates() {
         adw_preferences_group_add(group, row);
     }
     add(page, GTK_WIDGET(group));
-    check_button = gtk_button_new_with_label(_("Check for updates"));
+    check_button = gtk_button_new_with_label(_("action.check"));
     gtk_widget_add_css_class(check_button, "flat");
     gtk_widget_add_css_class(check_button, "accent");
     gtk_widget_set_halign(check_button, GTK_ALIGN_CENTER);
@@ -295,7 +295,7 @@ static GtkWidget *updates() {
 static void show(GtkApplication *app, bool open_updates) {
     if (!window) {
         window = GTK_WINDOW(adw_application_window_new(app));
-        gtk_window_set_title(window, "MiPad Manager");
+        gtk_window_set_title(window, _("app.name"));
         gtk_window_set_default_size(window, 540, 690);
         auto css = gtk_css_provider_new();
         gtk_css_provider_load_from_string(css, ".reading {padding: 15px;} .padded {padding: 22px;}");
@@ -312,8 +312,8 @@ static void show(GtkApplication *app, bool open_updates) {
             gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), clamp);
             adw_view_stack_add_titled_with_icon(stack, scroll, name, title, image);
         };
-        attach(overview(), "overview", _("Overview"), "computer-symbolic");
-        attach(updates(), "updates", _("Updates"), "folder-download-symbolic");
+        attach(overview(), "overview", _("tab.overview"), "computer-symbolic");
+        attach(updates(), "updates", _("tab.updates"), "folder-download-symbolic");
         auto header = adw_header_bar_new();
         auto tabs = adw_view_switcher_new();
         adw_view_switcher_set_stack(ADW_VIEW_SWITCHER(tabs), stack);
@@ -343,10 +343,10 @@ static void show(GtkApplication *app, bool open_updates) {
 
 int main(int argc, char **argv) {
     language();
-    g_set_application_name("MiPad Manager");
+    g_set_application_name(_("app.name"));
     auto app = adw_application_new(app_id, G_APPLICATION_HANDLES_COMMAND_LINE);
     g_application_add_main_option(G_APPLICATION(app), "updates", 0, G_OPTION_FLAG_NONE,
-                                  G_OPTION_ARG_NONE, "Open Updates", nullptr);
+                                  G_OPTION_ARG_NONE, _("action.open_updates"), nullptr);
     g_signal_connect(app, "command-line", G_CALLBACK(+[](GApplication *a, GApplicationCommandLine *cmd, gpointer) -> int {
         auto dict = g_application_command_line_get_options_dict(cmd);
         show(GTK_APPLICATION(a), g_variant_dict_contains(dict, "updates"));

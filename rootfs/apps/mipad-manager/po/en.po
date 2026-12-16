@@ -1,0 +1,144 @@
+# English messages for MiPad Manager.
+# SPDX-License-Identifier: GPL-2.0-only
+msgid ""
+msgstr ""
+"Project-Id-Version: mipad-manager\n"
+"PO-Revision-Date: 2026-12-16 02:31+0200\n"
+"Last-Translator: SmokeMainline contributors\n"
+"Language-Team: English\n"
+"Language: en\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+msgid "common.unavailable"
+msgstr "Unavailable"
+
+msgid "battery.title"
+msgstr "Battery"
+
+msgid "battery.charging"
+msgstr "Charging"
+
+msgid "battery.discharging"
+msgstr "Discharging"
+
+msgid "unit.milliamps"
+msgstr "%s mA"
+
+msgid "unit.megahertz"
+msgstr "%s MHz"
+
+msgid "unit.gigahertz"
+msgstr "%s GHz"
+
+msgid "unit.celsius"
+msgstr "%s °C"
+
+msgid "unit.gibibytes"
+msgstr "%s GiB"
+
+msgid "tab.overview"
+msgstr "Overview"
+
+msgid "device.processor"
+msgstr "Processor"
+
+msgid "device.graphics"
+msgstr "Graphics"
+
+msgid "device.memory"
+msgstr "Memory"
+
+msgid "device.storage"
+msgstr "Storage"
+
+msgid "memory.available"
+msgstr "Available"
+
+msgid "storage.free"
+msgstr "Free"
+
+msgid "device.about"
+msgstr "About tablet"
+
+msgid "component.kernel"
+msgstr "Kernel"
+
+msgid "tab.updates"
+msgstr "Updates"
+
+msgid "status.available"
+msgstr "Update available"
+
+msgid "updates.available"
+msgstr "Updates available"
+
+msgid "status.failed"
+msgstr "Check failed"
+
+msgid "status.unknown"
+msgstr "Not checked"
+
+msgid "status.current"
+msgstr "Up to date"
+
+msgid "updates.failed"
+msgstr "Could not check for updates"
+
+msgid "action.update"
+msgstr "Update"
+
+msgid "action.cancel"
+msgstr "Cancel"
+
+msgid "action.open_updates"
+msgstr "Open updates"
+
+msgid "action.check"
+msgstr "Check for updates"
+
+msgid "updates.network_error"
+msgstr "Check your connection and try again."
+
+msgid "updates.restarting"
+msgstr "Restarting…"
+
+msgid "updates.install_error"
+msgstr "Update cancelled or failed. Check power and storage."
+
+msgid "updates.launch_error"
+msgstr "Could not start the update service."
+
+msgid "updates.checking"
+msgstr "Checking…"
+
+msgid "updates.downloading"
+msgstr "Downloading and verifying…"
+
+msgid "updates.confirm_manager"
+msgstr "MiPad Manager will restart. Your tablet will stay on."
+
+msgid "updates.confirm_system"
+msgstr "Save your work. The tablet will restart to install this update. Keep power connected."
+
+msgid "app.name"
+msgstr "MiPad Manager"
+
+msgid "component.mesa"
+msgstr "Mesa"
+
+msgid "device.model"
+msgstr "Xiaomi Mi Pad"
+
+msgid "device.soc"
+msgstr "NVIDIA Tegra K1"
+
+msgid "device.fallback_os"
+msgstr "Debian"
+
+msgid "device.kernel_name"
+msgstr "SmokeMainline"
+
+msgid "device.mesa_name"
+msgstr "SmokeMesa"
