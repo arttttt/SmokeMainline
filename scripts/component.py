@@ -26,7 +26,7 @@ def checked(directory, name):
     paths = {}
     for entry in (directory / 'SHA256SUMS').read_text().splitlines():
         sha, filename = entry.split(maxsplit=1)
-        paths[filename.lstrip('*')] = sha
+        paths[filename.removeprefix('*').removeprefix('./')] = sha
     file = directory / name
     if paths[name] != digest(file):
         raise ValueError(f'Checksum failed for {file}')
