@@ -1,0 +1,48 @@
+From fddf90ee952b64553ac5ea988f81185496846464 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Wed, 16 Dec 2026 05:51:53 +0200
+Subject: [PATCH] ARM: dts: tegra: Use the USB PHY as the charger supplier on
+ Mocha
+
+The BQ24192 samples PSEL and OTG. The UTMI pads on USB1 have
+the data contacts needed to identify a charging port. Reference
+the independent PHY rather than the controller that consumes the
+BQ extcon and boost regulator.
+
+Use the existing input current worker and document the supplier
+property already handled by the power supply core.
+
+Link: https://github.com/torvalds/linux/commit/18f8e6f695ac6ea879f610702d9bb04a42d1793c
+Assisted-by: LLM
+---
+ Documentation/devicetree/bindings/power/supply/bq24190.yaml | 4 ++++
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts          | 1 +
+ 2 files changed, 5 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/power/supply/bq24190.yaml b/Documentation/devicetree/bindings/power/supply/bq24190.yaml
+index 938554a9fb02c2904dff020f1977f892ae6e03e3..9875028d50901844ff9acb524c75a1eede6c2369 100644
+--- a/Documentation/devicetree/bindings/power/supply/bq24190.yaml
++++ b/Documentation/devicetree/bindings/power/supply/bq24190.yaml
+@@ -30,6 +30,10 @@ properties:
+   interrupts:
+     maxItems: 1
+ 
++  power-supplies:
++    maxItems: 1
++    description: Source reporting the allowed input current via CURRENT_MAX.
++
+   ce-gpios:
+     description:
+       Active low Charge Enable pin. Battery charging is enabled when
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index d0c25b17ea3c372a836c10c33eec14682f6fd0ed..f9c7cf136d0364e82f05c0a1e9f7eebdf486f992 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -1293,6 +1293,7 @@
+ 			interrupts = <TEGRA_GPIO(J, 0) IRQ_TYPE_EDGE_FALLING>;
+ 
+ 			ce-gpios = <&palmas_gpio 7 GPIO_ACTIVE_LOW>;
++			power-supplies = <&phy1>;
+ 
+ 			monitored-battery = <&battery>;
+ 
