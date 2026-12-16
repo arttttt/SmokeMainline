@@ -282,6 +282,31 @@ The build never uploads or flashes the candidate.
 
 ### Package maintenance
 
+MiPad Manager uses C++17, GTK 4 and libadwaita. English is the source
+language. Gettext loads the Russian catalog for Russian sessions. The
+background service watches the three component manifests without polling
+the hardware sensors. GNOME shows the indicator through AppIndicator.
+
+Prepare component releases on the signing Mac. Keep the Ed25519 private key
+outside the repository in `~/.config/smokemainline/release-ed25519.pem`
+with mode 0600. The installed verifier trusts only the matching public key
+in `rootfs/apps/mipad-manager/release.pub`. Use Python 3.11 or later and
+OpenSSL 3 or later. These example commands only produce local files.
+
+```sh
+python3 scripts/component.py kernel 1 "$DEBIAN_CANDIDATE" "$OUT"
+python3 scripts/component.py mesa 1 "$SMOKE_MESA_DEBS" "$OUT"
+python3 scripts/component.py manager 1 "$DEBIAN_CANDIDATE" "$OUT"
+```
+
+Increase the sequence independently for each component. Use `--peer VERSION`
+when a kernel requires a specific Mesa package version or vice versa.
+For each GitHub release, upload the asset first under the generated tag
+(`kernel-1`, `mesa-1` or `manager-1`). Then replace `latest.json` in
+the matching channel release (`kernel-channel`, `mesa-channel` or
+`manager-channel`). Publish Mesa on SmokeMesa and the other two on
+SmokeMainline. The full OrangeFox ZIP stays outside these channels.
+
 APT pins Debian Mesa and generic kernel replacements below zero.
 Holds protect the installed five SmokeMesa binaries and
 `smokemainline-kernel`. A pre-install hook checks the actual package
