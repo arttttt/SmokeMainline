@@ -63,3 +63,4 @@ patches/suspend/0054-rtc-tegra-synchronize-alarm-writes.patch
 patches/suspend/0055-arm-tegra-lp1-iram-trace.patch
 patches/suspend/0056-irqchip-tegra-trace-wake-banks.patch
 patches/suspend/0057-arm-tegra124-lp1-ddr-pads.patch
+patches/suspend/0058-arm-tegra124-lp1-dpd-timing.patch

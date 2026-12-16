@@ -1,0 +1,61 @@
+From 4d9be1cee539266ebdbd17de35d4480d3966fe56 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Wed, 16 Dec 2026 23:29:50 +0200
+Subject: [PATCH] ARM: tegra: Space Tegra124 LP1 DDR pad requests in the PMC
+ clock domain
+
+The Tegra K1 TRM (9.2.111) warns that the PMC drops a new DPD request
+while a transition is still in progress. Waiting for the first matching
+status alone is insufficient. On Tegra124, the DDR function group after
+COMP on entry and three groups on exit stayed unchanged for over 8192
+polls. Repeating each missed request individually restored progress.
+Serial diagnostics between requests masked the hang.
+
+Drain posted writes and cover the maximum seven-bit SEL_DPD_TIM interval
+plus five PCLK cycles before checking status. Read the local PMC timing
+register in IRAM to impose a lower bound in APB clocks without assuming
+a board clock rate. Still require every selected bit to reach its target.
+Keep the existing pad order and leave pre-existing DPD states alone.
+
+Timing reference: SmokeR24.1 commit
+a29109faf53d37f36cd0577eb237f91e5d9fbbdf
+("ARM: tegra: increase DPD status read delay") and Tegra K1 TRM 9.2.115.
+
+Assisted-by: LLM
+---
+ arch/arm/mach-tegra/sleep-tegra30.S | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/arch/arm/mach-tegra/sleep-tegra30.S b/arch/arm/mach-tegra/sleep-tegra30.S
+index bf48b5d02a56a06472f0975f5af60a857328bc9d..592bc19b5a8eccb7c9ed55ff5b34553733ddc95d 100644
+--- a/arch/arm/mach-tegra/sleep-tegra30.S
++++ b/arch/arm/mach-tegra/sleep-tegra30.S
+@@ -43,6 +43,9 @@
+ #define PMC_PLLP_WB0_OVERRIDE		0xf8
+ #define PMC_IO_DPD_REQ			0x1b8
+ #define PMC_IO_DPD_STATUS		0x1bc
++#define PMC_SEL_DPD_TIM			0x1c8
++#define PMC_SEL_DPD_TIM_MAX		0x7f
++#define T124_DPD_PCLK_CYCLES		(PMC_SEL_DPD_TIM_MAX + 5)
+ 
+ #define PMC_POR_DPD_CTRL		0x264
+ #define PMC_POR_DPD_DDR			0x80000003	/* hold CKE and select clocks */
+@@ -1010,6 +1013,18 @@ tegra124_stop_mc_clk:
+ 	orr	r1, r0, #(1 << 30)
+ 	.endif
+ 	str	r1, [r4, #\req]
++	/*
++	 * Drain the posted request. STATUS can reflect the new state
++	 * while the PMC still drops subsequent requests. Allow the
++	 * full SEL_DPD_TIM window plus five PCLK cycles before polling.
++	 * With the MMU off, each uncached read of the same APB slave
++	 * takes at least one PCLK cycle, regardless of the CPU rate.
++	 */
++	ldr	r3, [r4, #\req]
++	mov	r1, #T124_DPD_PCLK_CYCLES
++3:	ldr	r3, [r4, #PMC_SEL_DPD_TIM]
++	subs	r1, r1, #1
++	bne	3b
+ 1:	ldr	r3, [r4, #\status]
+ 	.if	\on
+ 	and	r3, r3, r0
