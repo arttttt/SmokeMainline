@@ -13,7 +13,7 @@ Assisted-by: LLM
  1 file changed, 5 insertions(+)
 
 diff --git a/arch/arm/configs/mocha_defconfig b/arch/arm/configs/mocha_defconfig
-index 92749a11f5b9f74657c8b3d56fcd4777680e88a8..69a81e8e77f36e60acc326f2dc790a36abc3ae03 100644
+index ecf288aeef67cdb81aa32c95a1b807b44e347461..69b1a279d2d35e7591e191f65876cd1bccb8c3f3 100644
 --- a/arch/arm/configs/mocha_defconfig
 +++ b/arch/arm/configs/mocha_defconfig
 @@ -21,6 +21,8 @@ CONFIG_ARM_PSCI=y
@@ -33,10 +33,10 @@ index 92749a11f5b9f74657c8b3d56fcd4777680e88a8..69a81e8e77f36e60acc326f2dc790a36
  CONFIG_TEGRA_WATCHDOG=y
  CONFIG_MFD_PALMAS=y
  CONFIG_REGULATOR=y
-@@ -159,6 +162,8 @@ CONFIG_USB_CHIPIDEA_HOST=y
- # CONFIG_USB_CHIPIDEA_IMX is not set
+@@ -160,6 +163,8 @@ CONFIG_USB_CHIPIDEA_HOST=y
  # CONFIG_USB_CHIPIDEA_GENERIC is not set
  CONFIG_USB_GADGET=y
+ CONFIG_USB_GADGET_VBUS_DRAW=500
 +CONFIG_U_SERIAL_CONSOLE=y
 +CONFIG_USB_G_SERIAL=y
  CONFIG_USB_CONFIGFS=y
