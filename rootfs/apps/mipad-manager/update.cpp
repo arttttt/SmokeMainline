@@ -70,9 +70,10 @@ static string field(JsonObject *obj, const char *key) {
     return val;
 }
 static JsonObject *parse(JsonParser *parser, const string &s) {
-    require(json_parser_load_from_data(parser, s.data(), s.size(), nullptr) &&
-        JSON_NODE_HOLDS_OBJECT(json_parser_get_root(parser)), "JSON");
-    return json_node_get_object(json_parser_get_root(parser));
+    require(json_parser_load_from_data(parser, s.data(), s.size(), nullptr), "JSON");
+    auto root = json_parser_get_root(parser);
+    require(root && JSON_NODE_HOLDS_OBJECT(root), "JSON object");
+    return json_node_get_object(root);
 }
 // Only accept the exact calendar tag namespace of this component.
 static string release_date(const string &id, const string &tag) {
@@ -214,6 +215,7 @@ static void validate_file(FILE *file, const Release &r) {
 static void fetch(const string &id, long expected) {
     check_ready();
     auto text = line(cache() / (id + ".json"));
+    require(!text.empty(), "missing cached manifest", UpdateIssue::changed);
     auto r = verify(text, id);
     require(r.sequence == expected && newer(r), "release changed", UpdateIssue::changed);
     FILE *file = tmpfile();
