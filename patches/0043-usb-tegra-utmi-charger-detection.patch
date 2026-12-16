@@ -1,4 +1,4 @@
-From de44cdbe231e53c07a9af078b178138e948ff0d0 Mon Sep 17 00:00:00 2001
+From 04728c0d2d21812ca6f2c52a3f40e4e6b6d17594 Mon Sep 17 00:00:00 2001
 From: arttttt <artem-bambalov@yandex.ru>
 Date: Wed, 16 Dec 2026 05:42:56 +0200
 Subject: [PATCH] usb: tegra: Classify charging ports on the UTMI device link
@@ -8,6 +8,9 @@ DCD, primary and secondary drive phases and restore the pad controls
 before gadget enumeration. Use the existing PHY charger hooks and
 provide a power supply independent of the VBUS extcon provider.
 
+Restore device mode before the PHY samples the bus on return from
+host mode. EHCI shutdown can leave USBMODE set to host until the
+gadget connects, which happens after detection.
 Keep the data pull-up off on dedicated chargers, including a late
 gadget bind. Limit SDP draw to the selected USB configuration.
 Advertise a 500 mA configuration on Mocha. Leave the input current
@@ -22,11 +25,11 @@ Assisted-by: LLM
  .../boot/dts/nvidia/tegra124-xiaomi-mocha.dts |   1 +
  arch/arm/configs/mocha_defconfig              |   1 +
  drivers/usb/chipidea/ci_hdrc_tegra.c          |   2 +
- drivers/usb/chipidea/udc.c                    |  67 +++++-
+ drivers/usb/chipidea/udc.c                    |  80 ++++++-
  drivers/usb/phy/phy-tegra-usb.c               | 213 ++++++++++++++++++
  include/linux/usb/chipidea.h                  |   1 +
  include/linux/usb/tegra_usb_phy.h             |   5 +
- 8 files changed, 293 insertions(+), 4 deletions(-)
+ 8 files changed, 306 insertions(+), 4 deletions(-)
 
 diff --git a/Documentation/devicetree/bindings/phy/nvidia,tegra20-usb-phy.yaml b/Documentation/devicetree/bindings/phy/nvidia,tegra20-usb-phy.yaml
 index a37e8322dc5010d715c1715d52e13f2312d6b8bb..c1d1caf6c3b1dffc31f022d3b98791d38958d54b 100644
@@ -84,10 +87,10 @@ index 9d1fe22987931299d153bdb8546f77634a8e1a4a..511de5a66adc5102dee692e5b7aeefd6
  	usb->data.dr_mode = soc->dr_mode;
  	usb->data.capoffset = DEF_CAPOFFSET;
 diff --git a/drivers/usb/chipidea/udc.c b/drivers/usb/chipidea/udc.c
-index d52f894898934e37971667b0708248515d21d33b..2b1b1a71a31dc9bca530c0e9b114de60c8f05605 100644
+index d52f894898934e37971667b0708248515d21d33b..abaf75760e0195853c3451f029e1d0b1c82a7b33 100644
 --- a/drivers/usb/chipidea/udc.c
 +++ b/drivers/usb/chipidea/udc.c
-@@ -1894,17 +1894,74 @@ static void ci_hdrc_gadget_connect(struct usb_gadget *_gadget, int is_active)
+@@ -1894,17 +1894,87 @@ static void ci_hdrc_gadget_connect(struct usb_gadget *_gadget, int is_active)
  	}
  }
  
@@ -115,8 +118,21 @@ index d52f894898934e37971667b0708248515d21d33b..2b1b1a71a31dc9bca530c0e9b114de60
 +
 +static int ci_charger_attach(struct ci_hdrc *ci)
 +{
++	int ret;
++
 +	if (hw_read(ci, OP_USBCMD, USBCMD_RS))
 +		return -EBUSY;
++
++	/*
++	 * Stopping EHCI can leave USBMODE in host mode. The normal
++	 * gadget reset comes after charger detection, too late for
++	 * the PHY to sample D+/D- in device mode.
++	 */
++	if (hw_read(ci, OP_USBMODE, USBMODE_CM) != USBMODE_CM_DC) {
++		ret = hw_device_reset(ci);
++		if (ret)
++			return ret;
++	}
 +
 +	usb_phy_set_charger_state(ci->usb_phy, USB_CHARGER_PRESENT);
 +	/* A cable or ID transition invalidates both detection phases. */
@@ -163,7 +179,7 @@ index d52f894898934e37971667b0708248515d21d33b..2b1b1a71a31dc9bca530c0e9b114de60
  		usb_phy_set_charger_state(ci->usb_phy, is_active ?
  			USB_CHARGER_PRESENT : USB_CHARGER_ABSENT);
  
-@@ -1919,7 +1976,7 @@ static int ci_udc_vbus_session(struct usb_gadget *_gadget, int is_active)
+@@ -1919,7 +1989,7 @@ static int ci_udc_vbus_session(struct usb_gadget *_gadget, int is_active)
  			usb_phy_set_event(ci->usb_phy, USB_EVENT_NONE);
  	}
  
@@ -172,7 +188,7 @@ index d52f894898934e37971667b0708248515d21d33b..2b1b1a71a31dc9bca530c0e9b114de60
  		ci_hdrc_gadget_connect(_gadget, is_active);
  
  	return ret;
-@@ -2154,7 +2211,7 @@ static int ci_udc_start(struct usb_gadget *gadget,
+@@ -2154,7 +2224,7 @@ static int ci_udc_start(struct usb_gadget *gadget,
  		return retval;
  	}
  
@@ -181,7 +197,7 @@ index d52f894898934e37971667b0708248515d21d33b..2b1b1a71a31dc9bca530c0e9b114de60
  		ci_hdrc_gadget_connect(gadget, 1);
  	else
  		usb_udc_vbus_handler(&ci->gadget, false);
-@@ -2189,7 +2246,7 @@ static int ci_udc_stop(struct usb_gadget *gadget)
+@@ -2189,7 +2259,7 @@ static int ci_udc_stop(struct usb_gadget *gadget)
  	spin_lock_irqsave(&ci->lock, flags);
  	ci->driver = NULL;
  
@@ -190,7 +206,7 @@ index d52f894898934e37971667b0708248515d21d33b..2b1b1a71a31dc9bca530c0e9b114de60
  		hw_device_state(ci, 0);
  		spin_unlock_irqrestore(&ci->lock, flags);
  		if (ci->platdata->notify_event)
-@@ -2359,6 +2416,8 @@ static void udc_stop(struct ci_hdrc *ci)
+@@ -2359,6 +2429,8 @@ static void udc_stop(struct ci_hdrc *ci)
  {
  	ci_udc_enable_vbus_irq(ci, false);
  	usb_del_gadget_udc(&ci->gadget);
