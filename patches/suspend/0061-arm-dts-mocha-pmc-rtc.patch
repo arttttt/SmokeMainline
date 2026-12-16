@@ -1,0 +1,50 @@
+From 1465047314452e48e4c125d1f7080949700dde23 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Thu, 17 Dec 2026 00:11:04 +0200
+Subject: [PATCH] ARM: dts: tegra: Route RTC and PMIC wake events via the PMC
+ on Mi Pad
+
+Route the internal RTC through event 16 and the PMIC through event 18.
+On this board PMC inversion is off and the TPS65913 uses active high.
+With both wake levels high, PMC SW_WAKE_STATUS changed only at bit 16
+on Tegra RTC alarms and only at bit 18 on Palmas alarms. Each source
+was sampled twice across LP1 before its handler ran.
+
+Enable the GPIO wake hierarchy without changing the existing LP1
+selection or per-device wake policy.
+
+Assisted-by: LLM
+---
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index 0f6e37814f0d8127734c9104f670492f00913c02..9acc967ba1de94499cef9d34bbbadcebf24023b3 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -1339,7 +1339,8 @@
+ 		palmas: pmic@58 {
+ 			compatible = "ti,tps65913", "ti,palmas";
+ 			reg = <0x58>;
+-			interrupts = <GIC_SPI 86 IRQ_TYPE_LEVEL_HIGH>;
++			interrupt-parent = <&tegra_pmc>;
++			interrupts = <18 IRQ_TYPE_LEVEL_HIGH>;
+ 
+ 			#interrupt-cells = <2>;
+ 			interrupt-controller;
+@@ -1606,7 +1607,15 @@
+ 		};
+ 	};
+ 
++	rtc@7000e000 {
++		interrupt-parent = <&tegra_pmc>;
++		interrupts = <16 IRQ_TYPE_LEVEL_HIGH>;
++	};
++
+ 	pmc@7000e400 {
++		interrupt-controller;
++		#interrupt-cells = <2>;
++
+ 		nvidia,suspend-mode = <1>;
+ 		nvidia,cpu-pwr-good-time = <500>;
+ 		nvidia,cpu-pwr-off-time = <300>;

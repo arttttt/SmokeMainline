@@ -1,0 +1,243 @@
+From 6cd960faaf2bacc185334fff3f82c631af56cdde Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Thu, 17 Dec 2026 00:11:04 +0200
+Subject: [PATCH] soc/tegra: Arm both Tegra124 PMC wake banks only for LP0
+
+Snapshot the masks and levels after the device IRQs have selected their
+wake policy. Sample both-edge pads against the previous polarity and
+arm the opposite level. Do not consume a previous software snapshot or
+erase a pending event on entry. Restore both banks if an enabled source
+asserts during setup, including when our own syscore callback fails.
+
+On resume, record the enabled events before acknowledging them, restore
+the previous policy and report their Linux IRQs. Use the existing 32 kHz
+write helper. Keep LP1, LP2 and s2idle on their current IRQ paths.
+
+Reference: Tegra K1 TRM 9.2.4-7, 9.2.89-92 and SmokeR24.1 commit
+67004da58de5f8548bcca60cc63f1f82adc444aa (pm-irq.c).
+
+Assisted-by: LLM
+---
+ drivers/soc/tegra/pmc.c | 160 ++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 160 insertions(+)
+
+diff --git a/drivers/soc/tegra/pmc.c b/drivers/soc/tegra/pmc.c
+index 67fb35b3beca6349675abbc8023ab63041644914..90715489f1cc4baa73063ebe47fda6f0f9454720 100644
+--- a/drivers/soc/tegra/pmc.c
++++ b/drivers/soc/tegra/pmc.c
+@@ -49,6 +49,7 @@
+ #include <linux/slab.h>
+ #include <linux/spinlock.h>
+ #include <linux/string_choices.h>
++#include <linux/suspend.h>
+ #include <linux/syscore_ops.h>
+ 
+ #include <soc/tegra/common.h>
+@@ -73,6 +74,7 @@
+ #define  PMC_CNTRL_SYSCLK_POLARITY	BIT(10) /* sys clk polarity */
+ #define  PMC_CNTRL_PWRREQ_POLARITY	BIT(8)
+ #define  PMC_CNTRL_BLINK_EN		7
++#define  PMC_CNTRL_LATCH_WAKE		BIT(5)
+ #define  PMC_CNTRL_MAIN_RST		BIT(4)
+ 
+ #define PMC_WAKE_MASK			0x0c
+@@ -427,6 +429,9 @@ struct tegra_pmc_wake_bank {
+ 	unsigned long enabled;
+ 	unsigned long high;
+ 	unsigned long both;
++	u32 saved_mask;
++	u32 saved_level;
++	u32 status;
+ };
+ 
+ /**
+@@ -468,6 +473,7 @@ struct tegra_pmc_wake_bank {
+  * @reboot_notifier: PMC reboot notifier handler
+  * @syscore: syscore suspend/resume callbacks
+  * @wake_work: IRQ work handler for processing wake-up events.
++ * @lp0_armed: restore both wake banks when unwinding a deep sleep attempt
+  * @lp0: requested wake sources for the two legacy PMC banks
+  * @wake_status: Status of wake-up events.
+  */
+@@ -521,6 +527,7 @@ struct tegra_pmc {
+ 
+ 	/* Pending wake IRQ processing */
+ 	struct irq_work wake_work;
++	bool lp0_armed;
+ 	struct tegra_pmc_wake_bank *lp0;
+ 	u32 *wake_status;
+ };
+@@ -2617,6 +2624,10 @@ static int tegra_irq_set_affinity_parent(struct irq_data *data,
+ 	return -EINVAL;
+ }
+ 
++#if defined(CONFIG_ARM) && defined(CONFIG_PM_SLEEP)
++static const struct syscore_ops tegra124_wake_syscore_ops;
++#endif
++
+ static int tegra_pmc_irq_init(struct tegra_pmc *pmc)
+ {
+ 	struct irq_domain *parent = NULL;
+@@ -2657,6 +2668,14 @@ static int tegra_pmc_irq_init(struct tegra_pmc *pmc)
+ 		return -ENOMEM;
+ 	}
+ 
++#if defined(CONFIG_ARM) && defined(CONFIG_PM_SLEEP)
++	if (pmc->lp0) {
++		pmc->syscore.ops = &tegra124_wake_syscore_ops;
++		pmc->syscore.data = pmc;
++		register_syscore(&pmc->syscore);
++	}
++#endif
++
+ 	return 0;
+ }
+ 
+@@ -3265,6 +3284,147 @@ static void wke_32kwritel(struct tegra_pmc *pmc, u32 value, unsigned int offset)
+ 	udelay(130);
+ }
+ 
++#if defined(CONFIG_ARM) && defined(CONFIG_PM_SLEEP)
++static const struct {
++	u32 mask, level, status, sw;
++} tegra124_wake_regs[] = {
++	{ PMC_WAKE_MASK, PMC_WAKE_LEVEL, PMC_WAKE_STATUS, PMC_SW_WAKE_STATUS },
++	{ PMC_WAKE2_MASK, PMC_WAKE2_LEVEL, PMC_WAKE2_STATUS, PMC_SW_WAKE2_STATUS },
++};
++
++/* LATCHWAKE_EN samples a level match even on masked pads (TRM 9.2.7). */
++static int tegra124_sample_wake(struct tegra_pmc *pmc, u32 sample[2])
++{
++	u32 ctrl = tegra_pmc_readl(pmc, PMC_CNTRL);
++	unsigned int i;
++
++	/* Leave any other user's snapshot intact. */
++	if ((ctrl & PMC_CNTRL_LATCH_WAKE) ||
++	    tegra_pmc_readl(pmc, PMC_SW_WAKE_STATUS) ||
++	    tegra_pmc_readl(pmc, PMC_SW_WAKE2_STATUS))
++		return -EBUSY;
++
++	wke_32kwritel(pmc, ctrl | PMC_CNTRL_LATCH_WAKE, PMC_CNTRL);
++	wke_32kwritel(pmc, ctrl, PMC_CNTRL);
++	for (i = 0; i < ARRAY_SIZE(tegra124_wake_regs); i++) {
++		u32 reg = tegra124_wake_regs[i].sw;
++
++		sample[i] = tegra_pmc_readl(pmc, reg);
++		wke_32kwritel(pmc, 0, reg);
++	}
++
++	return 0;
++}
++
++static void tegra124_restore_wake(struct tegra_pmc *pmc)
++{
++	unsigned int i;
++
++	/* Snapshot both banks before acknowledging any enabled source. */
++	for (i = 0; i < ARRAY_SIZE(tegra124_wake_regs); i++) {
++		struct tegra_pmc_wake_bank *bank = &pmc->lp0[i];
++
++		bank->status = tegra_pmc_readl(pmc, tegra124_wake_regs[i].status) &
++			       bank->enabled;
++	}
++
++	for (i = 0; i < ARRAY_SIZE(tegra124_wake_regs); i++) {
++		struct tegra_pmc_wake_bank *bank = &pmc->lp0[i];
++
++		wke_32kwritel(pmc, 0, tegra124_wake_regs[i].mask);
++		if (bank->status)
++			wke_32kwritel(pmc, bank->status, tegra124_wake_regs[i].status);
++		wke_32kwritel(pmc, bank->saved_level, tegra124_wake_regs[i].level);
++		wke_32kwritel(pmc, bank->saved_mask, tegra124_wake_regs[i].mask);
++	}
++
++	pmc->lp0_armed = false;
++}
++
++static int tegra124_arm_wake(struct tegra_pmc *pmc)
++{
++	u32 sample[2];
++	unsigned int i;
++	int err;
++
++	if (!pmc->lp0[0].enabled && !pmc->lp0[1].enabled)
++		return -EINVAL;
++
++	for (i = 0; i < ARRAY_SIZE(tegra124_wake_regs); i++) {
++		struct tegra_pmc_wake_bank *bank = &pmc->lp0[i];
++
++		bank->saved_mask = tegra_pmc_readl(pmc, tegra124_wake_regs[i].mask);
++		bank->saved_level = tegra_pmc_readl(pmc, tegra124_wake_regs[i].level);
++		if (tegra_pmc_readl(pmc, tegra124_wake_regs[i].status) & bank->enabled)
++			return -EBUSY;
++	}
++
++	err = tegra124_sample_wake(pmc, sample);
++	if (err)
++		return err;
++
++	for (i = 0; i < ARRAY_SIZE(tegra124_wake_regs); i++) {
++		struct tegra_pmc_wake_bank *bank = &pmc->lp0[i];
++		u32 level = bank->saved_level & ~bank->enabled;
++
++		/* For either edge, arm the level opposite the current input. */
++		level |= bank->enabled & (bank->high |
++			 ((bank->saved_level ^ sample[i]) & bank->both));
++		wke_32kwritel(pmc, 0, tegra124_wake_regs[i].mask);
++		wke_32kwritel(pmc, level, tegra124_wake_regs[i].level);
++		wke_32kwritel(pmc, bank->enabled, tegra124_wake_regs[i].mask);
++	}
++
++	pmc->lp0_armed = true;
++	for (i = 0; i < ARRAY_SIZE(tegra124_wake_regs); i++) {
++		if (tegra_pmc_readl(pmc, tegra124_wake_regs[i].status) &
++		    pmc->lp0[i].enabled) {
++			/* syscore does not resume a callback that failed. */
++			tegra124_restore_wake(pmc);
++			return -EBUSY;
++		}
++	}
++
++	return 0;
++}
++
++static int tegra124_wake_suspend(void *data)
++{
++	if (pm_suspend_target_state != PM_SUSPEND_MEM ||
++	    tegra_pmc_get_suspend_mode() != TEGRA_SUSPEND_LP0)
++		return 0;
++
++	return tegra124_arm_wake(data);
++}
++
++static void tegra124_wake_resume(void *data)
++{
++	struct tegra_pmc *pmc = data;
++	unsigned int i;
++
++	if (!pmc->lp0_armed)
++		return;
++
++	tegra124_restore_wake(pmc);
++	for (i = 0; i < ARRAY_SIZE(tegra124_wake_regs); i++) {
++		unsigned long status = pmc->lp0[i].status;
++		unsigned int bit;
++
++		for_each_set_bit(bit, &status, 32) {
++			unsigned int irq = irq_find_mapping(pmc->domain, 32 * i + bit);
++
++			if (irq)
++				pm_system_irq_wakeup(irq);
++		}
++	}
++}
++
++static const struct syscore_ops tegra124_wake_syscore_ops = {
++	.suspend = tegra124_wake_suspend,
++	.resume = tegra124_wake_resume,
++};
++#endif
++
+ static void wke_write_wake_level(struct tegra_pmc *pmc, int wake, int level)
+ {
+ 	unsigned int offset = WAKE_AOWAKE_CNTRL(wake);

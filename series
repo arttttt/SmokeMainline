@@ -64,3 +64,6 @@ patches/suspend/0055-arm-tegra-lp1-iram-trace.patch
 patches/suspend/0056-irqchip-tegra-trace-wake-banks.patch
 patches/suspend/0057-arm-tegra124-lp1-ddr-pads.patch
 patches/suspend/0058-arm-tegra124-lp1-dpd-timing.patch
+patches/suspend/0059-soc-tegra124-pmc-wake-irqs.patch
+patches/suspend/0060-soc-tegra124-pmc-lp0-wake.patch
+patches/suspend/0061-arm-dts-mocha-pmc-rtc.patch

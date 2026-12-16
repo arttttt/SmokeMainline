@@ -1,0 +1,222 @@
+From 597fef8a03d3ffcef66e478d5f6cf1438440e9b2 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Thu, 17 Dec 2026 00:11:03 +0200
+Subject: [PATCH] soc/tegra: Track Tegra124 PMC wake requests alongside LIC
+ interrupts
+
+Build the GPIO hierarchy only for a Tegra124 DT describing the PMC
+as an interrupt controller. Track enabled sources and polarity in two
+banks. Forward direct IRQ type and wake requests to the LIC for LP1.
+Keep the GPIO bank's own LIC wake path. Do not write PMC wake registers
+from individual IRQ callbacks.
+
+Use the K1 TRM sections 9.2.4 and 9.2.89 for pad assignments. In
+particular, event 51 is KB_COL0, not the PMU IRQ found on Tegra210.
+The external power interrupt is event 18 on Tegra124.
+
+Reference: SmokeR24.1 30f5404609dea2677a4d03a4e9aa24f7f1de4489
+(drivers/platform/tegra/wakeups-t12x.c).
+
+Assisted-by: LLM
+---
+ drivers/gpio/gpio-tegra.c |  6 +++
+ drivers/soc/tegra/pmc.c   | 95 ++++++++++++++++++++++++++++++++++++++-
+ 2 files changed, 100 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpio/gpio-tegra.c b/drivers/gpio/gpio-tegra.c
+index ccda3a56d5994d5d372e05343028813928291bbb..a925617136a2463134982aafea2d9603b0e286ad 100644
+--- a/drivers/gpio/gpio-tegra.c
++++ b/drivers/gpio/gpio-tegra.c
+@@ -669,6 +669,7 @@ static const struct dev_pm_ops tegra_gpio_pm_ops = {
+ };
+ 
+ static const struct of_device_id tegra_pmc_of_match[] = {
++	{ .compatible = "nvidia,tegra124-pmc", },
+ 	{ .compatible = "nvidia,tegra210-pmc", },
+ 	{ /* sentinel */ },
+ };
+@@ -755,6 +756,11 @@ static int tegra_gpio_probe(struct platform_device *pdev)
+ 	irq->parents = tgi->irqs;
+ 
+ 	np = of_find_matching_node(NULL, tegra_pmc_of_match);
++	if (np && of_device_is_compatible(np, "nvidia,tegra124-pmc") &&
++	    !of_property_read_bool(np, "interrupt-controller")) {
++		of_node_put(np);
++		np = NULL;
++	}
+ 	if (np) {
+ 		irq->parent_domain = irq_find_host(np);
+ 		of_node_put(np);
+diff --git a/drivers/soc/tegra/pmc.c b/drivers/soc/tegra/pmc.c
+index 46a73c26d3d2082173c09460ea1b042d71458b18..67fb35b3beca6349675abbc8023ab63041644914 100644
+--- a/drivers/soc/tegra/pmc.c
++++ b/drivers/soc/tegra/pmc.c
+@@ -57,6 +57,7 @@
+ 
+ #include <dt-bindings/interrupt-controller/arm-gic.h>
+ #include <dt-bindings/pinctrl/pinctrl-tegra-io-pad.h>
++#include <dt-bindings/gpio/tegra-gpio.h>
+ #include <dt-bindings/gpio/tegra186-gpio.h>
+ #include <dt-bindings/gpio/tegra194-gpio.h>
+ #include <dt-bindings/gpio/tegra234-gpio.h>
+@@ -417,9 +418,17 @@ struct tegra_pmc_soc {
+ 	bool has_blink_output;
+ 	bool has_usb_sleepwalk;
+ 	bool supports_core_domain;
++	bool has_lp0_banks;
+ 	bool has_single_mmio_aperture;
+ };
+ 
++/* Two 32-bit LP0 banks. IRQ callbacks only change the requested policy. */
++struct tegra_pmc_wake_bank {
++	unsigned long enabled;
++	unsigned long high;
++	unsigned long both;
++};
++
+ /**
+  * struct tegra_pmc - NVIDIA Tegra PMC
+  * @dev: pointer to PMC device structure
+@@ -459,6 +468,7 @@ struct tegra_pmc_soc {
+  * @reboot_notifier: PMC reboot notifier handler
+  * @syscore: syscore suspend/resume callbacks
+  * @wake_work: IRQ work handler for processing wake-up events.
++ * @lp0: requested wake sources for the two legacy PMC banks
+  * @wake_status: Status of wake-up events.
+  */
+ struct tegra_pmc {
+@@ -511,6 +521,7 @@ struct tegra_pmc {
+ 
+ 	/* Pending wake IRQ processing */
+ 	struct irq_work wake_work;
++	struct tegra_pmc_wake_bank *lp0;
+ 	u32 *wake_status;
+ };
+ 
+@@ -2317,6 +2328,9 @@ static int tegra_pmc_irq_alloc(struct irq_domain *domain, unsigned int virq,
+ 		if (fwspec->param_count == 2) {
+ 			struct irq_fwspec spec;
+ 
++			if (pmc->lp0 && !event->irq)
++				continue;
++
+ 			if (event->id != fwspec->param[0])
+ 				continue;
+ 
+@@ -2362,6 +2376,9 @@ static int tegra_pmc_irq_alloc(struct irq_domain *domain, unsigned int virq,
+ 		}
+ 	}
+ 
++	if (pmc->lp0 && fwspec->param_count == 2 && i == soc->num_wake_events)
++		return -EINVAL;
++
+ 	/* If there is no wake-up event, there is no PMC mapping */
+ 	if (i == soc->num_wake_events)
+ 		err = irq_domain_disconnect_hierarchy(domain, virq);
+@@ -2374,6 +2391,54 @@ static const struct irq_domain_ops tegra_pmc_irq_domain_ops = {
+ 	.alloc = tegra_pmc_irq_alloc,
+ };
+ 
++static int tegra124_pmc_irq_set_wake(struct irq_data *data, unsigned int on)
++{
++	struct tegra_pmc *pmc = irq_data_get_irq_chip_data(data);
++	struct tegra_pmc_wake_bank *bank = &pmc->lp0[data->hwirq / 32];
++	int err;
++
++	/* GPIO manages its own LIC bank. Forward direct IRQs for LP1. */
++	if (data->parent_data) {
++		err = irq_chip_set_wake_parent(data, on);
++		if (err)
++			return err;
++	}
++
++	assign_bit(data->hwirq % 32, &bank->enabled, on);
++	return 0;
++}
++
++static int tegra124_pmc_irq_set_type(struct irq_data *data, unsigned int type)
++{
++	struct tegra_pmc *pmc = irq_data_get_irq_chip_data(data);
++	struct tegra_pmc_wake_bank *bank = &pmc->lp0[data->hwirq / 32];
++	unsigned int bit = data->hwirq % 32;
++	int err = 0;
++
++	type &= IRQ_TYPE_SENSE_MASK;
++	switch (type) {
++	case IRQ_TYPE_EDGE_BOTH:
++	case IRQ_TYPE_EDGE_RISING:
++	case IRQ_TYPE_EDGE_FALLING:
++	case IRQ_TYPE_LEVEL_HIGH:
++	case IRQ_TYPE_LEVEL_LOW:
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	if (data->parent_data) {
++		err = irq_chip_set_type_parent(data, type);
++		if (err < 0)
++			return err;
++	}
++
++	assign_bit(bit, &bank->both, type == IRQ_TYPE_EDGE_BOTH);
++	assign_bit(bit, &bank->high, type == IRQ_TYPE_LEVEL_HIGH ||
++		   type == IRQ_TYPE_EDGE_RISING);
++	return err;
++}
++
+ static int tegra210_pmc_irq_set_wake(struct irq_data *data, unsigned int on)
+ {
+ 	struct tegra_pmc *pmc = irq_data_get_irq_chip_data(data);
+@@ -2557,6 +2622,17 @@ static int tegra_pmc_irq_init(struct tegra_pmc *pmc)
+ 	struct irq_domain *parent = NULL;
+ 	struct device_node *np;
+ 
++	if (pmc->soc->has_lp0_banks) {
++		/* Older DTs use the LIC directly. Tegra132 shares the PMC data. */
++		if (!of_device_is_compatible(pmc->dev->of_node, "nvidia,tegra124-pmc") ||
++		    !of_property_read_bool(pmc->dev->of_node, "interrupt-controller"))
++			return 0;
++
++		pmc->lp0 = devm_kcalloc(pmc->dev, 2, sizeof(*pmc->lp0), GFP_KERNEL);
++		if (!pmc->lp0)
++			return -ENOMEM;
++	}
++
+ 	np = of_irq_find_parent(pmc->dev->of_node);
+ 	if (np) {
+ 		parent = irq_find_host(np);
+@@ -2564,7 +2640,7 @@ static int tegra_pmc_irq_init(struct tegra_pmc *pmc)
+ 	}
+ 
+ 	if (!parent)
+-		return 0;
++		return pmc->lp0 ? -EPROBE_DEFER : 0;
+ 
+ 	pmc->irq.name = dev_name(pmc->dev);
+ 	pmc->irq.irq_mask = tegra_irq_mask_parent;
+@@ -3691,7 +3767,24 @@ static const struct pinctrl_pin_desc tegra124_pin_descs[] = {
+ 	TEGRA_IO_PIN_DESC(TEGRA_IO_PAD_USB_BIAS, "usb_bias"),
+ };
+ 
++/* Tegra K1 TRM 9.2.4 and 9.2.89. Only describe verified pad routes. */
++static const struct tegra_wake_event tegra124_wake_events[] = {
++	TEGRA_WAKE_GPIO("pu5", 6, 0, TEGRA_GPIO(U, 5)),
++	TEGRA_WAKE_GPIO("pu6", 7, 0, TEGRA_GPIO(U, 6)),
++	TEGRA_WAKE_GPIO("pw3", 11, 0, TEGRA_GPIO(W, 3)),
++	TEGRA_WAKE_IRQ("rtc", 16, 2),
++	TEGRA_WAKE_IRQ("pmu", 18, 86),
++	TEGRA_WAKE_GPIO("pi5", 23, 0, TEGRA_GPIO(I, 5)),
++	TEGRA_WAKE_GPIO("pj0", 33, 0, TEGRA_GPIO(J, 0)),
++	TEGRA_WAKE_GPIO("pq0", 51, 0, TEGRA_GPIO(Q, 0)),
++};
++
+ static const struct tegra_pmc_soc tegra124_pmc_soc = {
++	.has_lp0_banks = true,
++	.irq_set_wake = tegra124_pmc_irq_set_wake,
++	.irq_set_type = tegra124_pmc_irq_set_type,
++	.wake_events = tegra124_wake_events,
++	.num_wake_events = ARRAY_SIZE(tegra124_wake_events),
+ 	.supports_core_domain = false,
+ 	.num_powergates = ARRAY_SIZE(tegra124_powergates),
+ 	.powergates = tegra124_powergates,
