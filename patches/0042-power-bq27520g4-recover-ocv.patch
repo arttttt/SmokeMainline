@@ -1,4 +1,4 @@
-From 56beceaf1492a13c6e5f8dc1117bcf5e456bdf21 Mon Sep 17 00:00:00 2001
+From 46e427ba647f89911631cae332d256a9bc4ae54a Mon Sep 17 00:00:00 2001
 From: arttttt <artem-bambalov@yandex.ru>
 Date: Wed, 16 Dec 2026 05:24:55 +0200
 Subject: [PATCH] power: supply: bq27xxx: Retry failed initial OCV by gauge
@@ -18,16 +18,20 @@ Never write gauge configuration or fabricate an SOC estimate.
 Use RM with SOC for this variant. Reject incomplete I2C transfers
 before consuming samples. Keep recovery state private and bounded.
 
+Check the entire spread of five consecutive samples over at least
+four seconds. Drop isolated outliers as they age out. Reject gaps
+of two seconds or more and stay inside both battery voltage limits.
+
 Link: https://www.ti.com/lit/ug/sluua35/sluua35.pdf
 Link: https://www.ti.com/lit/ug/sluua96a/sluua96a.pdf
 Assisted-by: LLM
 ---
- drivers/power/supply/bq27xxx_battery.c     | 136 ++++++++++++++++++++-
+ drivers/power/supply/bq27xxx_battery.c     | 156 ++++++++++++++++++++-
  drivers/power/supply/bq27xxx_battery_i2c.c |   4 +-
- 2 files changed, 136 insertions(+), 4 deletions(-)
+ 2 files changed, 156 insertions(+), 4 deletions(-)
 
 diff --git a/drivers/power/supply/bq27xxx_battery.c b/drivers/power/supply/bq27xxx_battery.c
-index cd30993b8a89e275947c33fcc6111198c7ecfd2b..3c9d643d7bb8febde0cf902a3cd32f3f8ec4df0f 100644
+index cd30993b8a89e275947c33fcc6111198c7ecfd2b..8c637b71815e11e3fcdab6cb3a7d2444292ea6b8 100644
 --- a/drivers/power/supply/bq27xxx_battery.c
 +++ b/drivers/power/supply/bq27xxx_battery.c
 @@ -333,7 +333,7 @@ static u8
@@ -68,7 +72,7 @@ index cd30993b8a89e275947c33fcc6111198c7ecfd2b..3c9d643d7bb8febde0cf902a3cd32f3f
  	if (di->opts & BQ27XXX_O_ZERO)
  		return flags & (BQ27000_FLAG_EDV1 | BQ27000_FLAG_EDVF);
  	else if (di->opts & BQ27Z561_O_BITS)
-@@ -2225,6 +2231,128 @@ static void bq27xxx_external_power_changed(struct power_supply *psy)
+@@ -2225,6 +2231,148 @@ static void bq27xxx_external_power_changed(struct power_supply *psy)
  	mod_delayed_work(system_percpu_wq, &di->work, HZ / 2);
  }
  
@@ -83,33 +87,51 @@ index cd30993b8a89e275947c33fcc6111198c7ecfd2b..3c9d643d7bb8febde0cf902a3cd32f3f
 +#define BQ27XXX_CHG_INH	BIT(11)
 +#define BQ27XXX_CALMODE	BIT(12)
 +
++struct bq27xxx_ocv_sample {
++	u64 ms;
++	int mv, ma, temp;
++};
++
 +struct bq27xxx_ocv {
 +	struct delayed_work work;
 +	struct bq27xxx_device_info *di;
-+	u64 start_ms, last_ms;
-+	int mv, ma, temp;
-+	unsigned int polls;
++	struct bq27xxx_ocv_sample samples[5];
++	unsigned int count, polls;
 +};
 +
 +/*
-+ * The gauge samples V/I/T once a second in active mode. Require a quiet
-+ * window before asking it to repeat a failed initial measurement.
-+ * Use elapsed time including suspend to reject gaps between samples.
++ * The active gauge samples once a second. Check the full spread of the
++ * last five readings, so an outlier expires without discarding the good
++ * samples that followed it. Use boottime to catch gaps across suspend.
 + */
 +static bool bq27xxx_ocv_stable(struct bq27xxx_ocv *ocv, int mv, int ma, int temp)
 +{
++	struct bq27xxx_ocv_sample *s = ocv->samples;
 +	u64 now = ktime_to_ms(ktime_get_boottime());
++	unsigned int i, j;
 +
-+	if (!ocv->start_ms || now - ocv->last_ms > 2000 ||
-+	    abs(mv - ocv->mv) > 10 || abs(ma - ocv->ma) > 40 ||
-+	    abs(temp - ocv->temp) > 2) {
-+		ocv->start_ms = now;
-+		ocv->mv = mv;
-+		ocv->ma = ma;
-+		ocv->temp = temp;
++	if (ocv->count && now - s[ocv->count - 1].ms >= 2000)
++		ocv->count = 0;
++	if (ocv->count == ARRAY_SIZE(ocv->samples)) {
++		ocv->count--;
++		memmove(s, s + 1, ocv->count * sizeof(*s));
 +	}
-+	ocv->last_ms = now;
-+	return now - ocv->start_ms >= 4000;
++	s[ocv->count++] = (struct bq27xxx_ocv_sample) {
++		.ms = now, .mv = mv, .ma = ma, .temp = temp,
++	};
++	if (ocv->count < ARRAY_SIZE(ocv->samples) || now - s[0].ms < 4000)
++		return false;
++
++	for (i = 1; i < ocv->count; i++) {
++		for (j = 0; j < i; j++) {
++			if (abs(s[i].mv - s[j].mv) > 10 ||
++			    abs(s[i].ma - s[j].ma) > 40 ||
++			    abs(s[i].temp - s[j].temp) > 2)
++				return false;
++		}
++	}
++
++	return true;
 +}
 +
 +static void bq27xxx_retry_ocv(struct work_struct *work)
@@ -130,7 +152,7 @@ index cd30993b8a89e275947c33fcc6111198c7ecfd2b..3c9d643d7bb8febde0cf902a3cd32f3f
 +	if (status < 0)
 +		return;
 +	if (!(status & BQ27XXX_INITCOMP)) {
-+		ocv->start_ms = 0;
++		ocv->count = 0;
 +		goto retry;
 +	}
 +	if (!(status & BQ27XXX_OCVFAIL))
@@ -157,8 +179,9 @@ index cd30993b8a89e275947c33fcc6111198c7ecfd2b..3c9d643d7bb8febde0cf902a3cd32f3f
 +	    abs(ma) * 24 >= min(fcc, info->charge_full_design_uah / 1000) ||
 +	    temp.intval <= (s64)info->temp_min * 10 ||
 +	    temp.intval >= (s64)info->temp_max * 10 ||
++	    mv * 1000 <= info->voltage_min_design_uv ||
 +	    mv * 1000 >= info->voltage_max_design_uv) {
-+		ocv->start_ms = 0;
++		ocv->count = 0;
 +	} else if (bq27xxx_ocv_stable(ocv, mv, ma, temp.intval)) {
 +		/* At most one command. Re-read after the next firmware tick. */
 +		if (!bq27xxx_write(di, BQ27XXX_REG_CTRL, BQ27XXX_OCV_CMD, false))
@@ -179,7 +202,8 @@ index cd30993b8a89e275947c33fcc6111198c7ecfd2b..3c9d643d7bb8febde0cf902a3cd32f3f
 +	if (!(di->opts & BQ27XXX_O_OCV_CMD) || !di->bus.write || !info ||
 +	    info->charge_full_design_uah <= 0 ||
 +	    info->temp_min == INT_MIN || info->temp_max == INT_MAX ||
-+	    info->voltage_max_design_uv <= 0)
++	    info->voltage_min_design_uv <= 0 ||
++	    info->voltage_max_design_uv <= info->voltage_min_design_uv)
 +		return 0;
 +
 +	ocv = devm_kzalloc(di->dev, sizeof(*ocv), GFP_KERNEL);
@@ -197,7 +221,7 @@ index cd30993b8a89e275947c33fcc6111198c7ecfd2b..3c9d643d7bb8febde0cf902a3cd32f3f
  int bq27xxx_battery_setup(struct bq27xxx_device_info *di)
  {
  	struct power_supply_desc *psy_desc;
-@@ -2267,6 +2395,10 @@ int bq27xxx_battery_setup(struct bq27xxx_device_info *di)
+@@ -2267,6 +2415,10 @@ int bq27xxx_battery_setup(struct bq27xxx_device_info *di)
  				     "failed to register battery\n");
  
  	bq27xxx_battery_settings(di);
