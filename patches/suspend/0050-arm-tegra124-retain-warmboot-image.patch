@@ -1,0 +1,221 @@
+From 65e1e3b354817d403550a340120a307531d6175e Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Wed, 16 Dec 2026 22:24:00 +0200
+Subject: [PATCH] ARM: tegra: Preserve the Tegra124 warmboot image outside
+ managed RAM
+
+The bootloader supplies an lp0_vec length and address in a page above
+the mem= limit. Check the full page against the DT DRAM banks and
+memblock before it is discarded. Refuse an overlapping or ambiguous
+handoff rather than assuming a board-specific physical address.
+
+Copy the declared bytes into a dedicated page, check the header and
+retain a digest for later verification. This does not arm LP0 or write
+PMC scratch registers. The digest identifies the image for comparison
+with the firmware partition and detects changes to the retained copy.
+
+Link: https://github.com/arttttt/SmokeR24.1-kernel/blob/26efd3919ceaf491b9635c33acbb772ed46c9809/arch/arm/mach-tegra/pm.c#L1642-L1677
+
+Assisted-by: LLM
+---
+ arch/arm/mach-tegra/Makefile |   4 ++
+ arch/arm/mach-tegra/pm.h     |   7 ++
+ arch/arm/mach-tegra/tegra.c  |   1 +
+ arch/arm/mach-tegra/wb0.c    | 133 +++++++++++++++++++++++++++++++++++
+ drivers/soc/tegra/Kconfig    |   1 +
+ 5 files changed, 146 insertions(+)
+ create mode 100644 arch/arm/mach-tegra/wb0.c
+
+diff --git a/arch/arm/mach-tegra/Makefile b/arch/arm/mach-tegra/Makefile
+index 9e3abb14fbc193635033688b583bb3380ce07580..a7180687dd94eb6b5d6038c27ccf051964b19663 100644
+--- a/arch/arm/mach-tegra/Makefile
++++ b/arch/arm/mach-tegra/Makefile
+@@ -15,3 +15,7 @@ obj-$(CONFIG_HOTPLUG_CPU)               += hotplug.o
+ 
+ obj-$(CONFIG_ARCH_TEGRA_114_SOC)	+= pm-tegra30.o
+ obj-$(CONFIG_ARCH_TEGRA_124_SOC)	+= pm-tegra30.o
++
++ifdef CONFIG_ARCH_TEGRA_124_SOC
++obj-$(CONFIG_PM_SLEEP)			+= wb0.o
++endif
+diff --git a/arch/arm/mach-tegra/pm.h b/arch/arm/mach-tegra/pm.h
+index e63f96de28256eaf3aac073e542278f145275163..8fdf7a791b1806f54ecc8ef30ada74bf4598bb31 100644
+--- a/arch/arm/mach-tegra/pm.h
++++ b/arch/arm/mach-tegra/pm.h
+@@ -10,6 +10,13 @@
+ #ifndef _MACH_TEGRA_PM_H_
+ #define _MACH_TEGRA_PM_H_
+ 
++#if defined(CONFIG_ARCH_TEGRA_124_SOC) && defined(CONFIG_PM_SLEEP)
++void __init tegra_wb0_check_range(void);
++int tegra_wb0_get(phys_addr_t *addr);
++#else
++static inline void tegra_wb0_check_range(void) {}
++#endif
++
+ struct tegra_lp1_iram {
+ 	void	*start_addr;
+ 	void	*end_addr;
+diff --git a/arch/arm/mach-tegra/tegra.c b/arch/arm/mach-tegra/tegra.c
+index f324a7e491d85ea526d769e8f2354b0dee293a21..cc7c9e4a1bccf761e28575e21d0d8877c690804d 100644
+--- a/arch/arm/mach-tegra/tegra.c
++++ b/arch/arm/mach-tegra/tegra.c
+@@ -63,6 +63,7 @@ u32 tegra_uart_config[3] = {
+ 
+ static void __init tegra_init_early(void)
+ {
++	tegra_wb0_check_range();
+ 	of_register_trusted_foundations();
+ 	tegra_cpu_reset_handler_init();
+ 	call_firmware_op(l2x0_init);
+diff --git a/arch/arm/mach-tegra/wb0.c b/arch/arm/mach-tegra/wb0.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..8001af83675fcf7cee5367c0fdeb579f06e0273e
+--- /dev/null
++++ b/arch/arm/mach-tegra/wb0.c
+@@ -0,0 +1,133 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Tegra124 warmboot image handed off by the bootloader. */
++
++#define pr_fmt(fmt) "tegra-wb0: " fmt
++
++#include <crypto/sha2.h>
++#include <linux/init.h>
++#include <linux/io.h>
++#include <linux/memblock.h>
++#include <linux/mm.h>
++#include <linux/of_address.h>
++#include <linux/overflow.h>
++#include <linux/sizes.h>
++#include <linux/string.h>
++
++#include "pm.h"
++
++static u32 wb0_source __initdata;
++static bool wb0_seen __initdata;
++static bool wb0_valid __initdata;
++static u32 wb0_size __ro_after_init;
++static void *wb0_copy __ro_after_init;
++static u8 wb0_digest[SHA256_DIGEST_SIZE] __ro_after_init;
++
++/* NVIDIA passes the image length, not the size of the enclosing page. */
++static int __init tegra_parse_lp0_vec(char *arg)
++{
++	char *len;
++
++	wb0_size = 0;
++	if (wb0_seen)
++		return -EINVAL;
++	wb0_seen = true;
++
++	len = strsep(&arg, "@");
++	if (!arg || kstrtou32(arg, 0, &wb0_source) ||
++	    kstrtou32(len, 0, &wb0_size))
++		return -EINVAL;
++
++	return 0;
++}
++early_param("lp0_vec", tegra_parse_lp0_vec);
++
++/*
++ * mem= can hide the bootloader's carveouts from Linux. Only accept a
++ * complete, aligned page outside managed RAM but inside a DT DRAM bank.
++ * Never map a candidate overlapping an existing reservation.
++ */
++void __init tegra_wb0_check_range(void)
++{
++	struct device_node *np;
++	struct resource bank;
++	u32 end;
++	int i;
++
++	if (!wb0_seen || !of_machine_is_compatible("nvidia,tegra124"))
++		return;
++
++	if (wb0_size < sizeof(u32) || wb0_size > SZ_4K ||
++	    !IS_ALIGNED(wb0_size, sizeof(u32)) ||
++	    !IS_ALIGNED(wb0_source, SZ_4K) ||
++	    check_add_overflow(wb0_source, (u32)SZ_4K, &end) ||
++	    wb0_source < memblock_end_of_DRAM() ||
++	    memblock_is_region_reserved(wb0_source, SZ_4K))
++		goto invalid;
++
++	for_each_node_by_type(np, "memory") {
++		if (!of_device_is_available(np))
++			continue;
++
++		for (i = 0; !of_address_to_resource(np, i, &bank); i++) {
++			if (wb0_source >= bank.start && end - 1 <= bank.end) {
++				of_node_put(np);
++				wb0_valid = true;
++				return;
++			}
++		}
++	}
++
++invalid:
++	pr_warn("Rejecting unsafe lp0_vec range\n");
++}
++
++/* Integrity across the handoff, not authentication of the firmware. */
++int tegra_wb0_get(phys_addr_t *addr)
++{
++	u8 digest[SHA256_DIGEST_SIZE];
++
++	if (!wb0_copy)
++		return -ENODATA;
++
++	sha256(wb0_copy, wb0_size, digest);
++	if (memcmp(digest, wb0_digest, sizeof(digest)))
++		return -EIO;
++
++	*addr = virt_to_phys(wb0_copy);
++	return 0;
++}
++
++static int __init tegra_wb0_copy(void)
++{
++	void __iomem *src;
++	void *copy;
++
++	if (!wb0_valid)
++		return 0;
++
++	copy = (void *)get_zeroed_page(GFP_KERNEL);
++	if (!copy)
++		return -ENOMEM;
++
++	src = ioremap(wb0_source, wb0_size);
++	if (!src) {
++		free_page((unsigned long)copy);
++		return -ENOMEM;
++	}
++
++	memcpy_fromio(copy, src, wb0_size);
++	iounmap(src);
++	if (le32_to_cpup((__le32 *)copy) != wb0_size) {
++		pr_warn("Image length does not match lp0_vec\n");
++		free_page((unsigned long)copy);
++		return -EINVAL;
++	}
++
++	sha256(copy, wb0_size, wb0_digest);
++	wb0_copy = copy;
++	pr_info("Copied %u bytes from %#x, SHA256 %*phN\n",
++		wb0_size, wb0_source, SHA256_DIGEST_SIZE, wb0_digest);
++
++	return 0;
++}
++arch_initcall(tegra_wb0_copy);
+diff --git a/drivers/soc/tegra/Kconfig b/drivers/soc/tegra/Kconfig
+index 8b6fdb9ad1ea3de7453097ec38feadfc5efd6c04..c4fc5b05bf8bb234f5da86c6fb8e065377a31fd8 100644
+--- a/drivers/soc/tegra/Kconfig
++++ b/drivers/soc/tegra/Kconfig
+@@ -54,6 +54,7 @@ config ARCH_TEGRA_124_SOC
+ 	bool "Enable support for Tegra124 family"
+ 	default ARCH_TEGRA
+ 	select HAVE_ARM_ARCH_TIMER
++	select CRYPTO_LIB_SHA256 if PM_SLEEP
+ 	select PINCTRL_TEGRA124
+ 	select SOC_TEGRA_FLOWCTRL
+ 	select SOC_TEGRA_PMC
