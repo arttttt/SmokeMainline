@@ -165,7 +165,9 @@ static GtkWidget *overview() {
     auto info = [group](const char *title, string text) {
         auto row = adw_action_row_new();
         adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), title);
-        adw_action_row_add_suffix(ADW_ACTION_ROW(row), caption(text, "dim-label"));
+        auto version = caption(text, "dim-label");
+        gtk_label_set_wrap(GTK_LABEL(version), false);
+        adw_action_row_add_suffix(ADW_ACTION_ROW(row), version);
         adw_preferences_group_add(group, row);
     };
     struct utsname kernel{};
@@ -278,6 +280,7 @@ static GtkWidget *updates() {
         adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), label(components[i]).c_str());
         adw_action_row_add_prefix(ADW_ACTION_ROW(row), icon(icons[i]));
         states[i] = caption({}, "dim-label");
+        gtk_label_set_wrap(GTK_LABEL(states[i]), false);
         adw_action_row_add_suffix(ADW_ACTION_ROW(row), states[i]);
         auto button = buttons[i] = gtk_button_new_with_label(_("action.update"));
         gtk_widget_set_valign(button, GTK_ALIGN_CENTER);
