@@ -1,0 +1,30 @@
+From e090783aa24d57e5e3d4184eb941b4cfa934e371 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Wed, 16 Dec 2026 22:28:29 +0200
+Subject: [PATCH] ARM: dts: tegra: Describe TLK on the Mi Pad
+
+The firmware package installed with Debian supplies the Tegra124
+TLK suspend service alongside PSCI 0.2. Keep the existing LP1 request.
+
+Assisted-by: LLM
+---
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index 83dc44ca336b0aa021b749fe4ff9a149a1ab4ae5..0f6e37814f0d8127734c9104f670492f00913c02 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -3619,6 +3619,12 @@
+ 		};
+ 	};
+ 
++	firmware {
++		trusted-os {
++			compatible = "nvidia,tegra124-tlk";
++		};
++	};
++
+ 	psci {
+ 		compatible = "arm,psci-0.2";
+ 		method = "smc";

@@ -1,0 +1,55 @@
+From 4cb3c510025c0c4a3fc61bc081681777f0cb5569 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Wed, 16 Dec 2026 22:28:28 +0200
+Subject: [PATCH] dt-bindings: firmware: Describe the Tegra124 TLK suspend
+ interface
+
+Distinguish firmware with the Tegra suspend vector SiP service from
+other firmware implementing standard PSCI.
+
+Assisted-by: LLM
+---
+ .../firmware/nvidia,tegra124-tlk.yaml         | 34 +++++++++++++++++++
+ 1 file changed, 34 insertions(+)
+ create mode 100644 Documentation/devicetree/bindings/firmware/nvidia,tegra124-tlk.yaml
+
+diff --git a/Documentation/devicetree/bindings/firmware/nvidia,tegra124-tlk.yaml b/Documentation/devicetree/bindings/firmware/nvidia,tegra124-tlk.yaml
+new file mode 100644
+index 0000000000000000000000000000000000000000..1e4e4a8309691f9faf37c242d0a1cad8084cebc3
+--- /dev/null
++++ b/Documentation/devicetree/bindings/firmware/nvidia,tegra124-tlk.yaml
+@@ -0,0 +1,34 @@
++# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/firmware/nvidia,tegra124-tlk.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: NVIDIA Trusted Little Kernel on Tegra124
++
++maintainers:
++  - arttttt <artem-bambalov@yandex.ru>
++
++description: |
++  TLK owns the CPU reset vector. The Tegra124 system suspend interface
++  uses the NVIDIA SiP call 0x82000013 to register IRAM callbacks and
++  PSCI 0.2 over SMC to enter low power states. The presence of PSCI
++  alone does not imply support for this firmware interface.
++
++properties:
++  compatible:
++    const: nvidia,tegra124-tlk
++
++required:
++  - compatible
++
++additionalProperties: false
++
++examples:
++  - |
++    firmware {
++        trusted-os {
++            compatible = "nvidia,tegra124-tlk";
++        };
++    };
++...
