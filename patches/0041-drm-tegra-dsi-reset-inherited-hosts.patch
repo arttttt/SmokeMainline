@@ -1,4 +1,4 @@
-From 0957fb28a1159eabe245d1c91207315c1d97e3d8 Mon Sep 17 00:00:00 2001
+From c974e3d6573dac357f1451a4159788875c0dc916 Mon Sep 17 00:00:00 2001
 From: arttttt <artem-bambalov@yandex.ru>
 Date: Wed, 16 Dec 2026 04:37:10 +0200
 Subject: [PATCH] drm/tegra: dsi: Reset inherited hosts after the head enters
@@ -6,10 +6,11 @@ Subject: [PATCH] drm/tegra: dsi: Reset inherited hosts after the head enters
 
 The first runtime resume only deasserts reset. Cycling POWER_CONTROL
 can leave host state configured by firmware until a full suspend.
-Wait for the active head to stop, drain powered links and pulse
+Wait for the active head to stop, disable both links and pulse
 their module resets with the clocks on, before calibrating the pads.
 Keep the saved mode for the reconnect even on a timeout. Record the
-VSYNC delta and the control registers during the handoff.
+VSYNC delta and host status across STOP. A stalled video stream
+does not necessarily report IDLE even after the DC has stopped.
 
 Earlier implementations reset on probe or resume. Delay the reset
 until both links are disabled so we can detect a running stream.
@@ -20,8 +21,8 @@ Assisted-by: LLM
 ---
  drivers/gpu/drm/tegra/dc.c  |  2 +-
  drivers/gpu/drm/tegra/dc.h  |  1 +
- drivers/gpu/drm/tegra/dsi.c | 88 ++++++++++++++++++++++++++++++-------
- 3 files changed, 74 insertions(+), 17 deletions(-)
+ drivers/gpu/drm/tegra/dsi.c | 81 +++++++++++++++++++++++++++++--------
+ 3 files changed, 67 insertions(+), 17 deletions(-)
 
 diff --git a/drivers/gpu/drm/tegra/dc.c b/drivers/gpu/drm/tegra/dc.c
 index fefc3761a4bc7925b5a6355919dd4b8940a473f3..12017a45f50d9770ae3a31e9176499587cf1e1bf 100644
@@ -45,7 +46,7 @@ index 0cb0515968b351e07cd4f0b827a36b239fbf743f..e70e047a78d3fe32a251323747993df5
  int tegra_dc_state_setup_clock(struct tegra_dc *dc,
  			       struct drm_crtc_state *crtc_state,
 diff --git a/drivers/gpu/drm/tegra/dsi.c b/drivers/gpu/drm/tegra/dsi.c
-index b598c0a05feafd24514ea3afb10af123b8fa002a..f1c3b21633f4439eaf0c294cff8adc9ec9927a83 100644
+index b598c0a05feafd24514ea3afb10af123b8fa002a..764ebb989f0efd09e77f7f1e750e94997898a469 100644
 --- a/drivers/gpu/drm/tegra/dsi.c
 +++ b/drivers/gpu/drm/tegra/dsi.c
 @@ -929,18 +929,24 @@ static int tegra_dsi_prepare(struct tegra_dsi *dsi)
@@ -80,7 +81,7 @@ index b598c0a05feafd24514ea3afb10af123b8fa002a..f1c3b21633f4439eaf0c294cff8adc9e
 +	value = *command & ~DISP_CTRL_MODE_MASK;
  	tegra_dc_writel(dc, value, DC_CMD_DISPLAY_COMMAND);
  	value = tegra_dc_readl(dc, DC_DISP_DISP_WIN_OPTIONS);
-@@ -952,10 +958,61 @@ static u32 tegra_dsi_stop_dc(struct tegra_dc *dc, struct drm_crtc *crtc)
+@@ -952,10 +958,56 @@ static u32 tegra_dsi_stop_dc(struct tegra_dc *dc, struct drm_crtc *crtc)
  	err = read_poll_timeout(tegra_dc_readl, value, !(value & GENERAL_ACT_REQ),
  				100, timeout, false, dc, DC_CMD_STATE_CONTROL);
 -	if (err)
@@ -91,7 +92,8 @@ index b598c0a05feafd24514ea3afb10af123b8fa002a..f1c3b21633f4439eaf0c294cff8adc9e
 +		dev_warn(dc->dev, "inherited DSI scanout did not stop\n");
 +		return false;
 +	}
-+
+ 
+-	return command;
 +	if (count)
 +		dev_info(dc->dev, "DC latched STOP, VSYNC delta %u\n",
 +			 host1x_syncpt_read(dc->syncpt) - before);
@@ -99,68 +101,55 @@ index b598c0a05feafd24514ea3afb10af123b8fa002a..f1c3b21633f4439eaf0c294cff8adc9e
 +	return true;
 +}
 +
-+static void tegra_dsi_stop_firmware(struct tegra_dsi *dsi, bool stopped)
++static void tegra_dsi_stop_firmware(struct tegra_dsi *dsi, struct tegra_dc *dc,
++				    struct drm_crtc *crtc, u32 *command)
 +{
 +	struct tegra_dsi *link;
++	u32 a, b = 0;
++	bool stopped;
 +	int err;
 +
-+	tegra_dsi_video_disable(dsi);
-+	for (link = dsi; link; link = link->slave) {
-+		u32 status;
++	a = tegra_dsi_readl(dsi, DSI_STATUS);
++	if (dsi->slave)
++		b = tegra_dsi_readl(dsi->slave, DSI_STATUS);
 +
-+		if (!(tegra_dsi_readl(link, DSI_POWER_CONTROL) & DSI_POWER_CONTROL_ENABLE))
-+			continue;
- 
--	return command;
-+		status = tegra_dsi_readl(link, DSI_STATUS);
-+		if (!(status & DSI_STATUS_IDLE)) {
-+			err = tegra_dsi_wait_idle(link, 100);
-+			dev_info(link->dev, "firmware DSI busy (%#x), idle wait: %d\n",
-+				 status, err);
-+		}
++	stopped = tegra_dsi_stop_dc(dc, crtc, command);
++	for (link = dsi; link; link = link->slave)
++		dev_info(link->dev, "DSI status across STOP: %#x -> %#x\n",
++			 link == dsi ? a : b, tegra_dsi_readl(link, DSI_STATUS));
++
++	tegra_dsi_video_disable(dsi);
++	if (!stopped || !dsi->rst || (dsi->slave && !dsi->slave->rst)) {
++		tegra_dsi_soft_reset(dsi);
++		tegra_dsi_disable(dsi);
++		return;
 +	}
 +
-+	tegra_dsi_soft_reset(dsi);
-+	tegra_dsi_disable(dsi);
-+
 +	/*
-+	 * Cycling POWER_CONTROL does not reset the host registers. Unlike
-+	 * runtime suspend, first enable has never asserted the module reset.
-+	 * Do it with both links off and clocks running, before pad calibration.
++	 * A stalled video stream may never report IDLE. Once the head
++	 * has stopped, hold both links disabled and clear the firmware
++	 * configuration before calibrating the pads. POWER_CONTROL alone
++	 * only resets the internal state machines.
 +	 */
-+	if (!stopped)
-+		return;
-+
++	tegra_dsi_disable(dsi);
 +	for (link = dsi; link; link = link->slave) {
-+		u32 control;
-+
-+		if (!link->rst)
-+			continue;
-+
-+		control = tegra_dsi_readl(link, DSI_CONTROL);
 +		err = reset_control_reset(link->rst);
 +		if (err)
 +			dev_warn(link->dev, "failed to reset DSI host: %d\n", err);
 +		else
-+			dev_info(link->dev, "firmware DSI reset, control %#x -> %#x\n",
-+				 control, tegra_dsi_readl(link, DSI_CONTROL));
++			dev_info(link->dev, "DSI reset: status %#x control %#x\n",
++				 tegra_dsi_readl(link, DSI_STATUS),
++				 tegra_dsi_readl(link, DSI_CONTROL));
 +	}
  }
  
-@@ -968,4 +1025,5 @@ static void tegra_dsi_encoder_enable(struct drm_encoder *encoder)
- 	struct tegra_dsi_state *state;
- 	struct tegra_dsi *link;
-+	bool stopped;
- 	u32 command = 0;
- 	u32 value;
-@@ -989,8 +1047,6 @@ static void tegra_dsi_encoder_enable(struct drm_encoder *encoder)
+@@ -989,8 +1041,5 @@ static void tegra_dsi_encoder_enable(struct drm_encoder *encoder)
  			continue;
  
 -		command = tegra_dsi_stop_dc(dc, encoder->crtc);
 -		tegra_dsi_video_disable(dsi);
 -		tegra_dsi_soft_reset(dsi);
 -		tegra_dsi_disable(dsi);
-+		stopped = tegra_dsi_stop_dc(dc, encoder->crtc, &command);
-+		tegra_dsi_stop_firmware(dsi, stopped);
++		tegra_dsi_stop_firmware(dsi, dc, encoder->crtc, &command);
  		break;
  	}
