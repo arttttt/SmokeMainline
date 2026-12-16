@@ -15,6 +15,16 @@ work=$(mktemp -d "$TMPDIR/publish.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 exec 3>&1 1>&2
 
+if [[ $kind == system ]]; then
+    git archive HEAD:rootfs | docker buildx build --platform linux/arm/v7 \
+        --target system-export -f Dockerfile.public --output "type=local,dest=$work" -
+    cd "$work"
+    grep -Fxq "smokemainline-system $version" packages
+    sha256sum packages ./*.deb > SHA256SUMS
+    tar -cf - SHA256SUMS packages ./*.deb >&3
+    exit
+fi
+
 if [[ $kind == manager ]]; then
     git archive HEAD:rootfs | docker buildx build --platform linux/arm/v7 \
         --build-arg "MANAGER_VERSION=$version" --target manager-export \

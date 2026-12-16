@@ -20,7 +20,7 @@ from github_releases import GitHub
 
 ROOT = Path(__file__).resolve().parents[1]
 STATE = ROOT / '.smoke/publish'
-TITLES = {'kernel': 'SmokeMainline Kernel', 'manager': 'MiPad Manager',
+TITLES = {'system': 'SmokeMainline System', 'kernel': 'SmokeMainline Kernel', 'manager': 'MiPad Manager',
           'mesa': 'SmokeMesa', 'debian': 'SmokeMainline Debian'}
 SYNC = """set -euo pipefail
 cd "$HOME/DATA/projects/SmokeMainline"
@@ -103,6 +103,19 @@ def save(directory, plan):
     tmp.replace(directory / 'plan.json')
 
 
+def check_system_changes(previous, doc):
+    old = pkg.system_packages(previous['packages'])
+    new = pkg.system_packages(doc['packages'])
+    require(old.keys() <= new.keys(), 'Retire packages explicitly with remove')
+    for name in old:
+        item, last = new[name], old[name]
+        if 'remove' in (item['version'], last['version']):
+            continue
+        def number(part):
+            return tuple(map(int, part['version'].split('.')))
+        require(item == last or number(item) > number(last), f'Bump the changed package version: {name}')
+
+
 def package(directory, kind, tag, commits, current, peer, manager, changes):
     with tempfile.TemporaryDirectory(dir=directory) as tmp:
         source = Path(tmp)
@@ -112,8 +125,8 @@ def package(directory, kind, tag, commits, current, peer, manager, changes):
                     'Unexpected installer revision')
             versions = {n: v for n, v, _ in (line.split('\t') for line in
                         pkg.checked(source, 'packages.tsv').read_text().splitlines())
-                        if n in ('mipad-manager', 'smokemainline-kernel', 'mesa-libgallium')}
-            require(len(versions) == 3 and (not manager or versions['mipad-manager'] == manager['version']),
+                        if n in ('mipad-manager', 'smokemainline-kernel', 'mesa-libgallium', pkg.SYSTEM)}
+            require(len(versions) == 4 and (not manager or versions['mipad-manager'] == manager['version']),
                     'Unexpected installer package versions')
             for name in (pkg.ARTIFACT[kind], 'INSTALL.md'):
                 shutil.copyfile(pkg.checked(source, name), directory / name)
@@ -129,6 +142,8 @@ def package(directory, kind, tag, commits, current, peer, manager, changes):
         doc = pkg.verify_catalog((directory / 'latest.json').read_bytes(), kind)
         if current:
             require(doc['version'] != current['version'], 'Package version is unchanged')
+            if kind == 'system':
+                check_system_changes(current, doc)
             if kind == 'mesa':
                 def mesa_version(value):
                     match = re.fullmatch(r'(\d+)\.(\d+)\.(\d+)-0smoke(\d+)\.(\d+)', value)
@@ -375,6 +390,11 @@ def publish(plan, api):
         require(doc['tag'] == plan['tag'] and doc['sequence'] == plan['sequence'] and
                 doc['sha256'] == plan['files'][pkg.ARTIFACT[kind]]['sha256'],
                 'Wrong signed manifest')
+        if kind == 'system':
+            for name, item in pkg.system_packages(doc['packages']).items():
+                if item['version'] != 'remove':
+                    require(plan['files'][name + '.deb'] == {k: item[k] for k in ('sha256', 'size')},
+                            'Package differs from signed system manifest')
         check_order(api, plan)
         if remote['draft']:
             check_peer(api, kind, doc['peer'])
@@ -404,7 +424,7 @@ def run(argv):
     interactive = args.action not in ('prepare', 'publish')
     if interactive:
         require(sys.stdin.isatty() and not args.target, 'Use prepare <component> or publish <release-id>')
-        kind = args.action or input('Release (kernel, mesa, manager, debian): ').strip()
+        kind = args.action or input('Release (kernel, mesa, system, manager, debian): ').strip()
     elif args.action == 'prepare':
         kind = args.target
     else:
@@ -415,7 +435,7 @@ def run(argv):
         kind = plan['component']
         require(plan['tag'] == args.target, 'Release ID mismatch')
         pkg.calendar_version(kind, args.target)
-    require(kind in TITLES, 'Choose kernel, mesa, manager or debian')
+    require(kind in TITLES, 'Choose kernel, mesa, system, manager or debian')
     api = GitHub(kind, token)
     STATE.mkdir(parents=True, exist_ok=True)
     with (STATE / 'lock').open('a') as lock:

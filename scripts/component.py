@@ -22,7 +22,8 @@ PUBLIC = Path(__file__).resolve().parents[1] / 'rootfs/apps/mipad-manager/releas
 MESA = ('libegl-mesa0', 'libgbm1', 'libgl1-mesa-dri', 'libglx-mesa0', 'mesa-libgallium')
 OWNER = 'arttttt'
 KEY = Path.home() / '.config/smokemainline/release-ed25519.pem'
-ARTIFACT = {'kernel': 'kernel.zip', 'manager': 'mipad-manager.deb', 'mesa': 'mesa.zip',
+SYSTEM = 'smokemainline-system'
+ARTIFACT = {'system': SYSTEM + '.deb', 'kernel': 'kernel.zip', 'manager': 'mipad-manager.deb', 'mesa': 'mesa.zip',
             'debian': 'SmokeMainline-mocha.zip'}
 
 
@@ -68,7 +69,8 @@ def package_version(path, name):
     fields = dict(line.split(': ', 1) for line in record.splitlines()
                   if ': ' in line and not line.startswith(' '))
     if (fields['Package'] != name or fields['Architecture'] != 'armhf' or
-            (name in MESA and fields.get('Source') != 'smokemesa')):
+            (name in MESA and fields.get('Source') != 'smokemesa') or
+            (name.startswith(SYSTEM) and fields.get('Source') != SYSTEM)):
         raise ValueError(f'Unexpected package metadata: {name}')
     return fields['Version']
 
@@ -96,6 +98,43 @@ def read_changes(tag, path=None, interactive=False):
     return validate_changes(json.loads((path or default).read_text(encoding='utf-8')))
 
 
+def system_packages(items):
+    if not isinstance(items, list):
+        raise ValueError('Missing system package list')
+    index = {}
+    for item in items:
+        name, version = item['name'], item['version']
+        if not re.fullmatch(r'smokemainline-system-[a-z0-9][a-z0-9-]*', name) or name in index:
+            raise ValueError(f'Unexpected or duplicate system package: {name}')
+        if version != 'remove':
+            calendar_version('system', 'system-' + version)
+            if not (0 < item['size'] <= 128 * 1024 * 1024 and re.fullmatch('[a-f0-9]{64}', item['sha256'])):
+                raise ValueError('Invalid system package metadata')
+        index[name] = item
+    return index
+
+
+def pack_system(source, directory, version):
+    records = []
+    packages = checked(source, 'packages').read_text().splitlines()
+    if not packages or packages[0] != f'{SYSTEM} {version}':
+        raise ValueError('System inventory must match its tag')
+    for row in packages[1:]:
+        name, release = row.split()
+        if not re.fullmatch(r'smokemainline-system-[a-z0-9][a-z0-9-]*', name):
+            raise ValueError('Invalid system package name')
+        record = {'name': name, 'version': release}
+        if release != 'remove':
+            deb = checked(source, name + '.deb')
+            if package_version(deb, name) != release:
+                raise ValueError('System package version mismatch')
+            record.update(size=deb.stat().st_size, sha256=digest(deb))
+            shutil.copyfile(deb, directory / deb.name)
+        records.append(record)
+    system_packages(records)
+    return records
+
+
 def verify_catalog(blob, kind):
     if not 0 < len(blob) < 8192:
         raise ValueError('Unexpected manifest size')
@@ -119,8 +158,10 @@ def verify_catalog(blob, kind):
             or not 0 < doc['sequence'] < 2**31
             or not re.fullmatch(r'[a-zA-Z0-9.+:~-]+', doc['version'])
             or not re.fullmatch(r'\*|[a-zA-Z0-9.+:~-]+', doc['peer'])
-            or (kind == 'manager' and (doc['version'] != version or doc['peer'] != '*'))):
+            or (kind in ('manager', 'system') and (doc['version'] != version or doc['peer'] != '*'))):
         raise ValueError('Invalid release manifest')
+    if kind == 'system':
+        system_packages(doc['packages'])
     return doc
 
 
@@ -185,8 +226,8 @@ def pack(args, directory):
                 modules = 'smokemainline-kernel.deb'
                 archive.write(checked(source, modules), modules)
         else:
-            version = package_version(checked(source, 'mipad-manager.deb'), 'mipad-manager')
-            asset = directory / 'mipad-manager.deb'
+            asset = directory / ARTIFACT[kind]
+            version = package_version(checked(source, asset.name), asset.stem)
             shutil.copyfile(checked(source, asset.name), asset)
     return version, asset
 
@@ -201,7 +242,7 @@ def check_signer(key):
 
 
 def prepare(args):
-    if args.component not in ('manager', 'kernel', 'mesa'):
+    if args.component not in ('manager', 'kernel', 'mesa', 'system'):
         raise ValueError('Unknown component')
     check_signer(args.key)
     args.output.mkdir(parents=True, exist_ok=True)
@@ -214,10 +255,11 @@ def prepare(args):
         directory = Path(tmp) / tag
         directory.mkdir()
         version, asset = pack(args, directory)
-        if args.component == 'manager' and version != release:
-            raise ValueError('Manager package version must match its tag')
+        if args.component in ('manager', 'system') and version != release:
+            raise ValueError('Package version must match its tag')
+        extra = {'packages': pack_system(args.source, directory, version)} if args.component == 'system' else {}
         payload = json.dumps({
-            'tag': tag, 'changes': validate_changes(args.changes),
+            'tag': tag, 'changes': validate_changes(args.changes), **extra,
             'component': args.component, 'version': version, 'sequence': args.sequence,
             'device': 'mocha', 'system': 'smokemainline-armhf-v1', 'peer': args.peer,
             'size': asset.stat().st_size, 'sha256': digest(asset),
@@ -238,7 +280,7 @@ def prepare(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('component', choices=('kernel', 'mesa', 'manager'))
+    parser.add_argument('component', choices=('kernel', 'mesa', 'manager', 'system'))
     parser.add_argument('tag', help='Calendar tag including the component prefix if applicable')
     parser.add_argument('sequence', type=int, help='Increasing number within this channel')
     parser.add_argument('source', type=Path, help='Debian candidate or SmokeMesa package directory')
@@ -247,7 +289,7 @@ def main():
     parser.add_argument('--key', type=Path, default=KEY)
     parser.add_argument('--notes', type=Path, help='JSON release notes in English and Russian')
     args = parser.parse_args()
-    if not 0 < args.sequence < 2**31 or (args.component == 'manager' and args.peer != '*'):
+    if not 0 < args.sequence < 2**31 or (args.component in ('manager', 'system') and args.peer != '*'):
         parser.error('Invalid sequence or peer version')
     calendar_version(args.component, args.tag)
     args.changes = read_changes(args.tag, args.notes)
