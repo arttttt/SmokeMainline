@@ -250,7 +250,7 @@ static void confirm(GtkButton *, gpointer data) {
     g_signal_connect(d, "response", G_CALLBACK(+[](AdwAlertDialog *, const char *id, gpointer index) {
         if (g_str_equal(id, "update")) run(GPOINTER_TO_INT(index));
     }), data);
-    adw_dialog_present(d, GTK_WIDGET(window));
+    adw_dialog_present(ADW_DIALOG(d), GTK_WIDGET(window));
 }
 
 static GtkWidget *updates() {
