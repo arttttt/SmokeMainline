@@ -12,16 +12,14 @@ import re
 import shutil
 import struct
 import subprocess
-import tempfile
 import tarfile
+import tempfile
 import zipfile
 
 import bootimg
 
 PUBLIC = Path(__file__).resolve().parents[1] / 'rootfs/apps/mipad-manager/release.pub'
 MESA = ('libegl-mesa0', 'libgbm1', 'libgl1-mesa-dri', 'libglx-mesa0', 'mesa-libgallium')
-
-
 OWNER = 'arttttt'
 KEY = Path.home() / '.config/smokemainline/release-ed25519.pem'
 ARTIFACT = {'kernel': 'kernel.zip', 'manager': 'mipad-manager.deb', 'mesa': 'mesa.zip',
@@ -86,7 +84,7 @@ def verify_catalog(blob, kind):
         msg = Path(tmp) / 'payload'
         msg.write_bytes(raw)
         subprocess.run(['openssl', 'pkeyutl', '-verify', '-rawin', '-pubin', '-inkey', PUBLIC,
-                        '-in', msg, '-sigfile', sig], check=True, stdout=subprocess.DEVNULL)
+                        '-in', msg, '-sigfile', sig], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     doc = json.loads(raw)
     version = calendar_version(kind, doc['tag'])
     if (doc['component'] != kind or doc['device'] != 'mocha' or doc['system'] != 'smokemainline-armhf-v1'
@@ -168,11 +166,19 @@ def pack(args, directory):
     return version, asset
 
 
+def check_signer(key):
+    if not key.is_file() or key.stat().st_mode & 0o077:
+        raise ValueError('Expected an owner-only signing key on the Mac (mode 0600)')
+    pub = subprocess.check_output(['openssl', 'pkey', '-in', key, '-pubout', '-passin', 'pass:'],
+                                  stdin=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    if pub.strip() != PUBLIC.read_bytes().strip():
+        raise ValueError('Signing key does not match the manager public key')
+
+
 def prepare(args):
     if args.component not in ('manager', 'kernel', 'mesa'):
         raise ValueError('Unknown component')
-    if args.key.stat().st_mode & 0o077:
-        raise ValueError('Only the owner may access the private key')
+    check_signer(args.key)
     args.output.mkdir(parents=True, exist_ok=True)
     tag = args.tag
     release = calendar_version(args.component, tag)
@@ -196,7 +202,8 @@ def prepare(args):
         message.write_text(payload)
         signature = Path(tmp) / 'signature'
         cmd = ['openssl', 'pkeyutl', '-rawin', '-in', message]
-        subprocess.run(cmd + ['-sign', '-inkey', args.key, '-out', signature], check=True)
+        subprocess.run(cmd + ['-sign', '-inkey', args.key, '-passin', 'pass:', '-out', signature],
+                       stdin=subprocess.DEVNULL, check=True)
         catalog = {'payload': payload, 'signature': base64.b64encode(signature.read_bytes()).decode()}
         (directory / 'latest.json').write_text(json.dumps(catalog) + '\n')
         verify_catalog((directory / 'latest.json').read_bytes(), args.component)

@@ -1,0 +1,106 @@
+# Publishing SmokeMainline
+
+Run `./publish.sh` on the Mac and select a component, or start with
+`./publish.sh kernel`. Review the draft, its source commit and its
+checksums. Answering no leaves the draft available for a later release.
+
+## Non-interactive use
+
+An agent can prepare a draft and report the JSON result for review.
+
+```sh
+./publish.sh prepare kernel
+```
+
+The result includes `id`, `github_id`, `repo`, `commit`, `sources`, `tag`,
+`versions`, `files` and `url`. Use the exact returned `id` to publish an
+approved release. For example, a draft with ID `kernel-2026.12.16` uses
+
+```sh
+./publish.sh publish kernel-2026.12.16
+```
+
+A request to prepare a draft stops after the first command. An explicit
+request to publish a specific build authorizes both steps. Neither
+command reads the terminal. The result goes to stdout and diagnostics
+go to stderr. A nonzero exit means the operation needs attention.
+
+| Component | GitHub repository | Example tag | Download |
+| --- | --- | --- | --- |
+| `debian` | SmokeMainline | `debian-2026.12.16` | `SmokeMainline-mocha.zip`, installation guide and checksums |
+| `kernel` | SmokeMainline | `kernel-2026.12.16` | `kernel.zip` with public boot image and matching module package |
+| `manager` | SmokeMainline | `manager-2026.12.16` | `mipad-manager.deb` |
+| `mesa` | SmokeMesa | `2026.12.16` | `mesa.zip` with the five armhf packages |
+
+Versions follow the UTC day. A second manager release on the same day
+gets `manager-2026.12.16.1` and Debian package version `2026.12.16.1`.
+Each component counts separately. Kernel and Mesa retain their native
+package versions. Only the full installer requests GitHub's Latest badge
+in SmokeMainline. OrangeFox is installed separately.
+
+## Prerequisites
+
+- On the Mac use Python 3.11+, OpenSSL 3+, Git and SSH. Keep clean
+  `SmokeMainline` and `SmokeMesa` checkouts side by side on `patches`.
+  Push the intended commits to their original repositories first.
+- Provide `SMOKE_GITHUB_TOKEN` through the process environment.
+  `GITHUB_TOKEN` is the fallback. Use GitHub [release access](https://docs.github.com/en/rest/releases/releases#create-a-release)
+  with `Contents: write` for the intended repositories. Keep credentials out of commands,
+  logs and build files. The publisher uses HTTPS directly.
+- Keep the private Ed25519 signing key at
+  `~/.config/smokemainline/release-ed25519.pem` with mode 0600.
+  It must match [the public key](rootfs/apps/mipad-manager/release.pub)
+  installed on the tablet. Only the Mac signs component manifests.
+- The SSH host defaults to `kernel-build` and can be set with
+  `SMOKE_BUILD_HOST`. The two Linux checkouts live under
+  `~/DATA/projects/`. Both must allow a clean fast-forward to the exact
+  commits on the Mac. Use the [public build prerequisites](DEBIAN.md#build-a-public-gnome-candidate).
+  In SmokeMainline put the custom `mkbootimg` and ARM `busybox` under
+  `.smoke/boot-tools/`. The Mesa build uses the sibling checkout's
+  `.smoke/armhf-deb` sysroot and checks SmokeMainline's
+  `.smoke/mesa/{env,hosttools/usr}/bin` for Meson, Ninja and the matching
+  Wayland scanner. Docker builds the armhf packages and the public rootfs.
+
+## First release and updates
+
+Each component has one mutable GitHub prerelease for its signed
+`latest.json`. SmokeMainline hosts `kernel-channel` and `manager-channel`.
+SmokeMesa hosts `mesa-channel`. The publisher checks the repository
+setting before creating a missing channel. That one-time check requires
+[administrative read access](https://docs.github.com/en/rest/repos/repos#check-if-immutable-releases-are-enabled-for-a-repository).
+An admin can also create the channel prereleases ahead of time. Create
+them before [enabling immutable releases](https://docs.github.com/en/code-security/how-tos/secure-your-supply-chain/establish-provenance-and-integrity/prevent-release-changes).
+Versioned releases can then be immutable.
+
+Use a manager that understands calendar tags in the first public image.
+The older development manager 0.2.1 only accepts numbered download paths.
+A Debian build reuses the published manager when available. Before the
+first manager publication it builds the app from the checkout using the
+date of its last source change. The full installer never advances a
+component channel. A newer component can ship without a rootfs rebuild.
+
+Keep kernel and Mesa independently installable. Only use
+`prepare kernel --peer VERSION` or `prepare mesa --peer VERSION` if an
+exact dependency is necessary. Use the Debian package version currently
+published on the other channel. Release a compatible intermediate version
+first if both sides need changes.
+
+## Resuming a release
+
+Keep the Mac's ignored `.smoke/publish/<id>/` directory until the release
+is complete. Repeat `prepare` for an interrupted upload. Repeat
+`publish <id>` if publishing or promoting the release was interrupted.
+Both commands check the saved plan against GitHub. Resolve an unexpected
+change to a draft before continuing.
+
+The publisher checks the public download against the Mac's SHA-256
+before promoting its manifest. It stages the new manifest, keeps the
+previous file during the rename and checks the public channel before
+cleaning up. If GitHub still serves an older cached file, retry the same
+ID later. A retry never intentionally moves the channel backwards.
+
+Local tests use disposable keys and an in-memory GitHub substitute.
+
+```sh
+python3 -m unittest discover -s tests -p test_publish.py
+```

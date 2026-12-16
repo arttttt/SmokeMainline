@@ -12,4 +12,4 @@
 > [!IMPORTANT]
 > **Early bring-up.** The diagnostic image boots with four CPUs online, displays a text console across both halves of the panel and accepts commands over USB.
 
-[Build guide](BUILD.md) · [Driver support](DRIVERS.md) · [Patch series](series)
+[Build guide](BUILD.md) · [Driver support](DRIVERS.md) · [Patch series](series) · [Publishing](PUBLISHING.md)
