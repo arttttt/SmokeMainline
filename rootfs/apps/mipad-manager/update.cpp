@@ -8,6 +8,7 @@
 #include <openssl/pem.h>
 #include <json-glib/json-glib.h>
 #include <sys/file.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <algorithm>
 #include <iostream>
@@ -154,14 +155,23 @@ static Release verify(const string &envelope, const string &id) {
     }
     return r;
 }
+static bool later_version(const string &candidate, const string &current) {
+    const char *args[] = {"/usr/bin/dpkg", "--compare-versions", candidate.c_str(),
+                          "gt", current.c_str(), nullptr};
+    int rc = -1;
+    auto started = g_spawn_sync(nullptr, const_cast<char **>(args), nullptr, G_SPAWN_DEFAULT,
+                                nullptr, nullptr, nullptr, nullptr, &rc, nullptr);
+    // dpkg returns 1 for a valid comparison that evaluated to false.
+    require(started && WIFEXITED(rc) && WEXITSTATUS(rc) <= 1, "version comparison", UpdateIssue::package);
+    return WEXITSTATUS(rc) == 0;
+}
 static bool newer(const Release &r) {
     auto previous = line(data / (r.id + ".sequence"));
     if (!previous.empty() && r.sequence <= std::stol(previous)) return false;
     auto current = installed(r.id);
     require(!current.empty(), "installed version", UpdateIssue::package);
     if (r.version == current) return false;
-    if (r.id != "kernel")
-        command({"/usr/bin/dpkg", "--compare-versions", r.version, "gt", current});
+    if (r.id != "kernel" && !later_version(r.version, current)) return false;
     if (r.peer != "*")
         require(r.id != "manager" && installed(r.id == "kernel" ? "mesa" : "kernel") == r.peer,
                 "incompatible peer", UpdateIssue::incompatible);
