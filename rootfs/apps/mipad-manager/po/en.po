@@ -158,6 +158,9 @@ msgstr "Restart into fastboot"
 msgid "reboot.confirm"
 msgstr "Save your work before restarting the tablet."
 
+msgid "reboot.confirm_mode"
+msgstr "Save your work. GNOME will ask for administrator authentication to change the boot mode."
+
 msgid "reboot.failed"
 msgstr "Could not restart the tablet"
 
