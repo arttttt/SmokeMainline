@@ -1,0 +1,167 @@
+From 61b225e8eb5ab87d8fba492b9fe7ce47aeaa5383 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Wed, 16 Dec 2026 22:21:25 +0200
+Subject: [PATCH] ARM: tegra: Report failed system suspend and unwind CPU power
+ settings
+
+The ARM suspend trampoline returns zero via cpu_resume, but converts a
+direct zero return from a finisher into a positive abort. Preserve a
+negative error and translate a positive abort into -EIO after cleanup.
+
+Reject a stale mode, an unexpected CPU topology or pending wake before
+changing the hardware. Restore the original interrupt state and roll
+back the CPU power timers, control bits and flow settings on failure.
+Keep the idle path independent of system suspend.
+
+Assisted-by: LLM
+---
+ arch/arm/mach-tegra/pm.c | 33 +++++++++++++++++++++++++++------
+ drivers/soc/tegra/pmc.c  | 17 +++++++++++++++++
+ include/soc/tegra/pmc.h  | 18 ++++++++++++++++++
+ 3 files changed, 62 insertions(+), 6 deletions(-)
+
+diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
+index b21f51b8e19e19852f5eddd1c6c3cef8151afb3b..191999cd8abdd2162294b218b22576632c9a9046 100644
+--- a/arch/arm/mach-tegra/pm.c
++++ b/arch/arm/mach-tegra/pm.c
+@@ -43,6 +43,7 @@ static void *iram_save_addr;
+ struct tegra_lp1_iram tegra_lp1_iram;
+ void (*tegra_tear_down_cpu)(void);
+ void (*tegra_sleep_core_finish)(unsigned long v2p);
++static enum tegra_suspend_mode tegra_sleep_mode;
+ static int (*tegra_sleep_func)(unsigned long v2p);
+ 
+ static void tegra_tear_down_cpu_init(void)
+@@ -346,17 +347,29 @@ static const char *lp_state[TEGRA_MAX_SUSPEND_MODE] = {
+ static int tegra_suspend_enter(suspend_state_t state)
+ {
+ 	enum tegra_suspend_mode mode = tegra_pmc_get_suspend_mode();
++	struct tegra_pmc_suspend_state pmc;
++	unsigned long flags;
++	u32 csr;
++	int err;
+ 
+-	if (WARN_ON(mode < TEGRA_SUSPEND_NONE ||
++	if (WARN_ON(mode <= TEGRA_SUSPEND_NONE ||
+ 		    mode >= TEGRA_MAX_SUSPEND_MODE))
+ 		return -EINVAL;
+ 
+-	pr_info("Entering suspend state %s\n", lp_state[mode]);
++	if (!tegra_sleep_func || mode != tegra_sleep_mode)
++		return -EOPNOTSUPP;
++	if (smp_processor_id() || num_online_cpus() != 1 || pm_wakeup_pending())
++		return -EBUSY;
+ 
+-	tegra_pm_set(mode);
++	pr_info("Entering suspend state %s\n", lp_state[mode]);
+ 
++	flags = arch_local_save_flags();
+ 	local_fiq_disable();
+ 
++	tegra_pmc_save_suspend_state(&pmc);
++	csr = flowctrl_read_cpu_csr(0);
++	tegra_pm_set(mode);
++
+ 	suspend_cpu_complex();
+ 	switch (mode) {
+ 	case TEGRA_SUSPEND_LP1:
+@@ -369,7 +382,7 @@ static int tegra_suspend_enter(suspend_state_t state)
+ 		break;
+ 	}
+ 
+-	cpu_suspend(PHYS_OFFSET - PAGE_OFFSET, tegra_sleep_func);
++	err = cpu_suspend(PHYS_OFFSET - PAGE_OFFSET, tegra_sleep_func);
+ 
+ 	/*
+ 	 * Resume L2 cache if it wasn't re-enabled early during resume,
+@@ -391,11 +404,18 @@ static int tegra_suspend_enter(suspend_state_t state)
+ 	}
+ 	restore_cpu_complex();
+ 
+-	local_fiq_enable();
++	if (err) {
++		/* Do not acknowledge additional write-one-to-clear events. */
++		csr &= ~(FLOW_CTRL_CSR_INTR_FLAG | FLOW_CTRL_CSR_EVENT_FLAG);
++		flowctrl_write_cpu_csr(0, csr);
++		tegra_pmc_restore_suspend_state(&pmc);
++	}
++	arch_local_irq_restore(flags);
+ 
+ 	call_firmware_op(prepare_idle, TF_PM_MODE_NONE);
+ 
+-	return 0;
++	/* ARM returns a positive value if the finisher returned zero. */
++	return err > 0 ? -EIO : err;
+ }
+ 
+ static const struct platform_suspend_ops tegra_suspend_ops = {
+@@ -434,6 +454,7 @@ void tegra_pm_init_suspend(void)
+ 		break;
+ 	}
+ 
++	tegra_sleep_mode = mode;
+ 	suspend_set_ops(&tegra_suspend_ops);
+ }
+ 
+diff --git a/drivers/soc/tegra/pmc.c b/drivers/soc/tegra/pmc.c
+index ea4dfe1994bd5425dcc241cc57ffb3695e6f3ad6..46a73c26d3d2082173c09460ea1b042d71458b18 100644
+--- a/drivers/soc/tegra/pmc.c
++++ b/drivers/soc/tegra/pmc.c
+@@ -4978,6 +4978,23 @@ void tegra_pmc_set_suspend_mode(enum tegra_suspend_mode mode)
+ 	early_pmc->suspend_mode = mode;
+ }
+ 
++void tegra_pmc_save_suspend_state(struct tegra_pmc_suspend_state *state)
++{
++	state->ctrl = tegra_pmc_readl(early_pmc, PMC_CNTRL);
++	state->good_time = tegra_pmc_readl(early_pmc, PMC_CPUPWRGOOD_TIMER);
++	state->off_time = tegra_pmc_readl(early_pmc, PMC_CPUPWROFF_TIMER);
++}
++
++void tegra_pmc_restore_suspend_state(const struct tegra_pmc_suspend_state *state)
++{
++	u32 mask = PMC_CNTRL_SIDE_EFFECT_LP0 | PMC_CNTRL_CPU_PWRREQ_OE;
++	u32 value = tegra_pmc_readl(early_pmc, PMC_CNTRL);
++
++	tegra_pmc_writel(early_pmc, (value & ~mask) | (state->ctrl & mask), PMC_CNTRL);
++	tegra_pmc_writel(early_pmc, state->good_time, PMC_CPUPWRGOOD_TIMER);
++	tegra_pmc_writel(early_pmc, state->off_time, PMC_CPUPWROFF_TIMER);
++}
++
+ void tegra_pmc_enter_suspend_mode(enum tegra_suspend_mode mode)
+ {
+ 	unsigned long long rate = 0;
+diff --git a/include/soc/tegra/pmc.h b/include/soc/tegra/pmc.h
+index 53f6d02889dbd1fc4c2316d1a070fa754e76d33d..a8403c987d79e6779b6ea11a0588e039a9dc394c 100644
+--- a/include/soc/tegra/pmc.h
++++ b/include/soc/tegra/pmc.h
+@@ -211,11 +211,29 @@ bool tegra_pmc_cpu_is_powered(unsigned int cpuid);
+ int tegra_pmc_cpu_power_on(unsigned int cpuid);
+ int tegra_pmc_cpu_remove_clamping(unsigned int cpuid);
+ 
++struct tegra_pmc_suspend_state {
++	u32 ctrl;
++	u32 good_time;
++	u32 off_time;
++};
++
+ #if defined(CONFIG_SOC_TEGRA_PMC) && defined(CONFIG_PM_SLEEP)
++void tegra_pmc_save_suspend_state(struct tegra_pmc_suspend_state *state);
++void tegra_pmc_restore_suspend_state(const struct tegra_pmc_suspend_state *state);
+ enum tegra_suspend_mode tegra_pmc_get_suspend_mode(void);
+ void tegra_pmc_set_suspend_mode(enum tegra_suspend_mode mode);
+ void tegra_pmc_enter_suspend_mode(enum tegra_suspend_mode mode);
+ #else
++static inline void
++tegra_pmc_save_suspend_state(struct tegra_pmc_suspend_state *state)
++{
++}
++
++static inline void
++tegra_pmc_restore_suspend_state(const struct tegra_pmc_suspend_state *state)
++{
++}
++
+ static inline enum tegra_suspend_mode tegra_pmc_get_suspend_mode(void)
+ {
+ 	return TEGRA_SUSPEND_NONE;
