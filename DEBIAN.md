@@ -282,8 +282,9 @@ The build never uploads or flashes the candidate.
 
 ### Package maintenance
 
-MiPad Manager uses C++17, GTK 4 and libadwaita. English is the source
-language. Gettext loads the Russian catalog for Russian sessions. The
+MiPad Manager uses C++17, GTK 4 and libadwaita. Both English and Russian
+live in [gettext catalogs](rootfs/apps/mipad-manager/po/). The build
+checks each catalog against the message IDs in the source. The
 background service watches the three component manifests without polling
 the hardware sensors. GNOME shows the indicator through AppIndicator.
 

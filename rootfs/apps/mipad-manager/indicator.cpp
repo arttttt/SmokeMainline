@@ -58,13 +58,13 @@ static void refresh() {
         return;
     }
     if (line(seen) == releases) return;
-    const char *actions[] = {"default", _("Open updates"), nullptr};
+    const char *actions[] = {"default", _("action.open_updates"), nullptr};
     GVariantBuilder hints;
     g_variant_builder_init(&hints, G_VARIANT_TYPE_VARDICT);
     g_variant_builder_add(&hints, "{sv}", "desktop-entry", g_variant_new_string(app_id));
     g_autoptr(GVariant) result = g_dbus_connection_call_sync(bus, notify, notification_path, notify,
-        "Notify", g_variant_new("(susss^asa{sv}i)", "MiPad Manager", notification, app_id,
-            _("Updates available"), names.c_str(), actions, &hints, -1), G_VARIANT_TYPE("(u)"),
+        "Notify", g_variant_new("(susss^asa{sv}i)", _("app.name"), notification, app_id,
+            _("updates.available"), names.c_str(), actions, &hints, -1), G_VARIANT_TYPE("(u)"),
         G_DBUS_CALL_FLAGS_NONE, 3000, nullptr, nullptr);
     if (result) {
         g_variant_get(result, "(u)", &notification);
@@ -81,7 +81,7 @@ int main() {
                             const gchar *key, GError **, gpointer) -> GVariant * {
         if (g_str_equal(key, "Category")) return g_variant_new_string("SystemServices");
         if (g_str_equal(key, "Id")) return g_variant_new_string(app_id);
-        if (g_str_equal(key, "Title")) return g_variant_new_string("MiPad Manager");
+        if (g_str_equal(key, "Title")) return g_variant_new_string(_("app.name"));
         if (g_str_equal(key, "Status")) return g_variant_new_string("Active");
         if (g_str_equal(key, "ItemIsMenu")) return g_variant_new_boolean(false);
         if (g_str_equal(key, "Menu")) return g_variant_new_object_path("/NO_DBUSMENU");
