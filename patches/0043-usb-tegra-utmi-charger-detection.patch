@@ -1,0 +1,467 @@
+From de44cdbe231e53c07a9af078b178138e948ff0d0 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Wed, 16 Dec 2026 05:42:56 +0200
+Subject: [PATCH] usb: tegra: Classify charging ports on the UTMI device link
+
+Add opt-in BC1.2 detection for the Tegra124 USB2 PHY. Separate
+DCD, primary and secondary drive phases and restore the pad controls
+before gadget enumeration. Use the existing PHY charger hooks and
+provide a power supply independent of the VBUS extcon provider.
+
+Keep the data pull-up off on dedicated chargers, including a late
+gadget bind. Limit SDP draw to the selected USB configuration.
+Advertise a 500 mA configuration on Mocha. Leave the input current
+consumer disconnected until the reported port type is verified.
+
+Link: https://developer.nvidia.com/embedded/tegra-k1-reference
+Link: https://www.usb.org/document-library/battery-charging-v12-spec-and-adopters-agreement
+Link: https://github.com/arttttt/SmokeR24.1-kernel/blob/711a22f8ea5e/drivers/usb/phy/tegra11x_usb_phy.c
+Assisted-by: LLM
+---
+ .../bindings/phy/nvidia,tegra20-usb-phy.yaml  |   7 +
+ .../boot/dts/nvidia/tegra124-xiaomi-mocha.dts |   1 +
+ arch/arm/configs/mocha_defconfig              |   1 +
+ drivers/usb/chipidea/ci_hdrc_tegra.c          |   2 +
+ drivers/usb/chipidea/udc.c                    |  67 +++++-
+ drivers/usb/phy/phy-tegra-usb.c               | 213 ++++++++++++++++++
+ include/linux/usb/chipidea.h                  |   1 +
+ include/linux/usb/tegra_usb_phy.h             |   5 +
+ 8 files changed, 293 insertions(+), 4 deletions(-)
+
+diff --git a/Documentation/devicetree/bindings/phy/nvidia,tegra20-usb-phy.yaml b/Documentation/devicetree/bindings/phy/nvidia,tegra20-usb-phy.yaml
+index a37e8322dc5010d715c1715d52e13f2312d6b8bb..c1d1caf6c3b1dffc31f022d3b98791d38958d54b 100644
+--- a/Documentation/devicetree/bindings/phy/nvidia,tegra20-usb-phy.yaml
++++ b/Documentation/devicetree/bindings/phy/nvidia,tegra20-usb-phy.yaml
+@@ -105,6 +105,13 @@ properties:
+     $ref: /schemas/types.yaml#/definitions/string
+     enum: [utmi, ulpi, hsic]
+ 
++  nvidia,enable-charger-detection:
++    type: boolean
++    description: |
++      Use the Tegra124 UTMI battery charging detector on a peripheral
++      port with external VBUS sensing. The PHY supplies USB type and
++      current limits to the charger through power-supplies.
++
+   dr_mode:
+     $ref: /schemas/types.yaml#/definitions/string
+     enum: [host, peripheral, otg]
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index 1122b204e696a7a27102ea885e070fda4ebe87a4..d0c25b17ea3c372a836c10c33eec14682f6fd0ed 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -3493,6 +3493,7 @@
+ 	};
+ 
+ 	usb-phy@7d000000 {
++		nvidia,enable-charger-detection;
+ 		status = "okay";
+ 		dr_mode = "otg";
+ 		nvidia,xcvr-lsfslew = <2>;
+diff --git a/arch/arm/configs/mocha_defconfig b/arch/arm/configs/mocha_defconfig
+index 92749a11f5b9f74657c8b3d56fcd4777680e88a8..ecf288aeef67cdb81aa32c95a1b807b44e347461 100644
+--- a/arch/arm/configs/mocha_defconfig
++++ b/arch/arm/configs/mocha_defconfig
+@@ -159,6 +159,7 @@ CONFIG_USB_CHIPIDEA_HOST=y
+ # CONFIG_USB_CHIPIDEA_IMX is not set
+ # CONFIG_USB_CHIPIDEA_GENERIC is not set
+ CONFIG_USB_GADGET=y
++CONFIG_USB_GADGET_VBUS_DRAW=500
+ CONFIG_USB_CONFIGFS=y
+ CONFIG_USB_CONFIGFS_ACM=y
+ CONFIG_USB_CONFIGFS_ECM=y
+diff --git a/drivers/usb/chipidea/ci_hdrc_tegra.c b/drivers/usb/chipidea/ci_hdrc_tegra.c
+index 9d1fe22987931299d153bdb8546f77634a8e1a4a..511de5a66adc5102dee692e5b7aeefd6202d6aa1 100644
+--- a/drivers/usb/chipidea/ci_hdrc_tegra.c
++++ b/drivers/usb/chipidea/ci_hdrc_tegra.c
+@@ -373,6 +373,8 @@ static int tegra_usb_probe(struct platform_device *pdev)
+ 	usb->soc = soc;
+ 	usb->data.name = "tegra-usb";
+ 	usb->data.flags = soc->flags;
++	if (usb->phy->charger_detect)
++		usb->data.flags |= CI_HDRC_PHY_CHARGER_DETECT;
+ 	usb->data.usb_phy = usb->phy;
+ 	usb->data.dr_mode = soc->dr_mode;
+ 	usb->data.capoffset = DEF_CAPOFFSET;
+diff --git a/drivers/usb/chipidea/udc.c b/drivers/usb/chipidea/udc.c
+index d52f894898934e37971667b0708248515d21d33b..2b1b1a71a31dc9bca530c0e9b114de60c8f05605 100644
+--- a/drivers/usb/chipidea/udc.c
++++ b/drivers/usb/chipidea/udc.c
+@@ -1894,17 +1894,74 @@ static void ci_hdrc_gadget_connect(struct usb_gadget *_gadget, int is_active)
+ 	}
+ }
+ 
++/*
++ * The PHY must have exclusive use of D+/D- before gadget pull-up.
++ * VBUS events run with the controller powered, including the initial
++ * check at probe. Keep dedicated chargers out of the gadget path even
++ * when a gadget driver binds after detection.
++ */
++static bool ci_charge_only(struct ci_hdrc *ci)
++{
++	return (ci->platdata->flags & CI_HDRC_PHY_CHARGER_DETECT) &&
++		ci->usb_phy->chg_type == DCP_TYPE;
++}
++
++static void ci_charger_detach(struct ci_hdrc *ci)
++{
++	bool held = ci_charge_only(ci);
++
++	usb_phy_set_charger_state(ci->usb_phy, USB_CHARGER_ABSENT);
++	usb_phy_set_power(ci->usb_phy, 0);
++	if (held)
++		pm_runtime_put(ci->dev);
++}
++
++static int ci_charger_attach(struct ci_hdrc *ci)
++{
++	if (hw_read(ci, OP_USBCMD, USBCMD_RS))
++		return -EBUSY;
++
++	usb_phy_set_charger_state(ci->usb_phy, USB_CHARGER_PRESENT);
++	/* A cable or ID transition invalidates both detection phases. */
++	if (!hw_read_otgsc(ci, OTGSC_BSV) || ci->id_event || ci->b_sess_valid_event) {
++		usb_phy_set_charger_state(ci->usb_phy, USB_CHARGER_ABSENT);
++		usb_phy_set_power(ci->usb_phy, 0);
++		return -EAGAIN;
++	}
++
++	/* DCP holds VDP_SRC and has no gadget to take a runtime PM ref. */
++	if (ci_charge_only(ci))
++		pm_runtime_get_noresume(ci->dev);
++	usb_phy_set_power(ci->usb_phy, 100);
++	return 0;
++}
++
+ static int ci_udc_vbus_session(struct usb_gadget *_gadget, int is_active)
+ {
+ 	struct ci_hdrc *ci = container_of(_gadget, struct ci_hdrc, gadget);
++	bool detect = ci->platdata->flags & CI_HDRC_PHY_CHARGER_DETECT;
++	bool charge_only = false;
+ 	unsigned long flags;
+ 	int ret = 0;
+ 
++	if (detect) {
++		if (!!is_active == !!ci->vbus_active)
++			return 0;
++		if (is_active) {
++			ret = ci_charger_attach(ci);
++			if (ret)
++				return ret;
++		}
++		charge_only = ci_charge_only(ci);
++		if (!is_active)
++			ci_charger_detach(ci);
++	}
++
+ 	spin_lock_irqsave(&ci->lock, flags);
+ 	ci->vbus_active = is_active;
+ 	spin_unlock_irqrestore(&ci->lock, flags);
+ 
+-	if (ci->usb_phy)
++	if (ci->usb_phy && !detect)
+ 		usb_phy_set_charger_state(ci->usb_phy, is_active ?
+ 			USB_CHARGER_PRESENT : USB_CHARGER_ABSENT);
+ 
+@@ -1919,7 +1976,7 @@ static int ci_udc_vbus_session(struct usb_gadget *_gadget, int is_active)
+ 			usb_phy_set_event(ci->usb_phy, USB_EVENT_NONE);
+ 	}
+ 
+-	if (ci->driver)
++	if (ci->driver && !charge_only)
+ 		ci_hdrc_gadget_connect(_gadget, is_active);
+ 
+ 	return ret;
+@@ -2154,7 +2211,7 @@ static int ci_udc_start(struct usb_gadget *gadget,
+ 		return retval;
+ 	}
+ 
+-	if (ci->vbus_active)
++	if (ci->vbus_active && !ci_charge_only(ci))
+ 		ci_hdrc_gadget_connect(gadget, 1);
+ 	else
+ 		usb_udc_vbus_handler(&ci->gadget, false);
+@@ -2189,7 +2246,7 @@ static int ci_udc_stop(struct usb_gadget *gadget)
+ 	spin_lock_irqsave(&ci->lock, flags);
+ 	ci->driver = NULL;
+ 
+-	if (ci->vbus_active) {
++	if (ci->vbus_active && !ci_charge_only(ci)) {
+ 		hw_device_state(ci, 0);
+ 		spin_unlock_irqrestore(&ci->lock, flags);
+ 		if (ci->platdata->notify_event)
+@@ -2359,6 +2416,8 @@ static void udc_stop(struct ci_hdrc *ci)
+ {
+ 	ci_udc_enable_vbus_irq(ci, false);
+ 	usb_del_gadget_udc(&ci->gadget);
++	if (ci->vbus_active && (ci->platdata->flags & CI_HDRC_PHY_CHARGER_DETECT))
++		ci_charger_detach(ci);
+ 	ci->vbus_active = 0;
+ 
+ 	destroy_eps(ci);
+diff --git a/drivers/usb/phy/phy-tegra-usb.c b/drivers/usb/phy/phy-tegra-usb.c
+index 00443a7beaeb051f5856dc0f9a33e70f2a5ac74d..569b1ed33304c01c37529ef8f36eafd45fdd504b 100644
+--- a/drivers/usb/phy/phy-tegra-usb.c
++++ b/drivers/usb/phy/phy-tegra-usb.c
+@@ -18,6 +18,7 @@
+ #include <linux/of.h>
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
++#include <linux/power_supply.h>
+ #include <linux/resource.h>
+ #include <linux/slab.h>
+ #include <linux/spinlock.h>
+@@ -1487,6 +1488,214 @@ static const struct of_device_id tegra_usb_phy_id_table[] = {
+ };
+ MODULE_DEVICE_TABLE(of, tegra_usb_phy_id_table);
+ 
++/* Tegra K1 TRM 19.7.1.1 and 19.13. BC1.2 uses the UTMI pads, not XUSB. */
++#define UTMIP_OP_SINK		BIT(1)
++#define UTMIP_ON_SINK		BIT(2)
++#define UTMIP_OP_SRC		BIT(3)
++#define UTMIP_ON_SRC		BIT(4)
++#define UTMIP_OP_I_SRC		BIT(5)
++#define UTMIP_BC_MASK		GENMASK(5, 0)
++#define UTMIP_TERM_MASK		GENMASK(15, 8)
++#define UTMIP_DP_PU_OFF		BIT(15)
++#define UTMIP_DM_PU_OFF		BIT(14)
++#define UTMIP_DP_PD_OFF		BIT(13)
++#define UTMIP_DM_PD_ON		BIT(8)
++#define UTMIP_VDAT_STS		BIT(18)
++#define UTMIP_LINE_STATE	GENMASK(11, 10)
++
++static void tegra_utmi_drive(struct tegra_usb_phy *phy, u32 drive)
++{
++	void __iomem *reg = phy->regs + UTMIP_BAT_CHRG_CFG0;
++	u32 val = readl(reg);
++
++	writel((val & ~UTMIP_BC_MASK) | drive, reg);
++	readl(reg);
++}
++
++static bool tegra_utmi_contact(struct tegra_usb_phy *phy)
++{
++	void __iomem *reg = phy->regs + UTMIP_MISC_CFG0;
++	void __iomem *port = phy->regs + TEGRA30_USB_PORTSC1;
++	ktime_t deadline = ktime_add_ms(ktime_get(), 600);
++	u32 saved = readl(reg);
++	bool contact = false;
++
++	/* DCD sources current on D+ with only the D- pulldown enabled. */
++	writel((saved & ~UTMIP_TERM_MASK) | UTMIP_DP_PU_OFF | UTMIP_DM_PU_OFF |
++	       UTMIP_DP_PD_OFF | UTMIP_DM_PD_ON, reg);
++	tegra_utmi_drive(phy, UTMIP_OP_I_SRC);
++	do {
++		usleep_range(20000, 22000);
++		if (readl(port) & UTMIP_LINE_STATE)
++			continue;
++		usleep_range(10000, 12000);
++		if (!(readl(port) & UTMIP_LINE_STATE)) {
++			contact = true;
++			break;
++		}
++	} while (ktime_before(ktime_get(), deadline));
++
++	tegra_utmi_drive(phy, 0);
++	writel(saved, reg);
++	return contact;
++}
++
++static bool tegra_utmi_vdat(struct tegra_usb_phy *phy, u32 drive)
++{
++	u32 val;
++
++	tegra_utmi_drive(phy, drive);
++	msleep(50);
++	/* Use the level. Change flags in the same register are W1C. */
++	val = readl(phy->regs + USB_PHY_VBUS_WAKEUP_ID);
++	tegra_utmi_drive(phy, 0);
++	return val & UTMIP_VDAT_STS;
++}
++
++static enum usb_charger_type tegra_utmi_detect(struct usb_phy *usb)
++{
++	struct tegra_usb_phy *phy = to_tegra_usb_phy(usb);
++	bool contact;
++
++	if (!phy->powered_on ||
++	    (readl(phy->regs + USB_USBMODE) & USB_USBMODE_MASK) != USB_USBMODE_DEVICE)
++		return UNKNOWN_TYPE;
++
++	contact = tegra_utmi_contact(phy);
++	if (!tegra_utmi_vdat(phy, UTMIP_OP_SRC | UTMIP_ON_SINK))
++		return SDP_TYPE;
++
++	/* A floating pair must never authorize charging-port current. */
++	if (!contact)
++		return UNKNOWN_TYPE;
++
++	usleep_range(20000, 22000);
++	if (!tegra_utmi_vdat(phy, UTMIP_ON_SRC | UTMIP_OP_SINK))
++		return CDP_TYPE;
++
++	/* Dedicated port. Hold VDP_SRC until detach, without a pull-up. */
++	tegra_utmi_drive(phy, UTMIP_OP_SRC);
++	return DCP_TYPE;
++}
++
++static enum power_supply_property tegra_usb_props[] = {
++	POWER_SUPPLY_PROP_ONLINE,
++	POWER_SUPPLY_PROP_USB_TYPE,
++	POWER_SUPPLY_PROP_CURRENT_MAX,
++};
++
++static int tegra_usb_get_property(struct power_supply *psy,
++				  enum power_supply_property prop,
++				  union power_supply_propval *val)
++{
++	struct tegra_usb_phy *phy = power_supply_get_drvdata(psy);
++	unsigned long flags;
++
++	spin_lock_irqsave(&phy->charger_lock, flags);
++	switch (prop) {
++	case POWER_SUPPLY_PROP_ONLINE:
++		val->intval = phy->usb_online;
++		break;
++	case POWER_SUPPLY_PROP_USB_TYPE:
++		val->intval = phy->usb_type;
++		break;
++	case POWER_SUPPLY_PROP_CURRENT_MAX:
++		val->intval = phy->current_max;
++		break;
++	default:
++		spin_unlock_irqrestore(&phy->charger_lock, flags);
++		return -EINVAL;
++	}
++	spin_unlock_irqrestore(&phy->charger_lock, flags);
++	return 0;
++}
++
++/* Gadget configuration and reset callbacks may run in IRQ context. */
++static int tegra_utmi_set_power(struct usb_phy *usb, unsigned int ma)
++{
++	struct tegra_usb_phy *phy = to_tegra_usb_phy(usb);
++	int type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
++	bool online = READ_ONCE(usb->chg_state) == USB_CHARGER_PRESENT;
++	unsigned long flags;
++	bool changed;
++
++	if (!online) {
++		ma = 0;
++		if (phy->powered_on)
++			tegra_utmi_drive(phy, 0);
++	} else {
++		switch (READ_ONCE(usb->chg_type)) {
++		case CDP_TYPE:
++			type = POWER_SUPPLY_USB_TYPE_CDP;
++			ma = 1500;
++			break;
++		case DCP_TYPE:
++			type = POWER_SUPPLY_USB_TYPE_DCP;
++			ma = 1500;
++			break;
++		case SDP_TYPE:
++			type = POWER_SUPPLY_USB_TYPE_SDP;
++			ma = min(ma, 500U);
++			break;
++		default:
++			ma = min(ma, 100U);
++			break;
++		}
++	}
++
++	spin_lock_irqsave(&phy->charger_lock, flags);
++	changed = phy->usb_online != online || phy->usb_type != type ||
++		  phy->current_max != ma * 1000;
++	phy->usb_online = online;
++	phy->usb_type = type;
++	phy->current_max = ma * 1000;
++	spin_unlock_irqrestore(&phy->charger_lock, flags);
++	if (changed)
++		power_supply_changed(phy->charger);
++	return 0;
++}
++
++static int tegra_utmi_register_charger(struct tegra_usb_phy *phy)
++{
++	struct device *dev = phy->u_phy.dev;
++	struct power_supply_config cfg = {
++		.drv_data = phy,
++		.fwnode = dev_fwnode(dev),
++	};
++	struct power_supply_desc *desc;
++
++	if (!device_property_read_bool(dev, "nvidia,enable-charger-detection"))
++		return 0;
++	if (!IS_REACHABLE(CONFIG_POWER_SUPPLY))
++		return -EOPNOTSUPP;
++	if (phy->phy_type != USBPHY_INTERFACE_MODE_UTMI ||
++	    phy->mode == USB_DR_MODE_HOST ||
++	    !of_device_is_compatible(dev->of_node, "nvidia,tegra124-usb-phy"))
++		return -EINVAL;
++
++	desc = devm_kzalloc(dev, sizeof(*desc), GFP_KERNEL);
++	if (!desc)
++		return -ENOMEM;
++	desc->name = devm_kasprintf(dev, GFP_KERNEL, "%s-usb", dev_name(dev));
++	if (!desc->name)
++		return -ENOMEM;
++	desc->type = POWER_SUPPLY_TYPE_USB;
++	desc->properties = tegra_usb_props;
++	desc->num_properties = ARRAY_SIZE(tegra_usb_props);
++	desc->usb_types = BIT(POWER_SUPPLY_USB_TYPE_UNKNOWN) |
++			  BIT(POWER_SUPPLY_USB_TYPE_SDP) | BIT(POWER_SUPPLY_USB_TYPE_CDP) |
++			  BIT(POWER_SUPPLY_USB_TYPE_DCP);
++	desc->get_property = tegra_usb_get_property;
++	spin_lock_init(&phy->charger_lock);
++	phy->charger = devm_power_supply_register(dev, desc, &cfg);
++	if (IS_ERR(phy->charger))
++		return PTR_ERR(phy->charger);
++
++	phy->u_phy.charger_detect = tegra_utmi_detect;
++	phy->u_phy.set_power = tegra_utmi_set_power;
++	return 0;
++}
++
+ static int tegra_usb_phy_probe(struct platform_device *pdev)
+ {
+ 	struct device_node *np = pdev->dev.of_node;
+@@ -1629,6 +1838,10 @@ static int tegra_usb_phy_probe(struct platform_device *pdev)
+ 	tegra_phy->u_phy.set_wakeup = tegra_usb_phy_set_wakeup;
+ 	tegra_phy->u_phy.set_suspend = tegra_usb_phy_set_suspend;
+ 
++	err = tegra_utmi_register_charger(tegra_phy);
++	if (err)
++		return dev_err_probe(&pdev->dev, err, "cannot register charger detection\n");
++
+ 	platform_set_drvdata(pdev, tegra_phy);
+ 
+ 	return usb_add_phy_dev(&tegra_phy->u_phy);
+diff --git a/include/linux/usb/chipidea.h b/include/linux/usb/chipidea.h
+index c6451191d2de68607a9380482701d11f949d0ff7..9867e27d2b417653a3cc85d35fdef30ba390db5e 100644
+--- a/include/linux/usb/chipidea.h
++++ b/include/linux/usb/chipidea.h
+@@ -67,6 +67,7 @@ struct ci_hdrc_platform_data {
+ #define CI_HDRC_FORCE_VBUS_ACTIVE_ALWAYS	BIT(18)
+ #define	CI_HDRC_HAS_SHORT_PKT_LIMIT	BIT(19)
+ #define	CI_HDRC_OUT_BAND_WAKEUP		BIT(20)
++#define CI_HDRC_PHY_CHARGER_DETECT	BIT(21)
+ 	enum usb_dr_mode	dr_mode;
+ #define CI_HDRC_CONTROLLER_RESET_EVENT		0
+ #define CI_HDRC_CONTROLLER_STOPPED_EVENT	1
+diff --git a/include/linux/usb/tegra_usb_phy.h b/include/linux/usb/tegra_usb_phy.h
+index 6343f88df5de81fef000703d41e3b96b31fa6765..ab5d028739c287788cb83733d81dd908f996dd5e 100644
+--- a/include/linux/usb/tegra_usb_phy.h
++++ b/include/linux/usb/tegra_usb_phy.h
+@@ -80,6 +80,11 @@ struct tegra_usb_phy {
+ 	const struct tegra_phy_soc_config *soc_config;
+ 	struct usb_phy *ulpi;
+ 	struct usb_phy u_phy;
++	struct power_supply *charger;
++	spinlock_t charger_lock;
++	unsigned int current_max;
++	int usb_type;
++	bool usb_online;
+ 	bool is_legacy_phy;
+ 	enum usb_phy_interface phy_type;
+ 	struct gpio_desc *reset_gpio;
