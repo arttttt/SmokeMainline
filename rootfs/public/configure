@@ -18,6 +18,9 @@ test -x /usr/lib/systemd/systemd-growfs
 test -x /usr/bin/btmgmt
 test -x /usr/bin/mipad-manager
 test -x /usr/libexec/mipad-update
+test -s /usr/share/applications/firefox-esr.desktop
+test -s /usr/share/applications/org.gnome.Software.desktop
+test -s /usr/share/dbus-1/system-services/org.freedesktop.PackageKit.service
 test -f /usr/share/gnome-shell/extensions/ubuntu-appindicators@ubuntu.com/metadata.json
 test -e /usr/share/gnome-session/sessions/gnome-initial-setup.session
 test -L /etc/systemd/system/display-manager.service
