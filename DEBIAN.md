@@ -217,7 +217,7 @@ request and again after the page flip event.
 | Kernel suffix | EGL wait before submission | Frames | Pending before | Pending after |
 | --- | --- | ---: | ---: | ---: |
 | `c486775ad866` | No | 480 | 2 | 2 |
-| `05582ee257da` with [0019](patches/0019-drm-tegra-prime-reservation.patch) | No | 480 | 2 | 0 |
+| `05582ee257da` with [0019](patches/display/0019-drm-tegra-prime-reservation.patch) | No | 480 | 2 | 0 |
 | `c486775ad866` | Yes | 480 | 0 | 0 |
 | `05582ee257da` | Yes | 480 | 0 | 0 |
 
