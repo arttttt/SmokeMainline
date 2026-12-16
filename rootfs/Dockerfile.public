@@ -35,10 +35,17 @@ COPY --from=smokekernel / /modules/
 COPY public/kernel-package /kernel-package
 RUN sh /kernel-package
 
-FROM tools AS manager
-RUN apt-get update && apt-get install -y --no-install-recommends gettext
+FROM debian:trixie-slim AS manager-tools
+RUN --mount=type=bind,from=tools,source=/usr/bin/qemu-arm-static,target=/usr/bin/qemu-arm-static \
+    apt-get -o Acquire::Retries=3 update && DEBIAN_FRONTEND=noninteractive \
+    apt-get install -y --no-install-recommends g++ pkg-config gettext libadwaita-1-dev \
+        libcurl4-openssl-dev libjson-glib-dev libssl-dev libarchive-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+FROM manager-tools AS manager
 COPY apps/mipad-manager/po/ru.po /ru.po
-RUN msgfmt --check -o /mipad-manager.mo /ru.po
+RUN --mount=type=bind,from=tools,source=/usr/bin/qemu-arm-static,target=/usr/bin/qemu-arm-static \
+    msgfmt --check -o /mipad-manager.mo /ru.po
 
 FROM desktop AS configured
 COPY files/etc/hostname files/etc/smokemainline-release /etc/
