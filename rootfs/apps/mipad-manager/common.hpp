@@ -86,20 +86,35 @@ inline string installed(const string &id) {
     return {};
 }
 
+// The first installer and earlier managers did not record the release date.
+inline string historical_date(const string &id, const string &version,
+                              const char *path = "/usr/share/mipad-manager/history/versions.ini") {
+    g_autoptr(GKeyFile) key = g_key_file_new();
+    if (!g_key_file_load_from_file(key, path, G_KEY_FILE_NONE, nullptr)) return {};
+    g_autofree char *date = g_key_file_get_string(key, id.c_str(), version.c_str(), nullptr);
+    return date ? date : "";
+}
+
 // Keep package identities intact for comparisons, signatures and module paths.
-inline string display_version(const string &id, const string &version) {
-    if (id == "kernel") return version.substr(0, version.find("-smoke-"));
-    if (id == "mesa") return version.substr(0, version.find("-0smoke"));
-    return version;
+inline string display_version(const string &id, const string &version, string date = {}) {
+    if (version.empty() || id == "manager") return version;
+    auto base = version.substr(0, version.find(id == "kernel" ? "-smoke-" : "-0smoke"));
+    if (date.empty()) date = historical_date(id, version);
+    return date.empty() ? base : base + "-" + date;
 }
 
 struct Status {
-    string state = "unknown", local, version, changes;
+    string state = "unknown", local, version, changes, local_date, date;
     long sequence = 0;
     bool available() const { return state == "available"; }
+    string display(const string &id, const string &package_version) const {
+        if (package_version == version && !date.empty())
+            return display_version(id, package_version, date);
+        return display_version(id, package_version, package_version == local ? local_date : "");
+    }
     string target(const string &id) const {
-        auto text = display_version(id, version);
-        if (available() && text == display_version(id, local))
+        auto text = display(id, version);
+        if (available() && text == display(id, local))
             text += string(" · ") + _("status.new_build");
         return text;
     }
@@ -115,10 +130,16 @@ inline Status read_status(const fs::path &path, const string &local) {
         g_autofree char *text = g_key_file_get_string(key, "release", name, nullptr);
         return string(text ? text : "");
     };
-    // Old caches have no installed version. Never reuse an offer across a package change.
+    // An offline install changes dpkg before the next check. Carry over only
+    // the date of the exact package, never the old offer or its notes.
+    auto candidate = get("version");
+    auto date = get("date");
+    if (candidate == local) s.local_date = date;
     if (get("installed") != s.local) return s;
+    if (s.local_date.empty()) s.local_date = get("installed_date");
     s.state = get("state");
-    s.version = get("version");
+    s.version = candidate;
+    s.date = date;
     s.sequence = g_key_file_get_int64(key, "release", "sequence", nullptr);
     if (s.available() && (s.sequence <= 0 || s.version.empty() || s.version == s.local))
         s.state = "unknown";
