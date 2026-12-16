@@ -1,0 +1,13 @@
+[Unit]
+Description=Install verified Mi Pad kernel or graphics packages before login
+DefaultDependencies=no
+Requires=sysinit.target
+After=sysinit.target system-update-pre.target
+Before=system-update.target
+ConditionPathIsSymbolicLink=/system-update
+FailureAction=reboot
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/mipad-update offline
+TimeoutStartSec=15min

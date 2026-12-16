@@ -1,0 +1,9 @@
+[Unit]
+Description=Check signed Mi Pad release manifests
+After=graphical-session.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/mipad-update check
+NoNewPrivileges=yes
+MemoryMax=48M

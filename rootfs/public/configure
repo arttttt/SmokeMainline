@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 set -eu
 export DEBIAN_FRONTEND=noninteractive
-dpkg -i /smokemainline-kernel.deb
+dpkg -i /smokemainline-kernel.deb /mipad-manager.deb
 mesa="libegl-mesa0 libgbm1 libgl1-mesa-dri libglx-mesa0 mesa-libgallium"
 protected="$mesa smokemainline-kernel"
 dpkg-query -W -f='${Package}\t${Version}\t${source:Package}\n' > /usr/share/smokemainline/packages.tsv
@@ -16,7 +16,9 @@ printf '%s\n' $protected | sort > /usr/share/smokemainline/held
 apt-mark showhold | cut -d: -f1 | sort | cmp - /usr/share/smokemainline/held
 test -x /usr/lib/systemd/systemd-growfs
 test -x /usr/bin/btmgmt
-test -x /usr/bin/python3
+test -x /usr/bin/mipad-manager
+test -x /usr/libexec/mipad-update
+test -f /usr/share/gnome-shell/extensions/ubuntu-appindicators@ubuntu.com/metadata.json
 test -e /usr/share/gnome-session/sessions/gnome-initial-setup.session
 test -L /etc/systemd/system/display-manager.service
 getent passwd gnome-initial-setup >/dev/null

@@ -48,7 +48,8 @@ git archive "$rev" installer | tar -x -C "$stage"
 python3 "$stage/installer/pack.py" "$stage"
 rm -rf "$stage/installer"
 (cd "$stage" && sha256sum SmokeMainline-mocha.zip boot.img debian-armhf.img packages.tsv kernel-release \
-    mesa-revision recipe-commit INSTALL.md > SHA256SUMS && sha256sum --check SHA256SUMS >&2)
+    mipad-manager.deb smokemainline-kernel.deb mesa-revision recipe-commit INSTALL.md \
+    > SHA256SUMS && sha256sum --check SHA256SUMS >&2)
 out="$PWD/output/debian-gnome-${stage##*.}"
 mv "$stage" "$out"
 trap - EXIT
