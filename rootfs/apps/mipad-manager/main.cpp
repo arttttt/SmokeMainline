@@ -313,13 +313,14 @@ static void restart_error() {
 }
 static void restart_finished(GObject *source, GAsyncResult *result, gpointer) {
     auto task = G_SUBPROCESS(source);
-    bool ok = g_subprocess_wait_check_finish(task, result, nullptr);
+    bool exited = g_subprocess_wait_finish(task, result, nullptr) && g_subprocess_get_if_exited(task);
+    int status = exited ? g_subprocess_get_exit_status(task) : -1;
     g_object_unref(task);
-    if (ok) return;
+    if (status == 0) return;
     busy = false;
     gtk_window_set_deletable(window, true);
     display_status();
-    restart_error();
+    if (status != 126) restart_error(); // pkexec returns 126 for a dismissed prompt.
 }
 static void confirm_restart(GtkButton *, gpointer data) {
     gtk_menu_button_popdown(GTK_MENU_BUTTON(restart_menu));
@@ -327,7 +328,8 @@ static void confirm_restart(GtkButton *, gpointer data) {
     auto target = static_cast<Destination>(GPOINTER_TO_INT(data));
     auto title = target == Destination::Recovery ? _("reboot.recovery") :
                  target == Destination::Fastboot ? _("reboot.fastboot") : _("reboot.system");
-    auto d = ADW_ALERT_DIALOG(adw_alert_dialog_new(title, _("reboot.confirm")));
+    auto message = target == Destination::System ? _("reboot.confirm") : _("reboot.confirm_mode");
+    auto d = ADW_ALERT_DIALOG(adw_alert_dialog_new(title, message));
     adw_alert_dialog_add_responses(d, "cancel", _("action.cancel"), "restart", _("reboot.action"), nullptr);
     adw_alert_dialog_set_close_response(d, "cancel");
     adw_alert_dialog_set_default_response(d, "cancel");
@@ -337,13 +339,18 @@ static void confirm_restart(GtkButton *, gpointer data) {
         auto dest = static_cast<Destination>(GPOINTER_TO_INT(value));
         const char *arg = dest == Destination::Recovery ? "--reboot-argument=recovery" :
                           dest == Destination::Fastboot ? "--reboot-argument=bootloader" : nullptr;
-        auto task = g_subprocess_new(G_SUBPROCESS_FLAGS_NONE, nullptr, "/usr/bin/systemctl",
-                                     "reboot", arg, nullptr);
+        // systemctl writes /run/systemd/reboot-param itself for RESTART2.
+        // Keep ordinary reboots on the unprivileged logind path.
+        auto task = arg
+            ? g_subprocess_new(G_SUBPROCESS_FLAGS_NONE, nullptr, "/usr/bin/pkexec",
+                               "/usr/bin/systemctl", "reboot", arg, nullptr)
+            : g_subprocess_new(G_SUBPROCESS_FLAGS_NONE, nullptr, "/usr/bin/systemctl",
+                               "reboot", nullptr);
         if (!task) return restart_error();
         busy = true;
         gtk_window_set_deletable(window, false);
         display_status();
-        g_subprocess_wait_check_async(task, nullptr, restart_finished, nullptr);
+        g_subprocess_wait_async(task, nullptr, restart_finished, nullptr);
     }), data);
     adw_dialog_present(ADW_DIALOG(d), GTK_WIDGET(window));
 }
