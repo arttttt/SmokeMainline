@@ -12,6 +12,7 @@ import subprocess
 import sys
 
 PAGE = 2048
+RADIO_DIR = Path("rootfs/firmware/mocha")
 MAX_SIZE = 20 * 1024 * 1024
 CMDLINE = "rdinit=/init fbcon=font:TER16x32 consoleblank=0 panic=10"
 PUBLIC_ARGS = CMDLINE + " console=tty0 quiet"
@@ -110,12 +111,13 @@ def inputs(boot_gpu=False, *, include_mesa=True):
     return tools
 
 
-def bluetooth_patchram(board, checksums):
+def bluetooth_patchram(recipe):
+    board = recipe / RADIO_DIR
     expected = {name: digest for digest, name in
-                (line.split() for line in checksums.read_text().splitlines())}
+                (line.split() for line in (board / "SHA256SUMS").read_text().splitlines())}
     path = board / "bcm4350.hcd"
     blob = path.read_bytes()
-    if not blob or hashlib.sha256(blob).hexdigest() != expected[path.name]:
+    if not blob or hashlib.sha256(blob).hexdigest() != expected.get(path.name):
         raise ValueError("Unexpected Mi Pad Bluetooth patchram")
     return blob
 

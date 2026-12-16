@@ -45,12 +45,10 @@ FROM configured AS radio
 COPY public/smoke-radio.service public/smoke-wifi.service public/smoke-bt-address.service /etc/systemd/system/
 COPY public/bluetooth.conf /etc/systemd/system/bluetooth.service.d/address.conf
 COPY --chmod=0755 public/conn_init public/smoke-bt-address /usr/local/libexec/
-COPY public/wireless.sha256 /usr/share/smokemainline/
 RUN --mount=type=bind,from=tools,source=/usr/bin/qemu-arm-static,target=/usr/bin/qemu-arm-static \
-    --mount=type=bind,from=wireless,target=/board \
-    set -eu; cd /usr/share/smokemainline; \
-    awk '$2 == "nvram.txt"' wireless.sha256 | (cd /board && sha256sum --check -); \
-    install -Dm644 /board/nvram.txt wireless/nvram.txt; \
+    --mount=type=bind,source=firmware/mocha,target=/board \
+    set -eu; cd /board; sha256sum --strict --check SHA256SUMS; \
+    install -Dm644 nvram.txt /usr/share/smokemainline/wireless/nvram.txt; \
     test -e /usr/lib/firmware/brcm/brcmfmac4354-sdio.bin; \
     test -e /usr/lib/firmware/brcm/brcmfmac4354-sdio.clm_blob; \
     test -x /usr/bin/hciconfig; test -x /usr/sbin/modprobe; \

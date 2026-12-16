@@ -144,20 +144,16 @@ def main(argv):
 
         commit = archived or revision(repo, "HEAD")
         public = args.boot_debian and not os.environ.get("SMOKE_SSH_KEY")
+        inputs = ["build.sh", "scripts", "series", "patches", "kernel.lock"]
         if args.boot_debian:
             tools = bootimg.inputs(True, include_mesa=False)
-            board = os.environ.get("SMOKE_WIRELESS")
-            if board:
-                tools["bcm4350.hcd"] = bootimg.bluetooth_patchram(
-                    Path(board), ROOT / "rootfs/public/wireless.sha256")
-            elif public:
-                raise ValueError("Set SMOKE_WIRELESS to the Mi Pad wireless firmware directory")
+            inputs.append(bootimg.RADIO_DIR)
+            tools["bcm4350.hcd"] = bootimg.bluetooth_patchram(ROOT)
             if not public:
                 tools["host.pub"] = bootimg.debian_key()
         else:
             tools = bootimg.inputs(args.boot_gpu) if args.boot_img else None
-        dirty = not archived and bool(git(repo, "status", "--porcelain", "--",
-                                          "build.sh", "scripts", "series", "patches", "kernel.lock"))
+        dirty = not archived and bool(git(repo, "status", "--porcelain", "--", *inputs))
         cache = None
         if args.action != "check":
             cache = repo / ".smoke"
