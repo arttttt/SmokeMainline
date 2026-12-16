@@ -1,0 +1,293 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Exercise the actual signing and publishing paths without a network or a device."""
+import contextlib
+import copy
+from datetime import date
+import io
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+import component as pkg
+import publish
+from github_releases import GitHub
+
+
+def manager_deb(version):
+    # Small ar fixture using the same metadata format as our armhf build.
+    data = f'Package: mipad-manager\nVersion: {version}\nArchitecture: armhf\n'.encode()
+    control = io.BytesIO()
+    with tarfile.open(fileobj=control, mode='w:xz') as ar:
+        entry = tarfile.TarInfo('./control')
+        entry.size = len(data)
+        ar.addfile(entry, io.BytesIO(data))
+    result = b'!<arch>\n'
+    for name, blob in [('debian-binary', b'2.0\n'), ('control.tar.xz', control.getvalue())]:
+        result += f'{name:<48}{len(blob):<10}'.encode() + b'\x60\n' + blob + b'\n' * (len(blob) % 2)
+    return result
+
+
+class FakeGitHub:
+    repo = 'arttttt/SmokeMainline'
+
+    def __init__(self):
+        self.items = {}
+        self.blobs = {}
+        self.promotions = 0
+
+    def releases(self):
+        return list(self.items.values())
+
+    def release(self, rid):
+        return copy.deepcopy(self.items[rid])
+
+    def tags_today(self, first):
+        return []
+
+    def tag_target(self, tag):
+        return next((r['target_commitish'] for r in self.items.values()
+                     if r['tag_name'] == tag and not r['draft']), None)
+
+    def channel(self, kind):
+        return next((self.release(r['id']) for r in self.items.values()
+                     if r['tag_name'] == kind + '-channel'), None)
+
+    def check_channel_creation(self):
+        pass
+
+    def create(self, **fields):
+        rid = len(self.items) + 1
+        self.items[rid] = dict({'draft': False, 'prerelease': False}, **fields)
+        self.items[rid].update(id=rid, assets=[], html_url='https://example.invalid/release')
+        return self.release(rid)
+
+    def commit(self, rid, latest):
+        self.promotions += 1
+        self.items[rid].update(draft=False, latest=latest)
+        return self.release(rid)
+
+    def upload(self, rid, file, name):
+        aid = len(self.blobs) + 1
+        self.blobs[aid] = file.read_bytes()
+        asset = dict(id=aid, name=name, state='uploaded', size=file.stat().st_size,
+                     digest='sha256:' + pkg.digest(file))
+        self.items[rid]['assets'].append(asset)
+        return asset.copy()
+
+    def rename(self, asset, name):
+        for r in self.items.values():
+            for a in r['assets']:
+                if a['id'] == asset['id']:
+                    a['name'] = name
+                    return a.copy()
+        raise KeyError(name)
+
+    def remove(self, asset):
+        for r in self.items.values():
+            r['assets'] = [a for a in r['assets'] if a['id'] != asset['id']]
+
+    def read_manifest(self, asset):
+        return self.blobs[asset['id']]
+
+    def download(self, url, expected):
+        _, tag, name = url.rsplit('/', 2)
+        r, = [r for r in self.items.values() if r['tag_name'] == tag and not r['draft']]
+        publish.check_asset(publish.assets(r)[name], expected)
+
+
+class ReleaseTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        root = Path(folder.name)
+        key, pub = root / 'key', root / 'pub'
+        subprocess.run(['openssl', 'genpkey', '-algorithm', 'ed25519', '-out', key], check=True)
+        subprocess.run(['openssl', 'pkey', '-in', key, '-pubout', '-out', pub], check=True)
+        self.api = FakeGitHub()
+        self.builds = 0
+        for obj, name, value in [(pkg, 'KEY', key), (pkg, 'PUBLIC', pub),
+                                 (publish, 'STATE', root), (publish, 'build', self.build),
+                                 (publish, 'GitHub', lambda kind, token: self.api),
+                                 (publish, 'revision', lambda path: 'a' * 40)]:
+            p = patch.object(obj, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        self.enterContext(patch.dict(os.environ))
+        self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+
+    def build(self, kind, tag, commits, manager, dest):
+        self.builds += 1
+        if kind == 'manager':
+            (dest / 'mipad-manager.deb').write_bytes(manager_deb(pkg.calendar_version(kind, tag)))
+        elif kind == 'debian':
+            (dest / 'SmokeMainline-mocha.zip').write_bytes(b'installer')
+            (dest / 'INSTALL.md').write_text('guide')
+            (dest / 'recipe-commit').write_text(commits['SmokeMainline'])
+            (dest / 'mesa-revision').write_text('patches ' + commits['SmokeMesa'])
+            (dest / 'packages.tsv').write_text('mipad-manager\t2026.01.01\tmanager\n'
+                    'smokemainline-kernel\t7.3.9-smoke-aaa\tkernel\nmesa-libgallium\t26.3.2\tmesa\n')
+        else:
+            raise AssertionError(kind)
+        (dest / 'SHA256SUMS').write_text(''.join(f'{pkg.digest(p)}  {p.name}\n' for p in dest.iterdir()))
+
+    def test_calendar(self):
+        tags = ['manager-2026.01.02.9', 'manager-2026.01.02.10', '2026.01.02', 'kernel-channel']
+        for k, expected in [('manager', 'manager-2026.01.02.11'), ('kernel', 'kernel-2026.01.02'),
+                            ('mesa', '2026.01.02.1'), ('debian', 'debian-2026.01.02')]:
+            self.assertEqual(publish.next_tag(k, tags, date(2026, 1, 2)), expected)
+        for tag in ['kernel-2026.01.02', 'manager-2026.1.1', 'manager-2026.02.29',
+                    'manager-2026.01.01.0', 'manager-2026.01.01-dev']:
+            with self.assertRaises(ValueError):
+                pkg.calendar_version('manager', tag)
+
+    def test_interactive_decline_then_agent_publish(self):
+        with patch.object(sys.stdin, 'isatty', return_value=True), patch('builtins.input', return_value='n'):
+            draft = publish.run(['manager'])
+        self.assertEqual(self.api.promotions, 0)
+        self.assertIsNone(self.api.channel('manager'))
+        self.assertEqual(draft, publish.run(['prepare', 'manager']))
+        for _ in range(2):
+            self.assertEqual(publish.run(['publish', draft['id']])['status'], 'published')
+        self.assertEqual((self.api.promotions, self.builds), (1, 1))
+        self.assertFalse(self.api.items[1]['latest'])
+        _, doc = publish.channel_info(self.api, 'manager')
+        self.assertEqual(doc['tag'], draft['id'])
+        self.assertEqual(doc['version'], draft['versions']['manager'])
+
+    def test_installer_is_independent(self):
+        draft = publish.run(['prepare', 'debian'])
+        self.assertEqual(set(draft['files']), {'SmokeMainline-mocha.zip', 'INSTALL.md', 'SHA256SUMS'})
+        publish.run(['publish', draft['id']])
+        self.assertEqual(len(self.api.items), 1)
+        self.assertTrue(self.api.items[1]['latest'])
+
+    def test_changes_stop_publication(self):
+        draft = publish.run(['prepare', 'manager'])
+        remote = self.api.items[1]
+        for field in ('tag_name', 'target_commitish'):
+            with patch.dict(remote, {field: 'other'}), self.assertRaises(ValueError):
+                publish.run(['publish', draft['id']])
+        with patch.dict(remote['assets'][0], digest='other'), self.assertRaises(ValueError):
+            publish.run(['publish', draft['id']])
+        path = publish.STATE / draft['id'] / 'latest.json'
+        path.write_text(path.read_text().replace('mocha', 'other'))
+        with self.assertRaises(subprocess.CalledProcessError):
+            pkg.verify_catalog(path.read_bytes(), 'manager')
+        with self.assertRaises(ValueError):
+            publish.run(['publish', draft['id']])
+        self.assertEqual(self.api.promotions, 0)
+
+    def test_retry_after_upload_and_publication(self):
+        with patch.object(self.api, 'upload', side_effect=OSError), self.assertRaises(OSError):
+            publish.run(['prepare', 'manager'])
+        draft = publish.run(['prepare', 'manager'])
+        with patch.object(self.api, 'download', side_effect=OSError), self.assertRaises(OSError):
+            publish.run(['publish', draft['id']])
+        self.assertIsNone(self.api.channel('manager'))
+        publish.run(['publish', draft['id']])
+        self.assertEqual((self.api.promotions, self.builds), (1, 1))
+
+    def test_restore_and_retry_channel(self):
+        first = publish.run(['prepare', 'manager'])
+        publish.run(['publish', first['id']])
+        second = publish.run(['prepare', 'manager'])
+        self.assertEqual(second['sequence'], 2)
+        rename = self.api.rename
+
+        def fail(asset, name):
+            if asset['name'] == 'next.json':
+                raise OSError('rename failed')
+            return rename(asset, name)
+
+        with patch.object(self.api, 'rename', fail), self.assertRaises(OSError):
+            publish.run(['publish', second['id']])
+        self.assertEqual(publish.channel_info(self.api, 'manager')[1]['tag'], first['id'])
+        publish.run(['publish', second['id']])
+        self.assertEqual(publish.channel_info(self.api, 'manager')[1]['tag'], second['id'])
+        with self.assertRaises(ValueError):
+            publish.check_order(self.api, first)
+        self.assertEqual(self.api.promotions, 2)
+
+
+    def test_bad_namespace_or_tag_is_rejected(self):
+        plan = publish.run(['prepare', 'manager'])
+        blob = (publish.STATE / plan['id'] / 'latest.json').read_bytes()
+        with self.assertRaises(ValueError):
+            pkg.verify_catalog(blob, 'kernel')
+        with self.assertRaises(ValueError):
+            publish.run(['publish', '../' + plan['id']])
+
+    def test_resume_after_lost_create_response(self):
+        create = self.api.create
+
+        def disconnect(**fields):
+            create(**fields)
+            raise OSError('lost reply')
+
+        with patch.object(self.api, 'create', disconnect), self.assertRaises(OSError):
+            publish.run(['prepare', 'manager'])
+        draft = publish.run(['prepare', 'manager'])
+        self.assertEqual(self.builds, 1)
+        self.assertEqual(len(self.api.items), 1)
+        self.assertEqual(draft['github_id'], 1)
+
+    def test_new_channel_fails_closed_on_immutable_repository(self):
+        api = GitHub('manager', 'fixture')
+        with patch.object(api, 'request', side_effect=[{'permissions': {'admin': True}}, {'enabled': True}]):
+            with self.assertRaisesRegex(RuntimeError, 'immutable'):
+                api.check_channel_creation()
+        with patch.object(api, 'request', return_value={'immutable': True}):
+            with self.assertRaisesRegex(RuntimeError, 'mutable'):
+                api.channel('manager')
+
+    def test_same_day_is_separate_for_each_kind(self):
+        self.api.tags_today = lambda first: [first + '.8', first + '.10', 'kernel-channel']
+        draft = publish.run(['prepare', 'manager'])
+        self.assertTrue(draft['tag'].endswith('.11'))
+        self.assertEqual(draft['sequence'], 1)
+
+    def test_dependency_must_already_be_available(self):
+        for kind, other in [('kernel', 'mesa'), ('mesa', 'kernel')]:
+            api = GitHub(kind, 'test')
+            with patch.object(publish, 'channel_info') as channel:
+                publish.check_peer(api, kind, '*')
+                channel.assert_not_called()
+                for current in [None, {'version': '2'}]:
+                    channel.return_value = None, current
+                    with self.assertRaisesRegex(ValueError, 'already be published'):
+                        publish.check_peer(api, kind, '3')
+                channel.return_value = None, {'version': '3'}
+                publish.check_peer(api, kind, '3')
+                counterpart, component = channel.call_args.args
+                self.assertEqual((counterpart.repo, component), (pkg.repository(other), other))
+
+    def test_starter_upload_can_retry(self):
+        with patch.object(self.api, 'upload', side_effect=OSError), self.assertRaises(OSError):
+            publish.run(['prepare', 'manager'])
+        self.api.items[1]['assets'].append(dict(name='latest.json', state='starter', size=0, id=90))
+        draft = publish.run(['prepare', 'manager'])
+        self.assertEqual(draft['status'], 'draft')
+        self.assertEqual(len(self.api.items[1]['assets']), 2)
+
+    def test_http_upload_streams_only_to_github(self):
+        api = GitHub('kernel', 'fixture')
+        file = publish.STATE / 'kernel.zip'
+        file.write_bytes(b'payload')
+        with patch('github_releases.http.client.HTTPSConnection') as conn:
+            response = conn.return_value.getresponse.return_value
+            response.status = 201
+            response.read.return_value = b'{"id": 12}'
+            self.assertEqual(api.upload(3, file, file.name), {'id': 12})
+            conn.assert_called_once_with('uploads.github.com', timeout=600)
+            method, path, stream, headers = conn.return_value.request.call_args.args
+            self.assertEqual(method, 'POST')
+            self.assertEqual(path, '/repos/arttttt/SmokeMainline/releases/3/assets?name=kernel.zip')
+            self.assertTrue(stream.closed)
+            self.assertEqual(headers['Content-Length'], '7')
+            self.assertEqual(headers['Authorization'], 'Bearer fixture')

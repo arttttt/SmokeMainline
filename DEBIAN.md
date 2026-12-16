@@ -294,25 +294,10 @@ Use symbolic IDs such as `action.check`. The checker rejects literal
 text in registered UI arguments. Register any new UI helper and its
 visible argument positions in `VISIBLE` when adding one.
 
-Prepare component releases on the signing Mac. Keep the Ed25519 private key
-outside the repository in `~/.config/smokemainline/release-ed25519.pem`
-with mode 0600. The installed verifier trusts only the matching public key
-in `rootfs/apps/mipad-manager/release.pub`. Use Python 3.11 or later and
-OpenSSL 3 or later. These example commands only produce local files.
-
-```sh
-python3 scripts/component.py kernel 1 "$DEBIAN_CANDIDATE" "$OUT"
-python3 scripts/component.py mesa 1 "$SMOKE_MESA_DEBS" "$OUT"
-python3 scripts/component.py manager 1 "$DEBIAN_CANDIDATE" "$OUT"
-```
-
-Increase the sequence independently for each component. Use `--peer VERSION`
-when a kernel requires a specific Mesa package version or vice versa.
-For each GitHub release, upload the asset first under the generated tag
-(`kernel-1`, `mesa-1` or `manager-1`). Then replace `latest.json` in
-the matching channel release (`kernel-channel`, `mesa-channel` or
-`manager-channel`). Publish Mesa on SmokeMesa and the other two on
-SmokeMainline. The full OrangeFox ZIP stays outside these channels.
+Use the [release guide](PUBLISHING.md) to prepare, inspect and publish a
+signed kernel, graphics stack or manager update. Each component has its
+own calendar tag and update manifest. The same tool can also build a
+complete installer. Building a local candidate above never publishes it.
 
 APT pins Debian Mesa and generic kernel replacements below zero.
 Holds protect the installed five SmokeMesa binaries and
