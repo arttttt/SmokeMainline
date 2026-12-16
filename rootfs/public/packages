@@ -10,3 +10,4 @@ network-manager wpasupplicant bluez wireless-regdb firmware-brcm80211 iw rfkill
 gnome-bluetooth-sendto udisks2 gvfs-backends xdg-desktop-portal-gnome
 pipewire-audio wireplumber nautilus gnome-console gnome-calculator
 gnome-text-editor evince loupe epiphany-browser
+gnome-software packagekit firefox-esr firefox-esr-l10n-ru
