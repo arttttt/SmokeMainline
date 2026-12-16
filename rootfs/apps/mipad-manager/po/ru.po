@@ -1,0 +1,64 @@
+# Russian messages for MiPad Manager.
+# SPDX-License-Identifier: GPL-2.0-only
+msgid ""
+msgstr ""
+"Project-Id-Version: mipad-manager\n"
+"PO-Revision-Date: 2026-12-16 02:31+0200\n"
+"Last-Translator: SmokeMainline contributors\n"
+"Language-Team: Russian\n"
+"Language: ru\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+msgid "Unavailable"
+msgstr "Нет данных"
+
+msgid "Battery"
+msgstr "Батарея"
+
+msgid "Charging"
+msgstr "Заряд"
+
+msgid "Discharging"
+msgstr "Разряд"
+
+#, python-format
+msgid "%d mA"
+msgstr "%d мА"
+
+#, python-format
+msgid "%d MHz"
+msgstr "%d МГц"
+
+#, python-format
+msgid "%s °C"
+msgstr "%s °C"
+
+#, python-format
+msgid "%s GiB"
+msgstr "%s ГиБ"
+
+msgid "Overview"
+msgstr "Обзор"
+
+msgid "Processor"
+msgstr "Процессор"
+
+msgid "Graphics"
+msgstr "Графика"
+
+msgid "Available memory"
+msgstr "Доступно памяти"
+
+msgid "Free storage"
+msgstr "Свободно на диске"
+
+msgid "About tablet"
+msgstr "О планшете"
+
+msgid "System"
+msgstr "Система"
+
+msgid "Kernel"
+msgstr "Ядро"

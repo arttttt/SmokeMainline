@@ -1,0 +1,174 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""MiPad Manager. Read the local system as the desktop user."""
+
+import gettext
+import locale
+import os
+from pathlib import Path
+import shutil
+import subprocess
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, GLib, Gtk
+
+APP_ID = "com.github.arttttt.MiPadManager"
+locale.setlocale(locale.LC_ALL, "")
+translations = gettext.translation("mipad-manager",
+                                   Path(__file__).resolve().parents[1] / "share/locale",
+                                   fallback=True)
+_ = translations.gettext
+SYS = Path("/sys/class")
+UNKNOWN = _("Unavailable")
+
+
+def read(path):
+    try:
+        return path.read_text().rstrip("\0\n")
+    except OSError:
+        return ""
+
+
+def integer(path):
+    try:
+        return int(read(path))
+    except ValueError:
+        return None
+
+
+def battery():
+    for supply in (SYS / "power_supply").glob("*"):
+        if read(supply / "type") == "Battery":
+            current = integer(supply / "current_now")
+            if current is not None:
+                return current
+    return None
+
+
+def current_label(microamps):
+    if microamps is None:
+        return _("Battery"), UNKNOWN
+    milliamps = round(abs(microamps) / 1000)
+    if not milliamps:
+        title = _("Battery")
+    else:
+        title = _("Charging") if microamps > 0 else _("Discharging")
+    return title, _("%d mA") % milliamps
+
+
+def temperature(sensor):
+    for zone in (SYS / "thermal").glob("thermal_zone*"):
+        if read(zone / "type") == sensor:
+            return integer(zone / "temp")
+    return None
+
+
+def clock(speed, divisor, sensor):
+    if speed is None:
+        return UNKNOWN
+    value = _("%d MHz") % round(speed / divisor)
+    temp = temperature(sensor)
+    if temp is not None:
+        value += " · " + _("%s °C") % locale.format_string("%.1f", temp / 1000)
+    return value
+
+
+def gib(size):
+    return _("%s GiB") % locale.format_string("%.2f", size / 2**30)
+
+
+def available_memory():
+    for line in read(Path("/proc/meminfo")).splitlines():
+        if line.startswith("MemAvailable:"):
+            return gib(int(line.split()[1]) * 1024)
+    return UNKNOWN
+
+
+def mesa_version():
+    try:
+        version = subprocess.check_output(
+            ["dpkg-query", "-W", "-f=${Version}", "mesa-libgallium"],
+            stderr=subprocess.DEVNULL, text=True)
+    except (OSError, subprocess.CalledProcessError):
+        return UNKNOWN
+    return version.partition("-")[0] or UNKNOWN
+
+
+def row(group, title, icon):
+    item = Adw.ActionRow(title=title)
+    item.add_prefix(Gtk.Image.new_from_icon_name(icon))
+    label = Gtk.Label(xalign=1, valign=Gtk.Align.CENTER)
+    label.add_css_class("numeric")
+    item.add_suffix(label)
+    group.add(item)
+    return item, label
+
+
+def overview(window):
+    page = Adw.PreferencesPage(title=_("Overview"))
+    stats = Adw.PreferencesGroup(title=read(Path("/proc/device-tree/model")) or "Xiaomi Mi Pad")
+    page.add(stats)
+    power, amps = row(stats, _("Battery"), "battery-symbolic")
+    cpu = row(stats, _("Processor"), "system-run-symbolic")[1]
+    gpu = row(stats, _("Graphics"), "video-display-symbolic")[1]
+    memory = row(stats, _("Available memory"), "computer-symbolic")[1]
+    disk = row(stats, _("Free storage"), "drive-harddisk-symbolic")[1]
+
+    about = Adw.PreferencesGroup(title=_("About tablet"))
+    page.add(about)
+    system = " ".join(filter(None, (GLib.get_os_info("NAME"), GLib.get_os_info("VERSION_ID"))))
+    for title, value, icon in (
+        (_("System"), system or UNKNOWN, "computer-symbolic"),
+        (_("Kernel"), os.uname().release.partition("-smoke-")[0], "system-run-symbolic"),
+        ("Mesa", mesa_version(), "applications-graphics-symbolic"),
+    ):
+        row(about, title, icon)[1].set_text(value)
+
+    def refresh():
+        title, value = current_label(battery())
+        power.set_title(title)
+        amps.set_text(value)
+        khz = integer(Path("/sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq"))
+        gpu_dir = next((SYS / "devfreq").glob("*.gpu"), None)
+        hz = integer(gpu_dir / "cur_freq") if gpu_dir else None
+        cpu.set_text(clock(khz, 1000, "cpu-thermal"))
+        gpu.set_text(clock(hz, 1000000, "gpu-thermal"))
+        memory.set_text(available_memory())
+        disk.set_text(gib(shutil.disk_usage("/").free))
+        return GLib.SOURCE_CONTINUE
+
+    timer = None
+
+    def active(win, _spec):
+        nonlocal timer
+        if win.is_active() and timer is None:
+            refresh()
+            timer = GLib.timeout_add_seconds(2, refresh)
+        elif not win.is_active() and timer is not None:
+            GLib.source_remove(timer)
+            timer = None
+
+    window.connect("notify::is-active", active)
+    refresh()
+    return page
+
+
+def activate(app):
+    window = app.get_active_window()
+    if not window:
+        window = Adw.ApplicationWindow(application=app, title="MiPad Manager")
+        window.set_default_size(540, 675)
+        view = Adw.ToolbarView()
+        view.add_top_bar(Adw.HeaderBar())
+        view.set_content(overview(window))
+        window.set_content(view)
+    window.present()
+
+
+if __name__ == "__main__":
+    app = Adw.Application(application_id=APP_ID)
+    app.connect("activate", activate)
+    raise SystemExit(app.run())
