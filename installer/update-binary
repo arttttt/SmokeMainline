@@ -1,0 +1,159 @@
+#!/sbin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# OrangeFox passes the API level, UI pipe and package path.
+set -eu
+set -o pipefail
+# mksh otherwise puts here-documents in /data/local/tmp, part of UDA.
+export TMPDIR=/tmp
+out=/proc/self/fd/$2
+zip=$(readlink -f "$3")
+tmp=$(mktemp -d /tmp/smoke.XXXXXX)
+trap 'rm -rf "$tmp"' EXIT
+
+ui() { printf 'ui_print %s\nui_print\n' "$*" > "$out"; }
+fail() { ui "Ошибка / Error: $*"; exit 1; }
+progress() { printf 'set_progress %s\n' "$1" > "$out"; }
+
+tos_size=@TOS_SIZE@
+tos_sha=@TOS_SHA@
+blob_size=@BLOB_SIZE@
+blob_sha=@BLOB_SHA@
+boot_size=@BOOT_SIZE@
+boot_sha=@BOOT_SHA@
+root_mib=@ROOT_MIB@
+root_sha=@ROOT_SHA@
+chunks=@CHUNKS@
+
+power() {
+    capacity=$(cat /sys/class/power_supply/battery/capacity)
+    [ "$capacity" -ge 50 ] && [ "$capacity" -le 100 ] || fail "Зарядите до 50% / Charge to 50%"
+    [ "$(cat /sys/class/power_supply/usb/online)" = 1 ] ||
+        [ "$(cat /sys/class/power_supply/ac/online)" = 1 ] ||
+        fail "Подключите питание / Connect power"
+}
+
+# Resolve partitions by name even on tablets with different partition counts.
+part() {
+    node=$(readlink -f "$base/$1") || fail "$1"
+    case "$node" in /dev/block/mmcblk0p[0-9]*) ;; *) fail "$1" ;; esac
+    sys=/sys/class/block/${node##*/}
+    [ -b "$node" ] || fail "$1"
+    grep -qx "PARTNAME=$1" "$sys/uevent" || fail "$1"
+    # Sector counts fit in the 32-bit recovery shell even for the 64 GB UDA.
+    [ "$(cat "$sys/size")" -ge "$2" ] || fail "$1 size"
+}
+
+idle() {
+    dev=$(cat "$sys/dev")
+    [ "$(blockdev --getro "$node")" = 0 ] && [ -z "$(ls -A "$sys/holders")" ] || fail "$node busy"
+    for mounts in /proc/self/mountinfo /proc/1/mountinfo; do
+        awk -v dev="$dev" '$3 == dev {exit 1}' "$mounts" || fail "$node mounted"
+    done
+}
+
+sha256_stream() { sha256sum | cut -d ' ' -f 1; }
+prefix() { head -c "$2" "$base/$1" | sha256_stream; }
+extract() {
+    unzip -p "$zip" "install/$1" > "$tmp/$2" || fail "$1"
+    [ "$(sha256_stream < "$tmp/$2")" = "$3" ] || fail "$1 SHA-256"
+}
+rootfs() {
+    i=0
+    while [ "$i" -lt "$chunks" ]; do
+        unzip -p "$zip" "install/debian.ext4.$i" || return 1
+        i=$((i + 1))
+    done
+}
+write_image() {
+    case "$1" in TOS|USP|LNX) ;; *) fail "$1" ;; esac
+    part "$1" "$(( ($2 + 511) / 512 ))"
+    idle
+    dd if="$tmp/$1" of="$node" bs=1048576 conv=fsync || fail "$1 write"
+    [ "$(prefix "$1" "$2")" = "$3" ] || fail "$1 readback"
+}
+
+[ "$(getprop ro.product.device)" = mocha ] || fail "Xiaomi Mi Pad (mocha) only"
+[ "$(cat /sys/block/mmcblk0/device/type)" = MMC ] || fail "eMMC"
+case "$zip" in
+    /external_sd/*)
+        awk '$5 == "/external_sd" && $(NF-1) ~ /\/mmcblk1(p[0-9]+)?$/ {ok=1}
+             END {exit !ok}' /proc/self/mountinfo || fail "microSD" ;;
+    /sideload/package.zip) ;;
+    *) fail "Используйте microSD / Use microSD or ADB sideload" ;;
+esac
+base=/dev/block/platform/sdhci-tegra.3/by-name
+[ -d "$base" ] || base=/dev/block/platform/700b0600.sdhci/by-name
+power
+ui "Установка Debian сотрёт все файлы во внутренней памяти."
+ui "Installing Debian will erase all files on internal storage."
+ui "Проверка файлов / Checking files"
+for tool in e2fsck resize2fs sha256sum unzip blockdev dd; do
+    command -v "$tool" >/dev/null || fail "$tool"
+done
+part UDA "$((root_mib * 2048))"
+part LNX "$(( (boot_size + 511) / 512 ))"
+idle
+part TOS "$(( (tos_size + 511) / 512 ))"
+idle
+part USP "$(( (blob_size + 511) / 512 ))"
+idle
+[ "$(prefix USP 4096)" = "$(head -c 4096 /dev/zero | sha256_stream)" ] || fail "USP busy"
+extract firmware-update/tos-psci-0.2.img TOS "$tos_sha"
+extract firmware-update/bootloader-miui-V9.2.4.0.blob USP "$blob_sha"
+extract boot.img LNX "$boot_sha"
+
+# Same decisions as Android FullOTA_InstallBegin. Always inspect the backups.
+installed_tos=$(prefix TOS "$tos_size") || fail "Read TOS"
+stage=0
+while read -r name size expected; do
+    part "$name" "$(( (size + 511) / 512 ))"
+    actual=$(prefix "$name" "$size") || fail "Read $name"
+    [ "$actual" = "$expected" ] || stage=1
+done <<'BOOTLOADERS'
+@ENTRIES@
+BOOTLOADERS
+
+actual=$(rootfs | sha256_stream) || fail "Read Debian"
+[ "$actual" = "$root_sha" ] || fail "Debian SHA-256"
+progress 0.30
+
+# OrangeFox binds /data/media to /sdcard. Do not detach other filesystems.
+part UDA "$((root_mib * 2048))"
+dev=$(cat "$sys/dev")
+for path in /sdcard /data; do
+    if awk -v d="$dev" -v p="$path" '$3==d && $5==p {found=1} END{exit !found}' /proc/self/mountinfo; then
+        umount "$path" || fail "$path busy"
+    fi
+done
+idle
+uda=$node
+power
+if [ "$installed_tos" != "$tos_sha" ]; then
+    ui "TOS · PSCI 0.2"
+    write_image TOS "$tos_size" "$tos_sha"
+fi
+if [ "$stage" = 1 ]; then
+    ui "MIUI V9.2.4.0 · USP"
+    ui "При запуске планшет перезагрузится ещё раз. Не отключайте питание."
+    ui "One extra restart on first boot. Keep power connected."
+    write_image USP "$blob_size" "$blob_sha"
+fi
+progress 0.35
+
+ui "Установка Debian / Installing Debian"
+part UDA "$((root_mib * 2048))"
+idle
+rootfs > "$uda" || fail "Debian write"
+sync
+progress 0.70
+ui "Проверка записи / Verifying Debian"
+actual=$(dd if="$uda" bs=1048576 count="$root_mib" | sha256_stream) || fail "Read UDA"
+[ "$actual" = "$root_sha" ] || fail "Debian readback"
+e2fsck -pf "$uda" || fail "e2fsck"
+resize2fs "$uda" || fail "resize2fs"
+e2fsck -fn "$uda" || fail "ext4"
+progress 0.95
+write_image LNX "$boot_size" "$boot_sha"
+sync
+progress 1.0
+ui "Готово. Перезагрузитесь в систему. / Done. Reboot to System."

@@ -264,9 +264,21 @@ LLVM=1 ./build.sh --build --boot-debian
 
 The last command takes the output directory from the build summary.
 It verifies the boot and module inputs, reads the committed recipe,
-builds GNOME in Docker and checks the sparse ext4 round trip. It prints
-a local candidate directory with the two images, package list, revisions,
-installation guide and checksums. There is no upload or flash step.
+builds GNOME in Docker and checks the sparse ext4 round trip. For the final
+ZIP, install `simg2img` on the build host (Debian package
+`android-sdk-libsparse-utils`). The packer expands the checked sparse image
+beside the build and splits it into compressed 64 MiB pieces for OrangeFox.
+It removes the temporary ext4 file when packaging finishes.
+
+The candidate directory contains `SmokeMainline-mocha.zip`, the two images,
+package list, revisions, installation guide and checksums. The full ZIP
+always includes both [mocha firmware files](installer/firmware/). The
+[installer](installer/update-binary) follows the
+[Android full OTA procedure](https://github.com/arttttt/android_device_xiaomi_mocha/blob/760d6b1b8c37311f8ad09a6def6356b19346aaa4/releasetools/releasetools.py).
+It compares TOS separately and checks EBT, RBL, NVC, RMB, WB0 and DFI.
+Any bootloader difference stages the original signed blob in USP for the
+next normal boot. Kernel, Mesa and app updates exclude both firmware files.
+The build never uploads or flashes the candidate.
 
 ### Package maintenance
 
