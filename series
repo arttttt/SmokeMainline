@@ -73,3 +73,4 @@ patches/suspend/0063-clk-tegra124-emc-lp0.patch
 patches/suspend/0064-memory-tegra124-lp0-context.patch
 patches/suspend/0066-pinctrl-tegra124-suspend.patch
 patches/suspend/0067-mmc-tegra-sdio-context.patch
+patches/suspend/0068-soc-tegra124-lp0-dpd.patch
