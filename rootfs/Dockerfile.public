@@ -68,12 +68,17 @@ FROM configured AS radio
 COPY public/smoke-radio.service public/smoke-wifi.service public/smoke-bt-address.service /etc/systemd/system/
 COPY public/bluetooth.conf /etc/systemd/system/bluetooth.service.d/address.conf
 COPY --chmod=0755 public/conn_init public/smoke-bt-address /usr/local/libexec/
+# cfg80211 trusts the upstream wireless-regdb keys built into Linux.
 RUN --mount=type=bind,from=tools,source=/usr/bin/qemu-arm-static,target=/usr/bin/qemu-arm-static \
     --mount=type=bind,source=firmware/mocha,target=/board \
     set -eu; cd /board; sha256sum --strict --check SHA256SUMS; \
     install -Dm644 nvram.txt /usr/share/smokemainline/wireless/nvram.txt; \
     test -e /usr/lib/firmware/brcm/brcmfmac4354-sdio.bin; \
     test -e /usr/lib/firmware/brcm/brcmfmac4354-sdio.clm_blob; \
+    update-alternatives --set regulatory.db /lib/firmware/regulatory.db-upstream; \
+    for db in regulatory.db regulatory.db.p7s; do \
+        test "/lib/firmware/$db" -ef "/lib/firmware/$db-upstream"; \
+    done; \
     test -x /usr/bin/hciconfig; test -x /usr/sbin/modprobe; \
     cd /etc/systemd/system/multi-user.target.wants; \
     ln -s ../smoke-wifi.service smoke-wifi.service; \
