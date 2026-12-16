@@ -44,20 +44,17 @@ static string memory() {
 }
 
 static string mesa() {
-    g_autofree char *version = nullptr;
-    int rc = -1;
-    g_spawn_command_line_sync("dpkg-query -W '-f=${Version}' mesa-libgallium",
-                              &version, nullptr, &rc, nullptr);
-    if (!version || rc != 0) return _("common.unavailable");
-    string v = version;
-    return v.substr(0, v.find('-'));
+    auto version = installed("mesa");
+    return version.empty() ? _("common.unavailable") : version.substr(0, version.find('-'));
 }
 
 static GtkWidget *power_title, *current, *ram, *disk, *cpu, *cpu_temp, *gpu, *gpu_temp;
 static GtkWindow *window;
 static AdwViewStack *stack;
 static GtkWidget *check_button, *spinner, *headline, *note, *restart_menu;
-static GtkWidget *rows[3], *buttons[3], *states[3];
+static GtkWidget *buttons[3], *states[3], *local[3], *details[3], *notes[3];
+static GFileMonitor *checks;
+static long confirming[3];
 static bool busy = false;
 static guint timer = 0;
 
@@ -194,7 +191,21 @@ static void display_status() {
         const char *description = s.available() ? _("status.available") :
             s.state == "current" ? _("status.current") :
             s.state == "error" ? _("status.failed") : _("status.unknown");
-        set(states[i], description);
+        auto version = s.local.empty() ? string(_("common.unavailable")) : s.local;
+        auto current = string(_("status.installed")) + "  " + version;
+        auto target = s.available() ? string(description) + "  " + s.version : string(description);
+        set(local[i], current);
+        set(states[i], target);
+        if (s.available()) gtk_widget_add_css_class(states[i], "accent");
+        else gtk_widget_remove_css_class(states[i], "accent");
+        if (s.changes.empty()) gtk_expander_set_expanded(GTK_EXPANDER(details[i]), false);
+        gtk_widget_set_visible(details[i], !s.changes.empty());
+        auto date = s.tag;
+        if (auto sep = date.find('-'); sep != string::npos) date.erase(0, sep + 1);
+        auto title = string(_("updates.changes"));
+        if (!date.empty() && date != s.version) title += " · " + date;
+        gtk_expander_set_label(GTK_EXPANDER(details[i]), title.c_str());
+        set(notes[i], s.changes);
         gtk_widget_set_visible(buttons[i], s.available());
         gtk_widget_set_sensitive(buttons[i], !busy);
     }
@@ -270,7 +281,11 @@ static void run(int index) {
         task = g_subprocess_new(G_SUBPROCESS_FLAGS_NONE, nullptr, helper, "check", nullptr);
     else {
         auto s = status(components[index]);
-        if (!s.available()) return;
+        if (!s.available() || s.sequence != confirming[index]) {
+            display_status();
+            set(note, _("updates.changed"));
+            return;
+        }
         task = g_subprocess_new(G_SUBPROCESS_FLAGS_NONE, nullptr, helper, "fetch",
                                 components[index], std::to_string(s.sequence).c_str(), nullptr);
     }
@@ -292,7 +307,8 @@ static void confirm(GtkButton *, gpointer data) {
         show_issue(issue, battery);
         return;
     }
-    auto title = label(components[i]);
+    confirming[i] = s.sequence;
+    auto title = label(components[i]) + " · " + s.version;
     auto msg = i == 2 ? _("updates.confirm_manager") :
         _("updates.confirm_system");
     auto d = ADW_ALERT_DIALOG(adw_alert_dialog_new(title.c_str(), msg));
@@ -319,23 +335,41 @@ static GtkWidget *updates() {
     headline = caption({}, "title-1");
     gtk_label_set_xalign(GTK_LABEL(headline), 0.5);
     add(page, headline);
-    auto group = ADW_PREFERENCES_GROUP(adw_preferences_group_new());
+    auto group = box(GTK_ORIENTATION_VERTICAL, 12);
     const char *icons[] = {"system-run-symbolic", "video-display-symbolic", app_id};
     for (int i = 0; i < 3; ++i) {
-        auto row = rows[i] = adw_action_row_new();
-        adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), label(components[i]).c_str());
-        adw_action_row_add_prefix(ADW_ACTION_ROW(row), icon(icons[i]));
-        states[i] = caption({}, "dim-label");
-        gtk_label_set_wrap(GTK_LABEL(states[i]), false);
-        adw_action_row_add_suffix(ADW_ACTION_ROW(row), states[i]);
+        auto row = box(GTK_ORIENTATION_VERTICAL, 5);
+        gtk_widget_add_css_class(row, "card");
+        gtk_widget_add_css_class(row, "reading");
+        auto top = box(GTK_ORIENTATION_HORIZONTAL, 9);
+        add(top, icon(icons[i]));
+        auto name = caption(label(components[i]), "heading");
+        gtk_widget_set_hexpand(name, true);
+        add(top, name);
         auto button = buttons[i] = gtk_button_new_with_label(_("action.update"));
         gtk_widget_set_valign(button, GTK_ALIGN_CENTER);
         gtk_widget_add_css_class(button, "suggested-action");
-        adw_action_row_add_suffix(ADW_ACTION_ROW(row), button);
+        add(top, button);
+        add(row, top);
         g_signal_connect(button, "clicked", G_CALLBACK(confirm), GINT_TO_POINTER(i));
-        adw_preferences_group_add(group, row);
+        local[i] = caption({}, "dim-label");
+        states[i] = caption({}, "body");
+        notes[i] = caption({}, "body");
+        for (auto item : {local[i], states[i], notes[i]}) {
+            gtk_label_set_wrap_mode(GTK_LABEL(item), PANGO_WRAP_WORD_CHAR);
+            gtk_label_set_max_width_chars(GTK_LABEL(item), 52);
+            gtk_label_set_selectable(GTK_LABEL(item), true);
+        }
+        add(row, local[i]);
+        add(row, states[i]);
+        auto details_row = details[i] = gtk_expander_new(nullptr);
+        gtk_widget_set_margin_top(details_row, 5);
+        gtk_widget_set_margin_top(notes[i], 8);
+        gtk_expander_set_child(GTK_EXPANDER(details_row), notes[i]);
+        add(row, details_row);
+        add(group, row);
     }
-    add(page, GTK_WIDGET(group));
+    add(page, group);
     check_button = gtk_button_new_with_label(_("action.check"));
     gtk_widget_add_css_class(check_button, "flat");
     gtk_widget_add_css_class(check_button, "accent");
@@ -442,6 +476,7 @@ static void show(GtkApplication *app, bool open_updates) {
         restart_menu = restart_button();
         attach(overview(), "overview", _("tab.overview"), "computer-symbolic");
         attach(updates(), "updates", _("tab.updates"), "folder-download-symbolic");
+        checks = watch_checks<display_status>();
         auto header = adw_header_bar_new();
         adw_header_bar_pack_start(ADW_HEADER_BAR(header), restart_menu);
         auto tabs = adw_view_switcher_new();
@@ -458,6 +493,7 @@ static void show(GtkApplication *app, bool open_updates) {
         }), nullptr);
         g_signal_connect(window, "close-request", G_CALLBACK(+[](GtkWindow *, gpointer) -> gboolean {
             if (busy) return TRUE;
+            g_clear_object(&checks);
             window = nullptr;
             schedule(nullptr, nullptr, nullptr);
             return FALSE;

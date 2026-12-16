@@ -1,0 +1,10 @@
+{
+  "en": [
+    "Check power before asking for administrator authorization. Updates work at 30% or above, or at a lower level while the battery is charging.",
+    "Explain installation failures in English and Russian, including insufficient space, failed verification and authorization errors."
+  ],
+  "ru": [
+    "Питание проверяется до запроса пароля. Обновление доступно от 30% заряда, а при активной зарядке и ниже.",
+    "Менеджер объясняет причину отказа, включая нехватку места, ошибку проверки пакета или авторизации."
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "en": [
+    "Reset both display links after the bootloader hands over the panel to reduce dark screens at startup.",
+    "Detect a charger that was already connected at boot and distinguish a USB data port from a dedicated charger.",
+    "Correct battery ratings and temperature limits reported to Debian."
+  ],
+  "ru": [
+    "При запуске ядро сбрасывает оба канала дисплея после передачи управления от загрузчика. Это снижает риск тёмного экрана.",
+    "Ядро определяет подключённую до загрузки зарядку и различает USB-порт с передачей данных и зарядное устройство.",
+    "Исправлены параметры батареи и температурные границы, которые видит Debian."
+  ]
+}

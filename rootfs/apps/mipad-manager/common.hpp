@@ -52,19 +52,86 @@ inline fs::path cache() {
     g_mkdir_with_parents(dir.c_str(), 0700);
     return dir;
 }
+inline bool save(const fs::path &file, const string &data) {
+    return g_file_set_contents(file.c_str(), data.data(), data.size(), nullptr);
+}
+inline const char *package(const string &id) {
+    return id == "kernel" ? "smokemainline-kernel" : id == "mesa" ? "mesa-libgallium" : "mipad-manager";
+}
+
+// Read all three versions together. dpkg replaces its status file at installation.
+inline string installed(const string &id) {
+    static std::array<string, 3> versions;
+    static fs::file_time_type stamp{};
+    std::error_code ec;
+    auto now = fs::last_write_time("/var/lib/dpkg/status", ec);
+    if (ec) return {};
+    if (stamp != now) {
+        const char *args[] = {"/usr/bin/dpkg-query", "-W", "-f=${Package} ${Version} ${db:Status-Status}\\n",
+                              package("kernel"), package("mesa"), package("manager"), nullptr};
+        g_autofree char *out = nullptr;
+        int rc = -1;
+        if (!g_spawn_sync(nullptr, const_cast<char **>(args), nullptr, G_SPAWN_DEFAULT, nullptr,
+                          nullptr, &out, nullptr, &rc, nullptr) || rc != 0 || !out) return {};
+        versions = {};
+        std::istringstream input(out);
+        string name, version, state;
+        while (input >> name >> version >> state)
+            for (size_t i = 0; i < components.size(); ++i)
+                if (state == "installed" && name == package(components[i])) versions[i] = version;
+        stamp = now;
+    }
+    for (size_t i = 0; i < components.size(); ++i)
+        if (id == components[i]) return versions[i];
+    return {};
+}
+
 struct Status {
-    string state = "unknown", version;
+    string state = "unknown", local, version, tag, changes;
     long sequence = 0;
     bool available() const { return state == "available"; }
 };
-inline Status status(const string &id) {
-    std::istringstream in(line(cache() / (id + ".status")));
+
+inline Status read_status(const fs::path &path, const string &local) {
     Status s;
-    if (!(in >> s.state >> s.sequence >> s.version)) return {};
+    s.local = local;
+    g_autoptr(GKeyFile) key = g_key_file_new();
+    if (s.local.empty() || !g_key_file_load_from_file(key, path.c_str(), G_KEY_FILE_NONE, nullptr))
+        return s;
+    auto get = [&](const char *name) {
+        g_autofree char *text = g_key_file_get_string(key, "release", name, nullptr);
+        return string(text ? text : "");
+    };
+    // Old caches have no installed version. Never reuse an offer across a package change.
+    if (get("installed") != s.local) return s;
+    s.state = get("state");
+    s.version = get("version");
+    s.tag = get("tag");
+    s.sequence = g_key_file_get_int64(key, "release", "sequence", nullptr);
+    if (s.available() && (s.sequence <= 0 || s.version.empty() || s.version == s.local))
+        s.state = "unknown";
+    if (s.available() || s.version == s.local) {
+        s.changes = get(g_str_has_prefix(g_get_language_names()[0], "ru") ? "ru" : "en");
+        if (s.changes.empty()) s.changes = get("en");
+    }
     return s;
 }
-inline bool save(const fs::path &file, const string &data) {
-    return g_file_set_contents(file.c_str(), data.data(), data.size(), nullptr);
+
+inline Status status(const string &id) {
+    return read_status(cache() / (id + ".status"), installed(id));
+}
+
+template<void (*callback)()> inline GFileMonitor *watch_checks() {
+    g_autoptr(GFile) dir = g_file_new_for_path(cache().c_str());
+    auto monitor = g_file_monitor_directory(dir, G_FILE_MONITOR_NONE, nullptr, nullptr);
+    if (monitor) {
+        g_signal_connect(monitor, "changed", G_CALLBACK(+[](GFileMonitor *, GFile *f, GFile *,
+                                                          GFileMonitorEvent, gpointer) {
+            g_autofree char *name = g_file_get_basename(f);
+            if (g_str_equal(name, "checked")) callback();
+        }), nullptr);
+    }
+    return monitor;
 }
 
 inline UpdateIssue readiness(const Battery &battery) {

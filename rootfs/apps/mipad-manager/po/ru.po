@@ -68,8 +68,14 @@ msgstr "Ядро"
 msgid "tab.updates"
 msgstr "Обновления"
 
+msgid "status.installed"
+msgstr "Установлено"
+
 msgid "status.available"
-msgstr "Есть обновление"
+msgstr "Доступно"
+
+msgid "updates.changes"
+msgstr "Что нового"
 
 msgid "updates.available"
 msgstr "Доступны обновления"

@@ -46,12 +46,6 @@ static string command(std::vector<string> args) {
             UpdateIssue::reboot : UpdateIssue::package);
     return out ? g_strchomp(out) : "";
 }
-static string package(const string &id) {
-    return id == "kernel" ? "smokemainline-kernel" : id == "mesa" ? "mesa-libgallium" : "mipad-manager";
-}
-static string installed(const string &id) {
-    return command({"/usr/bin/dpkg-query", "-W", "-f=${Version}", package(id)});
-}
 static string downloads(const string &id) {
     return "https://github.com/arttttt/" + string(id == "mesa" ? "SmokeMesa" : "SmokeMainline") +
         "/releases/download/";
@@ -62,6 +56,7 @@ static string asset(const string &id) {
 struct Release {
     string id, version, checksum, peer, tag;
     long sequence, size;
+    string english, russian;
     string url() const { return downloads(id) + tag + "/" + asset(id); }
 };
 static string field(JsonObject *obj, const char *key) {
@@ -91,6 +86,23 @@ static string release_date(const string &id, const string &tag) {
                              std::stoi(date.substr(0, 4))), "invalid date");
     return date;
 }
+static string release_notes(JsonObject *notes, const char *locale) {
+    auto member = json_object_get_member(notes, locale);
+    require(member && JSON_NODE_HOLDS_ARRAY(member), "release notes");
+    auto lines = json_node_get_array(member);
+    string result;
+    for (guint i = 0; i < json_array_get_length(lines); ++i) {
+        auto item = json_array_get_element(lines, i);
+        require(json_node_get_value_type(item) == G_TYPE_STRING, "release note");
+        auto text = json_node_get_string(item);
+        require(text && *text, "empty note");
+        if (i) result += "\n";
+        result += "• ";
+        result += text;
+    }
+    require(!result.empty(), "empty notes");
+    return result;
+}
 static Release verify(const string &envelope, const string &id) {
     require(envelope.size() < 8192, "manifest too large");
     g_autoptr(JsonParser) json = json_parser_new();
@@ -115,19 +127,38 @@ static Release verify(const string &envelope, const string &id) {
     auto bytes = json_object_get_int_member_with_default(obj, "size", 0);
     require(seq > 0 && seq <= G_MAXINT32 && bytes > 0 && bytes <= max_asset, "manifest limits");
     Release r{id, field(obj, "version"), field(obj, "sha256"), field(obj, "peer"),
-              field(obj, "tag"), long(seq), long(bytes)};
+              field(obj, "tag"), long(seq), long(bytes), {}, {}};
     auto date = release_date(id, r.tag);
     require(id != "manager" || r.version == date, "manager version");
     require(field(obj, "component") == id && field(obj, "system") == "smokemainline-armhf-v1" &&
             field(obj, "device") == "mocha" && field(obj, "url") == r.url() &&
             r.version.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.+:~-") == string::npos,
             "incompatible release");
+    // The first releases predate signed notes. Ship their original texts with the app.
+    JsonObject *notes = nullptr;
+    g_autoptr(JsonParser) history = json_parser_new();
+    if (json_object_has_member(obj, "changes")) {
+        auto node = json_object_get_member(obj, "changes");
+        require(JSON_NODE_HOLDS_OBJECT(node), "changes");
+        notes = json_node_get_object(node);
+    } else {
+        auto path = fs::path("/usr/share/mipad-manager/history") / (r.tag + ".json");
+        if (json_parser_load_from_file(history, path.c_str(), nullptr)) {
+            auto root = json_parser_get_root(history);
+            if (root && JSON_NODE_HOLDS_OBJECT(root)) notes = json_node_get_object(root);
+        }
+    }
+    if (notes) {
+        r.english = release_notes(notes, "en");
+        r.russian = release_notes(notes, "ru");
+    }
     return r;
 }
 static bool newer(const Release &r) {
     auto previous = line(data / (r.id + ".sequence"));
     if (!previous.empty() && r.sequence <= std::stol(previous)) return false;
     auto current = installed(r.id);
+    require(!current.empty(), "installed version", UpdateIssue::package);
     if (r.version == current) return false;
     if (r.id != "kernel")
         command({"/usr/bin/dpkg", "--compare-versions", r.version, "gt", current});
@@ -170,8 +201,24 @@ static long request(const string &url, FILE *file, long limit, long seconds) {
     require(code == 404 || (rc == CURLE_OK && code == 200), "download failed", UpdateIssue::download);
     return code;
 }
+static bool save_status(const string &id, const char *state, const Release *release = nullptr) {
+    g_autoptr(GKeyFile) key = g_key_file_new();
+    auto put = [&](const char *name, const string &value) {
+        g_key_file_set_string(key, "release", name, value.c_str());
+    };
+    put("installed", installed(id));
+    put("state", state);
+    if (release) {
+        put("version", release->version);
+        put("tag", release->tag);
+        put("en", release->english);
+        put("ru", release->russian);
+        g_key_file_set_int64(key, "release", "sequence", release->sequence);
+    }
+    g_autofree char *record = g_key_file_to_data(key, nullptr, nullptr);
+    return record && save(cache() / (id + ".status"), record);
+}
 static int check(const string &id) {
-    auto path = cache() / (id + ".status");
     auto catalog = cache() / (id + ".json");
     try {
         auto close_file = [](FILE *f) { fclose(f); };
@@ -180,21 +227,21 @@ static int check(const string &id) {
         if (request(downloads(id) + id + "-channel/latest.json", file.get(), 8191, 15) == 404) {
             // An unpublished channel has no release. Do not lose a known one.
             require(!fs::exists(catalog), "channel unavailable", UpdateIssue::download);
-            require(save(path, "current 0 -"), "status");
+            require(save_status(id, "current"), "status");
         } else {
             rewind(file.get());
             char buf[8192];
             string text(buf, fread(buf, 1, sizeof(buf), file.get()));
             if (!text.empty() && text.back() == '\n') text.pop_back();
             auto r = verify(text, id);
-            auto state = newer(r) ? "available " : "current ";
-            require(save(catalog, text) && save(path, state + std::to_string(r.sequence) + " " + r.version),
+            auto state = newer(r) ? "available" : "current";
+            require(save(catalog, text) && save_status(id, state, &r),
                     "cache");
         }
         return 0;
     } catch (const std::exception &e) {
         std::cerr << id << ": " << e.what() << '\n';
-        if (!status(id).available()) save(path, "error 0 -");
+        if (status(id).state == "unknown") save_status(id, "error");
         auto failure = dynamic_cast<const Failure *>(&e);
         return failure ? static_cast<int>(failure->issue) : 1;
     }

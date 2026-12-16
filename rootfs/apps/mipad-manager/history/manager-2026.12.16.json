@@ -1,0 +1,8 @@
+{
+  "en": [
+    "Check for signed kernel, Mesa and MiPad Manager updates independently using calendar release tags."
+  ],
+  "ru": [
+    "Менеджер независимо проверяет подписанные обновления ядра, Mesa и самого приложения по календарным тегам."
+  ]
+}

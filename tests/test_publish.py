@@ -4,6 +4,7 @@ import contextlib
 import copy
 from datetime import date
 import io
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -110,6 +111,10 @@ class ReleaseTest(unittest.TestCase):
         subprocess.run(['openssl', 'genpkey', '-algorithm', 'ed25519', '-out', key], check=True)
         subprocess.run(['openssl', 'pkey', '-in', key, '-pubout', '-out', pub], check=True)
         self.api = FakeGitHub()
+        self.notes = root / "notes.json"
+        self.notes.write_text(json.dumps({"en": ["Version details"], "ru": ["Сведения о версии"]}))
+        read = pkg.read_changes
+        self.enterContext(patch.object(pkg, "read_changes", lambda tag, path=None, interactive=False: read(tag, path or self.notes, interactive)))
         self.builds = 0
         for obj, name, value in [(pkg, 'KEY', key), (pkg, 'PUBLIC', pub),
                                  (publish, 'STATE', root), (publish, 'build', self.build),
@@ -135,6 +140,29 @@ class ReleaseTest(unittest.TestCase):
         else:
             raise AssertionError(kind)
         (dest / 'SHA256SUMS').write_text(''.join(f'{pkg.digest(p)}  {p.name}\n' for p in dest.iterdir()))
+
+    def test_notes_are_signed_and_shown_in_github(self):
+        plan = publish.run(['prepare', 'manager', '--notes', str(self.notes)])
+        expected = json.loads(self.notes.read_text())
+        data = (publish.STATE / plan['id'] / 'latest.json').read_bytes()
+        doc = pkg.verify_catalog(data, 'manager')
+        self.assertEqual(doc['changes'], expected)
+        for entries in expected.values():
+            self.assertIn(entries[0], self.api.items[1]['body'])
+        with self.assertRaises(subprocess.CalledProcessError):
+            pkg.verify_catalog(data.replace(b'Version details', b'Changed details'), 'manager')
+        self.api.items[1]['body'] = 'edited outside publisher'
+        with self.assertRaisesRegex(ValueError, 'notes changed'):
+            publish.run(['publish', plan['id']])
+        self.assertEqual(self.api.promotions, 0)
+
+    def test_bad_notes_stop_before_build(self):
+        for notes in [{}, {'ru': ['a'], 'en': []}, {'ru': ['x' * 5100], 'en': ['x']},
+                      {'ru': ['a'], 'en': ['  ']}, {'ru': ['a'], 'en': 'b'}]:
+            self.notes.write_text(json.dumps(notes))
+            with self.assertRaises(ValueError):
+                publish.run(['prepare', 'manager'])
+        self.assertEqual(self.builds, 0)
 
     def test_calendar(self):
         tags = ['manager-2026.01.02.9', 'manager-2026.01.02.10', '2026.01.02', 'kernel-channel']

@@ -102,7 +102,7 @@ static void refresh() {
         if (s.available()) {
             releases += string(id) + "-" + std::to_string(s.sequence) + " ";
             if (!names.empty()) names += ", ";
-            names += label(id);
+            names += label(id) + " " + s.version;
         } else if (s.state != "current") complete = false;
     }
     string next = string(app_id) + (names.empty() ? "" : "-update");
@@ -184,14 +184,8 @@ int main() {
             g_variant_get(p, "(u&s)", &id, &action);
             if (id == notification && g_str_equal(action, "default")) open_updates();
         }, nullptr, nullptr);
-    auto dir = g_file_new_for_path(cache().c_str());
-    auto monitor = g_file_monitor_directory(dir, G_FILE_MONITOR_NONE, nullptr, nullptr);
+    g_autoptr(GFileMonitor) monitor = watch_checks<refresh>();
     if (!monitor) return 1;
-    g_signal_connect(monitor, "changed", G_CALLBACK(+[](GFileMonitor *, GFile *f, GFile *,
-                                                      GFileMonitorEvent, gpointer) {
-        g_autofree char *name = g_file_get_basename(f);
-        if (g_str_equal(name, "checked")) refresh();
-    }), nullptr);
     refresh();
     g_main_loop_run(g_main_loop_new(nullptr, false));
 }

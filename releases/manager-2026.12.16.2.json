@@ -1,0 +1,12 @@
+{
+  "en": [
+    "The app and indicator check installed packages before showing saved updates, even after an offline installation or a reboot.",
+    "Each component shows its installed version and the version available for installation.",
+    "Expand What’s new to read release notes in English or Russian before updating."
+  ],
+  "ru": [
+    "Приложение и значок сверяют сохранённые обновления с установленными пакетами, в том числе после перезагрузки и установки через Recovery.",
+    "Для каждого компонента видны установленная версия и версия, до которой можно обновиться.",
+    "В разделе «Что нового» можно прочитать список изменений до установки на русском или английском языке."
+  ]
+}

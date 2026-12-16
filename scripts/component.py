@@ -73,6 +73,29 @@ def package_version(path, name):
     return fields['Version']
 
 
+def validate_changes(changes):
+    if not isinstance(changes, dict) or set(changes) != {'en', 'ru'}:
+        raise ValueError('Provide English and Russian release notes under en and ru')
+    for lang, items in changes.items():
+        if not isinstance(items, list) or not items or not all(
+                isinstance(item, str) and item.strip() == item and item and item.isprintable()
+                for item in items):
+            raise ValueError(f'Expected a list of non-empty single-line entries for {lang}')
+    if len(json.dumps(changes, ensure_ascii=False).encode()) > 5000:
+        raise ValueError('Shorten the release notes to 5000 UTF-8 bytes')
+    return changes
+
+
+def read_changes(tag, path=None, interactive=False):
+    default = Path(__file__).resolve().parents[1] / 'releases' / (tag + '.json')
+    if not path and not default.exists():
+        if interactive:
+            return validate_changes({lang: [input(f'{tag} — what changed ({lang})? ').strip()]
+                                     for lang in ('en', 'ru')})
+        raise ValueError(f'Add release notes to releases/{tag}.json or pass --notes FILE')
+    return validate_changes(json.loads((path or default).read_text(encoding='utf-8')))
+
+
 def verify_catalog(blob, kind):
     if not 0 < len(blob) < 8192:
         raise ValueError('Unexpected manifest size')
@@ -86,6 +109,8 @@ def verify_catalog(blob, kind):
         subprocess.run(['openssl', 'pkeyutl', '-verify', '-rawin', '-pubin', '-inkey', PUBLIC,
                         '-in', msg, '-sigfile', sig], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     doc = json.loads(raw)
+    if 'changes' in doc:
+        validate_changes(doc['changes'])
     version = calendar_version(kind, doc['tag'])
     if (doc['component'] != kind or doc['device'] != 'mocha' or doc['system'] != 'smokemainline-armhf-v1'
             or doc['url'] != asset_url(kind, doc['tag'], ARTIFACT[kind])
@@ -192,12 +217,12 @@ def prepare(args):
         if args.component == 'manager' and version != release:
             raise ValueError('Manager package version must match its tag')
         payload = json.dumps({
-            'tag': tag,
+            'tag': tag, 'changes': validate_changes(args.changes),
             'component': args.component, 'version': version, 'sequence': args.sequence,
             'device': 'mocha', 'system': 'smokemainline-armhf-v1', 'peer': args.peer,
             'size': asset.stat().st_size, 'sha256': digest(asset),
             'url': asset_url(args.component, tag, asset.name),
-        }, sort_keys=True, separators=(',', ':'))
+        }, sort_keys=True, ensure_ascii=False, separators=(',', ':'))
         message = Path(tmp) / 'payload'
         message.write_text(payload)
         signature = Path(tmp) / 'signature'
@@ -205,7 +230,7 @@ def prepare(args):
         subprocess.run(cmd + ['-sign', '-inkey', args.key, '-passin', 'pass:', '-out', signature],
                        stdin=subprocess.DEVNULL, check=True)
         catalog = {'payload': payload, 'signature': base64.b64encode(signature.read_bytes()).decode()}
-        (directory / 'latest.json').write_text(json.dumps(catalog) + '\n')
+        (directory / 'latest.json').write_text(json.dumps(catalog, ensure_ascii=False) + '\n', encoding='utf-8')
         verify_catalog((directory / 'latest.json').read_bytes(), args.component)
         directory.rename(target)
     return target
@@ -220,9 +245,12 @@ def main():
     parser.add_argument('output', type=Path)
     parser.add_argument('--peer', default='*', help='Required version of the other graphics/kernel component')
     parser.add_argument('--key', type=Path, default=KEY)
+    parser.add_argument('--notes', type=Path, help='JSON release notes in English and Russian')
     args = parser.parse_args()
     if not 0 < args.sequence < 2**31 or (args.component == 'manager' and args.peer != '*'):
         parser.error('Invalid sequence or peer version')
+    calendar_version(args.component, args.tag)
+    args.changes = read_changes(args.tag, args.notes)
     print(prepare(args))
 
 
