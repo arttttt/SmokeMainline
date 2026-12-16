@@ -4,7 +4,6 @@ Requires=sys-kernel-config.mount
 After=sys-kernel-config.mount systemd-udevd.service
 
 [Service]
-WorkingDirectory=/sys/kernel/config/usb_gadget
 RuntimeDirectory=smoke-charge
 RuntimeDirectoryMode=0700
 PrivateMounts=yes
