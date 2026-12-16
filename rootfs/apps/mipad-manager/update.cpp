@@ -43,17 +43,17 @@ static string package(const string &id) {
 static string installed(const string &id) {
     return command({"/usr/bin/dpkg-query", "-W", "-f=${Version}", package(id)});
 }
-static string base(const string &id) {
+static string downloads(const string &id) {
     return "https://github.com/arttttt/" + string(id == "mesa" ? "SmokeMesa" : "SmokeMainline") +
-        "/releases/download/" + id + "-";
+        "/releases/download/";
 }
 static string asset(const string &id) {
     return id == "manager" ? "mipad-manager.deb" : id + ".zip";
 }
 struct Release {
-    string id, version, checksum, peer;
+    string id, version, checksum, peer, tag;
     long sequence, size;
-    string url() const { return base(id) + std::to_string(sequence) + "/" + asset(id); }
+    string url() const { return downloads(id) + tag + "/" + asset(id); }
 };
 static string field(JsonObject *obj, const char *key) {
     const char *val = json_object_get_string_member_with_default(obj, key, "");
@@ -64,6 +64,21 @@ static JsonObject *parse(JsonParser *parser, const string &s) {
     require(json_parser_load_from_data(parser, s.data(), s.size(), nullptr) &&
         JSON_NODE_HOLDS_OBJECT(json_parser_get_root(parser)), "JSON");
     return json_node_get_object(json_parser_get_root(parser));
+}
+// Only accept the exact calendar tag namespace of this component.
+static string release_date(const string &id, const string &tag) {
+    string prefix = id == "mesa" ? "" : id + "-";
+    require(tag.compare(0, prefix.size(), prefix) == 0, "tag prefix");
+    string date = tag.substr(prefix.size());
+    require(date.size() >= 10 && date[4] == '.' && date[7] == '.', "tag date");
+    if (date.size() > 10)
+        require(date.size() > 11 && date[10] == '.' && date[11] != '0', "tag revision");
+    for (size_t i = 0; i < date.size(); ++i)
+        if (i != 4 && i != 7 && i != 10)
+            require(g_ascii_isdigit(date[i]), "tag digits");
+    require(g_date_valid_dmy(std::stoi(date.substr(8, 2)), std::stoi(date.substr(5, 2)),
+                             std::stoi(date.substr(0, 4))), "invalid date");
+    return date;
 }
 static Release verify(const string &envelope, const string &id) {
     require(envelope.size() < 8192, "manifest too large");
@@ -88,7 +103,10 @@ static Release verify(const string &envelope, const string &id) {
     auto seq = json_object_get_int_member_with_default(obj, "sequence", 0);
     auto bytes = json_object_get_int_member_with_default(obj, "size", 0);
     require(seq > 0 && seq <= G_MAXINT32 && bytes > 0 && bytes <= max_asset, "manifest limits");
-    Release r{id, field(obj, "version"), field(obj, "sha256"), field(obj, "peer"), long(seq), long(bytes)};
+    Release r{id, field(obj, "version"), field(obj, "sha256"), field(obj, "peer"),
+              field(obj, "tag"), long(seq), long(bytes)};
+    auto date = release_date(id, r.tag);
+    require(id != "manager" || r.version == date, "manager version");
     require(field(obj, "component") == id && field(obj, "system") == "smokemainline-armhf-v1" &&
             field(obj, "device") == "mocha" && field(obj, "url") == r.url() &&
             r.version.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.+:~-") == string::npos,
@@ -148,7 +166,7 @@ static bool check(const string &id) {
         auto close_file = [](FILE *f) { fclose(f); };
         std::unique_ptr<FILE, decltype(close_file)> file(tmpfile(), close_file);
         require(bool(file), "cache");
-        if (request(base(id) + "channel/latest.json", file.get(), 8191, 15) == 404) {
+        if (request(downloads(id) + id + "-channel/latest.json", file.get(), 8191, 15) == 404) {
             // An unpublished channel has no release. Do not lose a known one.
             require(!fs::exists(catalog), "channel unavailable");
             require(save(path, "current 0 -"), "status");
