@@ -1,0 +1,327 @@
+From 825d0445bfbdc74361876d0ba896bbabd169d853 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Wed, 16 Dec 2026 22:27:37 +0200
+Subject: [PATCH] ARM: tegra: Use TLK suspend vectors for Tegra124 LP1
+
+When the firmware is explicitly described as TLK, leave its hardware
+reset vector alone. Retain the Linux IRAM dispatcher and supply its
+physical entry to PSCI CPU_SUSPEND for LP1.
+
+Check the PSCI version, SMC conduit, image bounds, scratch return
+address and CPU masks. Publish the distinct MC and core stop vectors
+only after the IRAM image is staged. Only the core stop state is
+requested. The SiP call has no reliable return status. Any direct
+return from the PSCI finisher goes through the ARM abort path.
+
+Disable unsupported deep sleep on this firmware instead of substituting
+a native WFI path. Preserve the existing path on other platforms.
+
+Link: https://github.com/arttttt/SmokeR24.1-kernel/blob/26efd3919ceaf491b9635c33acbb772ed46c9809/arch/arm/mach-tegra/pm.c#L447-L457
+Link: https://github.com/arttttt/SmokeR24.1-kernel/blob/26efd3919ceaf491b9635c33acbb772ed46c9809/arch/arm/mach-tegra/sleep-t30.S#L928-L971
+
+Assisted-by: LLM
+---
+ arch/arm/mach-tegra/pm.c            | 122 ++++++++++++++++++++++++++--
+ arch/arm/mach-tegra/reset.c         |  21 +++++
+ arch/arm/mach-tegra/reset.h         |   1 +
+ arch/arm/mach-tegra/sleep-tegra30.S |  26 ++++++
+ 4 files changed, 161 insertions(+), 9 deletions(-)
+
+diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
+index 191999cd8abdd2162294b218b22576632c9a9046..08be3a87720545254ca425f32a7764f836d63f1c 100644
+--- a/arch/arm/mach-tegra/pm.c
++++ b/arch/arm/mach-tegra/pm.c
+@@ -12,9 +12,12 @@
+ #include <linux/err.h>
+ #include <linux/io.h>
+ #include <linux/kernel.h>
++#include <linux/of.h>
++#include <linux/psci.h>
+ #include <linux/slab.h>
+ #include <linux/spinlock.h>
+ #include <linux/suspend.h>
++#include <uapi/linux/psci.h>
+ 
+ #include <linux/firmware/trusted_foundations.h>
+ 
+@@ -229,11 +232,96 @@ enum tegra_suspend_mode tegra_pm_validate_suspend_mode(
+ 	 * The Tegra devices support suspending to LP1 or lower currently.
+ 	 */
+ 	if (mode > TEGRA_SUSPEND_LP1)
+-		return TEGRA_SUSPEND_LP1;
++		return tegra_tlk_present() ? TEGRA_SUSPEND_NONE : TEGRA_SUSPEND_LP1;
+ 
+ 	return mode;
+ }
+ 
++#if defined(CONFIG_ARCH_TEGRA_124_SOC) && defined(CONFIG_ARM_PSCI_FW) && \
++	!defined(CONFIG_THUMB2_KERNEL)
++#define TEGRA_TLK_REGISTER_VECTORS	ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL, \
++					ARM_SMCCC_SMC_32, ARM_SMCCC_OWNER_SIP, 0x13)
++#define TEGRA_TLK_LP1			0x01010002
++
++extern char tegra30_tear_down_core[], tegra124_stop_mc_clk[];
++
++static u32 tlk_mc_stop, tlk_core_stop, tlk_resume;
++
++static bool tegra_tlk_iram_entry(const void *fn, u32 *address)
++{
++	unsigned long offset = (unsigned long)fn -
++			       (unsigned long)tegra_lp1_iram.start_addr;
++
++	if (!IS_ALIGNED(offset, 4) || offset >= iram_save_size)
++		return false;
++
++	*address = TEGRA_IRAM_LPx_RESUME_AREA + offset;
++	return true;
++}
++
++static int tegra_tlk_lp1(unsigned long unused)
++{
++	struct arm_smccc_res res;
++
++	/*
++	 * The SiP call has no status result. Publish both physical vectors
++	 * only after staging the image and marking CPU0 in the dispatcher.
++	 */
++	if (readl(IO_ADDRESS(TEGRA_PMC_BASE + PMC_SCRATCH41)) !=
++	    __pa_symbol(tegra_resume))
++		return -EIO;
++	if (readl(tegra_cpu_lp1_mask) != BIT(0) || pm_wakeup_pending())
++		return -EBUSY;
++
++	flush_cache_all();
++	dsb(sy);
++	arm_smccc_smc(TEGRA_TLK_REGISTER_VECTORS, tlk_mc_stop, tlk_core_stop,
++		      0, 0, 0, 0, 0, &res);
++
++	/* Normal wake resumes through the IRAM dispatcher, not this stack. */
++	return psci_ops.cpu_suspend(TEGRA_TLK_LP1, tlk_resume);
++}
++
++static bool tegra_tlk_init_lp1(void)
++{
++	struct device_node *np;
++	bool smc;
++
++	np = of_find_compatible_node(NULL, NULL, "arm,psci-0.2");
++	smc = np && of_device_is_available(np) &&
++	      of_property_match_string(np, "method", "smc") == 0;
++	of_node_put(np);
++
++	if (!smc || trusted_foundations_registered() || !psci_ops.get_version ||
++	    !psci_ops.cpu_suspend || !psci_ops.cpu_on || !psci_ops.cpu_off ||
++	    psci_ops.get_version() != PSCI_VERSION(0, 2))
++		return false;
++
++	if (iram_save_size < sizeof(u32) || !IS_ALIGNED(iram_save_size, 4) ||
++	    iram_save_size > TEGRA_IRAM_BASE + TEGRA_IRAM_SIZE -
++			     TEGRA_IRAM_LPx_RESUME_AREA ||
++	    !tegra_tlk_iram_entry(tegra124_stop_mc_clk, &tlk_mc_stop) ||
++	    !tegra_tlk_iram_entry(tegra30_tear_down_core, &tlk_core_stop) ||
++	    tlk_mc_stop == tlk_core_stop ||
++	    tegra_cpu_reset_handler_offset >= tegra_cpu_reset_handler_size ||
++	    !IS_ALIGNED(tegra_cpu_reset_handler_offset, 4))
++		return false;
++
++	tlk_resume = TEGRA_IRAM_BASE + TEGRA_IRAM_RESET_HANDLER_OFFSET +
++		     tegra_cpu_reset_handler_offset;
++	tegra_sleep_func = tegra_tlk_lp1;
++	pr_info("Tegra TLK: LP1 IRAM %u bytes, MC %#x core %#x resume %#x\n",
++		iram_save_size, tlk_mc_stop, tlk_core_stop, tlk_resume);
++
++	return true;
++}
++#else
++static bool tegra_tlk_init_lp1(void)
++{
++	return false;
++}
++#endif
++
+ static int tegra_sleep_core(unsigned long v2p)
+ {
+ 	/*
+@@ -320,21 +408,21 @@ static bool tegra_sleep_core_init(void)
+ static void tegra_suspend_enter_lp1(void)
+ {
+ 	/* copy the reset vector & SDRAM shutdown code into IRAM */
+-	memcpy(iram_save_addr, IO_ADDRESS(TEGRA_IRAM_LPx_RESUME_AREA),
+-		iram_save_size);
+-	memcpy(IO_ADDRESS(TEGRA_IRAM_LPx_RESUME_AREA),
+-		tegra_lp1_iram.start_addr, iram_save_size);
++	memcpy_fromio(iram_save_addr, IO_ADDRESS(TEGRA_IRAM_LPx_RESUME_AREA),
++		      iram_save_size);
++	memcpy_toio(IO_ADDRESS(TEGRA_IRAM_LPx_RESUME_AREA),
++		    tegra_lp1_iram.start_addr, iram_save_size);
+ 
+-	*((u32 *)tegra_cpu_lp1_mask) = 1;
++	writel(BIT(0), tegra_cpu_lp1_mask);
+ }
+ 
+ static void tegra_suspend_exit_lp1(void)
+ {
+ 	/* restore IRAM */
+-	memcpy(IO_ADDRESS(TEGRA_IRAM_LPx_RESUME_AREA), iram_save_addr,
+-		iram_save_size);
++	memcpy_toio(IO_ADDRESS(TEGRA_IRAM_LPx_RESUME_AREA), iram_save_addr,
++		    iram_save_size);
+ 
+-	*(u32 *)tegra_cpu_lp1_mask = 0;
++	writel(0, tegra_cpu_lp1_mask);
+ }
+ 
+ static const char *lp_state[TEGRA_MAX_SUSPEND_MODE] = {
+@@ -356,6 +444,9 @@ static int tegra_suspend_enter(suspend_state_t state)
+ 		    mode >= TEGRA_MAX_SUSPEND_MODE))
+ 		return -EINVAL;
+ 
++	if (tegra_tlk_present() && (readl(tegra_cpu_lp1_mask) ||
++				    readl(tegra_cpu_lp2_mask)))
++		return -EBUSY;
+ 	if (!tegra_sleep_func || mode != tegra_sleep_mode)
+ 		return -EOPNOTSUPP;
+ 	if (smp_processor_id() || num_online_cpus() != 1 || pm_wakeup_pending())
+@@ -432,6 +523,18 @@ void tegra_pm_init_suspend(void)
+ 
+ 	tegra_tear_down_cpu_init();
+ 
++	if (tegra_tlk_present()) {
++		if (mode != TEGRA_SUSPEND_LP1 || !tegra_lp1_iram_hook() ||
++		    !tegra_tlk_init_lp1()) {
++			kfree(iram_save_addr);
++			iram_save_addr = NULL;
++			tegra_pmc_set_suspend_mode(TEGRA_SUSPEND_NONE);
++			pr_err("Tegra TLK: suspend ABI or IRAM unavailable\n");
++			return;
++		}
++		goto ready;
++	}
++
+ 	if (mode >= TEGRA_SUSPEND_LP1) {
+ 		if (!tegra_lp1_iram_hook() || !tegra_sleep_core_init()) {
+ 			pr_err("%s: unable to allocate memory for SDRAM"
+@@ -454,6 +557,7 @@ void tegra_pm_init_suspend(void)
+ 		break;
+ 	}
+ 
++ready:
+ 	tegra_sleep_mode = mode;
+ 	suspend_set_ops(&tegra_suspend_ops);
+ }
+diff --git a/arch/arm/mach-tegra/reset.c b/arch/arm/mach-tegra/reset.c
+index ea706fac63587a393a17fe0f1c2ad69d6e5c14f2..a15b358d7e56984595978fdb31b1210d486046ac 100644
+--- a/arch/arm/mach-tegra/reset.c
++++ b/arch/arm/mach-tegra/reset.c
+@@ -9,6 +9,7 @@
+ #include <linux/cpumask.h>
+ #include <linux/init.h>
+ #include <linux/io.h>
++#include <linux/of.h>
+ 
+ #include <linux/firmware/trusted_foundations.h>
+ 
+@@ -27,6 +28,12 @@
+ 				TEGRA_IRAM_RESET_HANDLER_OFFSET)
+ 
+ static bool is_enabled;
++static bool has_tlk __ro_after_init;
++
++bool tegra_tlk_present(void)
++{
++	return has_tlk;
++}
+ 
+ static void __init tegra_cpu_reset_handler_set(const u32 reset_address)
+ {
+@@ -66,6 +73,12 @@ static void __init tegra_cpu_reset_handler_enable(void)
+ 	memcpy_toio(iram_base, (void *)__tegra_cpu_reset_handler_start,
+ 			tegra_cpu_reset_handler_size);
+ 
++	/* TLK owns EVP. Its PSCI callback still needs the IRAM dispatcher. */
++	if (tegra_tlk_present()) {
++		is_enabled = true;
++		return;
++	}
++
+ 	err = call_firmware_op(set_cpu_boot_addr, 0, reset_address);
+ 	switch (err) {
+ 	case -ENOSYS:
+@@ -82,6 +95,14 @@ static void __init tegra_cpu_reset_handler_enable(void)
+ 
+ void __init tegra_cpu_reset_handler_init(void)
+ {
++	struct device_node *np;
++
++	if (of_machine_is_compatible("nvidia,tegra124")) {
++		np = of_find_compatible_node(NULL, NULL, "nvidia,tegra124-tlk");
++		has_tlk = np && of_device_is_available(np);
++		of_node_put(np);
++	}
++
+ 	__tegra_cpu_reset_handler_data[TEGRA_RESET_TF_PRESENT] =
+ 		trusted_foundations_registered();
+ 
+diff --git a/arch/arm/mach-tegra/reset.h b/arch/arm/mach-tegra/reset.h
+index 92a89713d5e5755ea68e6effb9e1c02ea7dc1e79..76057532dc2670e85e8d60f9a9180bcc8aace798 100644
+--- a/arch/arm/mach-tegra/reset.h
++++ b/arch/arm/mach-tegra/reset.h
+@@ -51,6 +51,7 @@ void __tegra_cpu_reset_handler_end(void);
+ 		(__tegra_cpu_reset_handler_end - \
+ 		 __tegra_cpu_reset_handler_start)
+ 
++bool tegra_tlk_present(void);
+ void __init tegra_cpu_reset_handler_init(void);
+ 
+ #endif
+diff --git a/arch/arm/mach-tegra/sleep-tegra30.S b/arch/arm/mach-tegra/sleep-tegra30.S
+index 134ea5fe49b2ebb4e8187abeca69c81beec91cab..30b2fa5ad48ce75f15df8d2bffe8cad875f88eaf 100644
+--- a/arch/arm/mach-tegra/sleep-tegra30.S
++++ b/arch/arm/mach-tegra/sleep-tegra30.S
+@@ -63,6 +63,7 @@
+ #define CLK_RESET_PLLP_RESHIFT_DEFAULT	0x3b
+ #define CLK_RESET_PLLP_RESHIFT_ENABLE	0x3
+ 
++#define CLK_RESET_CLK_ENB_H_CLR		0x32c
+ #define CLK_RESET_CLK_SOURCE_MSELECT	0x3b4
+ 
+ #define MSELECT_CLKM			(0x3 << 30)
+@@ -647,6 +648,7 @@ tegra_pll_state:
+  * copied into and executed from IRAM
+  * puts memory in self-refresh for LP0 and LP1
+  */
++	.globl tegra30_tear_down_core
+ tegra30_tear_down_core:
+ 	bl	tegra30_sdram_self_refresh
+ 	bl	tegra30_switch_cpu_to_clk32k
+@@ -901,6 +903,30 @@ pmc_io_dpd_skip:
+ 	ret	lr
+ 
+ 	.ltorg
++#if defined(CONFIG_ARCH_TEGRA_124_SOC) && defined(CONFIG_ARM_PSCI_FW) && \
++	!defined(CONFIG_THUMB2_KERNEL)
++/*
++ * TLK registers MC_CLK_STOP and CORE_STOP together. Only the latter
++ * enters LP1. The monitor supplies the same r4-r7 as the native path.
++ * Keep the two callbacks distinct even though Linux requests only LP1.
++ */
++	.arm
++	.globl tegra124_stop_mc_clk
++tegra124_stop_mc_clk:
++	bl	tegra30_sdram_self_refresh
++	mov	r0, #(1 << 25)			@ gate EMC
++	str	r0, [r5, #CLK_RESET_CLK_ENB_H_CLR]
++	store_pll_state r0, r1, r5, CLK_RESET_PLLM_BASE, PLLM_STORE_MASK
++	store_pllm_pmc_state r0, r1, r4
++	ldr	r0, [r4, #PMC_PLLP_WB0_OVERRIDE]
++	bic	r0, r0, #(1 << 12)
++	str	r0, [r4, #PMC_PLLP_WB0_OVERRIDE]
++	ldr	r0, [r5, #CLK_RESET_PLLM_BASE]
++	bic	r0, r0, #(1 << 30)
++	str	r0, [r5, #CLK_RESET_PLLM_BASE]
++	b	tegra30_enter_sleep
++#endif
++
+ /* dummy symbol for end of IRAM */
+ 	.align L1_CACHE_SHIFT
+ 	.global tegra30_iram_end

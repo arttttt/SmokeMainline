@@ -56,3 +56,4 @@ patches/power-supply/0048-arm-tegra-mocha-ina231.patch
 
 patches/suspend/0049-arm-tegra-propagate-suspend-aborts.patch
 patches/suspend/0050-arm-tegra124-retain-warmboot-image.patch
+patches/suspend/0051-arm-tegra124-tlk-lp1.patch
