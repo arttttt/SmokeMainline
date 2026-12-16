@@ -94,7 +94,8 @@ int main(void)
 	/* Inherit MaxPower from the kernel. USB core applies it at SET_CONFIGURATION. */
 	directory("configs/c.1");
 	directory("functions/ffs.charge");
-	if (symlink("../../functions/ffs.charge", "configs/c.1/ffs.charge") && errno != EEXIST)
+	/* configfs resolves the target at link creation against the caller's cwd. */
+	if (symlink("functions/ffs.charge", "configs/c.1/ffs.charge") && errno != EEXIST)
 		err(1, "link charge function");
 	if (mount("charge", runtime, "functionfs", MS_NODEV | MS_NOSUID | MS_NOEXEC, NULL))
 		err(1, "functionfs");
