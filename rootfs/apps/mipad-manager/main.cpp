@@ -48,7 +48,7 @@ static GtkWidget *kernel_version, *mesa_version;
 static string running_kernel;
 static GtkWindow *window;
 static AdwViewStack *stack;
-static GtkWidget *check_button, *spinner, *headline, *note, *restart_menu;
+static GtkWidget *check_button, *headline, *note, *restart_menu;
 static GtkWidget *buttons[3], *states[3], *local[3], *details[3], *notes[3];
 static GtkWidget *progress[3];
 static GDataInputStream *transfer;
@@ -66,6 +66,7 @@ static GtkWidget *caption(const string &value, const char *style) {
 }
 static void set(GtkWidget *item, const string &value) {
     gtk_label_set_text(GTK_LABEL(item), value.c_str());
+    if (item == note) gtk_widget_set_visible(item, !value.empty());
 }
 static GtkWidget *icon(const char *name) {
     auto img = gtk_image_new_from_icon_name(name);
@@ -215,8 +216,6 @@ static void display_status() {
         : unknown ? _("tab.updates") : _("status.current"));
     gtk_widget_set_sensitive(check_button, !busy);
     if (restart_menu) gtk_widget_set_sensitive(restart_menu, !busy);
-    gtk_spinner_set_spinning(GTK_SPINNER(spinner), busy && !transfer);
-    gtk_widget_set_visible(spinner, busy && !transfer);
 }
 
 static string install_error(UpdateIssue issue, const Battery &battery) {
@@ -255,10 +254,8 @@ static void received(GObject *source, GAsyncResult *result, gpointer data) {
         G_DATA_INPUT_STREAM(source), result, nullptr, nullptr);
     if (source != G_OBJECT(transfer) || !line) return;
     guint64 percent;
-    if (g_ascii_string_to_unsigned(line, 10, 0, 100, &percent, nullptr)) {
+    if (g_ascii_string_to_unsigned(line, 10, 0, 100, &percent, nullptr))
         gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(data), percent / 100.);
-        set(note, percent == 100 ? string(_("updates.verifying")) : units(_("unit.download"), percent));
-    }
     g_data_input_stream_read_line_async(transfer, G_PRIORITY_DEFAULT, nullptr, received, data);
 }
 
@@ -280,6 +277,7 @@ static void finished(GObject *source, GAsyncResult *result, gpointer data) {
     display_status();
     auto issue = static_cast<UpdateIssue>(code);
     if (index < 0) {
+        gtk_button_set_label(GTK_BUTTON(check_button), _("action.check"));
         if (ok) set(note, {});
         else if (code == 1 || issue == UpdateIssue::download) set(note, _("updates.network_error"));
         else set(note, install_error(issue, read_battery()));
@@ -308,13 +306,13 @@ static void run(int index) {
     if (!task) { set(note, _("updates.launch_error")); return; }
     busy = true;
     gtk_window_set_deletable(window, false);
+    set(note, {});
     if (index < 0) {
-        set(note, _("updates.checking"));
+        gtk_button_set_label(GTK_BUTTON(check_button), _("updates.checking"));
     } else {
         transfer = g_data_input_stream_new(g_subprocess_get_stdout_pipe(task));
         gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(progress[index]), 0.);
         gtk_widget_set_visible(progress[index], true);
-        set(note, units(_("unit.download"), 0));
         g_data_input_stream_read_line_async(transfer, G_PRIORITY_DEFAULT, nullptr, received, progress[index]);
     }
     display_status();
@@ -407,9 +405,8 @@ static GtkWidget *updates() {
     gtk_widget_set_halign(check_button, GTK_ALIGN_CENTER);
     g_signal_connect(check_button, "clicked", G_CALLBACK(+[](GtkButton *, gpointer) { run(-1); }), nullptr);
     add(page, check_button);
-    spinner = gtk_spinner_new();
-    add(page, spinner);
     note = caption({}, "dim-label");
+    gtk_widget_set_visible(note, false);
     gtk_label_set_xalign(GTK_LABEL(note), 0.5);
     add(page, note);
     display_status();

@@ -170,12 +170,6 @@ msgstr "Could not start the update service."
 msgid "updates.checking"
 msgstr "Checking…"
 
-msgid "unit.download"
-msgstr "Downloading… %s%"
-
-msgid "updates.verifying"
-msgstr "Download complete. Verifying the package…"
-
 msgid "updates.confirm_manager"
 msgstr "MiPad Manager will restart. Your tablet will stay on."
 
