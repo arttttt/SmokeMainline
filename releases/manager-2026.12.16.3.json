@@ -1,0 +1,12 @@
+{
+  "en": [
+    "Kernel and Mesa cards, release notes and notifications now show the component version. New builds of the same version are marked separately.",
+    "A thin bar inside the active card tracks the downloaded bytes.",
+    "Tapping a version, status or release note no longer places a text cursor."
+  ],
+  "ru": [
+    "Карточки ядра и Mesa, список изменений и уведомления показывают версию компонента. Новая сборка той же версии помечена отдельно.",
+    "Тонкая полоса в нижней части карточки показывает, какая часть файла уже скачана.",
+    "При касании версии, статуса или списка изменений больше не появляется текстовый курсор."
+  ]
+}

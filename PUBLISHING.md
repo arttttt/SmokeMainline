@@ -63,7 +63,10 @@ go to stderr. A nonzero exit means the operation needs attention.
 Versions follow the UTC day. A second manager release on the same day
 gets `manager-2026.12.16.1` and Debian package version `2026.12.16.1`.
 Each component counts separately. Kernel and Mesa retain their native
-package versions. Only the full installer requests GitHub's Latest badge
+package versions in signed manifests. GitHub titles and MiPad Manager
+show the upstream Linux and Mesa versions. The calendar tag identifies
+the release even when another build uses the same upstream version.
+Only the full installer requests GitHub's Latest badge
 in SmokeMainline. OrangeFox is installed separately.
 
 ## Prerequisites

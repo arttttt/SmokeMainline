@@ -74,6 +74,9 @@ msgstr "Installed"
 msgid "status.available"
 msgstr "Available"
 
+msgid "status.new_build"
+msgstr "New build"
+
 msgid "updates.changes"
 msgstr "What's new"
 
@@ -167,8 +170,11 @@ msgstr "Could not start the update service."
 msgid "updates.checking"
 msgstr "Checking…"
 
-msgid "updates.downloading"
-msgstr "Downloading and verifying…"
+msgid "unit.download"
+msgstr "Downloading… %s%"
+
+msgid "updates.verifying"
+msgstr "Download complete. Verifying the package…"
 
 msgid "updates.confirm_manager"
 msgstr "MiPad Manager will restart. Your tablet will stay on."

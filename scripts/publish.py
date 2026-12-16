@@ -218,6 +218,19 @@ def check_peer(api, kind, peer):
             'A pinned peer must already be published on its channel')
 
 
+def display_version(name, version):
+    if name in ('kernel', 'smokemainline-kernel'):
+        return version.partition('-smoke-')[0]
+    if name in ('mesa', 'mesa-libgallium'):
+        return version.partition('-0smoke')[0]
+    return version
+
+
+def release_title(kind, tag, versions):
+    version = pkg.calendar_version(kind, tag) if kind == 'debian' else display_version(kind, versions[kind])
+    return f'{TITLES[kind]} {version}'
+
+
 def release_text(changes):
     sections = []
     for lang, title in [('en', "What's new"), ('ru', 'Что нового')]:
@@ -271,11 +284,12 @@ def prepare(kind, api, peer='*', notes_file=None, interactive=False):
         versions = package(directory, kind, tag, commits, current, peer, manager, changes)
         metadata = files(directory)
         require(all(0 < f['size'] < 2**31 for f in metadata.values()), 'Invalid GitHub asset size')
-        notes = release_text(changes) + '\n'.join(f'- {n} `{v}`' for n, v in versions.items())
+        notes = release_text(changes) + '\n'.join(
+            f'- {n} `{display_version(n, v)}`' for n, v in versions.items())
         notes += '\n\n' + '\n'.join(f'- [{n} source](https://github.com/{pkg.OWNER}/{n}/tree/{sha})'
                                     for n, sha in commits.items())
         plan = dict(id=tag, component=kind, tag=tag, repo=api.repo, commit=commit, sources=commits,
-                    title=TITLES[kind] + ' ' + pkg.calendar_version(kind, tag),
+                    title=release_title(kind, tag, versions),
                     versions=versions, peer=peer, files=metadata, notes=notes, changes=changes, status='uploading')
         if kind != 'debian':
             doc = pkg.verify_catalog((directory / 'latest.json').read_bytes(), kind)

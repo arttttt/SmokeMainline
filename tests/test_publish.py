@@ -141,6 +141,16 @@ class ReleaseTest(unittest.TestCase):
             raise AssertionError(kind)
         (dest / 'SHA256SUMS').write_text(''.join(f'{pkg.digest(p)}  {p.name}\n' for p in dest.iterdir()))
 
+    def test_component_titles_keep_package_ids_out_of_public_versions(self):
+        mesa = '26.3.2-0smoke1797368668.1797290217'
+        kernel = '7.3.9-smoke-d5d7db6e0264'
+        self.assertEqual(publish.release_title('mesa', '2026.12.16', {'mesa': mesa}), 'SmokeMesa 26.3.2')
+        self.assertEqual(publish.release_title('kernel', 'kernel-2026.12.16', {'kernel': kernel}),
+                         'SmokeMainline Kernel 7.3.9')
+        self.assertEqual(publish.display_version('mesa-libgallium', mesa), '26.3.2')
+        self.assertEqual(publish.display_version('smokemainline-kernel', kernel), '7.3.9')
+        self.assertEqual(publish.display_version('manager', '2026.12.16.3'), '2026.12.16.3')
+
     def test_notes_are_signed_and_shown_in_github(self):
         plan = publish.run(['prepare', 'manager', '--notes', str(self.notes)])
         expected = json.loads(self.notes.read_text())
