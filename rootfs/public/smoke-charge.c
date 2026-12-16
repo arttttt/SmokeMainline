@@ -80,6 +80,8 @@ int main(void)
 	if (glob("/sys/class/udc/*", 0, NULL, &udcs) || udcs.gl_pathc != 1)
 		errx(1, "expected one USB device controller");
 
+	if (chdir("/sys/kernel/config/usb_gadget"))
+		err(1, "USB configfs");
 	directory("charge");
 	if (chdir("charge"))
 		err(1, "charge");
