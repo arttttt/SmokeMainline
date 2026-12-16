@@ -2,17 +2,20 @@
 # SPDX-License-Identifier: GPL-2.0-only
 set -eu
 export DEBIAN_FRONTEND=noninteractive
-dpkg -i /smokemainline-kernel.deb /mipad-manager.deb
-mesa="libegl-mesa0 libgbm1 libgl1-mesa-dri libglx-mesa0 mesa-libgallium"
-protected="$mesa smokemainline-kernel"
+dpkg -i /smokemainline-kernel.deb /mipad-manager.deb /system-packages/*.deb
+set -- libegl-mesa0 libgbm1 libgl1-mesa-dri libglx-mesa0 mesa-libgallium
 dpkg-query -W -f='${Package}\t${Version}\t${source:Package}\n' > /usr/share/smokemainline/packages.tsv
-for pkg in $mesa; do
+for pkg in "$@"; do
     test "$(dpkg-query -W -f='${source:Package}' "$pkg")" = smokemesa
 done
 awk '$3 == "mesa" || $1 ~ /^linux-image-/ { exit 1 }
      $3 == "smokemesa" { count++ } END { if (count != 5) exit 1 }' /usr/share/smokemainline/packages.tsv
-apt-mark hold $protected
-printf '%s\n' $protected | sort > /usr/share/smokemainline/held
+set -- "$@" smokemainline-kernel
+while read -r name version; do
+    if [ "$version" != remove ]; then set -- "$@" "$name"; fi
+done < /system-packages/packages
+apt-mark hold "$@"
+printf '%s\n' "$@" | sort > /usr/share/smokemainline/held
 apt-mark showhold | cut -d: -f1 | sort | cmp - /usr/share/smokemainline/held
 test -x /usr/lib/systemd/systemd-growfs
 test -x /usr/bin/btmgmt

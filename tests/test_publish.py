@@ -20,9 +20,10 @@ import publish
 from github_releases import GitHub
 
 
-def manager_deb(version):
+def manager_deb(version, name="mipad-manager"):
     # Small ar fixture using the same metadata format as our armhf build.
-    data = f'Package: mipad-manager\nVersion: {version}\nArchitecture: armhf\n'.encode()
+    source = 'smokemainline-system' if name.startswith('smokemainline-system') else name
+    data = f'Package: {name}\nSource: {source}\nVersion: {version}\nArchitecture: armhf\n'.encode()
     control = io.BytesIO()
     with tarfile.open(fileobj=control, mode='w:xz') as ar:
         entry = tarfile.TarInfo('./control')
@@ -130,12 +131,19 @@ class ReleaseTest(unittest.TestCase):
         self.builds += 1
         if kind == 'manager':
             (dest / 'mipad-manager.deb').write_bytes(manager_deb(pkg.calendar_version(kind, tag)))
+        elif kind == 'system':
+            version = pkg.calendar_version(kind, tag)
+            names = [pkg.SYSTEM, pkg.SYSTEM + '-usb-charge']
+            (dest / 'packages').write_text(''.join(f'{name} {version}\n' for name in names))
+            for name in names:
+                (dest / (name + '.deb')).write_bytes(manager_deb(version, name))
         elif kind == 'debian':
             (dest / 'SmokeMainline-mocha.zip').write_bytes(b'installer')
             (dest / 'INSTALL.md').write_text('guide')
             (dest / 'recipe-commit').write_text(commits['SmokeMainline'])
             (dest / 'mesa-revision').write_text('patches ' + commits['SmokeMesa'])
             (dest / 'packages.tsv').write_text('mipad-manager\t2026.01.01\tmanager\n'
+                    'smokemainline-system\t2026.01.01\tsmokemainline-system\n'
                     'smokemainline-kernel\t7.3.9-smoke-aaa\tkernel\nmesa-libgallium\t26.3.2\tmesa\n')
         else:
             raise AssertionError(kind)
@@ -197,6 +205,21 @@ class ReleaseTest(unittest.TestCase):
         _, doc = publish.channel_info(self.api, 'manager')
         self.assertEqual(doc['tag'], draft['id'])
         self.assertEqual(doc['version'], draft['versions']['manager'])
+
+    def test_system_channel_and_managed_packages(self):
+        plan = publish.run(['prepare', 'system'])
+        name = 'smokemainline-system-usb-charge'
+        self.assertEqual(set(plan['files']), {'smokemainline-system.deb', name + '.deb', 'latest.json'})
+        publish.run(['publish', plan['id']])
+        _, doc = publish.channel_info(self.api, 'system')
+        self.assertIsNone(self.api.channel('manager'))
+        item, = doc['packages']
+        self.assertEqual(item['sha256'], plan['files'][name + '.deb']['sha256'])
+        for bad in ([], [item, item], [dict(item, name='libc6')], [dict(item, sha256='a'*64)]):
+            with self.assertRaises(ValueError):
+                publish.check_system_changes(doc, {'packages': bad})
+        publish.check_system_changes(doc, {'packages': [{'name': name, 'version': 'remove'}]})
+        publish.check_system_changes(doc, {'packages': [dict(item, version='2099.01.01')]})
 
     def test_installer_is_independent(self):
         draft = publish.run(['prepare', 'debian'])

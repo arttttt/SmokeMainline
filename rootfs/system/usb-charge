@@ -1,0 +1,26 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+set -eu
+root=$1
+unit=/usr/lib/systemd/system
+mkdir -p "$root/usr/libexec" "$root$unit/multi-user.target.wants"
+cc -Os -Wall -Wextra -Werror -s -o "$root/usr/libexec/smoke-charge" /public/smoke-charge.c
+install -m644 /public/smoke-charge.service "$root$unit/"
+ln -s ../smoke-charge.service "$root$unit/multi-user.target.wants/smoke-charge.service"
+echo 'USB charging enumeration for the Xiaomi Mi Pad'
+# The first local installer copied these two files outside dpkg. Only retire
+# that exact pair. Leave administrator overrides and masks alone.
+cat > "$root/DEBIAN/postinst" <<'MIGRATE'
+#!/bin/sh
+set -eu
+unit=/etc/systemd/system/smoke-charge.service
+link=/etc/systemd/system/multi-user.target.wants/smoke-charge.service
+program=/usr/local/libexec/smoke-charge
+[ "$1" = configure ] && [ -f "$unit" ] && [ -f "$program" ] || exit 0
+[ ! -L "$unit" ] && [ ! -L "$program" ] || exit 0
+[ "$(sha256sum "$unit")" = "4ef409f55993ce130b55033fec60cd5d3f82dc25a678e94b0ac105204061f129  $unit" ] || exit 0
+[ "$(sha256sum "$program")" = "1d4d739f4742f20a80304292dd538f3758e04126c29d1264d6278a58abd078e8  $program" ] || exit 0
+if [ "$(readlink "$link" || true)" = ../smoke-charge.service ]; then rm "$link"; fi
+rm "$unit" "$program"
+MIGRATE
+chmod 755 "$root/DEBIAN/postinst"

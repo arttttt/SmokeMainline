@@ -43,10 +43,14 @@ RUN --mount=type=bind,from=tools,source=/usr/bin/qemu-arm-static,target=/usr/bin
         libcurl4-openssl-dev libjson-glib-dev libssl-dev libarchive-dev \
     && rm -rf /var/lib/apt/lists/*
 
-FROM manager-tools AS charging
-COPY public/smoke-charge.c /smoke-charge.c
+FROM manager-tools AS system-packages
+COPY public/smoke-charge.c public/smoke-charge.service /public/
+COPY system/ /system/
 RUN --mount=type=bind,from=tools,source=/usr/bin/qemu-arm-static,target=/usr/bin/qemu-arm-static \
-    cc -Os -Wall -Wextra -Werror -s -o /smoke-charge /smoke-charge.c
+    cd /system && sh build
+
+FROM scratch AS system-export
+COPY --from=system-packages /out/ /
 
 FROM manager-tools AS manager
 COPY apps/mipad-manager/ /manager/
@@ -79,11 +83,10 @@ COPY public/configure /tmp/configure
 RUN --mount=type=bind,from=tools,source=/usr/bin/qemu-arm-static,target=/usr/bin/qemu-arm-static \
     --mount=type=bind,from=kernel,source=/smokemainline-kernel.deb,target=/smokemainline-kernel.deb \
     --mount=type=bind,from=manager-input,source=/mipad-manager.deb,target=/mipad-manager.deb \
+    --mount=type=bind,from=system-packages,source=/out,target=/system-packages \
     sh /tmp/configure && rm /tmp/configure
 
 FROM configured AS radio
-COPY --from=charging /smoke-charge /usr/local/libexec/smoke-charge
-COPY public/smoke-charge.service /etc/systemd/system/
 COPY public/smoke-radio.service public/smoke-wifi.service public/smoke-bt-address.service /etc/systemd/system/
 COPY public/bluetooth.conf /etc/systemd/system/bluetooth.service.d/address.conf
 COPY --chmod=0755 public/conn_init public/smoke-bt-address /usr/local/libexec/
@@ -100,7 +103,6 @@ RUN --mount=type=bind,from=tools,source=/usr/bin/qemu-arm-static,target=/usr/bin
     done; \
     test -x /usr/bin/hciconfig; test -x /usr/sbin/modprobe; \
     cd /etc/systemd/system/multi-user.target.wants; \
-    ln -s ../smoke-charge.service smoke-charge.service; \
     ln -s ../smoke-wifi.service smoke-wifi.service; \
     ln -s ../smoke-radio.service smoke-radio.service
 

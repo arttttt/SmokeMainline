@@ -1,0 +1,45 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Run in the armhf build container. Each recipe owns one dpkg package.
+set -eu
+export LC_ALL=C
+mkdir /out
+: >/tmp/managed
+build() (
+    name=$1 version=$2
+    root="/tmp/$name"
+    mkdir -p "$root/DEBIAN"
+    if [ "$name" = smokemainline-system ]; then
+        install -Dm644 /tmp/managed "$root/usr/share/smokemainline/system-packages"
+        echo 'SmokeMainline system package inventory' > /tmp/description
+    else
+        sh "./${name#smokemainline-system-}" "$root" > /tmp/description
+    fi
+    cat > "$root/DEBIAN/control" <<CONTROL
+Package: $name
+Source: smokemainline-system
+Version: $version
+Architecture: armhf
+Maintainer: SmokeMainline <noreply@users.noreply.github.com>
+Section: admin
+Priority: optional
+Depends: libc6, systemd
+Description: $(cat /tmp/description)
+CONTROL
+    SOURCE_DATE_EPOCH=$(date -u -d "$(echo "$version" | cut -c1-10 | tr . -)" +%s)
+    export SOURCE_DATE_EPOCH
+    find "$root" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
+    dpkg-deb --root-owner-group -Zxz -z3 --build "$root" "/out/$name.deb"
+)
+while read -r name version; do
+    case "$name" in
+        smokemainline-system) catalog=$version; continue ;;
+        smokemainline-system-*) ;;
+        *) exit 1 ;;
+    esac
+    [ "$version" != remove ] || continue
+    build "$name" "$version"
+    echo "$name $version" >>/tmp/managed
+done < packages
+build smokemainline-system "$catalog"
+cp packages /out/packages

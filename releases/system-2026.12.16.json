@@ -1,0 +1,4 @@
+{
+  "en": ["Add USB charging support for computer ports without enabling file transfer, a network interface or remote access."],
+  "ru": ["Добавлена служба для зарядки от USB-порта компьютера. Передача файлов, сетевой интерфейс и удалённый доступ остаются выключенными."]
+}
