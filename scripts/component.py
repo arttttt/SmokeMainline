@@ -7,9 +7,12 @@ import hashlib
 import json
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import tempfile
 import zipfile
+
+import bootimg
 
 PUBLIC = Path(__file__).resolve().parents[1] / 'rootfs/apps/mipad-manager/release.pub'
 MESA = ('libegl-mesa0', 'libgbm1', 'libgl1-mesa-dri', 'libglx-mesa0', 'mesa-libgallium')
@@ -31,6 +34,24 @@ def checked(directory, name):
     if paths[name] != digest(file):
         raise ValueError(f'Checksum failed for {file}')
     return file
+
+
+def kernel_image(directory):
+    """Validate the three independently loadable sections before signing."""
+    image = checked(directory, 'boot.img').read_bytes()
+    if not bootimg.PAGE <= len(image) <= bootimg.MAX_SIZE:
+        raise ValueError('Unexpected kernel image size')
+    kernel, _, ramdisk, _, second, _, _, page, tree = struct.unpack_from('<9I', image, 8)
+    if page != bootimg.PAGE or second or not all((kernel, ramdisk, tree)):
+        raise ValueError('Expected a separate kernel, initramfs and DTB')
+    parts = []
+    offset = page
+    for size in (kernel, ramdisk, tree):
+        parts.append(image[offset:offset + size])
+        offset += (size + page - 1) // page * page
+    bootimg.verify(image, *parts, bootimg.PUBLIC_ARGS)
+    bootimg.validate_payloads(parts[0], parts[2])
+    return image
 
 
 def pack(args, directory):
@@ -58,8 +79,9 @@ def pack(args, directory):
             if checked(source, 'kernel-release').read_text().strip() != version:
                 raise ValueError('Kernel module version mismatch')
             with zipfile.ZipFile(asset, 'x') as archive:
-                for filename in ('boot.img', 'smokemainline-kernel.deb'):
-                    archive.write(checked(source, filename), filename)
+                archive.writestr('boot.img', kernel_image(source))
+                modules = 'smokemainline-kernel.deb'
+                archive.write(checked(source, modules), modules)
         else:
             version = packages['mipad-manager']
             asset = directory / 'mipad-manager.deb'
