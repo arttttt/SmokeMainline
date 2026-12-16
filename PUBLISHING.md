@@ -43,10 +43,12 @@ in SmokeMainline. OrangeFox is installed separately.
 - On the Mac use Python 3.11+, OpenSSL 3+, Git and SSH. Keep clean
   `SmokeMainline` and `SmokeMesa` checkouts side by side on `patches`.
   Push the intended commits to their original repositories first.
-- Provide `SMOKE_GITHUB_TOKEN` through the process environment.
-  `GITHUB_TOKEN` is the fallback. Use GitHub [release access](https://docs.github.com/en/rest/releases/releases#create-a-release)
-  with `Contents: write` for the intended repositories. Keep credentials out of commands,
-  logs and build files. The publisher uses HTTPS directly.
+- Use the existing Git HTTPS login on the Mac for the two GitHub
+  repositories. The publisher asks Git's credential helper for the exact
+  origin without a login prompt. It uses the GitHub REST API directly.
+  To override the Git login, supply `SMOKE_GITHUB_TOKEN` or `GITHUB_TOKEN`
+  through the process environment. The account needs [release access](https://docs.github.com/en/rest/releases/releases#create-a-release)
+  with `Contents: write`. Keep credentials out of commands and build files.
 - Keep the private Ed25519 signing key at
   `~/.config/smokemainline/release-ed25519.pem` with mode 0600.
   It must match [the public key](rootfs/apps/mipad-manager/release.pub)

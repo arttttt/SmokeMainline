@@ -246,6 +246,19 @@ class ReleaseTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'mutable'):
                 api.channel('manager')
 
+    def test_mutable_repo_responses(self):
+        api = GitHub('manager', 'fixture')
+        for disabled in (None, {'enabled': False, 'enforced_by_owner': False}):
+            with patch.object(api, 'request', side_effect=[{'permissions': {'admin': True}}, disabled]):
+                api.check_channel_creation()
+
+    def test_git_fallback_only_for_the_expected_remote(self):
+        with patch('github_releases.subprocess.check_output', return_value='https://example.invalid/repo'), \
+                patch('github_releases.subprocess.run') as helper:
+            with self.assertRaisesRegex(ValueError, 'HTTPS remote'):
+                GitHub('manager', '')
+            helper.assert_not_called()
+
     def test_same_day_is_separate_for_each_kind(self):
         self.api.tags_today = lambda first: [first + '.8', first + '.10', 'kernel-channel']
         draft = publish.run(['prepare', 'manager'])

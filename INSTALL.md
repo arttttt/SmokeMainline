@@ -1,7 +1,9 @@
 # SmokeMainline · Debian 13 with GNOME on Xiaomi Mi Pad
 
 This guide covers the first-generation Xiaomi Mi Pad with Tegra K1 (`mocha`).
-The installer is still being tested. There is no public release yet.
+Use the guide, `SmokeMainline-mocha.zip` and `SHA256SUMS` from the same
+[Debian release](https://github.com/arttttt/SmokeMainline/releases).
+Look for a tag starting with `debian-`.
 
 > **A full installation erases all internal storage, including photos and
 > applications.** Back up your files to a computer. Save a copy of the BKB
@@ -109,8 +111,12 @@ APT also blocks attempts to replace the graphics stack with local packages.
 If an application requires an incompatible Mesa version, save the dependency
 error message.
 
-The kernel, graphics stack and MiPad Manager will have separate update
-packages. Reinstalling the full ZIP erases your files and user accounts.
+Open **MiPad Manager** and select **Check for updates**. You can update
+the kernel, SmokeMesa and the manager independently. Save your work and
+connect power before updating the kernel or graphics stack. These updates
+restart the tablet. Updating the manager only restarts the app.
+
+**Reinstalling the full ZIP erases your files and user accounts.**
 
 The public kernel disables the UART-D debug console. The public image contains
 no SSH server or developer keys.

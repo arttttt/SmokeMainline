@@ -3,11 +3,33 @@
 import hashlib
 import http.client
 import json
+import os
+import subprocess
 from pathlib import Path
 from urllib.parse import quote
 from urllib.request import HTTPRedirectHandler, build_opener
 
 import component
+
+
+def from_git(kind):
+    """Ask the configured Git helper for this repository without opening a login prompt."""
+    repo = component.repository(kind)
+    path = Path(__file__).resolve().parents[1]
+    if kind == 'mesa':
+        path = path.parent / 'SmokeMesa'
+    url = 'https://github.com/' + repo
+    cmd = ['git', '-C', str(path)]
+    origin = subprocess.check_output(cmd + ['remote', 'get-url', 'origin'], text=True).strip()
+    if origin.removesuffix('.git') != url:
+        raise ValueError(f'Expected the HTTPS remote for {repo}')
+    result = subprocess.run(cmd + ['credential', 'fill'], input=f'url={origin}\n\n',
+                            capture_output=True, text=True,
+                            env=dict(os.environ, GIT_TERMINAL_PROMPT='0', GCM_INTERACTIVE='never'))
+    if result.returncode:
+        return ''
+    fields = dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
+    return fields.get('password', '') if fields.get('host') == 'github.com' else ''
 
 
 class HTTPSOnly(HTTPRedirectHandler):
@@ -19,8 +41,9 @@ class HTTPSOnly(HTTPRedirectHandler):
 
 class GitHub:
     def __init__(self, kind, token):
+        token = token or from_git(kind)
         if not token:
-            raise ValueError('Set SMOKE_GITHUB_TOKEN for release access on the Mac')
+            raise ValueError('Use GitHub HTTPS login for this checkout or set SMOKE_GITHUB_TOKEN')
         self.kind = kind
         self.repo = component.repository(kind)
         self._token = token
@@ -114,7 +137,8 @@ class GitHub:
         info = self.request('GET', '')
         if not info.get('permissions', {}).get('admin'):
             raise RuntimeError('Have the repo admin create the mutable channel prerelease first')
-        if self.request('GET', '/immutable-releases', missing=True) is not None:
+        state = self.request('GET', '/immutable-releases', missing=True)
+        if state is not None and state.get('enabled') is not False:
             raise RuntimeError('Cannot create a mutable channel in an immutable repository')
 
     @staticmethod
