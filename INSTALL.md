@@ -19,7 +19,8 @@ The installer is still being tested. There is no public release yet.
    SHA-256 checksum with the published value. Use
    `sha256sum SmokeMainline-mocha.zip` on Linux or
    `shasum -a 256 SmokeMainline-mocha.zip` on macOS. Stop if they differ.
-4. Copy the ZIP to a partitioned microSD card without extracting it. The
+4. Copy the ZIP to a partitioned microSD card without extracting it, or
+   follow [Install without a microSD card](#install-without-a-microsd-card). The
    installer refuses to run from internal storage because it overwrites that
    storage during installation.
 
@@ -37,6 +38,29 @@ The installer is still being tested. There is no public release yet.
 5. Wait for GNOME Initial Setup. Choose a language and keyboard layout,
    create your account and set a password. The on-screen keyboard is enabled
    and display scaling is set to 200%.
+
+### Install without a microSD card
+
+Start OrangeFox and connect the tablet to your computer. Leave OrangeFox
+on the main screen. This method copies the entire archive to recovery RAM
+so the USB connection is no longer needed to read the ZIP during installation.
+Use Android SDK Platform Tools and replace `SERIAL` with the serial number
+shown by `adb devices -l`. Check that the selected tablet is in recovery.
+
+```sh
+adb -s SERIAL shell df -h /tmp
+adb -s SERIAL push SmokeMainline-mocha.zip /tmp/SmokeMainline-mocha.zip
+adb -s SERIAL shell sha256sum /tmp/SmokeMainline-mocha.zip
+```
+
+Stop if there is insufficient space or if the checksum differs from the
+published value. **The following command erases userdata** and installs
+Debian on the internal eMMC. Wait for OrangeFox to confirm success before
+selecting **Reboot → System**.
+
+```sh
+adb -s SERIAL shell twrp install /tmp/SmokeMainline-mocha.zip
+```
 
 ### Firmware and the first boot
 

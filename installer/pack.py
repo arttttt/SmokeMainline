@@ -87,7 +87,8 @@ def package(stage, raw, output):
         for name, data in files.items():
             archive.writestr('install/firmware-update/' + name, data)
 
-        script = (HERE / 'update-binary').read_text()
+        # Recovery uses an English-only console. Keep localized catalogs in Debian.
+        script = (HERE / 'update-binary').read_text(encoding='ascii')
         fields = {
             'CHUNKS': number, 'ROOT_MIB': size // MIB, 'ROOT_SHA': root.hexdigest(),
             'BOOT_SIZE': len(boot), 'BOOT_SHA': digest(boot),

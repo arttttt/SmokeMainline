@@ -11,7 +11,7 @@ tmp=$(mktemp -d /tmp/smoke.XXXXXX)
 trap 'rm -rf "$tmp"' EXIT
 
 ui() { printf 'ui_print %s\nui_print\n' "$*" > "$out"; }
-fail() { ui "Ошибка / Error: $*"; exit 1; }
+fail() { ui "Error: $*"; exit 1; }
 progress() { printf 'set_progress %s\n' "$1" > "$out"; }
 
 tos_size=@TOS_SIZE@
@@ -26,10 +26,10 @@ chunks=@CHUNKS@
 
 power() {
     capacity=$(cat /sys/class/power_supply/battery/capacity)
-    [ "$capacity" -ge 50 ] && [ "$capacity" -le 100 ] || fail "Зарядите до 50% / Charge to 50%"
+    [ "$capacity" -ge 50 ] && [ "$capacity" -le 100 ] || fail "Charge the battery to at least 50%"
     [ "$(cat /sys/class/power_supply/usb/online)" = 1 ] ||
         [ "$(cat /sys/class/power_supply/ac/online)" = 1 ] ||
-        fail "Подключите питание / Connect power"
+        fail "Connect power"
 }
 
 # Resolve partitions by name even on tablets with different partition counts.
@@ -85,14 +85,13 @@ case "$zip" in
         [ "$(stat -c %d "$zip")" = "$(stat -c %d /tmp)" ] || fail "Archive outside /tmp"
         awk '$5 == "/tmp" && $(NF-2) == "tmpfs" {ok=1} END {exit !ok}' \
             /proc/self/mountinfo || fail "No recovery tmpfs" ;;
-    *) fail "Используйте microSD / Use microSD or ADB sideload" ;;
+    *) fail "Use a microSD card or ADB sideload" ;;
 esac
 base=/dev/block/platform/sdhci-tegra.3/by-name
 [ -d "$base" ] || base=/dev/block/platform/700b0600.sdhci/by-name
 power
-ui "Установка Debian сотрёт все файлы во внутренней памяти."
 ui "Installing Debian will erase all files on internal storage."
-ui "Проверка файлов / Checking files"
+ui "Checking files"
 for tool in e2fsck resize2fs sha256sum unzip blockdev dd; do
     command -v "$tool" >/dev/null || fail "$tool"
 done
@@ -135,24 +134,23 @@ idle
 uda=$node
 power
 if [ "$installed_tos" != "$tos_sha" ]; then
-    ui "TOS · PSCI 0.2"
+    ui "Installing TOS with PSCI 0.2"
     write_image TOS "$tos_size" "$tos_sha"
 fi
 if [ "$stage" = 1 ]; then
-    ui "MIUI V9.2.4.0 · USP"
-    ui "При запуске планшет перезагрузится ещё раз. Не отключайте питание."
+    ui "Staging the MIUI V9.2.4.0 bootloader in USP"
     ui "One extra restart on first boot. Keep power connected."
     write_image USP "$blob_size" "$blob_sha"
 fi
 progress 0.35
 
-ui "Установка Debian / Installing Debian"
+ui "Installing Debian"
 part UDA "$((root_mib * 2048))"
 idle
 rootfs > "$uda" || fail "Debian write"
 sync
 progress 0.70
-ui "Проверка записи / Verifying Debian"
+ui "Verifying Debian"
 actual=$(dd if="$uda" bs=1048576 count="$root_mib" | sha256_stream) || fail "Read UDA"
 [ "$actual" = "$root_sha" ] || fail "Debian readback"
 e2fsck -pf "$uda" || fail "e2fsck"
@@ -162,4 +160,4 @@ progress 0.95
 write_image LNX "$boot_size" "$boot_sha"
 sync
 progress 1.0
-ui "Готово. Перезагрузитесь в систему. / Done. Reboot to System."
+ui "Installation complete. Reboot to System."
