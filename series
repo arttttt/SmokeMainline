@@ -23,7 +23,6 @@ patches/0022-drm-nouveau-wait-before-changing-placement.patch
 patches/0023-drm-nouveau-serialize-ltc-drain.patch
 patches/0024-drm-nouveau-gart-l2-ownership.patch
 patches/0025-drm-ttm-sync-streaming-swap.patch
-patches/0026-drm-nouveau-gart-rollback.patch
 patches/0027-drm-nouveau-cpu-access.patch
 patches/0028-thermal-tegra-use-hot-trip.patch
 patches/0029-drm-nouveau-gk20a-devfreq-cooling.patch
@@ -38,10 +37,8 @@ patches/0037-clk-tegra-dfll-range-step.patch
 patches/0038-memory-tegra124-gpu-latency.patch
 patches/0039-arm-dts-tegra124-mocha-radio-lpo.patch
 patches/0040-power-bq24190-charge-enable.patch
-patches/0041-drm-tegra-dsi-reset-inherited-hosts.patch
 patches/0042-power-bq27520g4-recover-ocv.patch
 patches/0043-usb-tegra-utmi-charger-detection.patch
-patches/0044-power-bq24190-input-state.patch
 patches/0045-arm-dts-mocha-usb-charger-supply.patch
 patches/0046-arm-tegra-mocha-battery-ratings.patch
 patches/0047-power-supply-battery-info-temperature-units.patch

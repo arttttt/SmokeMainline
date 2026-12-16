@@ -1,24 +1,52 @@
-From b382c0be7390eab98b7f7a2b010473408d4c169a Mon Sep 17 00:00:00 2001
 From: arttttt <artem-bambalov@yandex.ru>
-Date: Mon, 14 Dec 2026 21:56:56 +0200
-Subject: [PATCH] drm/tegra: dsi: Wait for the DC to stop before resetting
- inherited links
+Subject: [PATCH] drm/tegra: dsi: Stop inherited scanout before resetting both hosts
 
-Wait for the DC to latch the stop request before resetting DSI
-or changing the pad configuration. Bound the wait by two refresh
-periods. Save the scanout mode selected by the CRTC and restore it
-at the same time as the DSI route. Do not stop a shared head.
+The bootloader can leave both DSI hosts busy even after the display
+controller latches STOP. Power cycling the links alone leaves the
+host configuration intact and the panel can stay dark on first use.
 
-Resume both hosts before checking for an inherited stream. If the
-second host cannot resume, release the references on the first.
+Resume both hosts before inspecting the inherited stream. Avoid
+stopping a shared head. Wait up to two refresh periods for STOP in
+the active bank, disable both links and pulse their module resets
+before pad calibration. Preserve the software path if STOP cannot be
+confirmed or dedicated resets are unavailable. Restore the selected
+scanout mode together with the route, including after a timeout.
 
+Link: https://github.com/Insei/linux/commit/ca28d095c2a2589bc5e2eab7472699e07a773997
+Link: https://github.com/grate-driver/linux/commit/f1bd4063cfa9d1f418c0b9a58995050dd1127f83
+Original-commit: 37f4c17d45ce2861d70566bf2aed9debfabc8f76 (0018)
+Original-patch: b382c0be7390eab98b7f7a2b010473408d4c169a
+Original-commit: 6cebb0581c6aa357040d203f4ebb32f86f27b169 (0041)
+Original-patch: 159b5ab498459da5bdb1c506aea8c6f3886e7343
 Assisted-by: LLM
----
- drivers/gpu/drm/tegra/dsi.c | 85 +++++++++++++++++++++++++++++++------
- 1 file changed, 72 insertions(+), 13 deletions(-)
 
+diff --git a/drivers/gpu/drm/tegra/dc.c b/drivers/gpu/drm/tegra/dc.c
+index fefc3761a4bc7925b5a6355919dd4b8940a473f3..12017a45f50d9770ae3a31e9176499587cf1e1bf 100644
+--- a/drivers/gpu/drm/tegra/dc.c
++++ b/drivers/gpu/drm/tegra/dc.c
+@@ -2077,7 +2077,7 @@ static void tegra_dc_stop(struct tegra_dc *dc)
+ 	tegra_dc_commit(dc);
+ }
+ 
+-static bool tegra_dc_idle(struct tegra_dc *dc)
++bool tegra_dc_idle(struct tegra_dc *dc)
+ {
+ 	u32 value;
+ 
+diff --git a/drivers/gpu/drm/tegra/dc.h b/drivers/gpu/drm/tegra/dc.h
+index 0cb0515968b351e07cd4f0b827a36b239fbf743f..e70e047a78d3fe32a251323747993df5f3cff783 100644
+--- a/drivers/gpu/drm/tegra/dc.h
++++ b/drivers/gpu/drm/tegra/dc.h
+@@ -164,6 +164,7 @@ struct tegra_dc_window {
+ /* from dc.c */
+ bool tegra_dc_has_output(struct tegra_dc *dc, struct device *dev);
+ void tegra_dc_commit(struct tegra_dc *dc);
++bool tegra_dc_idle(struct tegra_dc *dc);
+ int tegra_dc_state_setup_clock(struct tegra_dc *dc,
+ 			       struct drm_crtc_state *crtc_state,
+ 			       struct clk *clk, unsigned long pclk,
 diff --git a/drivers/gpu/drm/tegra/dsi.c b/drivers/gpu/drm/tegra/dsi.c
-index cb88aafbd36f20814a3d67c744cdea6187cd1d2e..b598c0a05feafd24514ea3afb10af123b8fa002a 100644
+index cb88aafbd36f20814a3d67c744cdea6187cd1d2e..dd816b41695216d22629316b759072b3feff332c 100644
 --- a/drivers/gpu/drm/tegra/dsi.c
 +++ b/drivers/gpu/drm/tegra/dsi.c
 @@ -7,6 +7,7 @@
@@ -29,7 +57,7 @@ index cb88aafbd36f20814a3d67c744cdea6187cd1d2e..b598c0a05feafd24514ea3afb10af123
  #include <linux/module.h>
  #include <linux/of.h>
  #include <linux/of_platform.h>
-@@ -910,16 +911,54 @@ static int tegra_dsi_prepare(struct tegra_dsi *dsi)
+@@ -910,16 +911,86 @@ static int tegra_dsi_prepare(struct tegra_dsi *dsi)
  		dev_err(dsi->dev, "failed to enable MIPI calibration: %d\n",
  			err);
  
@@ -56,20 +84,21 @@ index cb88aafbd36f20814a3d67c744cdea6187cd1d2e..b598c0a05feafd24514ea3afb10af123
 + * encoder first can remove the frame boundary needed to apply the request.
 + * Save the CRTC mode for the commit that reconnects the DSI route.
 + */
-+static u32 tegra_dsi_stop_dc(struct tegra_dc *dc, struct drm_crtc *crtc)
++static bool tegra_dsi_stop_dc(struct tegra_dc *dc, struct drm_crtc *crtc,
++			      u32 *command)
 +{
 +	unsigned int refresh, timeout;
-+	u32 command, value;
++	u32 value;
 +	int err;
 +
 +	if (hweight32(crtc->state->encoder_mask) != 1)
-+		return 0;
++		return false;
 +
-+	command = tegra_dc_readl(dc, DC_CMD_DISPLAY_COMMAND);
-+	if (!(command & DISP_CTRL_MODE_MASK))
-+		return 0;
++	*command = tegra_dc_readl(dc, DC_CMD_DISPLAY_COMMAND);
++	if (!(*command & DISP_CTRL_MODE_MASK))
++		return false;
 +
-+	value = command & ~DISP_CTRL_MODE_MASK;
++	value = *command & ~DISP_CTRL_MODE_MASK;
 +	tegra_dc_writel(dc, value, DC_CMD_DISPLAY_COMMAND);
 +	value = tegra_dc_readl(dc, DC_DISP_DISP_WIN_OPTIONS);
 +	tegra_dc_writel(dc, value & ~DSI_ENABLE, DC_DISP_DISP_WIN_OPTIONS);
@@ -79,27 +108,59 @@ index cb88aafbd36f20814a3d67c744cdea6187cd1d2e..b598c0a05feafd24514ea3afb10af123
 +	timeout = refresh ? DIV_ROUND_UP(2 * USEC_PER_SEC, refresh) : 100000;
 +	err = read_poll_timeout(tegra_dc_readl, value, !(value & GENERAL_ACT_REQ),
 +				100, timeout, false, dc, DC_CMD_STATE_CONTROL);
-+	if (err)
-+		dev_warn(dc->dev, "timeout stopping inherited DSI scanout\n");
-+	else
-+		dev_info_once(dc->dev, "DC latched STOP before DSI calibration\n");
++	if (err || !tegra_dc_idle(dc)) {
++		dev_warn(dc->dev, "inherited DSI scanout did not stop\n");
++		return false;
++	}
 +
-+	return command;
++	return true;
++}
++
++static void tegra_dsi_reset_firmware(struct tegra_dsi *dsi, bool stopped)
++{
++	struct tegra_dsi *link;
++	int err;
++
++	tegra_dsi_video_disable(dsi);
++	if (!stopped || !dsi->rst || (dsi->slave && !dsi->slave->rst))
++		goto soft_reset;
++
++	/*
++	 * A stalled video stream may never report IDLE. POWER_CONTROL
++	 * resets the state machines but retains the host configuration.
++	 * With scanout stopped, disable both links before pulsing either
++	 * module reset. Keep the clocks running through the reset.
++	 */
++	tegra_dsi_disable(dsi);
++	for (link = dsi; link; link = link->slave) {
++		err = reset_control_reset(link->rst);
++		if (err) {
++			dev_warn(link->dev, "failed to reset DSI host: %d\n", err);
++			goto soft_reset;
++		}
++	}
++
++	return;
++
++soft_reset:
++	tegra_dsi_soft_reset(dsi);
++	tegra_dsi_disable(dsi);
 +}
 +
  static void tegra_dsi_encoder_enable(struct drm_encoder *encoder)
  {
  	struct drm_display_mode *mode = &encoder->crtc->state->adjusted_mode;
-@@ -927,6 +966,8 @@ static void tegra_dsi_encoder_enable(struct drm_encoder *encoder)
+@@ -927,6 +998,9 @@ static void tegra_dsi_encoder_enable(struct drm_encoder *encoder)
  	struct tegra_dc *dc = to_tegra_dc(encoder->crtc);
  	struct tegra_dsi *dsi = to_dsi(output);
  	struct tegra_dsi_state *state;
 +	struct tegra_dsi *link;
 +	u32 command = 0;
++	bool stopped;
  	u32 value;
  	int err;
  
-@@ -936,14 +977,29 @@ static void tegra_dsi_encoder_enable(struct drm_encoder *encoder)
+@@ -936,14 +1010,27 @@ static void tegra_dsi_encoder_enable(struct drm_encoder *encoder)
  		return;
  	}
  
@@ -113,17 +174,15 @@ index cb88aafbd36f20814a3d67c744cdea6187cd1d2e..b598c0a05feafd24514ea3afb10af123
 +	 * touching the pads or sending panel commands.
  	 */
 -	value = tegra_dsi_readl(dsi, DSI_POWER_CONTROL);
--
--	if (value & DSI_POWER_CONTROL_ENABLE)
 +	for (link = dsi; link; link = link->slave) {
 +		value = tegra_dsi_readl(link, DSI_POWER_CONTROL);
 +		if (!(value & DSI_POWER_CONTROL_ENABLE))
 +			continue;
-+
-+		command = tegra_dsi_stop_dc(dc, encoder->crtc);
-+		tegra_dsi_video_disable(dsi);
-+		tegra_dsi_soft_reset(dsi);
- 		tegra_dsi_disable(dsi);
+ 
+-	if (value & DSI_POWER_CONTROL_ENABLE)
+-		tegra_dsi_disable(dsi);
++		stopped = tegra_dsi_stop_dc(dc, encoder->crtc, &command);
++		tegra_dsi_reset_firmware(dsi, stopped);
 +		break;
 +	}
 +
@@ -135,7 +194,7 @@ index cb88aafbd36f20814a3d67c744cdea6187cd1d2e..b598c0a05feafd24514ea3afb10af123
  
  	state = tegra_dsi_get_state(dsi);
  
-@@ -960,7 +1016,10 @@ static void tegra_dsi_encoder_enable(struct drm_encoder *encoder)
+@@ -960,7 +1047,10 @@ static void tegra_dsi_encoder_enable(struct drm_encoder *encoder)
  
  	tegra_dsi_configure(dsi, dc->pipe, mode);
  

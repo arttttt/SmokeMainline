@@ -1,20 +1,44 @@
-Subject: [PATCH] drm/nouveau: allow GPU caching until native GART leaves GPU ownership
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] drm/nouveau: Manage native GART L2 ownership across TTM moves
 
 Negotiate a downstream GEM_NEW hint for legacy Kepler SoCs. Preserve
-ordinary GART placement, mmap offsets and PRIME. No policy is inferred
-from tiling. Moving a hinted object to system placement through TTM
-retires its cached GPU mapping before exposing it to other users.
+ordinary GART placement, mmap offsets and PRIME. A move to system
+placement retires the GPU-cached mapping before other users see it.
 
-Drain before TT -> SYSTEM and before a still-bound TT returns pages to
-the pool, including volatile bindings after first use. Fail a move on
-LTC timeout. If final teardown times out twice, retain the affected
-pages until reboot instead of reusing them with an unknown cache state.
+Wait for the reservation and drain L2 before unmapping the old TT.
+A timeout leaves the old binding intact. When restoring legacy
+addresses from SYSTEM, unwind the completed prefix and candidate
+binding on failure. Keep the original error and let TTM retry.
+This also covers native objects after a CPU or PRIME handoff.
+
+Drain still-bound pages before returning them to the pool. If final
+teardown times out twice, keep those pages until reboot.
 
 Reference: SmokeR24.1 26efd3919ce, mm_gk20a.c (mapping and unmapping)
+Original-commit: ac2f8f3edfbbe6481533783f6d6d90258e7d829d (0024)
+Original-commit: 561b91f6dd6ca6c3d3a358e38852bd90471ae375 (0026)
+Assisted-by: LLM
 
+diff --git a/drivers/gpu/drm/nouveau/nouveau_abi16.c b/drivers/gpu/drm/nouveau/nouveau_abi16.c
+index e876f154963d09cf3dfbaecb4dd887ad3785b26c..ad116ddaf74e80d6616480566d9f6868e4663c70 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_abi16.c
++++ b/drivers/gpu/drm/nouveau/nouveau_abi16.c
+@@ -322,6 +322,10 @@ nouveau_abi16_ioctl_getparam(ABI16_IOCTL_ARGS)
+ 		getparam->value = (u64)ttm_resource_manager_usage(vram_mgr);
+ 		break;
+ 	}
++	case NOUVEAU_GETPARAM_GART_L2:
++		getparam->value = nouveau_gart_l2_supported(drm) ?
++				  NOUVEAU_GEM_DOMAIN_GART_L2 : 0;
++		break;
+ 	case NOUVEAU_GETPARAM_HAS_VMA_TILEMODE:
+ 		getparam->value = 1;
+ 		break;
+diff --git a/drivers/gpu/drm/nouveau/nouveau_bo.c b/drivers/gpu/drm/nouveau/nouveau_bo.c
+index ae6c537779d62daa924bd212fb320a1c4caa917c..db2e5eac11036303f3948121c6fe03b72380a0fb 100644
 --- a/drivers/gpu/drm/nouveau/nouveau_bo.c
 +++ b/drivers/gpu/drm/nouveau/nouveau_bo.c
-@@ -665,6 +665,44 @@
+@@ -665,6 +665,44 @@ int nouveau_bo_unpin(struct nouveau_bo *nvbo)
  	return 0;
  }
  
@@ -59,7 +83,7 @@ Reference: SmokeR24.1 26efd3919ce, mm_gk20a.c (mapping and unmapping)
  int
  nouveau_bo_map(struct nouveau_bo *nvbo)
  {
-@@ -674,7 +712,10 @@
+@@ -674,7 +712,10 @@ nouveau_bo_map(struct nouveau_bo *nvbo)
  	if (ret)
  		return ret;
  
@@ -71,30 +95,96 @@ Reference: SmokeR24.1 26efd3919ce, mm_gk20a.c (mapping and unmapping)
  
  	ttm_bo_unreserve(&nvbo->bo);
  	return ret;
-@@ -1189,6 +1230,12 @@
+@@ -1138,6 +1179,31 @@ nouveau_bo_vm_cleanup(struct ttm_buffer_object *bo,
+ 	*old_tile = new_tile;
+ }
  
- 	if (old_reg->mem_type == TTM_PL_TT &&
- 	    new_reg->mem_type == TTM_PL_SYSTEM) {
-+		/* Swapout copies to shmem before unpopulate. On failure
-+		 * keep the binding and restore the old GPU mappings.
-+		 */
++/*
++ * A SYSTEM BO has reserved legacy addresses but no backing at those
++ * addresses. Publish the TT only once every address has been restored.
++ * The caller still owns the original SYSTEM pages on failure.
++ */
++static int
++nouveau_bo_restore_gart(struct nouveau_bo *nvbo, struct nouveau_mem *mem)
++{
++	struct nouveau_vma *vma;
++	int ret;
++
++	if (mem->mem.page != nvbo->page)
++		return -EINVAL;
++
++	list_for_each_entry(vma, &nvbo->vma_list, head) {
++		ret = nouveau_vma_map(vma, mem);
++		if (ret) {
++			list_for_each_entry_continue_reverse(vma, &nvbo->vma_list, head)
++				nouveau_vma_unmap(vma);
++			return ret;
++		}
++	}
++	return 0;
++}
++
+ static int
+ nouveau_bo_move(struct ttm_buffer_object *bo, bool evict,
+ 		struct ttm_operation_ctx *ctx,
+@@ -1159,14 +1225,47 @@ nouveau_bo_move(struct ttm_buffer_object *bo, bool evict,
+ 	if (ret)
+ 		return ret;
+ 
++	/*
++	 * The reservation excludes new submits and all old users are
++	 * idle. Drain while the old DMA binding and GPU PTEs are intact.
++	 * A timeout must not require allocating page tables to roll back.
++	 */
++	if (old_reg && old_reg->mem_type == TTM_PL_TT &&
++	    new_reg->mem_type == TTM_PL_SYSTEM) {
 +		ret = nouveau_sgdma_drain(bo->bdev, bo->ttm);
 +		if (ret)
-+			goto out_ntfy;
- 		nouveau_ttm_tt_unbind(bo->bdev, bo->ttm);
- 		ttm_resource_free(bo, &bo->resource);
- 		ttm_bo_assign_mem(bo, new_reg);
-@@ -1444,15 +1491,24 @@
++			return ret;
++	}
++
+ 	if (new_reg->mem_type == TTM_PL_TT) {
+ 		ret = nouveau_ttm_tt_bind(bo->bdev, bo->ttm, new_reg);
+ 		if (ret)
+ 			return ret;
++
++		/* Legacy native GART only. UVMM and imports have their
++		 * own mapping lifetimes. Include previously exported BOs
++		 * even after the L2 hint has been permanently cleared.
++		 */
++		if (old_reg && old_reg->mem_type == TTM_PL_SYSTEM &&
++		    bo->destroy == nouveau_bo_del_ttm &&
++		    drm->client.device.info.platform == NV_DEVICE_INFO_V0_SOC &&
++		    drm->client.device.info.family == NV_DEVICE_INFO_V0_KEPLER &&
++		    !(bo->ttm->page_flags & TTM_TT_FLAG_EXTERNAL) &&
++		    list_empty(&obj->gpuva.list) && !list_empty(&nvbo->vma_list)) {
++			ret = nouveau_bo_restore_gart(nvbo, nouveau_mem(new_reg));
++			if (ret) {
++				nouveau_ttm_tt_unbind(bo->bdev, bo->ttm);
++				return ret;
++			}
++			nouveau_bo_del_io_reserve_lru(bo);
++			nvbo->offset = new_reg->start << PAGE_SHIFT;
++			goto mapped;
++		}
+ 	}
+ 
+ 	drm_gpuvm_bo_gem_evict(obj, evict);
+ 	nouveau_bo_move_ntfy(bo, new_reg);
++mapped:
+ 
+ 	if (drm->client.device.info.family < NV_DEVICE_INFO_V0_TESLA) {
+ 		ret = nouveau_bo_vm_bind(bo, new_reg, &new_tile);
+@@ -1444,15 +1543,24 @@ static void
  nouveau_ttm_tt_unpopulate(struct ttm_device *bdev,
  			  struct ttm_tt *ttm)
  {
 -	struct nouveau_drm *drm;
 -	bool slave = !!(ttm->page_flags & TTM_TT_FLAG_EXTERNAL);
--
--	if (slave)
 +	struct nouveau_drm *drm = nouveau_bdev(bdev);
 +	int ret;
-+
+ 
+-	if (slave)
 +	if (ttm->page_flags & TTM_TT_FLAG_EXTERNAL)
  		return;
  
@@ -115,34 +205,32 @@ Reference: SmokeR24.1 26efd3919ce, mm_gk20a.c (mapping and unmapping)
  
  	return ttm_pool_free(&drm->ttm.bdev.pool, ttm);
  }
---- a/include/uapi/drm/nouveau_drm.h
-+++ b/include/uapi/drm/nouveau_drm.h
-@@ -75,6 +75,11 @@
-  */
- #define NOUVEAU_GETPARAM_HAS_VMA_TILEMODE 20
- 
-+/* Downstream GETPARAM "SML2". Returns the supported GEM_NEW hint bit
-+ * or zero. Query before use, as old drivers may ignore domain bits.
-+ */
-+#define NOUVEAU_GETPARAM_GART_L2 0x534d4c32
-+
- struct drm_nouveau_getparam {
- 	__u64 param;
- 	__u64 value;
-@@ -132,6 +137,10 @@
- #define NOUVEAU_GEM_DOMAIN_COHERENT  (1 << 4)
- /* The BO will never be shared via import or export. */
- #define NOUVEAU_GEM_DOMAIN_NO_SHARE  (1 << 5)
-+/* Native legacy GART | COHERENT only. Prefer GPU cache until an actual
-+ * CPU mapping or PRIME export. No new placement or submission domain.
-+ */
-+#define NOUVEAU_GEM_DOMAIN_GART_L2   (1 << 29)
- 
- #define NOUVEAU_GEM_TILE_COMP        0x00030000 /* nv50-only */
- #define NOUVEAU_GEM_TILE_LAYOUT_MASK 0x0000ff00
+diff --git a/drivers/gpu/drm/nouveau/nouveau_bo.h b/drivers/gpu/drm/nouveau/nouveau_bo.h
+index 6c26beeb427ffbe6528137d7e1c831412ecc2ab2..72988af7e2c828260e9f8f1fea6b8d60a57c7ea3 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_bo.h
++++ b/drivers/gpu/drm/nouveau/nouveau_bo.h
+@@ -17,6 +17,7 @@ struct nouveau_bo {
+ 	u32 valid_domains;
+ 	struct ttm_place placements[3];
+ 	bool force_coherent;
++	bool gart_l2; /* Cleared once under the reservation lock. */
+ 	struct ttm_bo_kmap_obj kmap;
+ 	struct list_head head;
+ 	struct list_head io_reserve_lru;
+@@ -76,6 +77,8 @@ void nouveau_bo_unpin_locked(struct nouveau_bo *nvbo);
+ int  nouveau_bo_pin(struct nouveau_bo *, u32 flags, bool contig);
+ int  nouveau_bo_unpin(struct nouveau_bo *);
+ int  nouveau_bo_map(struct nouveau_bo *);
++int  nouveau_bo_make_visible_locked(struct nouveau_bo *);
++int  nouveau_bo_make_visible(struct nouveau_bo *);
+ void nouveau_bo_unmap(struct nouveau_bo *);
+ void nouveau_bo_placement_set(struct nouveau_bo *, u32 type, u32 busy);
+ void nouveau_bo_wr16(struct nouveau_bo *, unsigned index, u16 val);
+diff --git a/drivers/gpu/drm/nouveau/nouveau_drv.h b/drivers/gpu/drm/nouveau/nouveau_drv.h
+index 5fc75dc750ed07f78eb99411d4e338c591d87ec9..6b52b478862e11b709f0f7917968e03346c5ad42 100644
 --- a/drivers/gpu/drm/nouveau/nouveau_drv.h
 +++ b/drivers/gpu/drm/nouveau/nouveau_drv.h
-@@ -246,6 +246,8 @@
+@@ -246,6 +246,8 @@ struct nouveau_drm {
  		int type_vram;
  		int type_host[2];
  		int type_ncoh[2];
@@ -151,7 +239,7 @@ Reference: SmokeR24.1 26efd3919ce, mm_gk20a.c (mapping and unmapping)
  		struct mutex io_reserve_mutex;
  		struct list_head io_reserve_lru;
  	} ttm;
-@@ -394,6 +396,18 @@
+@@ -394,6 +396,18 @@ nvxx_device(struct nouveau_drm *drm)
  	return drm->nvkm;
  }
  
@@ -170,72 +258,11 @@ Reference: SmokeR24.1 26efd3919ce, mm_gk20a.c (mapping and unmapping)
  #define nvxx_bios(a) nvxx_device(a)->bios
  #define nvxx_fb(a) nvxx_device(a)->fb
  #define nvxx_gpio(a) nvxx_device(a)->gpio
---- a/drivers/gpu/drm/nouveau/nouveau_abi16.c
-+++ b/drivers/gpu/drm/nouveau/nouveau_abi16.c
-@@ -322,6 +322,10 @@
- 		getparam->value = (u64)ttm_resource_manager_usage(vram_mgr);
- 		break;
- 	}
-+	case NOUVEAU_GETPARAM_GART_L2:
-+		getparam->value = nouveau_gart_l2_supported(drm) ?
-+				  NOUVEAU_GEM_DOMAIN_GART_L2 : 0;
-+		break;
- 	case NOUVEAU_GETPARAM_HAS_VMA_TILEMODE:
- 		getparam->value = 1;
- 		break;
---- a/drivers/gpu/drm/nouveau/nouveau_bo.h
-+++ b/drivers/gpu/drm/nouveau/nouveau_bo.h
-@@ -17,6 +17,7 @@
- 	u32 valid_domains;
- 	struct ttm_place placements[3];
- 	bool force_coherent;
-+	bool gart_l2; /* Cleared once under the reservation lock. */
- 	struct ttm_bo_kmap_obj kmap;
- 	struct list_head head;
- 	struct list_head io_reserve_lru;
-@@ -76,6 +77,8 @@
- int  nouveau_bo_pin(struct nouveau_bo *, u32 flags, bool contig);
- int  nouveau_bo_unpin(struct nouveau_bo *);
- int  nouveau_bo_map(struct nouveau_bo *);
-+int  nouveau_bo_make_visible_locked(struct nouveau_bo *);
-+int  nouveau_bo_make_visible(struct nouveau_bo *);
- void nouveau_bo_unmap(struct nouveau_bo *);
- void nouveau_bo_placement_set(struct nouveau_bo *, u32 type, u32 busy);
- void nouveau_bo_wr16(struct nouveau_bo *, unsigned index, u16 val);
---- a/drivers/gpu/drm/nouveau/nouveau_mem.h
-+++ b/drivers/gpu/drm/nouveau/nouveau_mem.h
-@@ -11,6 +11,7 @@
- 	struct nouveau_drm *drm;
- 	u8 kind;
- 	u8 comp;
-+	bool gart_l2;
- 	struct nvif_mem mem;
- 	struct nvif_vma vma[2];
- };
---- a/drivers/gpu/drm/nouveau/nouveau_ttm.c
-+++ b/drivers/gpu/drm/nouveau/nouveau_ttm.c
-@@ -110,6 +110,7 @@
- 	if (ret)
- 		return ret;
- 
-+	nouveau_mem(*res)->gart_l2 = nvbo->gart_l2;
- 	ttm_resource_init(bo, place, *res);
- 	(*res)->start = 0;
- 	return 0;
---- a/drivers/gpu/drm/nouveau/nouveau_mem.c
-+++ b/drivers/gpu/drm/nouveau/nouveau_mem.c
-@@ -58,7 +58,7 @@
- 	case NVIF_CLASS_VMM_GM200:
- 	case NVIF_CLASS_VMM_GP100:
- 		args.gf100.version = 0;
--		if (mem->mem.type & NVIF_MEM_VRAM)
-+		if ((mem->mem.type & NVIF_MEM_VRAM) || mem->gart_l2)
- 			args.gf100.vol = 0;
- 		else
- 			args.gf100.vol = 1;
+diff --git a/drivers/gpu/drm/nouveau/nouveau_gem.c b/drivers/gpu/drm/nouveau/nouveau_gem.c
+index 51188be57221ff7f004bdcca972f0b8ee0369fb1..4ae25dc00fcaa6b8459caebeb993db5247e262d2 100644
 --- a/drivers/gpu/drm/nouveau/nouveau_gem.c
 +++ b/drivers/gpu/drm/nouveau/nouveau_gem.c
-@@ -126,7 +126,7 @@
+@@ -126,7 +126,7 @@ nouveau_gem_object_open(struct drm_gem_object *gem, struct drm_file *file_priv)
  	if (!nouveau_cli_uvmm(cli))
  		ret = nouveau_vma_new(nvbo, vmm, &vma);
  	else
@@ -244,7 +271,7 @@ Reference: SmokeR24.1 26efd3919ce, mm_gk20a.c (mapping and unmapping)
  	pm_runtime_mark_last_busy(dev);
  	pm_runtime_put_autosuspend(dev);
  out:
-@@ -214,6 +214,22 @@
+@@ -214,6 +214,22 @@ nouveau_gem_object_close(struct drm_gem_object *gem, struct drm_file *file_priv)
  	ttm_bo_unreserve(&nvbo->bo);
  }
  
@@ -267,7 +294,7 @@ Reference: SmokeR24.1 26efd3919ce, mm_gk20a.c (mapping and unmapping)
  const struct drm_gem_object_funcs nouveau_gem_object_funcs = {
  	.free = nouveau_gem_object_del,
  	.open = nouveau_gem_object_open,
-@@ -222,9 +238,9 @@
+@@ -222,9 +238,9 @@ const struct drm_gem_object_funcs nouveau_gem_object_funcs = {
  	.pin = nouveau_gem_prime_pin,
  	.unpin = nouveau_gem_prime_unpin,
  	.get_sg_table = nouveau_gem_prime_get_sg_table,
@@ -279,24 +306,25 @@ Reference: SmokeR24.1 26efd3919ce, mm_gk20a.c (mapping and unmapping)
  	.vm_ops = &nouveau_ttm_vm_ops,
  };
  
-@@ -236,8 +252,16 @@
+@@ -236,9 +252,17 @@ nouveau_gem_new(struct nouveau_cli *cli, u64 size, int align, uint32_t domain,
  	struct nouveau_drm *drm = cli->drm;
  	struct nouveau_uvmm *uvmm = nouveau_cli_uvmm(cli);
  	struct dma_resv *resv = NULL;
 +	bool l2 = domain & NOUVEAU_GEM_DOMAIN_GART_L2;
  	struct nouveau_bo *nvbo;
  	int ret;
-+
+ 
 +	if (l2) {
 +		domain &= ~NOUVEAU_GEM_DOMAIN_GART_L2;
 +		if (domain != (NOUVEAU_GEM_DOMAIN_GART | NOUVEAU_GEM_DOMAIN_COHERENT) ||
 +		    uvmm || !nouveau_gart_l2_supported(drm))
 +			return -EINVAL;
 +	}
- 
++
  	if (domain & NOUVEAU_GEM_DOMAIN_NO_SHARE) {
  		if (unlikely(!uvmm))
-@@ -256,6 +280,10 @@
+ 			return -EINVAL;
+@@ -256,6 +280,10 @@ nouveau_gem_new(struct nouveau_cli *cli, u64 size, int align, uint32_t domain,
  
  	nvbo->bo.base.funcs = &nouveau_gem_object_funcs;
  	nvbo->no_share = domain & NOUVEAU_GEM_DOMAIN_NO_SHARE;
@@ -307,9 +335,36 @@ Reference: SmokeR24.1 26efd3919ce, mm_gk20a.c (mapping and unmapping)
  
  	/* Initialize the embedded gem-object. We return a single gem-reference
  	 * to the caller, instead of a normal nouveau_bo ttm reference. */
+diff --git a/drivers/gpu/drm/nouveau/nouveau_mem.c b/drivers/gpu/drm/nouveau/nouveau_mem.c
+index b26c521166f1523c1724c7b807984ea422c1ddf5..266544e39534141a9a9c79ec5570571abfecc8ce 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_mem.c
++++ b/drivers/gpu/drm/nouveau/nouveau_mem.c
+@@ -58,7 +58,7 @@ nouveau_mem_map(struct nouveau_mem *mem,
+ 	case NVIF_CLASS_VMM_GM200:
+ 	case NVIF_CLASS_VMM_GP100:
+ 		args.gf100.version = 0;
+-		if (mem->mem.type & NVIF_MEM_VRAM)
++		if ((mem->mem.type & NVIF_MEM_VRAM) || mem->gart_l2)
+ 			args.gf100.vol = 0;
+ 		else
+ 			args.gf100.vol = 1;
+diff --git a/drivers/gpu/drm/nouveau/nouveau_mem.h b/drivers/gpu/drm/nouveau/nouveau_mem.h
+index a070ee049f6b061a33b425089280374fd5bb2742..b85f6c8c665269e199e63efea6e32905591de99b 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_mem.h
++++ b/drivers/gpu/drm/nouveau/nouveau_mem.h
+@@ -11,6 +11,7 @@ struct nouveau_mem {
+ 	struct nouveau_drm *drm;
+ 	u8 kind;
+ 	u8 comp;
++	bool gart_l2;
+ 	struct nvif_mem mem;
+ 	struct nvif_vma vma[2];
+ };
+diff --git a/drivers/gpu/drm/nouveau/nouveau_prime.c b/drivers/gpu/drm/nouveau/nouveau_prime.c
+index caab60fc62f643805b7f5187943e02554e280472..7e46daa9ee8e5fbd3e594091f12595a97e225a05 100644
 --- a/drivers/gpu/drm/nouveau/nouveau_prime.c
 +++ b/drivers/gpu/drm/nouveau/nouveau_prime.c
-@@ -120,6 +120,10 @@
+@@ -120,6 +120,10 @@ struct dma_buf *nouveau_gem_prime_export(struct drm_gem_object *gobj,
  	if (nvbo->no_share)
  		return ERR_PTR(-EPERM);
  
@@ -320,16 +375,8 @@ Reference: SmokeR24.1 26efd3919ce, mm_gk20a.c (mapping and unmapping)
  	ret = ttm_bo_setup_export(&nvbo->bo, &ctx);
  	if (ret)
  		return ERR_PTR(ret);
---- a/drivers/gpu/drm/nouveau/nouveau_ttm.h
-+++ b/drivers/gpu/drm/nouveau/nouveau_ttm.h
-@@ -22,6 +22,7 @@
- void nouveau_ttm_global_release(struct nouveau_drm *);
- 
- int nouveau_sgdma_bind(struct ttm_device *bdev, struct ttm_tt *ttm, struct ttm_resource *reg);
-+int nouveau_sgdma_drain(struct ttm_device *bdev, struct ttm_tt *ttm);
- void nouveau_sgdma_unbind(struct ttm_device *bdev, struct ttm_tt *ttm);
- void nouveau_sgdma_destroy(struct ttm_device *bdev, struct ttm_tt *ttm);
- #endif
+diff --git a/drivers/gpu/drm/nouveau/nouveau_sgdma.c b/drivers/gpu/drm/nouveau/nouveau_sgdma.c
+index 2bd0376193aeeda59e02d2866825e903fc02b05e..0fc015915ca3c80ae2e838bad6783b0796a75e4c 100644
 --- a/drivers/gpu/drm/nouveau/nouveau_sgdma.c
 +++ b/drivers/gpu/drm/nouveau/nouveau_sgdma.c
 @@ -7,6 +7,7 @@
@@ -340,7 +387,7 @@ Reference: SmokeR24.1 26efd3919ce, mm_gk20a.c (mapping and unmapping)
  
  struct nouveau_sgdma_be {
  	/* this has to be the first field so populate/unpopulated in
-@@ -54,6 +55,29 @@
+@@ -54,6 +55,29 @@ nouveau_sgdma_bind(struct ttm_device *bdev, struct ttm_tt *ttm, struct ttm_resou
  	return 0;
  }
  
@@ -370,3 +417,54 @@ Reference: SmokeR24.1 26efd3919ce, mm_gk20a.c (mapping and unmapping)
  void
  nouveau_sgdma_unbind(struct ttm_device *bdev, struct ttm_tt *ttm)
  {
+diff --git a/drivers/gpu/drm/nouveau/nouveau_ttm.c b/drivers/gpu/drm/nouveau/nouveau_ttm.c
+index cfc0868e2dd36cbd27676789997f1fb7fd3e2073..d6b2b19b2f311633ffb2d32ef722d7d4439aa169 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_ttm.c
++++ b/drivers/gpu/drm/nouveau/nouveau_ttm.c
+@@ -110,6 +110,7 @@ nouveau_gart_manager_new(struct ttm_resource_manager *man,
+ 	if (ret)
+ 		return ret;
+ 
++	nouveau_mem(*res)->gart_l2 = nvbo->gart_l2;
+ 	ttm_resource_init(bo, place, *res);
+ 	(*res)->start = 0;
+ 	return 0;
+diff --git a/drivers/gpu/drm/nouveau/nouveau_ttm.h b/drivers/gpu/drm/nouveau/nouveau_ttm.h
+index 2f0efda7ccdbc7f220369935b5972bcfe89256d1..0a7ec9635e725c6db5a3c4a52b14549686815947 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_ttm.h
++++ b/drivers/gpu/drm/nouveau/nouveau_ttm.h
+@@ -22,6 +22,7 @@ int  nouveau_ttm_global_init(struct nouveau_drm *);
+ void nouveau_ttm_global_release(struct nouveau_drm *);
+ 
+ int nouveau_sgdma_bind(struct ttm_device *bdev, struct ttm_tt *ttm, struct ttm_resource *reg);
++int nouveau_sgdma_drain(struct ttm_device *bdev, struct ttm_tt *ttm);
+ void nouveau_sgdma_unbind(struct ttm_device *bdev, struct ttm_tt *ttm);
+ void nouveau_sgdma_destroy(struct ttm_device *bdev, struct ttm_tt *ttm);
+ #endif
+diff --git a/include/uapi/drm/nouveau_drm.h b/include/uapi/drm/nouveau_drm.h
+index c4905b3e4e9138e9d6c2200775c996d5c1696c5d..b2eb9238a8e2f4a2c3f8e2bdb74c2c052e3ed418 100644
+--- a/include/uapi/drm/nouveau_drm.h
++++ b/include/uapi/drm/nouveau_drm.h
+@@ -75,6 +75,11 @@ extern "C" {
+  */
+ #define NOUVEAU_GETPARAM_HAS_VMA_TILEMODE 20
+ 
++/* Downstream GETPARAM "SML2". Returns the supported GEM_NEW hint bit
++ * or zero. Query before use, as old drivers may ignore domain bits.
++ */
++#define NOUVEAU_GETPARAM_GART_L2 0x534d4c32
++
+ struct drm_nouveau_getparam {
+ 	__u64 param;
+ 	__u64 value;
+@@ -132,6 +137,10 @@ struct drm_nouveau_gpuobj_free {
+ #define NOUVEAU_GEM_DOMAIN_COHERENT  (1 << 4)
+ /* The BO will never be shared via import or export. */
+ #define NOUVEAU_GEM_DOMAIN_NO_SHARE  (1 << 5)
++/* Native legacy GART | COHERENT only. Prefer GPU cache until an actual
++ * CPU mapping or PRIME export. No new placement or submission domain.
++ */
++#define NOUVEAU_GEM_DOMAIN_GART_L2   (1 << 29)
+ 
+ #define NOUVEAU_GEM_TILE_COMP        0x00030000 /* nv50-only */
+ #define NOUVEAU_GEM_TILE_LAYOUT_MASK 0x0000ff00
