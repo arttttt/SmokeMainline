@@ -1,0 +1,406 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Only the desktop user contacts GitHub. The privileged helper receives
+// a signed manifest followed by the asset on stdin, never a user path.
+#include "common.hpp"
+#include <archive.h>
+#include <archive_entry.h>
+#include <curl/curl.h>
+#include <openssl/pem.h>
+#include <json-glib/json-glib.h>
+#include <sys/file.h>
+#include <unistd.h>
+#include <algorithm>
+#include <iostream>
+#include <memory>
+#include <set>
+#include <vector>
+#include <stdexcept>
+#include <fcntl.h>
+#include <sys/stat.h>
+
+static const fs::path data = "/var/lib/mipad-manager";
+static const fs::path pending = data / "pending";
+static const char *packages[] = {"libegl-mesa0", "libgbm1", "libgl1-mesa-dri",
+                                 "libglx-mesa0", "mesa-libgallium"};
+constexpr long max_asset = 128 * 1024 * 1024;
+static void require(bool test, const string &message) {
+    if (!test) throw std::runtime_error(message);
+}
+static string command(std::vector<string> args) {
+    std::vector<char *> argv;
+    for (auto &arg : args) argv.push_back(arg.data());
+    argv.push_back(nullptr);
+    int rc = -1;
+    g_autofree char *out = nullptr;
+    auto started = g_spawn_sync(nullptr, argv.data(), nullptr, G_SPAWN_DEFAULT, nullptr,
+                                nullptr, &out, nullptr, &rc, nullptr);
+    require(started && rc == 0, args.front());
+    return out ? g_strchomp(out) : "";
+}
+static string package(const string &id) {
+    return id == "kernel" ? "smokemainline-kernel" : id == "mesa" ? "mesa-libgallium" : "mipad-manager";
+}
+static string installed(const string &id) {
+    return command({"/usr/bin/dpkg-query", "-W", "-f=${Version}", package(id)});
+}
+static string base(const string &id) {
+    return "https://github.com/arttttt/" + string(id == "mesa" ? "SmokeMesa" : "SmokeMainline") +
+        "/releases/download/" + id + "-";
+}
+static string asset(const string &id) {
+    return id == "manager" ? "mipad-manager.deb" : id + ".zip";
+}
+struct Release {
+    string id, version, checksum, peer;
+    long sequence, size;
+    string url() const { return base(id) + std::to_string(sequence) + "/" + asset(id); }
+};
+static string field(JsonObject *obj, const char *key) {
+    const char *val = json_object_get_string_member_with_default(obj, key, "");
+    require(val && *val, key);
+    return val;
+}
+static JsonObject *parse(JsonParser *parser, const string &s) {
+    require(json_parser_load_from_data(parser, s.data(), s.size(), nullptr) &&
+        JSON_NODE_HOLDS_OBJECT(json_parser_get_root(parser)), "JSON");
+    return json_node_get_object(json_parser_get_root(parser));
+}
+static Release verify(const string &envelope, const string &id) {
+    require(envelope.size() < 8192, "manifest too large");
+    g_autoptr(JsonParser) json = json_parser_new();
+    auto obj = parse(json, envelope);
+    auto payload = field(obj, "payload");
+    gsize n = 0;
+    g_autofree guchar *sig = g_base64_decode(field(obj, "signature").c_str(), &n);
+    FILE *f = fopen("/usr/share/mipad-manager/release.pub", "r");
+    require(f, "verification key");
+    auto key = PEM_read_PUBKEY(f, nullptr, nullptr, nullptr);
+    fclose(f);
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    bool valid = key && ctx && n == 64 &&
+        EVP_DigestVerifyInit(ctx, nullptr, nullptr, nullptr, key) == 1 &&
+        EVP_DigestVerify(ctx, sig, n, reinterpret_cast<const unsigned char *>(payload.data()),
+                         payload.size()) == 1;
+    EVP_MD_CTX_free(ctx);
+    EVP_PKEY_free(key);
+    require(valid, "bad signature");
+    obj = parse(json, payload);
+    auto seq = json_object_get_int_member_with_default(obj, "sequence", 0);
+    auto bytes = json_object_get_int_member_with_default(obj, "size", 0);
+    require(seq > 0 && seq <= G_MAXINT32 && bytes > 0 && bytes <= max_asset, "manifest limits");
+    Release r{id, field(obj, "version"), field(obj, "sha256"), field(obj, "peer"), long(seq), long(bytes)};
+    require(field(obj, "component") == id && field(obj, "system") == "smokemainline-armhf-v1" &&
+            field(obj, "device") == "mocha" && field(obj, "url") == r.url() &&
+            r.version.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.+:~-") == string::npos,
+            "incompatible release");
+    return r;
+}
+static bool newer(const Release &r) {
+    auto previous = line(data / (r.id + ".sequence"));
+    if (!previous.empty() && r.sequence <= std::stol(previous)) return false;
+    auto current = installed(r.id);
+    if (r.version == current) return false;
+    if (r.id != "kernel")
+        command({"/usr/bin/dpkg", "--compare-versions", r.version, "gt", current});
+    if (r.peer != "*")
+        require(r.id != "manager" && installed(r.id == "kernel" ? "mesa" : "kernel") == r.peer,
+                "incompatible peer");
+    return true;
+}
+
+struct Sink {
+    FILE *file;
+    long left;
+};
+static size_t receive(char *block, size_t count, size_t width, void *ctx) {
+    auto sink = static_cast<Sink *>(ctx);
+    auto bytes = count * width;
+    if (bytes > size_t(sink->left)) return 0;
+    sink->left -= bytes;
+    return fwrite(block, 1, bytes, sink->file);
+}
+static long request(const string &url, FILE *file, long limit, long seconds) {
+    auto curl = curl_easy_init();
+    require(curl, "curl init");
+    Sink sink{file, limit};
+    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "MiPadManager/" MANAGER_VERSION);
+    curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "https");
+    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "https");
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 6L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, seconds);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, receive);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &sink);
+    curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
+    auto rc = curl_easy_perform(curl);
+    long code = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+    curl_easy_cleanup(curl);
+    require(code == 404 || (rc == CURLE_OK && code == 200), "download failed");
+    return code;
+}
+static bool check(const string &id) {
+    auto path = cache() / (id + ".status");
+    auto catalog = cache() / (id + ".json");
+    try {
+        std::unique_ptr<FILE, decltype(&fclose)> file(tmpfile(), fclose);
+        require(bool(file), "cache");
+        if (request(base(id) + "channel/latest.json", file.get(), 8191, 15) == 404) {
+            // An unpublished channel has no release. Do not lose a known one.
+            require(!fs::exists(catalog), "channel unavailable");
+            require(save(path, "current 0 -"), "status");
+        } else {
+            rewind(file.get());
+            char buf[8192];
+            string text(buf, fread(buf, 1, sizeof(buf), file.get()));
+            if (!text.empty() && text.back() == '\n') text.pop_back();
+            auto r = verify(text, id);
+            auto state = newer(r) ? "available " : "current ";
+            require(save(catalog, text) && save(path, state + std::to_string(r.sequence) + " " + r.version),
+                    "cache");
+        }
+        return true;
+    } catch (const std::exception &e) {
+        std::cerr << id << ": " << e.what() << '\n';
+        if (!status(id).available()) save(path, "error 0 -");
+        return false;
+    }
+}
+static void validate_file(FILE *file, const Release &r) {
+    g_autoptr(GChecksum) sum = g_checksum_new(G_CHECKSUM_SHA256);
+    long left = r.size;
+    unsigned char buf[65536];
+    while (left) {
+        auto n = fread(buf, 1, std::min<long>(left, sizeof(buf)), file);
+        require(n > 0, "short payload");
+        left -= n;
+        g_checksum_update(sum, buf, n);
+    }
+    require(fgetc(file) == EOF && !ferror(file) && r.checksum == g_checksum_get_string(sum),
+            "asset size or checksum");
+}
+static void fetch(const string &id, long expected) {
+    auto text = line(cache() / (id + ".json"));
+    auto r = verify(text, id);
+    require(r.sequence == expected && newer(r), "release changed");
+    FILE *file = tmpfile();
+    require(file && fprintf(file, "%s\n", text.c_str()) > 0, "temporary file");
+    auto offset = ftell(file);
+    require(request(r.url(), file, r.size, 300) == 200, "missing release");
+    require(!fseek(file, offset, SEEK_SET), "seek");
+    validate_file(file, r);
+    rewind(file);
+    require(dup2(fileno(file), STDIN_FILENO) >= 0, "pipe");
+    fclose(file);
+    execl("/usr/bin/pkexec", "pkexec", helper, "stage", id.c_str(), nullptr);
+    throw std::runtime_error("pkexec");
+}
+
+static void device_ready() {
+    require(line("/etc/smokemainline-release") == "smokemainline-armhf-v1" &&
+            line("/proc/device-tree/compatible") == "xiaomi,mocha", "wrong device");
+    require(fs::space("/").available >= 512 * 1024 * 1024, "low space");
+    for (auto &supply : fs::directory_iterator("/sys/class/power_supply")) {
+        if (line(supply.path() / "type") != "Battery") continue;
+        auto level = line(supply.path() / "capacity");
+        if (!level.empty() && std::stoi(level) >= 50 && std::stoi(level) <= 100) return;
+    }
+    throw std::runtime_error("battery below 50% or unknown");
+}
+static void unpack(const Release &r, const fs::path &dir) {
+    std::set<string> names;
+    if (r.id == "kernel") names = {"boot.img", "smokemainline-kernel.deb"};
+    else for (auto name : packages) names.insert(string(name) + ".deb");
+    auto zip = archive_read_new();
+    archive_read_support_format_zip(zip);
+    require(archive_read_open_filename(zip, (dir / asset(r.id)).c_str(), 65536) == ARCHIVE_OK, "ZIP");
+    archive_entry *entry;
+    int rc;
+    while ((rc = archive_read_next_header(zip, &entry)) == ARCHIVE_OK) {
+        const char *name = archive_entry_pathname(entry);
+        require(name && names.erase(name) == 1 && archive_entry_filetype(entry) == AE_IFREG &&
+                archive_entry_size(entry) > 0 && archive_entry_size(entry) <= max_asset, "ZIP contents");
+        int fd = open((dir / name).c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+        require(fd >= 0 && archive_read_data_into_fd(zip, fd) == ARCHIVE_OK && !close(fd), "unpack");
+    }
+    archive_read_free(zip);
+    require(rc == ARCHIVE_EOF && names.empty(), "incomplete ZIP");
+}
+static std::vector<string> inspect(const Release &r, const fs::path &dir) {
+    std::vector<string> debs;
+    auto add = [&](const string &name) {
+        auto file = (dir / (name + ".deb")).string();
+        auto field = [&](string key) {
+            return command({"/usr/bin/dpkg-deb", "-f", file, key});
+        };
+        require(field("Package") == name && field("Version") == r.version &&
+                field("Architecture") == "armhf", "package metadata");
+        if (r.id == "mesa") require(field("Source") == "smokemesa", "unexpected Mesa");
+        debs.push_back(file);
+    };
+    if (r.id == "mesa") for (auto name : packages) add(name);
+    else add(package(r.id));
+    if (r.id == "kernel") {
+        std::ifstream boot(dir / "boot.img", std::ios::binary);
+        char magic[8];
+        require(boot.read(magic, 8) && string(magic, 8) == "ANDROID!" &&
+                fs::file_size(dir / "boot.img") > 2048, "boot.img");
+    }
+    return debs;
+}
+static void verify_asset(const Release &r, const fs::path &dir) {
+    auto file = fopen((dir / asset(r.id)).c_str(), "rb");
+    require(file, "open asset");
+    validate_file(file, r);
+    fclose(file);
+}
+static fs::path boot_partition(const fs::path &image) {
+    fs::path found;
+    for (const auto &dev : fs::directory_iterator("/sys/class/block")) {
+        auto name = dev.path().filename().string();
+        if (name.rfind("mmcblk", 0) != 0 || !fs::exists(dev.path() / "partition") ||
+            line(dev.path() / "../device/type") != "MMC") continue;
+        std::ifstream props(dev.path() / "uevent");
+        string key;
+        while (std::getline(props, key)) {
+            if (key != "PARTNAME=LNX") continue;
+            require(found.empty(), "ambiguous boot partition");
+            found = fs::path("/dev") / name;
+            require(fs::is_block_file(found) && line(dev.path() / "ro") == "0" &&
+                    std::stoull(line(dev.path() / "size")) * 512 >= fs::file_size(image),
+                    "boot partition");
+        }
+    }
+    require(!found.empty(), "no LNX");
+    return found;
+}
+static void install(const Release &r, const fs::path &dir) {
+    auto debs = inspect(r, dir);
+    fs::path boot = dir / "boot.img", target;
+    if (r.id == "kernel") target = boot_partition(boot);
+    std::vector<string> args{"/usr/bin/dpkg", "--no-act", "--install"};
+    args.insert(args.end(), debs.begin(), debs.end());
+    command(args);
+    args.erase(args.begin() + 1);
+    command(args);
+    if (r.id != "manager") {
+        std::vector<string> holds{"/usr/bin/apt-mark", "hold"};
+        if (r.id == "mesa") holds.insert(holds.end(), std::begin(packages), std::end(packages));
+        else holds.push_back(package(r.id));
+        command(holds);
+    }
+    require(installed(r.id) == r.version, "version check");
+    if (r.id == "kernel") {
+        require(line("/usr/share/smokemainline/kernel-release") == r.version &&
+                fs::exists(fs::path("/usr/lib/modules") / r.version / "modules.dep"), "modules");
+        command({"/usr/bin/dd", "if=" + boot.string(), "of=" + target.string(),
+                 "bs=1M", "conv=fsync", "status=none"});
+        command({"/usr/bin/cmp", "-n", std::to_string(fs::file_size(boot)), boot, target});
+    }
+    require(save(data / (r.id + ".sequence"), std::to_string(r.sequence)), "installed release");
+}
+static void stage(const string &id) {
+    device_ready();
+    require(!fs::is_symlink("/system-update") && !fs::exists("/system-update") &&
+            !fs::is_symlink("/etc/system-update"), "another offline update");
+    char header[8192];
+    require(fgets(header, sizeof(header), stdin) && strchr(header, '\n'), "manifest");
+    auto r = verify(header, id);
+    require(newer(r), "old release");
+    auto dir = data / "download";
+    fs::remove_all(dir);
+    fs::create_directory(dir);
+    try {
+        std::ofstream out(dir / asset(id), std::ios::binary);
+        char block[65536];
+        for (long left = r.size; left > 0;) {
+            auto n = fread(block, 1, std::min<long>(left, sizeof(block)), stdin);
+            require(n > 0, "interrupted download");
+            out.write(block, n);
+            left -= n;
+        }
+        out.close();
+        require(!out.fail() && fgetc(stdin) == EOF, "payload");
+        verify_asset(r, dir);
+        if (id == "manager") {
+            install(r, dir);
+            fs::remove_all(dir);
+            return;
+        }
+        unpack(r, dir);
+        inspect(r, dir);
+        require(save(dir / "latest.json", header) && save(dir / "component", id), "pending metadata");
+        fs::remove_all(pending);
+        fs::rename(dir, pending);
+        sync();
+        fs::create_symlink(pending, "/system-update");
+        sync();
+        command({"/usr/bin/systemctl", "--no-block", "reboot"});
+    } catch (...) {
+        fs::remove_all(dir);
+        throw;
+    }
+}
+static void offline() {
+    if (!fs::is_symlink("/system-update") || fs::read_symlink("/system-update") != pending) return;
+    fs::remove("/system-update");
+    sync();
+    try {
+        string id = line(pending / "component");
+        require(id == "kernel" || id == "mesa", "component");
+        auto r = verify(line(pending / "latest.json"), id);
+        device_ready();
+        require(newer(r), "old release");
+        verify_asset(r, pending);
+        for (auto &f : fs::directory_iterator(pending))
+            if (f.path().extension() == ".deb" || f.path().filename() == "boot.img")
+                fs::remove(f.path());
+        unpack(r, pending);
+        install(r, pending);
+        save(data / "result", id + " OK");
+    } catch (const std::exception &e) {
+        std::cerr << "Installation failed: " << e.what() << '\n';
+        save(data / "result", string("error ") + e.what());
+    }
+    fs::remove_all(pending);
+    sync();
+    command({"/usr/bin/systemctl", "--no-block", "reboot"});
+}
+
+int main(int argc, char **argv) try {
+    umask(0077);
+    string mode = argc > 1 ? argv[1] : "";
+    if (mode == "check" && geteuid() != 0) {
+        int fd = open((cache() / "lock").c_str(), O_RDWR | O_CREAT, 0600);
+        require(fd >= 0 && !flock(fd, LOCK_EX), "check lock");
+        bool ok = true;
+        for (auto id : components) ok &= check(id);
+        save(cache() / "checked", std::to_string(g_get_real_time()));
+        return ok ? 0 : 1;
+    }
+    string id = argc > 2 ? argv[2] : "";
+    if (mode != "offline")
+        require(std::find(components.begin(), components.end(), id) != components.end(), "component");
+    if (mode == "fetch" && argc == 4 && geteuid() != 0) fetch(id, std::stol(argv[3]));
+    if (mode == "verify" && argc == 4 && geteuid() != 0) {
+        fs::path dir = argv[3];
+        auto r = verify(line(dir / "latest.json"), id);
+        verify_asset(r, dir);
+        if (id != "manager") unpack(r, dir);
+        inspect(r, dir);
+        return 0;
+    }
+    require(geteuid() == 0, "authorization required");
+    fs::create_directories(data);
+    int fd = open((data / "lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    require(fd >= 0 && !flock(fd, LOCK_EX | LOCK_NB), "update in progress");
+    if (mode == "offline" && argc == 2) offline();
+    else if (mode == "stage" && argc == 3) stage(id);
+    else return 2;
+    return 0;
+} catch (const std::exception &e) {
+    std::cerr << e.what() << '\n';
+    return 1;
+}

@@ -1,0 +1,46 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+set -eu
+version=0.1.0
+app=com.github.arttttt.MiPadManager
+usr=/pkg/usr
+mkdir -p /pkg/DEBIAN "$usr/bin" "$usr/libexec" "$usr/share/applications" \
+    "$usr/share/icons/hicolor/scalable/apps" "$usr/share/locale/ru/LC_MESSAGES" \
+    "$usr/share/mipad-manager" "$usr/lib/systemd/user/graphical-session.target.wants" \
+    "$usr/lib/systemd/system/system-update.target.wants"
+compile() {
+    src=$1
+    dst=$2
+    shift 2
+    g++ -std=c++17 -O1 -Wall -Wextra -Wformat=2 -fstack-protector-strong \
+        -D_FILE_OFFSET_BITS=64 -D_TIME_BITS=64 "-DMANAGER_VERSION=\"$version\"" \
+        -Wl,-z,relro,-z,now -s "$src.cpp" -o "$usr/$dst" $(pkg-config --cflags --libs "$@")
+}
+compile main bin/mipad-manager libadwaita-1 &
+ui=$!
+compile indicator libexec/mipad-indicator gio-2.0 &
+tray=$!
+compile update libexec/mipad-update gio-2.0 json-glib-1.0 libcurl openssl libarchive
+wait "$ui"
+wait "$tray"
+msgfmt --check -o "$usr/share/locale/ru/LC_MESSAGES/mipad-manager.mo" po/ru.po
+cp "$app.desktop" "$usr/share/applications/"
+icons="$usr/share/icons/hicolor/scalable/apps"
+cp "$app.svg" "$icons/"
+sed '/<\/svg>/i\  <circle cx="38" cy="10" r="9" stroke="#fff" stroke-width="2.5" fill="#1c71d8"/>' "$app.svg" >"$icons/$app-update.svg"
+cp release.pub "$usr/share/mipad-manager/"
+cp mipad-offline.service "$usr/lib/systemd/system/"
+ln -s ../mipad-offline.service "$usr/lib/systemd/system/system-update.target.wants/"
+cp mipad-indicator.service mipad-refresh.* "$usr/lib/systemd/user/"
+for unit in mipad-indicator.service mipad-refresh.timer; do
+    ln -s "../$unit" "$usr/lib/systemd/user/graphical-session.target.wants/"
+done
+cat >/pkg/DEBIAN/control <<EOF
+Package: mipad-manager
+Version: $version
+Architecture: armhf
+Maintainer: SmokeMainline <noreply@users.noreply.github.com>
+Depends: libadwaita-1-0 (>= 1.5), libgtk-4-1 (>= 4.12), libstdc++6, libcurl4t64, libssl3t64, libarchive13t64, libjson-glib-1.0-0, libglib2.0-0t64, pkexec, gnome-shell-extension-appindicator
+Description: Mi Pad hardware overview and independent SmokeMainline updates
+EOF
+dpkg-deb --root-owner-group -Zxz -z3 --build /pkg /mipad-manager.deb

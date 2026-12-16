@@ -1,0 +1,9 @@
+[Unit]
+Description=Mi Pad update indicator
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=/usr/libexec/mipad-indicator
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=yes

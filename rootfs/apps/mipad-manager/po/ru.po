@@ -23,19 +23,23 @@ msgstr "Заряд"
 msgid "Discharging"
 msgstr "Разряд"
 
-#, python-format
-msgid "%d mA"
-msgstr "%d мА"
+#, c-format
+msgid "%s mA"
+msgstr "%s мА"
 
-#, python-format
-msgid "%d MHz"
-msgstr "%d МГц"
+#, c-format
+msgid "%s MHz"
+msgstr "%s МГц"
 
-#, python-format
-msgid "%s °C"
+#, c-format
+msgid "%s GHz"
+msgstr "%s ГГц"
+
+#, c-format
+msgid "%s \u00b0C"
 msgstr "%s °C"
 
-#, python-format
+#, c-format
 msgid "%s GiB"
 msgstr "%s ГиБ"
 
@@ -48,17 +52,77 @@ msgstr "Процессор"
 msgid "Graphics"
 msgstr "Графика"
 
-msgid "Available memory"
-msgstr "Доступно памяти"
+msgid "Memory"
+msgstr "Память"
 
-msgid "Free storage"
-msgstr "Свободно на диске"
+msgid "Storage"
+msgstr "Накопитель"
+
+msgid "Available"
+msgstr "Доступно"
+
+msgid "Free"
+msgstr "Свободно"
 
 msgid "About tablet"
 msgstr "О планшете"
 
-msgid "System"
-msgstr "Система"
-
 msgid "Kernel"
 msgstr "Ядро"
+
+msgid "Updates"
+msgstr "Обновления"
+
+msgid "Update available"
+msgstr "Есть обновление"
+
+msgid "Updates available"
+msgstr "Доступны обновления"
+
+msgid "Check failed"
+msgstr "Ошибка проверки"
+
+msgid "Not checked"
+msgstr "Не проверено"
+
+msgid "Up to date"
+msgstr "Нет обновлений"
+
+msgid "Could not check for updates"
+msgstr "Не удалось проверить обновления"
+
+msgid "Update"
+msgstr "Обновить"
+
+msgid "Cancel"
+msgstr "Отмена"
+
+msgid "Open updates"
+msgstr "Открыть обновления"
+
+msgid "Check for updates"
+msgstr "Проверить обновления"
+
+msgid "Check your connection and try again."
+msgstr "Проверьте подключение и повторите попытку."
+
+msgid "Restarting\u2026"
+msgstr "Перезагрузка…"
+
+msgid "Update cancelled or failed. Check power and storage."
+msgstr "Обновление отменено или прервано. Проверьте питание и свободное место."
+
+msgid "Could not start the update service."
+msgstr "Не удалось запустить службу обновлений."
+
+msgid "Checking\u2026"
+msgstr "Проверка…"
+
+msgid "Downloading and verifying\u2026"
+msgstr "Загрузка и проверка…"
+
+msgid "MiPad Manager will restart. Your tablet will stay on."
+msgstr "MiPad Manager перезапустится. Планшет останется включённым."
+
+msgid "Save your work. The tablet will restart to install this update. Keep power connected."
+msgstr "Сохраните изменения. Для установки планшет перезагрузится. Оставьте питание подключённым."

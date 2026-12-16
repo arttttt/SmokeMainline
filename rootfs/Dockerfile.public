@@ -43,9 +43,9 @@ RUN --mount=type=bind,from=tools,source=/usr/bin/qemu-arm-static,target=/usr/bin
     && rm -rf /var/lib/apt/lists/*
 
 FROM manager-tools AS manager
-COPY apps/mipad-manager/po/ru.po /ru.po
+COPY apps/mipad-manager/ /manager/
 RUN --mount=type=bind,from=tools,source=/usr/bin/qemu-arm-static,target=/usr/bin/qemu-arm-static \
-    msgfmt --check -o /mipad-manager.mo /ru.po
+    cd /manager && sh build
 
 FROM desktop AS configured
 COPY files/etc/hostname files/etc/smokemainline-release /etc/
@@ -61,6 +61,7 @@ COPY public/guard.conf /etc/apt/apt.conf.d/90smokemainline
 COPY public/configure /tmp/configure
 RUN --mount=type=bind,from=tools,source=/usr/bin/qemu-arm-static,target=/usr/bin/qemu-arm-static \
     --mount=type=bind,from=kernel,source=/smokemainline-kernel.deb,target=/smokemainline-kernel.deb \
+    --mount=type=bind,from=manager,source=/mipad-manager.deb,target=/mipad-manager.deb \
     sh /tmp/configure && rm /tmp/configure
 
 FROM configured AS radio
@@ -79,12 +80,8 @@ RUN --mount=type=bind,from=tools,source=/usr/bin/qemu-arm-static,target=/usr/bin
     ln -s ../smoke-radio.service smoke-radio.service
 
 FROM radio AS tablet
-COPY --chmod=0755 apps/mipad-manager/mipad-manager /usr/bin/
-COPY apps/mipad-manager/*.desktop /usr/share/applications/
-COPY apps/mipad-manager/*.svg /usr/share/icons/hicolor/scalable/apps/
-COPY --from=manager /mipad-manager.mo /usr/share/locale/ru/LC_MESSAGES/
 RUN --mount=type=bind,from=tools,source=/usr/bin/qemu-arm-static,target=/usr/bin/qemu-arm-static \
-    gtk-update-icon-cache -f -t /usr/share/icons/hicolor
+    gtk-update-icon-cache -f -t /usr/share/icons/hicolor && mipad-manager --help >/dev/null
 
 FROM tools AS pack
 COPY --from=tablet / /target/
@@ -109,3 +106,5 @@ RUN set -eu; mkdir -p /out; \
 
 FROM scratch AS artifact
 COPY --from=pack /out/ /
+COPY --from=kernel /smokemainline-kernel.deb /
+COPY --from=manager /mipad-manager.deb /
