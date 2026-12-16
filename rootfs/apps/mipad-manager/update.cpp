@@ -23,8 +23,16 @@ static const fs::path pending = data / "pending";
 static const char *packages[] = {"libegl-mesa0", "libgbm1", "libgl1-mesa-dri",
                                  "libglx-mesa0", "mesa-libgallium"};
 constexpr long max_asset = 128 * 1024 * 1024;
-static void require(bool test, const string &message) {
-    if (!test) throw std::runtime_error(message);
+struct Failure : std::runtime_error {
+    UpdateIssue issue;
+    Failure(UpdateIssue issue, const string &detail) : std::runtime_error(detail), issue(issue) {}
+};
+static void require(bool test, const string &message, UpdateIssue issue = UpdateIssue::integrity) {
+    if (!test) throw Failure(issue, message);
+}
+static void check_ready() {
+    auto issue = readiness(read_battery());
+    if (issue != UpdateIssue::none) throw Failure(issue, "update prerequisites");
 }
 static string command(std::vector<string> args) {
     std::vector<char *> argv;
@@ -34,7 +42,8 @@ static string command(std::vector<string> args) {
     g_autofree char *out = nullptr;
     auto started = g_spawn_sync(nullptr, argv.data(), nullptr, G_SPAWN_DEFAULT, nullptr,
                                 nullptr, &out, nullptr, &rc, nullptr);
-    require(started && rc == 0, args.front());
+    require(started && rc == 0, args.front(), args.front() == "/usr/bin/systemctl" ?
+            UpdateIssue::reboot : UpdateIssue::package);
     return out ? g_strchomp(out) : "";
 }
 static string package(const string &id) {
@@ -123,7 +132,7 @@ static bool newer(const Release &r) {
         command({"/usr/bin/dpkg", "--compare-versions", r.version, "gt", current});
     if (r.peer != "*")
         require(r.id != "manager" && installed(r.id == "kernel" ? "mesa" : "kernel") == r.peer,
-                "incompatible peer");
+                "incompatible peer", UpdateIssue::incompatible);
     return true;
 }
 
@@ -157,10 +166,10 @@ static long request(const string &url, FILE *file, long limit, long seconds) {
     long code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     curl_easy_cleanup(curl);
-    require(code == 404 || (rc == CURLE_OK && code == 200), "download failed");
+    require(code == 404 || (rc == CURLE_OK && code == 200), "download failed", UpdateIssue::download);
     return code;
 }
-static bool check(const string &id) {
+static int check(const string &id) {
     auto path = cache() / (id + ".status");
     auto catalog = cache() / (id + ".json");
     try {
@@ -169,7 +178,7 @@ static bool check(const string &id) {
         require(bool(file), "cache");
         if (request(downloads(id) + id + "-channel/latest.json", file.get(), 8191, 15) == 404) {
             // An unpublished channel has no release. Do not lose a known one.
-            require(!fs::exists(catalog), "channel unavailable");
+            require(!fs::exists(catalog), "channel unavailable", UpdateIssue::download);
             require(save(path, "current 0 -"), "status");
         } else {
             rewind(file.get());
@@ -181,11 +190,12 @@ static bool check(const string &id) {
             require(save(catalog, text) && save(path, state + std::to_string(r.sequence) + " " + r.version),
                     "cache");
         }
-        return true;
+        return 0;
     } catch (const std::exception &e) {
         std::cerr << id << ": " << e.what() << '\n';
         if (!status(id).available()) save(path, "error 0 -");
-        return false;
+        auto failure = dynamic_cast<const Failure *>(&e);
+        return failure ? static_cast<int>(failure->issue) : 1;
     }
 }
 static void validate_file(FILE *file, const Release &r) {
@@ -202,15 +212,17 @@ static void validate_file(FILE *file, const Release &r) {
             "asset size or checksum");
 }
 static void fetch(const string &id, long expected) {
+    check_ready();
     auto text = line(cache() / (id + ".json"));
     auto r = verify(text, id);
-    require(r.sequence == expected && newer(r), "release changed");
+    require(r.sequence == expected && newer(r), "release changed", UpdateIssue::changed);
     FILE *file = tmpfile();
     require(file && fprintf(file, "%s\n", text.c_str()) > 0, "temporary file");
     auto offset = ftell(file);
-    require(request(r.url(), file, r.size, 300) == 200, "missing release");
+    require(request(r.url(), file, r.size, 300) == 200, "missing release", UpdateIssue::download);
     require(!fseek(file, offset, SEEK_SET), "seek");
     validate_file(file, r);
+    check_ready();
     rewind(file);
     require(dup2(fileno(file), STDIN_FILENO) >= 0, "pipe");
     fclose(file);
@@ -220,14 +232,8 @@ static void fetch(const string &id, long expected) {
 
 static void device_ready() {
     require(line("/etc/smokemainline-release") == "smokemainline-armhf-v1" &&
-            line("/proc/device-tree/compatible") == "xiaomi,mocha", "wrong device");
-    require(fs::space("/").available >= 512 * 1024 * 1024, "low space");
-    for (auto &supply : fs::directory_iterator("/sys/class/power_supply")) {
-        if (line(supply.path() / "type") != "Battery") continue;
-        auto level = line(supply.path() / "capacity");
-        if (!level.empty() && std::stoi(level) >= 50 && std::stoi(level) <= 100) return;
-    }
-    throw std::runtime_error("battery below 50% or unknown");
+            line("/proc/device-tree/compatible") == "xiaomi,mocha", "wrong device", UpdateIssue::device);
+    check_ready();
 }
 static void unpack(const Release &r, const fs::path &dir) {
     std::set<string> names;
@@ -323,12 +329,10 @@ static void install(const Release &r, const fs::path &dir) {
 }
 static void stage(const string &id) {
     device_ready();
-    require(!fs::is_symlink("/system-update") && !fs::exists("/system-update") &&
-            !fs::is_symlink("/etc/system-update"), "another offline update");
     char header[8192];
     require(fgets(header, sizeof(header), stdin) && strchr(header, '\n'), "manifest");
     auto r = verify(header, id);
-    require(newer(r), "old release");
+    require(newer(r), "old release", UpdateIssue::changed);
     auto dir = data / "download";
     fs::remove_all(dir);
     fs::create_directory(dir);
@@ -372,7 +376,7 @@ static void offline() {
         require(id == "kernel" || id == "mesa", "component");
         auto r = verify(line(pending / "latest.json"), id);
         device_ready();
-        require(newer(r), "old release");
+        require(newer(r), "old release", UpdateIssue::changed);
         verify_asset(r, pending);
         for (auto &f : fs::directory_iterator(pending))
             if (f.path().extension() == ".deb" || f.path().filename() == "boot.img")
@@ -395,10 +399,13 @@ int main(int argc, char **argv) try {
     if (mode == "check" && geteuid() != 0) {
         int fd = open((cache() / "lock").c_str(), O_RDWR | O_CREAT, 0600);
         require(fd >= 0 && !flock(fd, LOCK_EX), "check lock");
-        bool ok = true;
-        for (auto id : components) ok &= check(id);
+        int result = 0;
+        for (auto id : components) {
+            int code = check(id);
+            if (!result) result = code;
+        }
         save(cache() / "checked", std::to_string(g_get_real_time()));
-        return ok ? 0 : 1;
+        return result;
     }
     string id = argc > 2 ? argv[2] : "";
     if (mode != "offline")
@@ -415,11 +422,14 @@ int main(int argc, char **argv) try {
     require(geteuid() == 0, "authorization required");
     fs::create_directories(data);
     int fd = open((data / "lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-    require(fd >= 0 && !flock(fd, LOCK_EX | LOCK_NB), "update in progress");
+    require(fd >= 0 && !flock(fd, LOCK_EX | LOCK_NB), "update in progress", UpdateIssue::busy);
     if (mode == "offline" && argc == 2) offline();
     else if (mode == "stage" && argc == 3) stage(id);
     else return 2;
     return 0;
+} catch (const Failure &e) {
+    std::cerr << e.what() << " (" << static_cast<int>(e.issue) << ")\n";
+    return static_cast<int>(e.issue);
 } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;
