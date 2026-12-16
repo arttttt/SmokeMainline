@@ -57,7 +57,7 @@ static string asset(const string &id) {
 struct Release {
     string id, version, checksum, peer, tag;
     long sequence, size;
-    string english, russian;
+    string english, russian, date;
     string url() const { return downloads(id) + tag + "/" + asset(id); }
 };
 static string field(JsonObject *obj, const char *key) {
@@ -128,9 +128,9 @@ static Release verify(const string &envelope, const string &id) {
     auto bytes = json_object_get_int_member_with_default(obj, "size", 0);
     require(seq > 0 && seq <= G_MAXINT32 && bytes > 0 && bytes <= max_asset, "manifest limits");
     Release r{id, field(obj, "version"), field(obj, "sha256"), field(obj, "peer"),
-              field(obj, "tag"), long(seq), long(bytes), {}, {}};
-    auto date = release_date(id, r.tag);
-    require(id != "manager" || r.version == date, "manager version");
+              field(obj, "tag"), long(seq), long(bytes), {}, {}, {}};
+    r.date = release_date(id, r.tag);
+    require(id != "manager" || r.version == r.date, "manager version");
     require(field(obj, "component") == id && field(obj, "system") == "smokemainline-armhf-v1" &&
             field(obj, "device") == "mocha" && field(obj, "url") == r.url() &&
             r.version.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.+:~-") == string::npos,
@@ -228,10 +228,13 @@ static bool save_status(const string &id, const char *state, const Release *rele
     auto put = [&](const char *name, const string &value) {
         g_key_file_set_string(key, "release", name, value.c_str());
     };
-    put("installed", installed(id));
+    auto previous = status(id);
+    put("installed", previous.local);
+    if (!previous.local_date.empty()) put("installed_date", previous.local_date);
     put("state", state);
     if (release) {
         put("version", release->version);
+        put("date", release->date);
         put("en", release->english);
         put("ru", release->russian);
         g_key_file_set_int64(key, "release", "sequence", release->sequence);

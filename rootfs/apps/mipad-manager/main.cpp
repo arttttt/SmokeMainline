@@ -43,12 +43,9 @@ static string memory() {
     return _("common.unavailable");
 }
 
-static string mesa() {
-    auto version = installed("mesa");
-    return version.empty() ? _("common.unavailable") : display_version("mesa", version);
-}
-
 static GtkWidget *power_title, *current, *ram, *disk, *cpu, *cpu_temp, *gpu, *gpu_temp;
+static GtkWidget *kernel_version, *mesa_version;
+static string running_kernel;
 static GtkWindow *window;
 static AdwViewStack *stack;
 static GtkWidget *check_button, *spinner, *headline, *note, *restart_menu;
@@ -168,13 +165,13 @@ static GtkWidget *overview() {
         gtk_label_set_wrap(GTK_LABEL(version), false);
         adw_action_row_add_suffix(ADW_ACTION_ROW(row), version);
         adw_preferences_group_add(group, row);
+        return version;
     };
     struct utsname kernel{};
     uname(&kernel);
-    auto kernel_label = string(_("device.kernel_name")) + " " + display_version("kernel", kernel.release);
-    info(_("component.kernel"), kernel_label);
-    auto graphics_label = string(_("device.mesa_name")) + " " + mesa();
-    info(_("device.graphics"), graphics_label);
+    running_kernel = kernel.release;
+    kernel_version = info(_("component.kernel"), {});
+    mesa_version = info(_("device.graphics"), {});
     info(_("app.name"), MANAGER_VERSION);
     add(page, GTK_WIDGET(group));
     refresh(nullptr);
@@ -192,7 +189,13 @@ static void display_status() {
         const char *description = s.available() ? _("status.available") :
             s.state == "current" ? _("status.current") :
             s.state == "error" ? _("status.failed") : _("status.unknown");
-        auto version = s.local.empty() ? string(_("common.unavailable")) : display_version(components[i], s.local);
+        auto version = s.local.empty() ? string(_("common.unavailable")) : s.display(components[i], s.local);
+        if (i == 0 || i == 1) {
+            auto name = i == 0 ? _("device.kernel_name") : _("device.mesa_name");
+            auto running = i == 0 ? s.display("kernel", running_kernel) : version;
+            auto text = string(name) + " " + running;
+            set(i == 0 ? kernel_version : mesa_version, text);
+        }
         auto current = string(_("status.installed")) + "  " + version;
         auto target = s.available() ? string(description) + "  " + s.target(components[i]) : string(description);
         set(local[i], current);
@@ -202,7 +205,7 @@ static void display_status() {
         if (s.changes.empty()) gtk_expander_set_expanded(GTK_EXPANDER(details[i]), false);
         gtk_widget_set_visible(details[i], !s.changes.empty());
         auto title = string(_("updates.changes"));
-        if (!s.version.empty()) title += " · " + display_version(components[i], s.version);
+        if (!s.version.empty()) title += " · " + s.display(components[i], s.version);
         gtk_expander_set_label(GTK_EXPANDER(details[i]), title.c_str());
         set(notes[i], s.changes);
         gtk_widget_set_visible(buttons[i], s.available());

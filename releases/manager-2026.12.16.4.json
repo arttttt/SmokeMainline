@@ -1,0 +1,10 @@
+{
+  "en": [
+    "Kernel and Mesa versions now include the full release date and any same-day revision, for example 7.3.9-2026.12.16.1.",
+    "The overview, updates, release notes and notifications use the same format. An unreleased build keeps its upstream version."
+  ],
+  "ru": [
+    "К версии ядра и Mesa добавлены дата релиза и номер повторного выпуска за день, например 7.3.9-2026.12.16.1.",
+    "В обзоре, карточках обновлений, списке изменений и уведомлениях версии выглядят одинаково. Для неопубликованной сборки видна только базовая версия."
+  ]
+}

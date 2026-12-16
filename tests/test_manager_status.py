@@ -24,21 +24,30 @@ class ManagerStatusTest(unittest.TestCase):
 #include <cassert>
 #include <iostream>
 int main(int, char **args) {
-    assert(display_version("kernel", "7.3.9-smoke-d5d7db6e0264") == "7.3.9");
+    assert(display_version("kernel", "7.3.9-smoke-f4277af8b3ed") == "7.3.9");
     assert(display_version("kernel", "7.4-rc1-smoke-aaa") == "7.4-rc1");
-    assert(display_version("mesa", "26.3.2-0smoke1797368668.1797290217") == "26.3.2");
-    assert(display_version("manager", "2026.12.16.3") == "2026.12.16.3");
+    assert(display_version("mesa", "26.3.2-0smoke2.3", "2026.12.16.12") == "26.3.2-2026.12.16.12");
+    assert(display_version("manager", "2026.12.16.3", "2026.12.16.3") == "2026.12.16.3");
+    assert(historical_date("kernel", "7.3.9-smoke-d5d7db6e0264", args[3]) == "2026.12.16");
+    assert(historical_date("kernel", "7.3.9-smoke-f4277af8b3ed", args[3]).empty());
+    assert(historical_date("mesa", "26.3.2-0smoke1797368668.1797290217", args[3]) == "2026.12.16");
     auto entry = read_status(args[1], args[2]);
     if (entry.available() && entry.local.find("-smoke-") != string::npos) {
-        assert(entry.version == "7.3.9-smoke-d5d7db6e0264");
-        assert(entry.target("kernel") == "7.3.9 · status.new_build");
+        assert(entry.version == "7.3.9-smoke-bbb");
+        assert(entry.target("kernel") == "7.3.9-2026.12.16.2");
+        assert(entry.display("kernel", entry.local) == "7.3.9-2026.12.16.1");
     }
+    if (entry.local == "7.3.9-smoke-bbb") {
+        assert(!entry.available());
+        assert(entry.display("kernel", entry.local) == "7.3.9-2026.12.16.2");
+    }
+    if (entry.local == "7.3.9-smoke-ccc") assert(entry.local_date.empty());
     std::cout << entry.state << "|" << entry.local << "|" << entry.changes;
 }
 ''', text=True, check=True)
 
             def read(version, lang='en'):
-                return subprocess.check_output([probe, record, version], text=True,
+                return subprocess.check_output([probe, record, version, app / 'history/versions.ini'], text=True,
                                                env=dict(os.environ, LANGUAGE=lang))
 
             record.write_text('available 1 2026.12.16\n')
@@ -51,7 +60,10 @@ int main(int, char **args) {
                 self.assertEqual(read(version), f'unknown|{version}|')
             record.write_text('[release]\nstate=available\nsequence=2\ninstalled=v\nversion=v\n')
             self.assertEqual(read('v'), 'unknown|v|')
-            old = '7.3.9-smoke-f4277af8b3ed'
+            old = '7.3.9-smoke-aaa'
             record.write_text(f'[release]\nstate=available\nsequence=1\ninstalled={old}\n'
-                              'version=7.3.9-smoke-d5d7db6e0264\ntag=kernel-2026.12.16\nen=DSI\n')
+                              'installed_date=2026.12.16.1\nversion=7.3.9-smoke-bbb\ndate=2026.12.16.2\nen=DSI\n')
             self.assertEqual(read(old), f'available|{old}|DSI')
+            for suffix in ('bbb', 'ccc'):
+                version = f'7.3.9-smoke-{suffix}'
+                self.assertEqual(read(version), f'unknown|{version}|')
