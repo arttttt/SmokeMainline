@@ -1,0 +1,331 @@
+From 89fce81ea853afc14bf23eb327f38e28bab8e307 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Wed, 16 Dec 2026 22:45:11 +0200
+Subject: [PATCH] rtc: tegra: Complete alarm writes before unmasking the level
+ IRQ
+
+On Tegra124 each seconds alarm produced two level IRQs. The second
+arrived with BUSY still asserted and sometimes observed the original
+status. Wait for writes to cross into the 32 kHz domain as specified
+in the Tegra K1 TRM sections 11.1 and 11.2.2. Use a oneshot IRQ thread
+and the RTC core lock so the waits can sleep and concurrent alarm
+programming cannot interleave with acknowledgement.
+
+Discard a stale match before programming a new alarm. Use the actual
+mask for readback. Do not clear a pending alarm or enable a cancelled
+one at suspend, and propagate errors setting up the wake IRQ.
+
+Assisted-by: LLM
+---
+ drivers/rtc/rtc-tegra.c | 185 +++++++++++++++++-----------------------
+ 1 file changed, 78 insertions(+), 107 deletions(-)
+
+diff --git a/drivers/rtc/rtc-tegra.c b/drivers/rtc/rtc-tegra.c
+index f16405c3911c716f5bf8be9a59b92baf6126b7d6..d87b93c0ba46fd0ca2fb2a4c4d6492df7d423e29 100644
+--- a/drivers/rtc/rtc-tegra.c
++++ b/drivers/rtc/rtc-tegra.c
+@@ -6,9 +6,9 @@
+  */
+ 
+ #include <linux/clk.h>
+-#include <linux/delay.h>
+ #include <linux/init.h>
+ #include <linux/io.h>
++#include <linux/iopoll.h>
+ #include <linux/irq.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+@@ -17,7 +17,6 @@
+ #include <linux/rtc.h>
+ #include <linux/slab.h>
+ 
+-/* Set to 1 = busy every eight 32 kHz clocks during copy of sec+msec to AHB. */
+ #define TEGRA_RTC_REG_BUSY			0x004
+ #define TEGRA_RTC_REG_SECONDS			0x008
+ /* When msec is read, the seconds are buffered into shadow seconds. */
+@@ -54,48 +53,29 @@ struct tegra_rtc_info {
+ };
+ 
+ /*
+- * RTC hardware is busy when it is updating its values over AHB once every
+- * eight 32 kHz clocks (~250 us). Outside of these updates the CPU is free to
+- * write. CPU is always free to read.
++ * The APB register file shadows the 32 kHz clock domain. Wait for the
++ * transfer on both sides of a write, including the last acknowledge
++ * before unmasking the level IRQ (Tegra K1 TRM, sections 11.1 and 11.2.2).
++ * The RTC core's ops_lock serializes writers with the IRQ thread.
+  */
+-static inline u32 tegra_rtc_check_busy(struct tegra_rtc_info *info)
++static int tegra_rtc_wait_idle(struct tegra_rtc_info *info)
+ {
+-	return readl(info->base + TEGRA_RTC_REG_BUSY) & 1;
++	u32 busy;
++
++	return readl_poll_timeout(info->base + TEGRA_RTC_REG_BUSY, busy,
++				  !(busy & 1), 5, 500);
+ }
+ 
+-/*
+- * Wait for hardware to be ready for writing. This function tries to maximize
+- * the amount of time before the next update. It does this by waiting for the
+- * RTC to become busy with its periodic update, then returning once the RTC
+- * first becomes not busy.
+- *
+- * This periodic update (where the seconds and milliseconds are copied to the
+- * AHB side) occurs every eight 32 kHz clocks (~250 us). The behavior of this
+- * function allows us to make some assumptions without introducing a race,
+- * because 250 us is plenty of time to read/write a value.
+- */
+-static int tegra_rtc_wait_while_busy(struct device *dev)
++static int tegra_rtc_write(struct tegra_rtc_info *info, u32 reg, u32 value)
+ {
+-	struct tegra_rtc_info *info = dev_get_drvdata(dev);
+-	int retries = 500; /* ~490 us is the worst case, ~250 us is best */
+-
+-	/*
+-	 * First wait for the RTC to become busy. This is when it posts its
+-	 * updated seconds+msec registers to AHB side.
+-	 */
+-	while (tegra_rtc_check_busy(info)) {
+-		if (!retries--)
+-			goto retry_failed;
+-
+-		udelay(1);
+-	}
++	int ret;
+ 
+-	/* now we have about 250 us to manipulate registers */
+-	return 0;
++	ret = tegra_rtc_wait_idle(info);
++	if (ret)
++		return ret;
+ 
+-retry_failed:
+-	dev_err(dev, "write failed: retry count exceeded\n");
+-	return -ETIMEDOUT;
++	writel(value, info->base + reg);
++	return tegra_rtc_wait_idle(info);
+ }
+ 
+ static int tegra_rtc_read_time(struct device *dev, struct rtc_time *tm)
+@@ -133,15 +113,14 @@ static int tegra_rtc_set_time(struct device *dev, struct rtc_time *tm)
+ 
+ 	dev_vdbg(dev, "time set to %u, %ptR\n", sec, tm);
+ 
+-	/* seconds only written if wait succeeded */
+-	ret = tegra_rtc_wait_while_busy(dev);
+-	if (!ret)
+-		writel(sec, info->base + TEGRA_RTC_REG_SECONDS);
++	ret = tegra_rtc_write(info, TEGRA_RTC_REG_SECONDS, sec);
++	if (ret)
++		return ret;
+ 
+ 	dev_vdbg(dev, "time read back as %d\n",
+ 		 readl(info->base + TEGRA_RTC_REG_SECONDS));
+ 
+-	return ret;
++	return 0;
+ }
+ 
+ static int tegra_rtc_read_alarm(struct device *dev, struct rtc_wkalrm *alarm)
+@@ -151,14 +130,9 @@ static int tegra_rtc_read_alarm(struct device *dev, struct rtc_wkalrm *alarm)
+ 
+ 	sec = readl(info->base + TEGRA_RTC_REG_SECONDS_ALARM0);
+ 
+-	if (sec == 0) {
+-		/* alarm is disabled */
+-		alarm->enabled = 0;
+-	} else {
+-		/* alarm is enabled */
+-		alarm->enabled = 1;
+-		rtc_time64_to_tm(sec, &alarm->time);
+-	}
++	rtc_time64_to_tm(sec, &alarm->time);
++	value = readl(info->base + TEGRA_RTC_REG_INTR_MASK);
++	alarm->enabled = !!(value & TEGRA_RTC_INTR_MASK_SEC_ALARM0);
+ 
+ 	value = readl(info->base + TEGRA_RTC_REG_INTR_STATUS);
+ 	alarm->pending = (value & TEGRA_RTC_INTR_STATUS_SEC_ALARM0) != 0;
+@@ -169,12 +143,8 @@ static int tegra_rtc_read_alarm(struct device *dev, struct rtc_wkalrm *alarm)
+ static int tegra_rtc_alarm_irq_enable(struct device *dev, unsigned int enabled)
+ {
+ 	struct tegra_rtc_info *info = dev_get_drvdata(dev);
+-	unsigned long flags;
+ 	u32 status;
+ 
+-	tegra_rtc_wait_while_busy(dev);
+-	spin_lock_irqsave(&info->lock, flags);
+-
+ 	/* read the original value, and OR in the flag */
+ 	status = readl(info->base + TEGRA_RTC_REG_INTR_MASK);
+ 	if (enabled)
+@@ -182,39 +152,34 @@ static int tegra_rtc_alarm_irq_enable(struct device *dev, unsigned int enabled)
+ 	else
+ 		status &= ~TEGRA_RTC_INTR_MASK_SEC_ALARM0; /* clear it */
+ 
+-	writel(status, info->base + TEGRA_RTC_REG_INTR_MASK);
+-
+-	spin_unlock_irqrestore(&info->lock, flags);
+-
+-	return 0;
++	return tegra_rtc_write(info, TEGRA_RTC_REG_INTR_MASK, status);
+ }
+ 
+ static int tegra_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *alarm)
+ {
+ 	struct tegra_rtc_info *info = dev_get_drvdata(dev);
+-	u32 sec;
++	u32 sec = alarm->enabled ? rtc_tm_to_time64(&alarm->time) : 0;
++	int ret;
+ 
+-	if (alarm->enabled)
+-		sec = rtc_tm_to_time64(&alarm->time);
+-	else
+-		sec = 0;
+-
+-	tegra_rtc_wait_while_busy(dev);
+-	writel(sec, info->base + TEGRA_RTC_REG_SECONDS_ALARM0);
+-	dev_vdbg(dev, "alarm read back as %d\n",
+-		 readl(info->base + TEGRA_RTC_REG_SECONDS_ALARM0));
+-
+-	/* if successfully written and alarm is enabled ... */
+-	if (sec) {
+-		tegra_rtc_alarm_irq_enable(dev, 1);
+-		dev_vdbg(dev, "alarm set as %u, %ptR\n", sec, &alarm->time);
+-	} else {
+-		/* disable alarm if 0 or write error */
+-		dev_vdbg(dev, "alarm disabled\n");
+-		tegra_rtc_alarm_irq_enable(dev, 0);
+-	}
++	/* A cancelled alarm can still match while its interrupt is masked. */
++	ret = tegra_rtc_alarm_irq_enable(dev, 0);
++	if (ret)
++		return ret;
+ 
+-	return 0;
++	ret = tegra_rtc_write(info, TEGRA_RTC_REG_SECONDS_ALARM0, 0);
++	if (ret)
++		return ret;
++
++	ret = tegra_rtc_write(info, TEGRA_RTC_REG_INTR_STATUS,
++			      TEGRA_RTC_INTR_STATUS_SEC_ALARM0);
++	if (ret || !alarm->enabled)
++		return ret;
++
++	ret = tegra_rtc_write(info, TEGRA_RTC_REG_SECONDS_ALARM0, sec);
++	if (ret)
++		return ret;
++
++	return tegra_rtc_alarm_irq_enable(dev, 1);
+ }
+ 
+ static int tegra_rtc_proc(struct device *dev, struct seq_file *seq)
+@@ -233,18 +198,23 @@ static irqreturn_t tegra_rtc_irq_handler(int irq, void *data)
+ 	struct tegra_rtc_info *info = dev_get_drvdata(dev);
+ 	unsigned long events = 0;
+ 	u32 status;
++	int ret;
+ 
++	rtc_lock(info->rtc);
+ 	status = readl(info->base + TEGRA_RTC_REG_INTR_STATUS);
+-	if (status) {
+-		/* clear the interrupt masks and status on any IRQ */
+-		tegra_rtc_wait_while_busy(dev);
+-
+-		spin_lock(&info->lock);
+-		writel(0, info->base + TEGRA_RTC_REG_INTR_MASK);
+-		writel(status, info->base + TEGRA_RTC_REG_INTR_STATUS);
+-		spin_unlock(&info->lock);
++	status &= readl(info->base + TEGRA_RTC_REG_INTR_MASK);
++	if (!status) {
++		rtc_unlock(info->rtc);
++		return IRQ_NONE;
+ 	}
+ 
++	ret = tegra_rtc_write(info, TEGRA_RTC_REG_INTR_MASK, 0);
++	if (!ret)
++		ret = tegra_rtc_write(info, TEGRA_RTC_REG_INTR_STATUS, status);
++	rtc_unlock(info->rtc);
++	if (ret)
++		dev_err_ratelimited(dev, "failed to acknowledge RTC interrupt: %d\n", ret);
++
+ 	/* check if alarm */
+ 	if (status & TEGRA_RTC_INTR_STATUS_SEC_ALARM0)
+ 		events |= RTC_IRQF | RTC_AF;
+@@ -317,16 +287,22 @@ static int tegra_rtc_probe(struct platform_device *pdev)
+ 
+ 	platform_set_drvdata(pdev, info);
+ 
+-	/* clear out the hardware */
+-	writel(0, info->base + TEGRA_RTC_REG_SECONDS_ALARM0);
+-	writel(0xffffffff, info->base + TEGRA_RTC_REG_INTR_STATUS);
+-	writel(0, info->base + TEGRA_RTC_REG_INTR_MASK);
++	ret = tegra_rtc_write(info, TEGRA_RTC_REG_INTR_MASK, 0);
++	if (ret)
++		return ret;
++	ret = tegra_rtc_write(info, TEGRA_RTC_REG_SECONDS_ALARM0, 0);
++	if (ret)
++		return ret;
++	ret = tegra_rtc_write(info, TEGRA_RTC_REG_INTR_STATUS, U32_MAX);
++	if (ret)
++		return ret;
+ 
+ 	device_init_wakeup(&pdev->dev, true);
+ 
+-	ret = devm_request_irq(&pdev->dev, info->irq, tegra_rtc_irq_handler,
+-			       IRQF_TRIGGER_HIGH, dev_name(&pdev->dev),
+-			       &pdev->dev);
++	ret = devm_request_threaded_irq(&pdev->dev, info->irq, NULL,
++					tegra_rtc_irq_handler,
++					IRQF_TRIGGER_HIGH | IRQF_ONESHOT,
++					dev_name(&pdev->dev), &pdev->dev);
+ 	if (ret)
+ 		return dev_err_probe(&pdev->dev, ret, "failed to request interrupt\n");
+ 
+@@ -343,22 +319,13 @@ static int tegra_rtc_suspend(struct device *dev)
+ {
+ 	struct tegra_rtc_info *info = dev_get_drvdata(dev);
+ 
+-	tegra_rtc_wait_while_busy(dev);
+-
+-	/* only use ALARM0 as a wake source */
+-	writel(0xffffffff, info->base + TEGRA_RTC_REG_INTR_STATUS);
+-	writel(TEGRA_RTC_INTR_STATUS_SEC_ALARM0,
+-	       info->base + TEGRA_RTC_REG_INTR_MASK);
+-
+-	dev_vdbg(dev, "alarm sec = %d\n",
+-		 readl(info->base + TEGRA_RTC_REG_SECONDS_ALARM0));
+-
++	/* Preserve the programmed mask and any alarm racing with suspend. */
+ 	dev_vdbg(dev, "Suspend (device_may_wakeup=%d) IRQ:%d\n",
+ 		 device_may_wakeup(dev), info->irq);
+ 
+ 	/* leave the alarms on as a wake source */
+ 	if (device_may_wakeup(dev))
+-		enable_irq_wake(info->irq);
++		return enable_irq_wake(info->irq);
+ 
+ 	return 0;
+ }
+@@ -372,7 +339,7 @@ static int tegra_rtc_resume(struct device *dev)
+ 
+ 	/* alarms were left on as a wake source, turn them off */
+ 	if (device_may_wakeup(dev))
+-		disable_irq_wake(info->irq);
++		return disable_irq_wake(info->irq);
+ 
+ 	return 0;
+ }
+@@ -381,8 +348,12 @@ static DEFINE_SIMPLE_DEV_PM_OPS(tegra_rtc_pm_ops, tegra_rtc_suspend, tegra_rtc_r
+ 
+ static void tegra_rtc_shutdown(struct platform_device *pdev)
+ {
++	struct tegra_rtc_info *info = platform_get_drvdata(pdev);
++
+ 	dev_vdbg(&pdev->dev, "disabling interrupts\n");
++	rtc_lock(info->rtc);
+ 	tegra_rtc_alarm_irq_enable(&pdev->dev, 0);
++	rtc_unlock(info->rtc);
+ }
+ 
+ static struct platform_driver tegra_rtc_driver = {
