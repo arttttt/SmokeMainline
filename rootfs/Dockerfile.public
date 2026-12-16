@@ -7,16 +7,26 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
 FROM debian:trixie-slim AS desktop
 COPY public/apt-preferences /etc/apt/preferences.d/smokemainline
 COPY public/packages /usr/share/smokemainline/desktop
+# Debian slim excludes message catalogs. Restore the two UI languages before unpacking GNOME.
 RUN --mount=type=bind,from=tools,source=/usr/bin/qemu-arm-static,target=/usr/bin/qemu-arm-static \
     --mount=type=bind,from=smokemesa,target=/smokemesa \
     set -eu; export DEBIAN_FRONTEND=noninteractive; \
     test "$(dpkg --print-architecture)" = armhf; \
+    printf 'path-include /usr/share/locale/%s/*\n' en en_US ru ru_RU \
+        > /etc/dpkg/dpkg.cfg.d/zz-smoke-languages; \
     (cd /smokemesa && sha256sum --check SHA256SUMS); \
     set -- /smokemesa/*.deb; test "$#" -eq 5; \
     for pkg do test "$(dpkg-deb -f "$pkg" Source)" = smokemesa; done; \
     sed -i 's/^Components: main$/Components: main non-free-firmware/' /etc/apt/sources.list.d/debian.sources; \
     apt-get -o Acquire::Retries=3 update; \
     apt-get install -y --no-install-recommends "$@" $(cat /usr/share/smokemainline/desktop); \
+    printf '%s\n' 'en_US.UTF-8 UTF-8' 'ru_RU.UTF-8 UTF-8' > /etc/locale.gen; \
+    locale-gen; \
+    update-locale LANG=en_US.UTF-8; \
+    locale -a | grep -Fxq en_US.utf8; \
+    locale -a | grep -Fxq ru_RU.utf8; \
+    test -s /usr/share/locale/ru/LC_MESSAGES/gnome-shell.mo; \
+    test -s /usr/share/locale/ru/LC_MESSAGES/gnome-initial-setup.mo; \
     cmp /smokemesa/revision /usr/share/smokemesa/revision; \
     rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*
 
