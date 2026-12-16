@@ -1,0 +1,87 @@
+From dc836b17c6e5effe7ec2d643c7f971b051d5ca1c Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Wed, 16 Dec 2026 06:25:11 +0200
+Subject: [PATCH] power: supply: Report battery info temperature limits in
+ tenths of a degree
+
+The battery information fields and the corresponding firmware
+properties use whole degrees Celsius. The power supply ABI uses
+tenths of a degree. As a result userspace sees a 45 degree limit
+as 4.5 degrees next to a live reading of 34.8 degrees.
+
+Convert only when exporting a property, after testing for absent
+limits. Leave the values consumed by charger and gauge drivers in
+their documented units.
+
+Fixes: 27a2195efa8d ("power: supply: core: auto-exposure of simple-battery data")
+Assisted-by: LLM
+---
+ drivers/power/supply/power_supply_core.c | 33 +++++++++++++++---------
+ 1 file changed, 21 insertions(+), 12 deletions(-)
+
+diff --git a/drivers/power/supply/power_supply_core.c b/drivers/power/supply/power_supply_core.c
+index eba690f1dad35b4b10c171d4f6e19f1b4aeb4d91..573d8af537bcf7ac6b5c0a0c8912bb88d04aa9d7 100644
+--- a/drivers/power/supply/power_supply_core.c
++++ b/drivers/power/supply/power_supply_core.c
+@@ -18,6 +18,7 @@
+ #include <linux/device.h>
+ #include <linux/notifier.h>
+ #include <linux/err.h>
++#include <linux/overflow.h>
+ #include <linux/power_supply.h>
+ #include <linux/property.h>
+ #include <linux/thermal.h>
+@@ -1070,6 +1071,8 @@ int power_supply_battery_info_get_prop(struct power_supply_battery_info *info,
+ 				       enum power_supply_property psp,
+ 				       union power_supply_propval *val)
+ {
++	int temp;
++
+ 	if (!info)
+ 		return -EINVAL;
+ 
+@@ -1105,26 +1108,32 @@ int power_supply_battery_info_get_prop(struct power_supply_battery_info *info,
+ 		val->intval = info->constant_charge_voltage_max_uv;
+ 		return 0;
+ 	case POWER_SUPPLY_PROP_TEMP_AMBIENT_ALERT_MIN:
+-		val->intval = info->temp_ambient_alert_min;
+-		return 0;
++		temp = info->temp_ambient_alert_min;
++		break;
+ 	case POWER_SUPPLY_PROP_TEMP_AMBIENT_ALERT_MAX:
+-		val->intval = info->temp_ambient_alert_max;
+-		return 0;
++		temp = info->temp_ambient_alert_max;
++		break;
+ 	case POWER_SUPPLY_PROP_TEMP_ALERT_MIN:
+-		val->intval = info->temp_alert_min;
+-		return 0;
++		temp = info->temp_alert_min;
++		break;
+ 	case POWER_SUPPLY_PROP_TEMP_ALERT_MAX:
+-		val->intval = info->temp_alert_max;
+-		return 0;
++		temp = info->temp_alert_max;
++		break;
+ 	case POWER_SUPPLY_PROP_TEMP_MIN:
+-		val->intval = info->temp_min;
+-		return 0;
++		temp = info->temp_min;
++		break;
+ 	case POWER_SUPPLY_PROP_TEMP_MAX:
+-		val->intval = info->temp_max;
+-		return 0;
++		temp = info->temp_max;
++		break;
+ 	default:
+ 		return -EINVAL;
+ 	}
++
++	/* Battery info uses degrees Celsius, properties use tenths. */
++	if (check_mul_overflow(temp, 10, &val->intval))
++		return -ERANGE;
++
++	return 0;
+ }
+ EXPORT_SYMBOL_GPL(power_supply_battery_info_get_prop);
+ 

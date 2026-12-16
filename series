@@ -44,3 +44,4 @@ patches/0043-usb-tegra-utmi-charger-detection.patch
 patches/0044-power-bq24190-input-state.patch
 patches/0045-arm-dts-mocha-usb-charger-supply.patch
 patches/0046-arm-tegra-mocha-battery-ratings.patch
+patches/0047-power-supply-battery-info-temperature-units.patch
