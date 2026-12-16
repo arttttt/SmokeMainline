@@ -288,6 +288,12 @@ checks each catalog against the message IDs in the source. The
 background service watches the three component manifests without polling
 the hardware sensors. GNOME shows the indicator through AppIndicator.
 
+Run `python3 check-messages.py` from `rootfs/apps/mipad-manager` with
+GNU gettext installed. This check also runs when building the package.
+Use symbolic IDs such as `action.check`. The checker rejects literal
+text in registered UI arguments. Register any new UI helper and its
+visible argument positions in `VISIBLE` when adding one.
+
 Prepare component releases on the signing Mac. Keep the Ed25519 private key
 outside the repository in `~/.config/smokemainline/release-ed25519.pem`
 with mode 0600. The installed verifier trusts only the matching public key

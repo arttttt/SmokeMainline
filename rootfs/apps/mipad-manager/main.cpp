@@ -119,7 +119,7 @@ static void schedule(GObject *, GParamSpec *, gpointer) {
 }
 
 static GtkWidget *tile(GtkWidget *grid, int i, const char *image, const char *title,
-                       GtkWidget *&value, const char *subtitle) {
+                       GtkWidget *&value, const string &subtitle) {
     auto cell = box(GTK_ORIENTATION_VERTICAL, 5);
     gtk_widget_add_css_class(cell, "card");
     gtk_widget_add_css_class(cell, "reading");
@@ -127,7 +127,7 @@ static GtkWidget *tile(GtkWidget *grid, int i, const char *image, const char *ti
     add(top, icon(image));
     add(top, caption(title, "heading"));
     add(cell, top);
-    value = caption("", "title-2");
+    value = caption({}, "title-2");
     add(cell, value);
     auto small = caption(subtitle, "dim-label");
     add(cell, small);
@@ -139,23 +139,24 @@ static GtkWidget *overview() {
     auto model = line("/proc/device-tree/model");
     add(page, caption(model.empty() ? _("device.model") : model, "title-1"));
     g_autofree auto os = g_get_os_info(G_OS_INFO_KEY_PRETTY_NAME);
-    add(page, caption(string(_("device.soc")) + " · " + (os ? os : _("device.fallback_os")), "dim-label"));
+    string platform = string(_("device.soc")) + " · " + (os ? os : _("device.fallback_os"));
+    add(page, caption(platform, "dim-label"));
     auto battery = box(GTK_ORIENTATION_HORIZONTAL, 10);
     gtk_widget_add_css_class(battery, "card");
     gtk_widget_add_css_class(battery, "reading");
     add(battery, icon("battery-symbolic"));
-    power_title = caption("", "heading");
+    power_title = caption({}, "heading");
     gtk_widget_set_hexpand(power_title, true);
     add(battery, power_title);
-    current = caption("", "title-3");
+    current = caption({}, "title-3");
     add(battery, current);
     add(page, battery);
     auto grid = gtk_grid_new();
     gtk_grid_set_column_homogeneous(GTK_GRID(grid), true);
     gtk_grid_set_column_spacing(GTK_GRID(grid), 12);
     gtk_grid_set_row_spacing(GTK_GRID(grid), 12);
-    cpu_temp = tile(grid, 0, "system-run-symbolic", _("device.processor"), cpu, "");
-    gpu_temp = tile(grid, 1, "video-display-symbolic", _("device.graphics"), gpu, "");
+    cpu_temp = tile(grid, 0, "system-run-symbolic", _("device.processor"), cpu, {});
+    gpu_temp = tile(grid, 1, "video-display-symbolic", _("device.graphics"), gpu, {});
     tile(grid, 2, "computer-symbolic", _("device.memory"), ram, _("memory.available"));
     tile(grid, 3, "drive-harddisk-symbolic", _("device.storage"), disk, _("storage.free"));
     add(page, grid);
@@ -170,8 +171,10 @@ static GtkWidget *overview() {
     struct utsname kernel{};
     uname(&kernel);
     string release = kernel.release;
-    info(_("component.kernel"), string(_("device.kernel_name")) + " " + release.substr(0, release.find("-smoke-")));
-    info(_("device.graphics"), string(_("device.mesa_name")) + " " + mesa());
+    auto kernel_label = string(_("device.kernel_name")) + " " + release.substr(0, release.find("-smoke-"));
+    info(_("component.kernel"), kernel_label);
+    auto graphics_label = string(_("device.mesa_name")) + " " + mesa();
+    info(_("device.graphics"), graphics_label);
     info(_("app.name"), MANAGER_VERSION);
     add(page, GTK_WIDGET(group));
     refresh(nullptr);
@@ -186,9 +189,10 @@ static void display_status() {
         available += s.available();
         failed |= s.state == "error";
         unknown |= s.state == "unknown";
-        set(states[i], s.available() ? _("status.available") :
+        const char *description = s.available() ? _("status.available") :
             s.state == "current" ? _("status.current") :
-            s.state == "error" ? _("status.failed") : _("status.unknown"));
+            s.state == "error" ? _("status.failed") : _("status.unknown");
+        set(states[i], description);
         gtk_widget_set_visible(buttons[i], s.available());
         gtk_widget_set_sensitive(buttons[i], !busy);
     }
@@ -213,7 +217,7 @@ static void finished(GObject *source, GAsyncResult *result, gpointer data) {
     }
     display_status();
     if (index < 0)
-        set(note, ok ? "" : _("updates.network_error"));
+        set(note, ok ? string{} : _("updates.network_error"));
     else
         set(note, ok ? _("updates.restarting") : _("updates.install_error"));
 }
@@ -252,6 +256,11 @@ static void confirm(GtkButton *, gpointer data) {
     }), data);
     adw_dialog_present(ADW_DIALOG(d), GTK_WIDGET(window));
 }
+static void show_updates() {
+    display_status();
+    for (auto id : components)
+        if (status(id).state == "unknown") { run(-1); break; }
+}
 
 static GtkWidget *updates() {
     auto page = box(GTK_ORIENTATION_VERTICAL, 18);
@@ -259,7 +268,7 @@ static GtkWidget *updates() {
     auto img = icon("folder-download-symbolic");
     gtk_image_set_pixel_size(GTK_IMAGE(img), 42);
     add(page, img);
-    headline = caption("", "title-1");
+    headline = caption({}, "title-1");
     gtk_label_set_xalign(GTK_LABEL(headline), 0.5);
     add(page, headline);
     auto group = ADW_PREFERENCES_GROUP(adw_preferences_group_new());
@@ -268,7 +277,7 @@ static GtkWidget *updates() {
         auto row = rows[i] = adw_action_row_new();
         adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), label(components[i]).c_str());
         adw_action_row_add_prefix(ADW_ACTION_ROW(row), icon(icons[i]));
-        states[i] = caption("", "dim-label");
+        states[i] = caption({}, "dim-label");
         adw_action_row_add_suffix(ADW_ACTION_ROW(row), states[i]);
         auto button = buttons[i] = gtk_button_new_with_label(_("action.update"));
         gtk_widget_set_valign(button, GTK_ALIGN_CENTER);
@@ -286,7 +295,7 @@ static GtkWidget *updates() {
     add(page, check_button);
     spinner = gtk_spinner_new();
     add(page, spinner);
-    note = caption("", "dim-label");
+    note = caption({}, "dim-label");
     gtk_label_set_xalign(GTK_LABEL(note), 0.5);
     add(page, note);
     display_status();
@@ -325,7 +334,7 @@ static void show(GtkApplication *app, bool open_updates) {
         g_signal_connect(window, "notify::is-active", G_CALLBACK(schedule), nullptr);
         g_signal_connect(stack, "notify::visible-child-name", G_CALLBACK(+[](GObject *, GParamSpec *, gpointer) {
             schedule(nullptr, nullptr, nullptr);
-            if (g_str_equal(adw_view_stack_get_visible_child_name(stack), "updates")) display_status();
+            if (g_str_equal(adw_view_stack_get_visible_child_name(stack), "updates")) show_updates();
         }), nullptr);
         g_signal_connect(window, "close-request", G_CALLBACK(+[](GtkWindow *, gpointer) -> gboolean {
             if (busy) return TRUE;
@@ -336,7 +345,7 @@ static void show(GtkApplication *app, bool open_updates) {
     }
     if (open_updates) {
         adw_view_stack_set_visible_child_name(stack, "updates");
-        display_status();
+        show_updates();
     }
     gtk_window_present(window);
 }
