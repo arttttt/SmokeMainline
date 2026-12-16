@@ -27,7 +27,9 @@ fi
 
 if [[ $kind == mesa || $kind == debian ]]; then
     (
-        export PATH="$PWD/.smoke/mesa/env/bin:$PATH"
+        host="$PWD/.smoke/mesa/hosttools/usr"
+        export PATH="$host/bin:$PWD/.smoke/mesa/env/bin:$PATH"
+        export LD_LIBRARY_PATH="$host/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
         cd ../SmokeMesa
         test "$(git rev-parse HEAD)" = "$mesa_rev"
         export ARM_SYSROOT="${ARM_SYSROOT:-$PWD/.smoke/armhf-deb}"
