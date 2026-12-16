@@ -1,0 +1,38 @@
+From fa666e46d5f920481971004241790db6bdfb21e0 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Wed, 16 Dec 2026 06:19:30 +0200
+Subject: [PATCH] ARM: dts: tegra: Correct Mi Pad battery energy and empty
+ voltage
+
+The BM60 minimum rating is 6520 mAh at 3.8 V, or 24.78 Wh.
+The design energy is missing a decimal place and the empty
+voltage is only 50 mV below the fully charged voltage.
+
+Use the 0% open circuit voltage from the Mocha battery model.
+This describes a drained cell to power_supply consumers. It does
+not change the charger system minimum or configure gauge flash.
+
+Fixes: f224e936dad0 ("ARM: tegra: Add device-tree for Xiaomi Mi Pad (A0101)")
+Link: https://github.com/arttttt/SmokeR24.1-kernel/blob/711a22f8ea5e/arch/arm/boot/dts/tegra124-platforms/tegra124-mocha-sysedp.dtsi#L119-L127
+Link: https://thuonggiado.vn/thay-pin-mi-pad-1-bm60-6520mah
+Assisted-by: LLM
+---
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index f9c7cf136d0364e82f05c0a1e9f7eebdf486f992..4ac881fad3822fbf57a93d8a472599ca63ab9f16 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -3507,9 +3507,9 @@
+ 		device-chemistry = "lithium-ion-polymer";
+ 
+ 		charge-full-design-microamp-hours = <6520000>;
+-		energy-full-design-microwatt-hours = <2478000>;
++		energy-full-design-microwatt-hours = <24780000>;
+ 
+-		voltage-min-design-microvolt = <4300000>;
++		voltage-min-design-microvolt = <3400000>;
+ 		voltage-max-design-microvolt = <4350000>;
+ 
+ 		precharge-current-microamp = <256000>;
