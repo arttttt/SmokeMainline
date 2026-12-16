@@ -3,4 +3,5 @@ scaling-factor=2
 [org.gnome.desktop.a11y.applications]
 screen-keyboard-enabled=true
 [org.gnome.shell]
+enabled-extensions=['ubuntu-appindicators@ubuntu.com']
 favorite-apps=['org.gnome.Epiphany.desktop', 'org.gnome.Nautilus.desktop', 'org.gnome.Console.desktop', 'org.gnome.Settings.desktop']
