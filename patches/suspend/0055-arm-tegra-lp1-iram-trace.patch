@@ -1,6 +1,6 @@
-From b9e4009cd5e5d253a41588971cd3afe02019e22b Mon Sep 17 00:00:00 2001
+From d4a5a3ba929168e237280eb38c3e8f1f82103641 Mon Sep 17 00:00:00 2001
 From: arttttt <artem-bambalov@yandex.ru>
-Date: Wed, 16 Dec 2026 22:49:59 +0200
+Date: Wed, 16 Dec 2026 22:52:03 +0200
 Subject: [PATCH] ARM: tegra: Trace TLK LP1 across the IRAM dispatcher in debug
  builds
 
@@ -18,9 +18,9 @@ Assisted-by: LLM
  arch/arm/mach-tegra/pm.c            | 91 ++++++++++++++++++++++++++++-
  arch/arm/mach-tegra/reset-handler.S |  9 +++
  arch/arm/mach-tegra/reset.h         | 22 +++++--
- arch/arm/mach-tegra/sleep-tegra30.S |  4 ++
+ arch/arm/mach-tegra/sleep-tegra30.S | 12 ++++
  arch/arm/mach-tegra/sleep.h         | 13 +++++
- 5 files changed, 132 insertions(+), 7 deletions(-)
+ 5 files changed, 140 insertions(+), 7 deletions(-)
 
 diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
 index 08be3a87720545254ca425f32a7764f836d63f1c..1e0d3c7538b072e51a3d4c2412dbe58873ea8cd4 100644
@@ -230,7 +230,7 @@ index 76057532dc2670e85e8d60f9a9180bcc8aace798..03d66f1865bb6e6eed2b383f9825517a
  
  #define tegra_cpu_reset_handler_offset \
 diff --git a/arch/arm/mach-tegra/sleep-tegra30.S b/arch/arm/mach-tegra/sleep-tegra30.S
-index 30b2fa5ad48ce75f15df8d2bffe8cad875f88eaf..73cd10aa6c862d31dae8585d3b4a50e348d2796b 100644
+index 30b2fa5ad48ce75f15df8d2bffe8cad875f88eaf..cf3e429c53e13a25d418302c1570b539981da027 100644
 --- a/arch/arm/mach-tegra/sleep-tegra30.S
 +++ b/arch/arm/mach-tegra/sleep-tegra30.S
 @@ -13,6 +13,7 @@
@@ -241,16 +241,32 @@ index 30b2fa5ad48ce75f15df8d2bffe8cad875f88eaf..73cd10aa6c862d31dae8585d3b4a50e3
  #include "sleep.h"
  
  #define EMC_CFG				0xc
-@@ -650,6 +651,9 @@ tegra_pll_state:
+@@ -650,7 +651,11 @@ tegra_pll_state:
   */
  	.globl tegra30_tear_down_core
  tegra30_tear_down_core:
 +#ifdef TEGRA_LP1_TRACE
-+	tegra_lp1_mark RESET_DATA(LP1_CORE)
-+#endif
++	bl	.Ltrace_lp1_core
++#else
  	bl	tegra30_sdram_self_refresh
++#endif
  	bl	tegra30_switch_cpu_to_clk32k
  	b	tegra30_enter_sleep
+ 
+@@ -927,6 +932,13 @@ tegra124_stop_mc_clk:
+ 	b	tegra30_enter_sleep
+ #endif
+ 
++#ifdef TEGRA_LP1_TRACE
++/* Keep the PLL state's ADR offsets encodable in the copied ARM code. */
++.Ltrace_lp1_core:
++	tegra_lp1_mark RESET_DATA(LP1_CORE)
++	b	tegra30_sdram_self_refresh
++#endif
++
+ /* dummy symbol for end of IRAM */
+ 	.align L1_CACHE_SHIFT
+ 	.global tegra30_iram_end
 diff --git a/arch/arm/mach-tegra/sleep.h b/arch/arm/mach-tegra/sleep.h
 index e332d261c1dbdb5061cc6b7179298d7be0ccd834..ef35058135bd59c8a1a8d7d72857c5d50dac6e88 100644
 --- a/arch/arm/mach-tegra/sleep.h
