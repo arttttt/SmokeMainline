@@ -39,8 +39,6 @@ Provide one Ed25519 **public** key to
 the server. Keep the private key on the workstation.
 
 ```sh
-# Pass the Android Mi Pad wireless directory to load the board HCD at probe.
-export SMOKE_WIRELESS=/path/to/vendor/nvidia/shield/mocha/wireless
 export SMOKE_SSH_KEY="$PWD/.smoke/debian/host.pub"
 LLVM=1 ./build.sh --build --boot-debian
 ```
@@ -249,15 +247,17 @@ Wayland session and affects any clients connected to it.
 ## Build a public GNOME candidate
 
 Build on the Linux server inside Docker. Use the same MKBOOTIMG,
-BUSYBOX, GK20A firmware and SMOKE_MESA_DEBS inputs as above. Point
-SMOKE_WIRELESS at the Mi Pad wireless directory of the Android vendor
-tree. The HCD goes in the boot image for the built-in Bluetooth driver.
-The rootfs uses the board NVRAM and the paired SDIO firmware and CLM
-in Debian. Check distribution permissions before sharing device files.
+BUSYBOX, GK20A firmware and SMOKE_MESA_DEBS inputs as above.
+
+The [Mi Pad radio files](rootfs/firmware/mocha/) ship with the recipe.
+Both Debian boot modes load `bcm4350.hcd` from the initramfs. The public
+rootfs installs `nvram.txt` for [conn_init](rootfs/public/conn_init) and
+uses the matching SDIO firmware and CLM from Debian's `firmware-brcm80211`.
+The build checks the files against `SHA256SUMS`. Check distribution
+permissions before sharing device files.
 
 ```sh
 unset SMOKE_SSH_KEY
-export SMOKE_WIRELESS=/path/to/vendor/nvidia/shield/mocha/wireless
 LLVM=1 ./build.sh --build --boot-debian
 ./scripts/release.sh /absolute/path/to/the/output/directory
 ```

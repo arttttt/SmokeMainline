@@ -101,6 +101,8 @@ def save_outputs(dest, obj, prepared, recipe, action, tools, temp):
                 shutil.copy2(recipe / name, file)
         shutil.copytree(recipe / "scripts", snapshot / "scripts",
                         ignore=shutil.ignore_patterns("__pycache__"))
+        if prepared.info.get("boot_debian"):
+            shutil.copytree(recipe / bootimg.RADIO_DIR, snapshot / bootimg.RADIO_DIR)
     prepared.info["sha256"] = {
         str(path.relative_to(dest)): checksum(path)
         for path in sorted(dest.rglob("*")) if path.is_file() and not path.is_symlink()

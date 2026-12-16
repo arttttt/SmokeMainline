@@ -6,7 +6,6 @@ cd "$(dirname "$0")/.."
 rev=$(git rev-parse HEAD)
 kdir=$(realpath "${1:?Pass the output directory from a public --boot-debian build}")
 mesa=$(realpath "${SMOKE_MESA_DEBS:?Set SMOKE_MESA_DEBS}")
-board=$(realpath "${SMOKE_WIRELESS:?Set SMOKE_WIRELESS}")
 test -z "${SMOKE_SSH_KEY:-}" || { echo "Unset SMOKE_SSH_KEY for public builds." >&2; exit 1; }
 python3 - "$kdir" "$rev" <<'PY'
 import hashlib
@@ -25,7 +24,7 @@ if 'bcm4350.hcd' not in inputs or 'host.pub' in inputs or 'probe' in inputs:
 subprocess.run(['git', 'diff', '--exit-code', '--quiet', info['patches_commit'], revision,
                 '--', 'patches', 'series', 'kernel.lock', 'scripts/init-debian',
                 'scripts/bootimg.py', 'scripts/build.py', 'scripts/kbuild.py',
-                'scripts/recipe.py', 'rootfs/public/wireless.sha256'], check=True)
+                'scripts/recipe.py', 'rootfs/firmware/mocha'], check=True)
 files = info['sha256']
 actual = {str(f.relative_to(directory)) for f in (directory / 'lib/modules').rglob('*') if f.is_file()}
 if not actual or actual != {f for f in files if f.startswith('lib/modules/')}:
@@ -39,7 +38,7 @@ stage=$(mktemp -d "$PWD/output/.candidate.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 git archive "$rev:rootfs" | docker buildx build --platform linux/arm/v7 \
     --build-context "smokemesa=$mesa" --build-context "smokekernel=$kdir/lib/modules" \
-    --build-context "wireless=$board" -f Dockerfile.public --target artifact \
+    -f Dockerfile.public --target artifact \
     --progress plain --output "type=local,dest=$stage" - >&2
 test -d "$kdir/lib/modules/$(cat "$stage/kernel-release")"
 cp "$kdir/boot-test.img" "$stage/boot.img"
