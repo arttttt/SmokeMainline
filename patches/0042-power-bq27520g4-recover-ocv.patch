@@ -1,31 +1,33 @@
-From 347cea203fdaea532ac2b097dbe989391c6ff7c3 Mon Sep 17 00:00:00 2001
+From 56beceaf1492a13c6e5f8dc1117bcf5e456bdf21 Mon Sep 17 00:00:00 2001
 From: arttttt <artem-bambalov@yandex.ru>
 Date: Wed, 16 Dec 2026 05:24:55 +0200
-Subject: [PATCH] power: supply: bq27xxx: Recover failed BQ27520-G4 OCV
- measurements
+Subject: [PATCH] power: supply: bq27xxx: Retry failed initial OCV by gauge
+ capability
 
-After a failed open circuit voltage reading, the G4 on a Mi Pad
-reported 1% at 3828 mV while TrueSOC was 32%. A single OCV_CMD
-after the load settled cleared OCVFAIL and restored both readings
-to 34%. Retry only on an initialized G4 with a detected battery,
-near-empty reported SOC, no shutdown or charge inhibit condition
-and stable samples below C/20. Limit attempts and leave all
-capacity estimates and nonvolatile gauge settings to firmware.
+After a failed initial measurement, a BQ27520-G4 reported 1% at
+3828 mV while TrueSOC was 32%. A single OCV_CMD after the load
+settled cleared OCVFAIL and restored both readings to 34%.
 
-Report remaining charge instead of nominal available capacity for
-the G4, so energy and SOC describe the same discharge conditions.
-Keep SOC1 as a low charge warning and reserve dead for SYSDOWN.
-Reject incomplete I2C transfers before using the samples.
+Describe the host OCV command, charge inhibit bits and SYSDOWN
+semantics in the chip table. Devices with similar commands may
+assign different meanings to Flags bits 11:10. Only opt in the
+verified variant. Use the monitored battery and learned capacity,
+require stable readings and leave genuine shutdown events intact.
+Never write gauge configuration or fabricate an SOC estimate.
+
+Use RM with SOC for this variant. Reject incomplete I2C transfers
+before consuming samples. Keep recovery state private and bounded.
 
 Link: https://www.ti.com/lit/ug/sluua35/sluua35.pdf
+Link: https://www.ti.com/lit/ug/sluua96a/sluua96a.pdf
 Assisted-by: LLM
 ---
- drivers/power/supply/bq27xxx_battery.c     | 130 ++++++++++++++++++++-
+ drivers/power/supply/bq27xxx_battery.c     | 136 ++++++++++++++++++++-
  drivers/power/supply/bq27xxx_battery_i2c.c |   4 +-
- 2 files changed, 131 insertions(+), 3 deletions(-)
+ 2 files changed, 136 insertions(+), 4 deletions(-)
 
 diff --git a/drivers/power/supply/bq27xxx_battery.c b/drivers/power/supply/bq27xxx_battery.c
-index cd30993b8a89e275947c33fcc6111198c7ecfd2b..a3f8727b89e71f81c3c56e2f6c2acb9560371b77 100644
+index cd30993b8a89e275947c33fcc6111198c7ecfd2b..3c9d643d7bb8febde0cf902a3cd32f3f8ec4df0f 100644
 --- a/drivers/power/supply/bq27xxx_battery.c
 +++ b/drivers/power/supply/bq27xxx_battery.c
 @@ -333,7 +333,7 @@ static u8
@@ -37,31 +39,51 @@ index cd30993b8a89e275947c33fcc6111198c7ecfd2b..a3f8727b89e71f81c3c56e2f6c2acb95
  		[BQ27XXX_REG_RC] = 0x10,
  		[BQ27XXX_REG_FCC] = 0x12,
  		[BQ27XXX_REG_CYCT] = 0x1e,
-@@ -1801,6 +1801,8 @@ static bool bq27xxx_battery_undertemp(struct bq27xxx_device_info *di, u16 flags)
+@@ -1008,6 +1008,9 @@ static struct bq27xxx_dm_reg bq27621_dm_regs[] = {
+ #define BQ27XXX_O_SOC_SI	BIT(6) /* SoC is single register */
+ #define BQ27XXX_O_HAS_CI	BIT(7) /* has Capacity Inaccurate flag */
+ #define BQ27XXX_O_MUL_CHEM	BIT(8) /* multiple chemistries supported */
++#define BQ27XXX_O_OCV_CMD	BIT(9) /* CONTROL_STATUS OCVFAIL and OCV_CMD */
++#define BQ27XXX_O_SYSDOWN	BIT(10) /* bit 1 requests shutdown, SOC1 is a warning */
++#define BQ27XXX_O_CHG_INH	BIT(11) /* Flags bits 11:10 are CHG_INH and XCHG */
+ 
+ #define BQ27XXX_DATA(ref, key, opt) {		\
+ 	.opts = (opt),				\
+@@ -1037,7 +1040,8 @@ static struct {
+ 	[BQ27520G1] = BQ27XXX_DATA(bq27520g1, 0         , BQ27XXX_O_OTDC),
+ 	[BQ27520G2] = BQ27XXX_DATA(bq27520g2, 0         , BQ27XXX_O_OTDC),
+ 	[BQ27520G3] = BQ27XXX_DATA(bq27520g3, 0         , BQ27XXX_O_OTDC),
+-	[BQ27520G4] = BQ27XXX_DATA(bq27520g4, 0         , BQ27XXX_O_OTDC),
++	[BQ27520G4] = BQ27XXX_DATA(bq27520g4, 0         , BQ27XXX_O_OTDC | BQ27XXX_O_OCV_CMD |
++							 BQ27XXX_O_SYSDOWN | BQ27XXX_O_CHG_INH),
+ 	[BQ27521]   = BQ27XXX_DATA(bq27521,   0         , 0),
+ 	[BQ27530]   = BQ27XXX_DATA(bq27530,   0         , BQ27XXX_O_UTOT),
+ 	[BQ27531]   = BQ27XXX_DATA(bq27531,   0         , BQ27XXX_O_UTOT),
+@@ -1801,6 +1805,8 @@ static bool bq27xxx_battery_undertemp(struct bq27xxx_device_info *di, u16 flags)
   */
  static bool bq27xxx_battery_dead(struct bq27xxx_device_info *di, u16 flags)
  {
-+	if (di->chip == BQ27520G4)
-+		return flags & BQ27XXX_FLAG_SOCF; /* SYSDOWN, not SOC1 */
++	if (di->opts & BQ27XXX_O_SYSDOWN)
++		return flags & BQ27XXX_FLAG_SOCF;
  	if (di->opts & BQ27XXX_O_ZERO)
  		return flags & (BQ27000_FLAG_EDV1 | BQ27000_FLAG_EDVF);
  	else if (di->opts & BQ27Z561_O_BITS)
-@@ -2225,6 +2227,126 @@ static void bq27xxx_external_power_changed(struct power_supply *psy)
+@@ -2225,6 +2231,128 @@ static void bq27xxx_external_power_changed(struct power_supply *psy)
  	mod_delayed_work(system_percpu_wq, &di->work, HZ / 2);
  }
  
-+/* BQ27520-G4, SLUUA35 sections 2.1, 2.6 and appendix A.2. */
-+#define BQ27520G4_INITCOMP	BIT(7)
-+#define BQ27520G4_OCVFAIL	BIT(8)
-+#define BQ27520G4_SLEEP		GENMASK(6, 4)
-+#define BQ27520G4_OCV_CMD	0x000c
-+#define BQ27520G4_BAT_DET	BIT(3)
-+#define BQ27520G4_WAIT_ID	BIT(4)
-+#define BQ27520G4_XCHG		BIT(10)
-+#define BQ27520G4_CHG_INH	BIT(11)
-+#define BQ27520G4_CALMODE	BIT(12)
++/* Host-initiated OCV measurement, see SLUUA35 sections 2.1, 2.6 and A.2. */
++#define BQ27XXX_INITCOMP	BIT(7)
++#define BQ27XXX_OCVFAIL	BIT(8)
++#define BQ27XXX_SLEEP_MODES		GENMASK(6, 4)
++#define BQ27XXX_OCV_CMD	0x000c
++#define BQ27XXX_BAT_DET	BIT(3)
++#define BQ27XXX_WAIT_ID	BIT(4)
++#define BQ27XXX_XCHG		BIT(10)
++#define BQ27XXX_CHG_INH	BIT(11)
++#define BQ27XXX_CALMODE	BIT(12)
 +
-+struct bq27520g4_ocv {
++struct bq27xxx_ocv {
 +	struct delayed_work work;
 +	struct bq27xxx_device_info *di;
 +	u64 start_ms, last_ms;
@@ -70,11 +92,11 @@ index cd30993b8a89e275947c33fcc6111198c7ecfd2b..a3f8727b89e71f81c3c56e2f6c2acb95
 +};
 +
 +/*
-+ * The G4 samples V/I/T once a second in active mode. Require a quiet
++ * The gauge samples V/I/T once a second in active mode. Require a quiet
 + * window before asking it to repeat a failed initial measurement.
 + * Use elapsed time including suspend to reject gaps between samples.
 + */
-+static bool bq27520g4_stable(struct bq27520g4_ocv *ocv, int mv, int ma, int temp)
++static bool bq27xxx_ocv_stable(struct bq27xxx_ocv *ocv, int mv, int ma, int temp)
 +{
 +	u64 now = ktime_to_ms(ktime_get_boottime());
 +
@@ -90,15 +112,13 @@ index cd30993b8a89e275947c33fcc6111198c7ecfd2b..a3f8727b89e71f81c3c56e2f6c2acb95
 +	return now - ocv->start_ms >= 4000;
 +}
 +
-+static void bq27520g4_retry_ocv(struct work_struct *work)
++static void bq27xxx_retry_ocv(struct work_struct *work)
 +{
-+	struct bq27520g4_ocv *ocv = container_of(to_delayed_work(work),
-+						struct bq27520g4_ocv, work);
++	struct bq27xxx_ocv *ocv = container_of(to_delayed_work(work),
++						struct bq27xxx_ocv, work);
 +	struct bq27xxx_device_info *di = ocv->di;
 +	const struct power_supply_battery_info *info = di->bat->battery_info;
-+	const int inhibit = BQ27XXX_FLAG_OTC | BQ27XXX_FLAG_OTD |
-+		BQ27520G4_CALMODE | BQ27520G4_CHG_INH | BQ27520G4_XCHG |
-+		BQ27520G4_WAIT_ID | BQ27XXX_FLAG_SOCF;
++	int inhibit = BQ27XXX_CALMODE | BQ27XXX_WAIT_ID | BQ27XXX_FLAG_SOCF;
 +	union power_supply_propval temp;
 +	int flags, status, mv, ma, fcc;
 +
@@ -109,16 +129,19 @@ index cd30993b8a89e275947c33fcc6111198c7ecfd2b..a3f8727b89e71f81c3c56e2f6c2acb95
 +	status = bq27xxx_read(di, BQ27XXX_REG_CTRL, false);
 +	if (status < 0)
 +		return;
-+	if (!(status & BQ27520G4_INITCOMP)) {
++	if (!(status & BQ27XXX_INITCOMP)) {
 +		ocv->start_ms = 0;
 +		goto retry;
 +	}
-+	if (!(status & BQ27520G4_OCVFAIL))
++	if (!(status & BQ27XXX_OCVFAIL))
 +		return;
 +
++	if (di->opts & BQ27XXX_O_CHG_INH)
++		inhibit |= BQ27XXX_CHG_INH | BQ27XXX_XCHG;
 +	flags = bq27xxx_read(di, BQ27XXX_REG_FLAGS, false);
-+	if (flags < 0 || !(flags & BQ27520G4_BAT_DET) ||
-+	    !(flags & BQ27XXX_FLAG_SOC1) || (flags & inhibit))
++	if (flags < 0 || !(flags & BQ27XXX_BAT_DET) ||
++	    !(flags & BQ27XXX_FLAG_SOC1) || (flags & inhibit) ||
++	    bq27xxx_battery_overtemp(di, flags) || bq27xxx_battery_undertemp(di, flags))
 +		return;
 +
 +	mv = bq27xxx_read(di, BQ27XXX_REG_VOLT, false);
@@ -130,15 +153,15 @@ index cd30993b8a89e275947c33fcc6111198c7ecfd2b..a3f8727b89e71f81c3c56e2f6c2acb95
 +
 +	/* Allow margin below C/20 for both design and learned capacity. */
 +	ma = (s16)ma;
-+	if ((status & BQ27520G4_SLEEP) ||
++	if ((status & BQ27XXX_SLEEP_MODES) ||
 +	    abs(ma) * 24 >= min(fcc, info->charge_full_design_uah / 1000) ||
 +	    temp.intval <= (s64)info->temp_min * 10 ||
 +	    temp.intval >= (s64)info->temp_max * 10 ||
 +	    mv * 1000 >= info->voltage_max_design_uv) {
 +		ocv->start_ms = 0;
-+	} else if (bq27520g4_stable(ocv, mv, ma, temp.intval)) {
++	} else if (bq27xxx_ocv_stable(ocv, mv, ma, temp.intval)) {
 +		/* At most one command. Re-read after the next firmware tick. */
-+		if (!bq27xxx_write(di, BQ27XXX_REG_CTRL, BQ27520G4_OCV_CMD, false))
++		if (!bq27xxx_write(di, BQ27XXX_REG_CTRL, BQ27XXX_OCV_CMD, false))
 +			mod_delayed_work(system_percpu_wq, &di->work, 2 * HZ);
 +		return;
 +	}
@@ -147,13 +170,14 @@ index cd30993b8a89e275947c33fcc6111198c7ecfd2b..a3f8727b89e71f81c3c56e2f6c2acb95
 +		queue_delayed_work(system_freezable_wq, &ocv->work, HZ);
 +}
 +
-+static int bq27520g4_init_ocv(struct bq27xxx_device_info *di)
++static int bq27xxx_init_ocv(struct bq27xxx_device_info *di)
 +{
 +	const struct power_supply_battery_info *info = di->bat->battery_info;
-+	struct bq27520g4_ocv *ocv;
++	struct bq27xxx_ocv *ocv;
 +	int ret;
 +
-+	if (!di->bus.write || !info || info->charge_full_design_uah <= 0 ||
++	if (!(di->opts & BQ27XXX_O_OCV_CMD) || !di->bus.write || !info ||
++	    info->charge_full_design_uah <= 0 ||
 +	    info->temp_min == INT_MIN || info->temp_max == INT_MAX ||
 +	    info->voltage_max_design_uv <= 0)
 +		return 0;
@@ -162,7 +186,7 @@ index cd30993b8a89e275947c33fcc6111198c7ecfd2b..a3f8727b89e71f81c3c56e2f6c2acb95
 +	if (!ocv)
 +		return -ENOMEM;
 +	ocv->di = di;
-+	ret = devm_delayed_work_autocancel(di->dev, &ocv->work, bq27520g4_retry_ocv);
++	ret = devm_delayed_work_autocancel(di->dev, &ocv->work, bq27xxx_retry_ocv);
 +	if (ret)
 +		return ret;
 +
@@ -173,19 +197,17 @@ index cd30993b8a89e275947c33fcc6111198c7ecfd2b..a3f8727b89e71f81c3c56e2f6c2acb95
  int bq27xxx_battery_setup(struct bq27xxx_device_info *di)
  {
  	struct power_supply_desc *psy_desc;
-@@ -2266,6 +2388,12 @@ int bq27xxx_battery_setup(struct bq27xxx_device_info *di)
- 		return dev_err_probe(di->dev, PTR_ERR(di->bat),
+@@ -2267,6 +2395,10 @@ int bq27xxx_battery_setup(struct bq27xxx_device_info *di)
  				     "failed to register battery\n");
  
-+	if (di->chip == BQ27520G4) {
-+		ret = bq27520g4_init_ocv(di);
-+		if (ret)
-+			return ret;
-+	}
-+
  	bq27xxx_battery_settings(di);
++	ret = bq27xxx_init_ocv(di);
++	if (ret)
++		return ret;
++
  	bq27xxx_battery_update(di);
  
+ 	mutex_lock(&bq27xxx_list_lock);
 diff --git a/drivers/power/supply/bq27xxx_battery_i2c.c b/drivers/power/supply/bq27xxx_battery_i2c.c
 index c4e7a9521d086987199af5c845b28cf916957e7b..c2964176ae4647e31d33f75762657daa94cbeb34 100644
 --- a/drivers/power/supply/bq27xxx_battery_i2c.c
