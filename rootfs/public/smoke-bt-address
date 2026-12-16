@@ -29,8 +29,9 @@ def controller():
 
 
 def configure(address):
-    # On a fresh boot the HCI auto-off timer can leave HCI_UP set after
-    # management already reports Powered=false. Wait for the real DOWN.
+    # During HCI_AUTO_OFF, hci_get_dev_info masks HCI_UP but still
+    # reports HCI_RUNNING. BlueZ prints "DOWN RUNNING" in this window.
+    # A public address change must wait for the transport to close.
     deadline = time.monotonic() + 25
     sent = False
     while time.monotonic() < deadline:
@@ -40,7 +41,7 @@ def configure(address):
             info = output("btmgmt", "-i", dev[3:], "info")
             if address in info and address in state:
                 return
-            if not sent and info and re.search(rb"(?m)^\s*down\b", state):
+            if not sent and info and re.search(rb"(?m)^[ \t]*down[ \t]*\r?$", state):
                 result = bluez("btmgmt", "-i", dev[3:], "public-addr",
                                address.decode("ascii"), timeout=8)
                 if result.returncode:
