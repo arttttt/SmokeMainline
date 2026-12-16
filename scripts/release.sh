@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 rev=$(git rev-parse HEAD)
 kdir=$(realpath "${1:?Pass the output directory from a public --boot-debian build}")
-mesa=$(realpath "${SMOKE_MESA_DEBS:?Set SMOKE_MESA_DEBS}")
+kind=${2:-debian}
 test -z "${SMOKE_SSH_KEY:-}" || { echo "Unset SMOKE_SSH_KEY for public builds." >&2; exit 1; }
 python3 - "$kdir" "$rev" <<'PY'
 import hashlib
@@ -36,7 +36,27 @@ PY
 mkdir -p output
 stage=$(mktemp -d "$PWD/output/.candidate.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
-git archive "$rev:rootfs" | docker buildx build --platform linux/arm/v7 \
+if [[ $kind == kernel ]]; then
+    git archive "$rev:rootfs" | docker buildx build --platform linux/arm/v7 \
+        --build-context "smokekernel=$kdir/lib/modules" -f Dockerfile.public \
+        --target kernel-export --output "type=local,dest=$stage" - >&2
+    test -d "$kdir/lib/modules/$(cat "$stage/kernel-release")"
+    cp "$kdir/boot-test.img" "$stage/boot.img"
+    (cd "$stage" && sha256sum boot.img kernel-release smokemainline-kernel.deb > SHA256SUMS)
+    out="$PWD/output/kernel-${stage##*.}"
+    mv "$stage" "$out"
+    trap - EXIT
+    echo "$out"
+    exit
+fi
+[[ $kind == debian ]]
+mesa=$(realpath "${SMOKE_MESA_DEBS:?Set SMOKE_MESA_DEBS}")
+version=$(date -u -d "@$(git log -1 --format=%ct -- rootfs/apps/mipad-manager)" +%Y.%m.%d)
+manager=(--build-arg "MANAGER_VERSION=$version")
+if [[ -n ${SMOKE_MANAGER_DIR:-} ]]; then
+    manager=(--build-context "signedmanager=$SMOKE_MANAGER_DIR" --build-arg MANAGER_SOURCE=signedmanager)
+fi
+git archive "$rev:rootfs" | docker buildx build "${manager[@]}" --platform linux/arm/v7 \
     --build-context "smokemesa=$mesa" --build-context "smokekernel=$kdir/lib/modules" \
     -f Dockerfile.public --target artifact \
     --progress plain --output "type=local,dest=$stage" - >&2

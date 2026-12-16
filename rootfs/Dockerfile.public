@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
+ARG MANAGER_SOURCE=manager
 FROM --platform=$BUILDPLATFORM debian:bookworm-slim AS tools
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         qemu-user-static e2fsprogs android-sdk-libsparse-utils binutils-arm-linux-gnueabihf kmod \
@@ -49,8 +50,19 @@ RUN --mount=type=bind,from=tools,source=/usr/bin/qemu-arm-static,target=/usr/bin
 
 FROM manager-tools AS manager
 COPY apps/mipad-manager/ /manager/
+ARG MANAGER_VERSION
 RUN --mount=type=bind,from=tools,source=/usr/bin/qemu-arm-static,target=/usr/bin/qemu-arm-static \
     cd /manager && sh build
+
+FROM scratch AS manager-export
+COPY --from=manager /mipad-manager.deb /
+
+FROM scratch AS kernel-export
+COPY --from=kernel /smokemainline-kernel.deb /
+COPY --from=kernel /pkg/usr/share/smokemainline/kernel-release /
+
+# A Debian image may reuse the actual published manager package.
+FROM ${MANAGER_SOURCE} AS manager-input
 
 FROM desktop AS configured
 COPY files/etc/hostname files/etc/smokemainline-release /etc/
@@ -66,7 +78,7 @@ COPY public/guard.conf /etc/apt/apt.conf.d/90smokemainline
 COPY public/configure /tmp/configure
 RUN --mount=type=bind,from=tools,source=/usr/bin/qemu-arm-static,target=/usr/bin/qemu-arm-static \
     --mount=type=bind,from=kernel,source=/smokemainline-kernel.deb,target=/smokemainline-kernel.deb \
-    --mount=type=bind,from=manager,source=/mipad-manager.deb,target=/mipad-manager.deb \
+    --mount=type=bind,from=manager-input,source=/mipad-manager.deb,target=/mipad-manager.deb \
     sh /tmp/configure && rm /tmp/configure
 
 FROM configured AS radio
@@ -120,4 +132,4 @@ RUN set -eu; mkdir -p /out; \
 FROM scratch AS artifact
 COPY --from=pack /out/ /
 COPY --from=kernel /smokemainline-kernel.deb /
-COPY --from=manager /mipad-manager.deb /
+COPY --from=manager-input /mipad-manager.deb /

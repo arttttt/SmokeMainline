@@ -3,19 +3,102 @@
 """Prepare one signed GitHub release locally. No upload or device access."""
 import argparse
 import base64
+from datetime import date
 import hashlib
+import io
 import json
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
 import tempfile
+import tarfile
 import zipfile
 
 import bootimg
 
 PUBLIC = Path(__file__).resolve().parents[1] / 'rootfs/apps/mipad-manager/release.pub'
 MESA = ('libegl-mesa0', 'libgbm1', 'libgl1-mesa-dri', 'libglx-mesa0', 'mesa-libgallium')
+
+
+OWNER = 'arttttt'
+KEY = Path.home() / '.config/smokemainline/release-ed25519.pem'
+ARTIFACT = {'kernel': 'kernel.zip', 'manager': 'mipad-manager.deb', 'mesa': 'mesa.zip',
+            'debian': 'SmokeMainline-mocha.zip'}
+
+
+def repository(kind):
+    return OWNER + ('/SmokeMesa' if kind == 'mesa' else '/SmokeMainline')
+
+
+def prefix(kind):
+    return '' if kind == 'mesa' else kind + '-'
+
+
+def calendar_version(kind, tag):
+    version = tag.removeprefix(prefix(kind))
+    if not tag.startswith(prefix(kind)) or not re.fullmatch(
+            r'[0-9]{4}\.[0-9]{2}\.[0-9]{2}(?:\.[1-9][0-9]*)?', version):
+        raise ValueError(f'Invalid {kind} tag: {tag}')
+    date.fromisoformat(version[:10].replace('.', '-'))
+    return version
+
+
+def asset_url(kind, tag, name):
+    return f'https://github.com/{repository(kind)}/releases/download/{tag}/{name}'
+
+
+def package_version(path, name):
+    """Read the control record from our xz-compressed armhf .deb on macOS."""
+    with path.open('rb') as deb:
+        if deb.read(8) != b'!<arch>\n':
+            raise ValueError(f'Invalid Debian package: {name}')
+        for _ in range(2):
+            header = deb.read(60)
+            size = int(header[48:58])
+            if not 0 < size < 1024 * 1024:
+                raise ValueError('Invalid control member size')
+            data = deb.read(size)
+            if header[:16].strip().rstrip(b'/') == b'control.tar.xz':
+                break
+            deb.read(size % 2)
+        else:
+            raise ValueError('Expected control.tar.xz')
+    with tarfile.open(fileobj=io.BytesIO(data), mode='r:xz') as ar:
+        record = ar.extractfile('./control').read().decode()
+    fields = dict(line.split(': ', 1) for line in record.splitlines()
+                  if ': ' in line and not line.startswith(' '))
+    if (fields['Package'] != name or fields['Architecture'] != 'armhf' or
+            (name in MESA and fields.get('Source') != 'smokemesa')):
+        raise ValueError(f'Unexpected package metadata: {name}')
+    return fields['Version']
+
+
+def verify_catalog(blob, kind):
+    if not 0 < len(blob) < 8192:
+        raise ValueError('Unexpected manifest size')
+    envelope = json.loads(blob)
+    raw = envelope['payload'].encode()
+    with tempfile.TemporaryDirectory() as tmp:
+        sig = Path(tmp) / 'sig'
+        sig.write_bytes(base64.b64decode(envelope['signature'], validate=True))
+        msg = Path(tmp) / 'payload'
+        msg.write_bytes(raw)
+        subprocess.run(['openssl', 'pkeyutl', '-verify', '-rawin', '-pubin', '-inkey', PUBLIC,
+                        '-in', msg, '-sigfile', sig], check=True, stdout=subprocess.DEVNULL)
+    doc = json.loads(raw)
+    version = calendar_version(kind, doc['tag'])
+    if (doc['component'] != kind or doc['device'] != 'mocha' or doc['system'] != 'smokemainline-armhf-v1'
+            or doc['url'] != asset_url(kind, doc['tag'], ARTIFACT[kind])
+            or not re.fullmatch('[a-f0-9]{64}', doc['sha256'])
+            or not 0 < doc['size'] <= 128 * 1024 * 1024
+            or not 0 < doc['sequence'] < 2**31
+            or not re.fullmatch(r'[a-zA-Z0-9.+:~-]+', doc['version'])
+            or not re.fullmatch(r'\*|[a-zA-Z0-9.+:~-]+', doc['peer'])
+            or (kind == 'manager' and (doc['version'] != version or doc['peer'] != '*'))):
+        raise ValueError('Invalid release manifest')
+    return doc
 
 
 def digest(path):
@@ -65,17 +148,13 @@ def pack(args, directory):
         with zipfile.ZipFile(asset, 'x') as archive:
             for name in MESA:
                 package, = source.glob(name + '_*_armhf.deb')
-                versions.add(package.name.split('_')[1])
+                versions.add(package_version(package, name))
                 archive.write(checked(source, package.name), name + '.deb')
         version, = versions
     else:
-        packages = {}
-        for entry in checked(source, 'packages.tsv').read_text().splitlines():
-            name, number, _ = entry.split('\t', 2)
-            packages[name] = number
         if kind == 'kernel':
             asset = directory / 'kernel.zip'
-            version = packages['smokemainline-kernel']
+            version = package_version(checked(source, 'smokemainline-kernel.deb'), 'smokemainline-kernel')
             if checked(source, 'kernel-release').read_text().strip() != version:
                 raise ValueError('Kernel module version mismatch')
             with zipfile.ZipFile(asset, 'x') as archive:
@@ -83,51 +162,61 @@ def pack(args, directory):
                 modules = 'smokemainline-kernel.deb'
                 archive.write(checked(source, modules), modules)
         else:
-            version = packages['mipad-manager']
+            version = package_version(checked(source, 'mipad-manager.deb'), 'mipad-manager')
             asset = directory / 'mipad-manager.deb'
             shutil.copyfile(checked(source, asset.name), asset)
     return version, asset
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('component', choices=('kernel', 'mesa', 'manager'))
-    parser.add_argument('sequence', type=int, help='Increasing number within this channel')
-    parser.add_argument('source', type=Path, help='Debian candidate or SmokeMesa package directory')
-    parser.add_argument('output', type=Path)
-    parser.add_argument('--peer', default='*', help='Required version of the other graphics/kernel component')
-    parser.add_argument('--key', type=Path, default=Path.home() / '.config/smokemainline/release-ed25519.pem')
-    args = parser.parse_args()
-    if not 0 < args.sequence < 2**31 or (args.component == 'manager' and args.peer != '*'):
-        parser.error('Invalid sequence or peer version')
+def prepare(args):
+    if args.component not in ('manager', 'kernel', 'mesa'):
+        raise ValueError('Unknown component')
     if args.key.stat().st_mode & 0o077:
-        parser.error('Only the owner may access the private key')
+        raise ValueError('Only the owner may access the private key')
     args.output.mkdir(parents=True, exist_ok=True)
-    tag = f'{args.component}-{args.sequence}'
+    tag = args.tag
+    release = calendar_version(args.component, tag)
     target = args.output / tag
     if target.exists():
-        parser.error(f'{target} already exists')
-    repo = 'SmokeMesa' if args.component == 'mesa' else 'SmokeMainline'
+        raise FileExistsError(target)
     with tempfile.TemporaryDirectory(dir=args.output) as tmp:
         directory = Path(tmp) / tag
         directory.mkdir()
         version, asset = pack(args, directory)
+        if args.component == 'manager' and version != release:
+            raise ValueError('Manager package version must match its tag')
         payload = json.dumps({
+            'tag': tag,
             'component': args.component, 'version': version, 'sequence': args.sequence,
             'device': 'mocha', 'system': 'smokemainline-armhf-v1', 'peer': args.peer,
             'size': asset.stat().st_size, 'sha256': digest(asset),
-            'url': f'https://github.com/arttttt/{repo}/releases/download/{tag}/{asset.name}',
+            'url': asset_url(args.component, tag, asset.name),
         }, sort_keys=True, separators=(',', ':'))
         message = Path(tmp) / 'payload'
         message.write_text(payload)
         signature = Path(tmp) / 'signature'
         cmd = ['openssl', 'pkeyutl', '-rawin', '-in', message]
         subprocess.run(cmd + ['-sign', '-inkey', args.key, '-out', signature], check=True)
-        subprocess.run(cmd + ['-verify', '-pubin', '-inkey', PUBLIC, '-sigfile', signature], check=True)
         catalog = {'payload': payload, 'signature': base64.b64encode(signature.read_bytes()).decode()}
         (directory / 'latest.json').write_text(json.dumps(catalog) + '\n')
+        verify_catalog((directory / 'latest.json').read_bytes(), args.component)
         directory.rename(target)
-    print(target)
+    return target
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('component', choices=('kernel', 'mesa', 'manager'))
+    parser.add_argument('tag', help='Calendar tag including the component prefix if applicable')
+    parser.add_argument('sequence', type=int, help='Increasing number within this channel')
+    parser.add_argument('source', type=Path, help='Debian candidate or SmokeMesa package directory')
+    parser.add_argument('output', type=Path)
+    parser.add_argument('--peer', default='*', help='Required version of the other graphics/kernel component')
+    parser.add_argument('--key', type=Path, default=KEY)
+    args = parser.parse_args()
+    if not 0 < args.sequence < 2**31 or (args.component == 'manager' and args.peer != '*'):
+        parser.error('Invalid sequence or peer version')
+    print(prepare(args))
 
 
 if __name__ == '__main__':
