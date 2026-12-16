@@ -1,0 +1,39 @@
+From f07c628685af4972037d30fa4cf565e30f5b6028 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Wed, 16 Dec 2026 12:13:22 +0200
+Subject: [PATCH] ARM: dts: tegra: Describe the Mi Pad battery rail monitor and
+ shunt
+
+The Mi Pad schematic (sheet 7) places the 12-ball HPA02149 at
+address 0x40 on GEN2 I2C. Its pinout matches the INA231. The
+monitor and fuel gauge both measure the drop across R906 on the
+battery return. Describe the 10 milliohm shunt explicitly.
+
+The IIO driver already supports both compatibles and defaults to
+the same resistance. This keeps the current scale unchanged.
+
+Link: https://www.ti.com/lit/ds/symlink/ina231.pdf
+Link: https://github.com/arttttt/SmokeR24.1-kernel/commit/c155bb0f7f0d16c434b6de56046e3a4bdf812f91
+Fixes: f224e936dad0 ("ARM: tegra: Add device-tree for Xiaomi Mi Pad (A0101)")
+Assisted-by: LLM
+---
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index 4ac881fad3822fbf57a93d8a472599ca63ab9f16..83dc44ca336b0aa021b749fe4ff9a149a1ab4ae5 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -1267,9 +1267,11 @@
+ 		clock-frequency = <400000>;
+ 
+ 		power-sensor@40 {
+-			compatible = "ti,ina230";
++			compatible = "ti,ina231";
+ 			reg = <0x40>;
+ 
++			/* R906 on the battery return, shared with the fuel gauge. */
++			shunt-resistor = <10000>;
+ 			vs-supply = <&vdd_hv_sdmmc>;
+ 			#io-channel-cells = <1>;
+ 		};
