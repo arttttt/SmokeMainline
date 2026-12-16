@@ -1,0 +1,95 @@
+From 062cfd3da0f9907bd9539e6d326c3d569eb0793e Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Thu, 17 Dec 2026 01:15:16 +0200
+Subject: [PATCH] mmc: sdhci-tegra: Recover a reset host when SDIO retained
+ power
+
+MMC_PM_KEEP_POWER describes the card. The Tegra host can still lose
+its register context if its rail is switched off. The soft resume path
+only resets CMD and DATA and assumes that bus power, signalling voltage
+and vendor registers survived.
+
+Check for a lost SD bus power bit after restoring the module clock.
+If it was set at suspend, request the SDHCI core's existing host-off,
+card-on sequence for this resume only and request retuning. Preserve
+the soft path when the controller retained state, including aborts.
+
+Reference: SmokeR24.1-kernel 81166b1d0265c4775cec6944dddd0bccaed347c6.
+Use the active KEEP_POWER request and observed context loss instead of
+resetting every retained card.
+
+Assisted-by: LLM
+---
+ drivers/mmc/host/sdhci-tegra.c | 20 ++++++++++++++++++++
+ 1 file changed, 20 insertions(+)
+
+diff --git a/drivers/mmc/host/sdhci-tegra.c b/drivers/mmc/host/sdhci-tegra.c
+index 5c5efb62d7ecce1adbc4f61641ac7a80675019a2..26257ae96e1b37b1f5dc64250201271123101413 100644
+--- a/drivers/mmc/host/sdhci-tegra.c
++++ b/drivers/mmc/host/sdhci-tegra.c
+@@ -164,8 +164,9 @@ struct sdhci_tegra {
+ 	struct clk *tmclk;
+ 	bool ddr_signaling;
+ 	bool pad_calib_required;
+ 	bool pad_control_available;
++	bool bus_powered;
+ 
+ 	struct reset_control *rst;
+ 	struct pinctrl *pinctrl_sdmmc;
+ 	struct pinctrl_state *pinctrl_state_3v3;
+@@ -1881,8 +1882,10 @@ static int sdhci_tegra_runtime_resume(struct device *dev)
+ 
+ static int sdhci_tegra_suspend(struct device *dev)
+ {
+ 	struct sdhci_host *host = dev_get_drvdata(dev);
++	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
++	struct sdhci_tegra *tegra_host = sdhci_pltfm_priv(pltfm_host);
+ 	int ret;
+ 
+ 	if (host->mmc->caps2 & MMC_CAP2_CQE) {
+ 		ret = cqhci_suspend(host->mmc);
+@@ -1895,8 +1898,11 @@ static int sdhci_tegra_suspend(struct device *dev)
+ 		cqhci_resume(host->mmc);
+ 		return ret;
+ 	}
+ 
++	tegra_host->bus_powered = (host->mmc->pm_flags & MMC_PM_KEEP_POWER) &&
++				  (sdhci_readb(host, SDHCI_POWER_CONTROL) & SDHCI_POWER_ON);
++
+ 	ret = pm_runtime_force_suspend(dev);
+ 	if (ret) {
+ 		sdhci_resume_host(host);
+ 		cqhci_resume(host->mmc);
+@@ -1908,8 +1914,11 @@ static int sdhci_tegra_suspend(struct device *dev)
+ 
+ static int sdhci_tegra_resume(struct device *dev)
+ {
+ 	struct sdhci_host *host = dev_get_drvdata(dev);
++	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
++	struct sdhci_tegra *tegra_host = sdhci_pltfm_priv(pltfm_host);
++	unsigned int quirks2 = host->quirks2;
+ 	int ret;
+ 
+ 	ret = mmc_gpio_set_cd_wake(host->mmc, false);
+ 	if (ret)
+@@ -1920,9 +1929,20 @@ static int sdhci_tegra_resume(struct device *dev)
+ 		return ret;
+ 
+ 	sdhci_tegra_program_stream_id(host);
+ 
++	/*
++	 * The card can stay powered while the controller loses context.
++	 * Select the full host restore only for the affected resume.
++	 */
++	if (tegra_host->bus_powered &&
++	    !(sdhci_readb(host, SDHCI_POWER_CONTROL) & SDHCI_POWER_ON)) {
++		host->quirks2 |= SDHCI_QUIRK2_HOST_OFF_CARD_ON;
++		mmc_retune_needed(host->mmc);
++	}
++
+ 	ret = sdhci_resume_host(host);
++	host->quirks2 = quirks2;
+ 	if (ret)
+ 		goto disable_clk;
+ 
+ 	if (host->mmc->caps2 & MMC_CAP2_CQE) {

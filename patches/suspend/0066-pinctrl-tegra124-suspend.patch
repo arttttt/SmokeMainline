@@ -1,0 +1,126 @@
+From 97e022091ac80f82b545eb16508856391be98651 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Thu, 17 Dec 2026 01:15:16 +0200
+Subject: [PATCH] pinctrl: tegra124: Preserve populated pin groups across
+ system sleep
+
+The Tegra124 driver has no system sleep callbacks. Its three register
+banks contain holes, including a second word after the MIPI selector.
+Saving and replaying whole banks would access undocumented offsets.
+
+Use the existing backup allocation, one word per group. Restore only
+changed registers in noirq, before clients resume. Roll back locally
+when selecting the sleep state fails, since that device will not get
+its normal resume callback. The PMC owns the separate DPD transaction.
+
+Reference: SmokeR24.1-kernel a1819d90878388505b07532f960a0053f8ec8933.
+Use the group descriptions for both drive and mux offsets, including
+the MIPI selector which has no tristate field.
+
+Assisted-by: LLM
+---
+ drivers/pinctrl/tegra/pinctrl-tegra124.c | 70 ++++++++++++++++++++++++
+ 1 file changed, 70 insertions(+)
+
+diff --git a/drivers/pinctrl/tegra/pinctrl-tegra124.c b/drivers/pinctrl/tegra/pinctrl-tegra124.c
+index 2a50c5c7516c379e8355e60987a44cce3619d421..215cf38557afd8e9e13656df98ef45db463b64c4 100644
+--- a/drivers/pinctrl/tegra/pinctrl-tegra124.c
++++ b/drivers/pinctrl/tegra/pinctrl-tegra124.c
+@@ -8,11 +8,13 @@
+  */
+ 
+ #include <linux/init.h>
++#include <linux/io.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/pinctrl/pinctrl.h>
+ #include <linux/pinctrl/pinmux.h>
+ 
++#include "../core.h"
+ #include "pinctrl-tegra.h"
+ 
+ /*
+@@ -2052,8 +2054,75 @@ static const struct tegra_pinctrl_soc_data tegra124_pinctrl = {
+ 	.drvtype_in_mux = false,
+ };
+ 
++/*
++ * Each Tegra124 group describes one register. The mux and drive banks
++ * are sparse, and the MIPI bank only implements the DSI B selector.
++ */
++static void __iomem *tegra124_group_reg(struct tegra_pmx *pmx,
++					const struct tegra_pingroup *g)
++{
++	if (g->drv_reg >= 0)
++		return pmx->regs[g->drv_bank] + g->drv_reg;
++
++	return pmx->regs[g->mux_bank] + g->mux_reg;
++}
++
++static int tegra124_pinctrl_resume(struct device *dev)
++{
++	struct tegra_pmx *pmx = dev_get_drvdata(dev);
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(tegra124_groups); i++) {
++		void __iomem *reg = tegra124_group_reg(pmx, &tegra124_groups[i]);
++		u32 saved = pmx->backup_regs[i];
++
++		if (readl(reg) != saved)
++			writel(saved, reg);
++	}
++
++	/* Drain posted writes before clients can use the pads. */
++	readl(pmx->regs[0]);
++	return 0;
++}
++
++static int tegra124_pinctrl_suspend(struct device *dev)
++{
++	struct tegra_pmx *pmx = dev_get_drvdata(dev);
++	unsigned int i;
++	int err;
++
++	for (i = 0; i < ARRAY_SIZE(tegra124_groups); i++) {
++		void __iomem *reg = tegra124_group_reg(pmx, &tegra124_groups[i]);
++
++		pmx->backup_regs[i] = readl(reg);
++	}
++
++	err = pinctrl_force_sleep(pmx->pctl);
++	if (err)
++		tegra124_pinctrl_resume(dev);
++
++	return err;
++}
++
++static DEFINE_NOIRQ_DEV_PM_OPS(tegra124_pinctrl_pm, tegra124_pinctrl_suspend,
++			       tegra124_pinctrl_resume);
++
+ static int tegra124_pinctrl_probe(struct platform_device *pdev)
+ {
++	unsigned int i;
++
++	/* All groups must fit in the mapped banks and their backup buffer. */
++	for (i = 0; i < ARRAY_SIZE(tegra124_groups); i++) {
++		const struct tegra_pingroup *g = &tegra124_groups[i];
++		unsigned int bank = g->drv_reg >= 0 ? g->drv_bank : g->mux_bank;
++		unsigned int reg = g->drv_reg >= 0 ? g->drv_reg : g->mux_reg;
++		struct resource *res = platform_get_resource(pdev, IORESOURCE_MEM, bank);
++
++		if (!res || resource_size(res) < reg + sizeof(u32))
++			return dev_err_probe(&pdev->dev, -EINVAL,
++					     "missing register for %s\n", g->name);
++	}
++
+ 	return tegra_pinctrl_probe(pdev, &tegra124_pinctrl);
+ }
+ 
+@@ -2066,6 +2135,7 @@ static struct platform_driver tegra124_pinctrl_driver = {
+ 	.driver = {
+ 		.name = "tegra124-pinctrl",
+ 		.of_match_table = tegra124_pinctrl_of_match,
++		.pm = pm_sleep_ptr(&tegra124_pinctrl_pm),
+ 	},
+ 	.probe = tegra124_pinctrl_probe,
+ };
