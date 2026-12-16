@@ -49,11 +49,12 @@ static string running_kernel;
 static GtkWindow *window;
 static AdwViewStack *stack;
 static GtkWidget *check_button, *headline, *note, *restart_menu;
-static GtkWidget *buttons[3], *states[3], *local[3], *details[3], *notes[3];
-static GtkWidget *progress[3];
+static GtkWidget *buttons[component_count], *states[component_count], *local[component_count];
+static GtkWidget *details[component_count], *notes[component_count];
+static GtkWidget *progress[component_count];
 static GDataInputStream *transfer;
 static GFileMonitor *checks;
-static long confirming[3];
+static long confirming[component_count];
 static bool busy = false;
 static guint timer = 0;
 
@@ -182,7 +183,7 @@ static GtkWidget *overview() {
 static void display_status() {
     int available = 0;
     bool unknown = false, failed = false;
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < component_count; ++i) {
         auto s = status(components[i]);
         available += s.available();
         failed |= s.state == "error";
@@ -197,7 +198,9 @@ static void display_status() {
             auto text = string(name) + " " + running;
             set(i == 0 ? kernel_version : mesa_version, text);
         }
-        auto current = string(_("status.installed")) + "  " + version;
+        bool first = s.local == absent;
+        auto current = first ? string(_("status.not_installed")) : string(_("status.installed")) + "  " + version;
+        gtk_button_set_label(GTK_BUTTON(buttons[i]), first ? _("action.install") : _("action.update"));
         auto target = s.available() ? string(description) + "  " + s.target(components[i]) : string(description);
         set(local[i], current);
         set(states[i], target);
@@ -208,7 +211,8 @@ static void display_status() {
         auto title = string(_("updates.changes"));
         if (!s.version.empty()) title += " · " + s.display(components[i], s.version);
         gtk_expander_set_label(GTK_EXPANDER(details[i]), title.c_str());
-        set(notes[i], s.changes);
+        auto body = s.actions.empty() ? s.changes : s.actions + "\n\n" + s.changes;
+        set(notes[i], body);
         gtk_widget_set_visible(buttons[i], s.available());
         gtk_widget_set_sensitive(buttons[i], !busy);
     }
@@ -270,7 +274,7 @@ static void finished(GObject *source, GAsyncResult *result, gpointer data) {
     gtk_window_set_deletable(window, true);
     int index = GPOINTER_TO_INT(data);
     if (index >= 0) gtk_widget_set_visible(progress[index], false);
-    if (ok && index == 2) {
+    if (ok && index >= 0 && string(components[index]) == "manager") {
         g_spawn_command_line_async("systemctl --user restart mipad-indicator.service", nullptr);
         execl("/usr/bin/mipad-manager", "mipad-manager", "--updates", nullptr);
     }
@@ -331,10 +335,11 @@ static void confirm(GtkButton *, gpointer data) {
     }
     confirming[i] = s.sequence;
     auto title = label(components[i]) + " · " + s.target(components[i]);
-    auto msg = i == 2 ? _("updates.confirm_manager") :
-        _("updates.confirm_system");
-    auto d = ADW_ALERT_DIALOG(adw_alert_dialog_new(title.c_str(), msg));
-    adw_alert_dialog_add_responses(d, "cancel", _("action.cancel"), "update", _("action.update"), nullptr);
+    string msg = string(components[i]) == "manager" ? _("updates.confirm_manager") : _("updates.confirm_system");
+    if (!s.actions.empty()) msg = s.actions + "\n\n" + msg;
+    auto d = ADW_ALERT_DIALOG(adw_alert_dialog_new(title.c_str(), msg.c_str()));
+    auto action = s.local == absent ? _("action.install") : _("action.update");
+    adw_alert_dialog_add_responses(d, "cancel", _("action.cancel"), "update", action, nullptr);
     adw_alert_dialog_set_response_appearance(d, "update", ADW_RESPONSE_SUGGESTED);
     adw_alert_dialog_set_close_response(d, "cancel");
     g_signal_connect(d, "response", G_CALLBACK(+[](AdwAlertDialog *, const char *id, gpointer index) {
@@ -358,8 +363,8 @@ static GtkWidget *updates() {
     gtk_label_set_xalign(GTK_LABEL(headline), 0.5);
     add(page, headline);
     auto group = box(GTK_ORIENTATION_VERTICAL, 12);
-    const char *icons[] = {"system-run-symbolic", "video-display-symbolic", app_id};
-    for (int i = 0; i < 3; ++i) {
+    const char *icons[] = {"system-run-symbolic", "video-display-symbolic", "preferences-system-symbolic", app_id};
+    for (int i = 0; i < component_count; ++i) {
         auto card = gtk_overlay_new();
         gtk_widget_add_css_class(card, "card");
         gtk_widget_set_overflow(card, GTK_OVERFLOW_HIDDEN);

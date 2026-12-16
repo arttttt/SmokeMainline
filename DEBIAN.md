@@ -295,7 +295,7 @@ text in registered UI arguments. Register any new UI helper and its
 visible argument positions in `VISIBLE` when adding one.
 
 Use the [release guide](PUBLISHING.md) to prepare, inspect and publish a
-signed kernel, graphics stack or manager update. Each component has its
+signed kernel, graphics, system package or manager update. Each component has its
 own calendar tag and update manifest. The same tool can also build a
 complete installer. Building a local candidate above never publishes it.
 

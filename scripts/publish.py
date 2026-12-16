@@ -247,11 +247,10 @@ def release_title(kind, tag, versions):
 
 
 def release_text(changes):
-    sections = []
-    for lang, title in [('en', "What's new"), ('ru', 'Что нового')]:
-        lines = '\n'.join('- ' + item for item in changes[lang])
-        sections.append(f'## {title}\n\n{lines}')
-    return '\n\n'.join(sections) + '\n\n---\n\n'
+    # Other locales belong to MiPad Manager, never the public release page.
+    lines = '\n'.join('- ' + item for item in changes['en'])
+    require(not re.search(r'[\u0400-\u04ff]', lines), 'Use English for GitHub release notes')
+    return "## What's new\n\n" + lines + '\n\n---\n\n'
 
 
 def prepare(kind, api, peer='*', notes_file=None, interactive=False):

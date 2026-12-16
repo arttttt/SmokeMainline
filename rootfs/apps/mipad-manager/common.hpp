@@ -9,6 +9,7 @@
 #include <sstream>
 #include <string>
 #include <array>
+#include <map>
 #include <cstdlib>
 #include <unistd.h>
 
@@ -17,7 +18,10 @@ using std::string;
 #define _(s) gettext(s)
 constexpr const char *app_id = "com.github.arttttt.MiPadManager";
 constexpr const char *helper = "/usr/libexec/mipad-update";
-constexpr std::array<const char *, 3> components{"kernel", "mesa", "manager"};
+constexpr std::array<const char *, 4> components{"kernel", "mesa", "system", "manager"};
+constexpr int component_count = components.size();
+constexpr const char *system_package = "smokemainline-system";
+constexpr const char *absent = "-";
 
 inline void language() {
     setlocale(LC_ALL, "");
@@ -39,6 +43,7 @@ inline void language() {
     textdomain("mipad-manager");
 }
 inline string label(const string &id) {
+    if (id == "system") return _("component.system");
     return id == "kernel" ? _("component.kernel") : id == "mesa" ? _("component.mesa") : _("app.name");
 }
 inline string line(const fs::path &path) {
@@ -56,33 +61,50 @@ inline bool save(const fs::path &file, const string &data) {
     return g_file_set_contents(file.c_str(), data.data(), data.size(), nullptr);
 }
 inline const char *package(const string &id) {
+    if (id == "system") return system_package;
     return id == "kernel" ? "smokemainline-kernel" : id == "mesa" ? "mesa-libgallium" : "mipad-manager";
 }
 
-// Read all three versions together. dpkg replaces its status file at installation.
-inline string installed(const string &id) {
-    static std::array<string, 3> versions;
+// The first Debian image has the kernel but no system inventory. Query
+// smokemainline-* so missing optional packages do not break other channels.
+struct PackageState {
+    string version, source, state;
+};
+using PackageStates = std::map<string, PackageState>;
+inline const PackageStates &package_states() {
+    static PackageStates versions;
     static fs::file_time_type stamp{};
     std::error_code ec;
     auto now = fs::last_write_time("/var/lib/dpkg/status", ec);
-    if (ec) return {};
-    if (stamp != now) {
-        const char *args[] = {"/usr/bin/dpkg-query", "-W", "-f=${Package} ${Version} ${db:Status-Status}\\n",
-                              package("kernel"), package("mesa"), package("manager"), nullptr};
+    if (ec || stamp != now) {
+        versions.clear();
+        stamp = {};
+        if (ec) return versions;
+        const char *args[] = {"/usr/bin/dpkg-query", "-W",
+                              "-f=${Package} ${db:Status-Status} ${Version} ${source:Package}\\n",
+                              "smokemainline-*", package("mesa"), package("manager"), nullptr};
         g_autofree char *out = nullptr;
         int rc = -1;
         if (!g_spawn_sync(nullptr, const_cast<char **>(args), nullptr, G_SPAWN_DEFAULT, nullptr,
-                          nullptr, &out, nullptr, &rc, nullptr) || rc != 0 || !out) return {};
-        versions = {};
+                          nullptr, &out, nullptr, &rc, nullptr) || rc != 0 || !out) return versions;
         std::istringstream input(out);
-        string name, version, state;
-        while (input >> name >> version >> state)
-            for (size_t i = 0; i < components.size(); ++i)
-                if (state == "installed" && name == package(components[i])) versions[i] = version;
+        string row;
+        while (std::getline(input, row)) {
+            std::istringstream fields(row);
+            string name;
+            PackageState item;
+            if (fields >> name >> item.state >> item.version >> item.source)
+                versions[name] = item;
+        }
         stamp = now;
     }
-    for (size_t i = 0; i < components.size(); ++i)
-        if (id == components[i]) return versions[i];
+    return versions;
+}
+inline string installed(const string &id) {
+    auto &all = package_states();
+    auto found = all.find(package(id));
+    if (found != all.end() && found->second.state == "installed") return found->second.version;
+    if (id == "system" && all.count(package("kernel"))) return absent;
     return {};
 }
 
@@ -97,14 +119,14 @@ inline string historical_date(const string &id, const string &version,
 
 // Keep package identities intact for comparisons, signatures and module paths.
 inline string display_version(const string &id, const string &version, string date = {}) {
-    if (version.empty() || id == "manager") return version;
+    if (version.empty() || id == "manager" || id == "system") return version;
     auto base = version.substr(0, version.find(id == "kernel" ? "-smoke-" : "-0smoke"));
     if (date.empty()) date = historical_date(id, version);
     return date.empty() ? base : base + "-" + date;
 }
 
 struct Status {
-    string state = "unknown", local, version, changes, local_date, date;
+    string state = "unknown", local, version, changes, local_date, date, actions;
     long sequence = 0;
     bool available() const { return state == "available"; }
     string display(const string &id, const string &package_version) const {
@@ -143,6 +165,7 @@ inline Status read_status(const fs::path &path, const string &local) {
     s.sequence = g_key_file_get_int64(key, "release", "sequence", nullptr);
     if (s.available() && (s.sequence <= 0 || s.version.empty() || s.version == s.local))
         s.state = "unknown";
+    if (s.available()) s.actions = get("actions");
     if (s.available() || s.version == s.local) {
         s.changes = get(g_str_has_prefix(g_get_language_names()[0], "ru") ? "ru" : "en");
         if (s.changes.empty()) s.changes = get("en");

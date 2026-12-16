@@ -6,28 +6,13 @@ checksums. Answering no leaves the draft available for a later release.
 
 ## Release notes
 
-Write one short, user-visible change per line in each language. Use the same
-order for the two lists. The publisher reads `releases/<tag>.json` by
-default. See [the manager release](releases/manager-2026.12.16.2.json) for
-an example. You can also keep the file outside the repository.
-
-```json
-{
-  "en": ["Show installed and available versions side by side."],
-  "ru": ["Показываем установленную и доступную версии рядом."]
-}
-```
-
-```sh
-./publish.sh prepare kernel --notes ~/kernel-notes.json
-```
-
-The interactive command prompts for a short change in each language if
-the default file is missing. In non-interactive mode, provide both lists
-before the build starts. Keep the notes under 5,000 UTF-8 bytes combined.
-Use plain text. The release page shows both languages. The signed
-component manifest carries the same text so MiPad Manager can show the
-selected language offline. The installer has no update channel.
+Write a short list of user-visible changes in English. GitHub release pages
+use only the English list. Keep the matching Russian translation with the
+app in `rootfs/apps/mipad-manager/history/<tag>.json`. The two arrays in
+[the example](rootfs/apps/mipad-manager/history/manager-2026.12.16.2.json)
+travel together in the signed update manifest for the manager. Keep them
+under 5,000 UTF-8 bytes combined. For a release without a checked-in file,
+supply `--notes FILE` or enter the two lists at the interactive prompt.
 
 Review the notes in the draft. Changing the draft body after signing stops
 publication. An interrupted upload keeps its original notes.
@@ -57,6 +42,7 @@ go to stderr. A nonzero exit means the operation needs attention.
 | --- | --- | --- | --- |
 | `debian` | SmokeMainline | `debian-2026.12.16` | `SmokeMainline-mocha.zip`, installation guide and checksums |
 | `kernel` | SmokeMainline | `kernel-2026.12.16` | `kernel.zip` with public boot image and matching module package |
+| `system` | SmokeMainline | `system-2026.12.16` | Inventory and individual armhf device packages |
 | `manager` | SmokeMainline | `manager-2026.12.16` | `mipad-manager.deb` |
 | `mesa` | SmokeMesa | `2026.12.16` | `mesa.zip` with the five armhf packages |
 
@@ -69,6 +55,29 @@ calendar revision, for example `7.3.9-2026.12.16.1` or `26.3.2-2026.12.16`.
 It shows only the upstream version for a build without a matching release.
 Only the full installer requests GitHub's Latest badge
 in SmokeMainline. OrangeFox is installed separately.
+
+## System packages
+
+Run `./publish.sh prepare system`. This builds only the device packages.
+The first row of [the inventory](rootfs/system/packages) sets the release
+version. Match it to the next UTC calendar tag. Each following row names
+one package and its own calendar version.
+
+- To add a package, use the prefix `smokemainline-system-` and create a
+  recipe in `rootfs/system/` named after its suffix. The recipe receives a
+  package root directory and prints a one-line English description.
+- To update a package, change its recipe or inputs and bump its version.
+  Unchanged package versions must keep identical bytes.
+- To retire a package, replace its version with `remove`. Keep the entry in
+  future inventories so tablets can skip releases. The manager only removes
+  an unchanged package recorded in the previous installed inventory.
+  It leaves dpkg configuration files intact.
+
+Every release contains all active packages, so devices can skip releases.
+The manager downloads the small inventory and only missing or changed
+packages. A reboot applies them without a network connection. The inventory
+package is installed last. Keep dependencies within the base Debian image.
+Never include a root filesystem, a kernel, Mesa or the manager in this group.
 
 ## Prerequisites
 
@@ -98,7 +107,7 @@ in SmokeMainline. OrangeFox is installed separately.
 ## First release and updates
 
 Each component has one mutable GitHub prerelease for its signed
-`latest.json`. SmokeMainline hosts `kernel-channel` and `manager-channel`.
+`latest.json`. SmokeMainline hosts `kernel-channel`, `system-channel` and `manager-channel`.
 SmokeMesa hosts `mesa-channel`. The publisher checks the repository
 setting before creating a missing channel. That one-time check requires
 [administrative read access](https://docs.github.com/en/rest/repos/repos#check-if-immutable-releases-are-enabled-for-a-repository).

@@ -220,3 +220,12 @@ msgstr "Could not restart the tablet"
 
 msgid "action.close"
 msgstr "Close"
+
+msgid "component.system"
+msgstr "System"
+
+msgid "status.not_installed"
+msgstr "Not installed"
+
+msgid "action.install"
+msgstr "Install"

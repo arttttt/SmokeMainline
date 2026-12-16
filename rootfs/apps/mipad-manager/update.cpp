@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Only the desktop user contacts GitHub. The privileged helper receives
 // a signed manifest followed by the asset on stdin, never a user path.
-#include "common.hpp"
+#include "system.hpp"
 #include <archive.h>
 #include <archive_entry.h>
 #include <curl/curl.h>
@@ -52,13 +52,21 @@ static string downloads(const string &id) {
         "/releases/download/";
 }
 static string asset(const string &id) {
+    if (id == "system") return string(system_package) + ".deb";
     return id == "manager" ? "mipad-manager.deb" : id + ".zip";
 }
 struct Release {
     string id, version, checksum, peer, tag;
     long sequence, size;
     string english, russian, date;
-    string url() const { return downloads(id) + tag + "/" + asset(id); }
+    SystemPlan plan;
+    std::vector<Asset> files;
+    string url(const string &filename) const { return downloads(id) + tag + "/" + filename; }
+    long total() const {
+        long result = 0;
+        for (auto &file : files) result += file.size;
+        return result;
+    }
 };
 static string field(JsonObject *obj, const char *key) {
     const char *val = json_object_get_string_member_with_default(obj, key, "");
@@ -128,13 +136,42 @@ static Release verify(const string &envelope, const string &id) {
     auto bytes = json_object_get_int_member_with_default(obj, "size", 0);
     require(seq > 0 && seq <= G_MAXINT32 && bytes > 0 && bytes <= max_asset, "manifest limits");
     Release r{id, field(obj, "version"), field(obj, "sha256"), field(obj, "peer"),
-              field(obj, "tag"), long(seq), long(bytes), {}, {}, {}};
+              field(obj, "tag"), long(seq), long(bytes), {}, {}, {}, {}, {}};
     r.date = release_date(id, r.tag);
-    require(id != "manager" || r.version == r.date, "manager version");
+    if (id == "manager" || id == "system")
+        require(r.version == r.date && r.peer == "*", "component version");
     require(field(obj, "component") == id && field(obj, "system") == "smokemainline-armhf-v1" &&
-            field(obj, "device") == "mocha" && field(obj, "url") == r.url() &&
+            field(obj, "device") == "mocha" && field(obj, "url") == r.url(asset(id)) &&
             r.version.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.+:~-") == string::npos,
             "incompatible release");
+    r.files.push_back({asset(id), r.checksum, r.version, r.size});
+    if (id == "system") {
+        auto items = json_object_get_array_member(obj, "packages");
+        require(items, "missing packages");
+        std::vector<Asset> entries;
+        long remaining = max_asset - r.size;
+        for (guint i = 0; i < json_array_get_length(items); ++i) {
+            auto item = json_array_get_object_element(items, i);
+            require(item, "invalid package");
+            Asset pkg{field(item, "name") + ".deb", {}, field(item, "version"), 0};
+            if (pkg.version != "remove") {
+                release_date("system", "system-" + pkg.version);
+                auto size = json_object_get_int_member_with_default(item, "size", 0);
+                require(size > 0 && size <= remaining, "system package size");
+                remaining -= size;
+                pkg.size = size;
+                pkg.checksum = field(item, "sha256");
+                require(pkg.checksum.size() == 64, "system package digest");
+            }
+            entries.push_back(pkg);
+        }
+        try {
+            r.plan = plan_system(entries, read_inventory(), package_states());
+        } catch (const std::runtime_error &error) {
+            throw Failure(UpdateIssue::package, error.what());
+        }
+        r.files.insert(r.files.end(), r.plan.downloads.begin(), r.plan.downloads.end());
+    }
     // The first releases predate signed notes. Ship their original texts with the app.
     JsonObject *notes = nullptr;
     g_autoptr(JsonParser) history = json_parser_new();
@@ -171,16 +208,22 @@ static bool newer(const Release &r) {
     auto current = installed(r.id);
     require(!current.empty(), "installed version", UpdateIssue::package);
     if (r.version == current) return false;
-    if (r.id != "kernel" && !later_version(r.version, current)) return false;
+    if (current != absent && r.id != "kernel" && !later_version(r.version, current)) return false;
+    for (const auto &file : r.plan.downloads) {
+        const auto &states = package_states();
+        auto it = states.find(fs::path(file.filename).stem().string());
+        if (it != states.end() && it->second.state == "installed")
+            require(later_version(file.version, it->second.version), "system package downgrade", UpdateIssue::package);
+    }
     if (r.peer != "*")
-        require(r.id != "manager" && installed(r.id == "kernel" ? "mesa" : "kernel") == r.peer,
+        require((r.id == "kernel" || r.id == "mesa") && installed(r.id == "kernel" ? "mesa" : "kernel") == r.peer,
                 "incompatible peer", UpdateIssue::incompatible);
     return true;
 }
 
 struct Sink {
     FILE *file;
-    long left, total;
+    long left, total, remaining;
     unsigned last = 0;
 };
 static size_t receive(char *block, size_t count, size_t width, void *ctx) {
@@ -192,7 +235,7 @@ static size_t receive(char *block, size_t count, size_t width, void *ctx) {
     // The signed asset size is available even for chunked HTTP responses.
     // Only fetch reports progress. Metadata checks have a limit, not a size.
     if (sink->total) {
-        unsigned percent = 100LL * (sink->total - sink->left) / sink->total;
+        unsigned percent = 100LL * (sink->total - sink->remaining - sink->left) / sink->total;
         if (percent > sink->last) {
             sink->last = percent;
             printf("%u\n", percent);
@@ -201,10 +244,10 @@ static size_t receive(char *block, size_t count, size_t width, void *ctx) {
     }
     return written;
 }
-static long request(const string &url, FILE *file, long limit, long seconds, bool progress = false) {
+static long request(const string &url, FILE *file, long limit, long seconds, long total = 0, long remaining = 0) {
     auto curl = curl_easy_init();
     require(curl, "curl init");
-    Sink sink{file, limit, progress ? limit : 0};
+    Sink sink{file, limit, total, remaining};
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "MiPadManager/" MANAGER_VERSION);
     curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "https");
@@ -234,6 +277,7 @@ static bool save_status(const string &id, const char *state, const Release *rele
     put("state", state);
     if (release) {
         put("version", release->version);
+        if (string(state) == "available") put("actions", release->plan.actions);
         put("date", release->date);
         put("en", release->english);
         put("ru", release->russian);
@@ -270,7 +314,7 @@ static int check(const string &id) {
         return failure ? static_cast<int>(failure->issue) : 1;
     }
 }
-static void validate_file(FILE *file, const Release &r) {
+static void validate_file(FILE *file, const Asset &r) {
     g_autoptr(GChecksum) sum = g_checksum_new(G_CHECKSUM_SHA256);
     long left = r.size;
     unsigned char buf[65536];
@@ -280,7 +324,7 @@ static void validate_file(FILE *file, const Release &r) {
         left -= n;
         g_checksum_update(sum, buf, n);
     }
-    require(fgetc(file) == EOF && !ferror(file) && r.checksum == g_checksum_get_string(sum),
+    require(!ferror(file) && r.checksum == g_checksum_get_string(sum),
             "asset size or checksum");
 }
 static void fetch(const string &id, long expected) {
@@ -292,11 +336,17 @@ static void fetch(const string &id, long expected) {
     FILE *file = tmpfile();
     require(file && fprintf(file, "%s\n", text.c_str()) > 0, "temporary file");
     auto offset = ftell(file);
-    require(request(r.url(), file, r.size, 300, true) == 200, "missing release", UpdateIssue::download);
+    auto remaining = r.total();
+    for (const auto &part : r.files) {
+        remaining -= part.size;
+        require(request(r.url(part.filename), file, part.size, 300, r.total(), remaining) == 200,
+                "missing release", UpdateIssue::download);
+    }
     // End the progress stream before pkexec or dpkg can write to it.
     require(dup2(STDERR_FILENO, STDOUT_FILENO) >= 0, "progress pipe");
     require(!fseek(file, offset, SEEK_SET), "seek");
-    validate_file(file, r);
+    for (const auto &part : r.files) validate_file(file, part);
+    require(fgetc(file) == EOF && !ferror(file), "unexpected payload");
     check_ready();
     rewind(file);
     require(dup2(fileno(file), STDIN_FILENO) >= 0, "pipe");
@@ -331,18 +381,23 @@ static void unpack(const Release &r, const fs::path &dir) {
 }
 static std::vector<string> inspect(const Release &r, const fs::path &dir) {
     std::vector<string> debs;
-    auto add = [&](const string &name) {
+    auto add = [&](const string &name, const string &version) {
         auto file = (dir / (name + ".deb")).string();
         auto field = [&](string key) {
             return command({"/usr/bin/dpkg-deb", "-f", file, key});
         };
-        require(field("Package") == name && field("Version") == r.version &&
+        require(field("Package") == name && field("Version") == version &&
                 field("Architecture") == "armhf", "package metadata");
         if (r.id == "mesa") require(field("Source") == "smokemesa", "unexpected Mesa");
+        if (r.id == "system") require(field("Source") == system_package, "unexpected system package");
         debs.push_back(file);
     };
-    if (r.id == "mesa") for (auto name : packages) add(name);
-    else add(package(r.id));
+    if (r.id == "mesa") {
+        for (auto name : packages) add(name, r.version);
+    } else {
+        for (auto &file : r.plan.downloads) add(fs::path(file.filename).stem().string(), file.version);
+        add(package(r.id), r.version);
+    }
     if (r.id == "kernel") {
         std::ifstream boot(dir / "boot.img", std::ios::binary);
         char magic[8];
@@ -352,10 +407,13 @@ static std::vector<string> inspect(const Release &r, const fs::path &dir) {
     return debs;
 }
 static void verify_asset(const Release &r, const fs::path &dir) {
-    auto file = fopen((dir / asset(r.id)).c_str(), "rb");
-    require(file, "open asset");
-    validate_file(file, r);
-    fclose(file);
+    for (auto &part : r.files) {
+        auto path = dir / part.filename;
+        require(fs::file_size(path) == static_cast<uintmax_t>(part.size), "asset size");
+        std::unique_ptr<FILE, decltype(&fclose)> file(fopen(path.c_str(), "rb"), fclose);
+        require(bool(file), "open asset");
+        validate_file(file.get(), part);
+    }
 }
 static fs::path boot_partition(const fs::path &image) {
     fs::path found;
@@ -381,15 +439,40 @@ static void install(const Release &r, const fs::path &dir) {
     auto debs = inspect(r, dir);
     fs::path boot = dir / "boot.img", target;
     if (r.id == "kernel") target = boot_partition(boot);
-    std::vector<string> args{"/usr/bin/dpkg", "--no-act", "--install"};
-    args.insert(args.end(), debs.begin(), debs.end());
-    command(args);
-    args.erase(args.begin() + 1);
-    command(args);
+    auto apply = [](const char *op, const std::vector<string> &items, bool simulate) {
+        if (items.empty()) return;
+        std::vector<string> args{"/usr/bin/dpkg"};
+        if (simulate) args.push_back("--no-act");
+        args.push_back(op);
+        args.insert(args.end(), items.begin(), items.end());
+        command(args);
+    };
+    apply("--install", debs, true);
+    apply("--remove", r.plan.remove, true);
+    if (r.id == "system") {
+        // Commit the new inventory last. A retry can skip completed packages.
+        auto inventory = debs.back();
+        debs.pop_back();
+        apply("--install", debs, false);
+        apply("--remove", r.plan.remove, false);
+        apply("--install", {inventory}, false);
+    } else {
+        apply("--install", debs, false);
+    }
     if (r.id != "manager") {
         std::vector<string> holds{"/usr/bin/apt-mark", "hold"};
         if (r.id == "mesa") holds.insert(holds.end(), std::begin(packages), std::end(packages));
         else holds.push_back(package(r.id));
+        if (r.id == "system") {
+            for (const auto &[name, version] : read_inventory()) {
+                const auto &states = package_states();
+                auto it = states.find(name);
+                require(it != states.end() && it->second.state == "installed" &&
+                        it->second.version == version && it->second.source == system_package,
+                        "system package verification", UpdateIssue::package);
+                holds.push_back(name);
+            }
+        }
         command(holds);
     }
     require(installed(r.id) == r.version, "version check");
@@ -412,23 +495,26 @@ static void stage(const string &id) {
     fs::remove_all(dir);
     fs::create_directory(dir);
     try {
-        std::ofstream out(dir / asset(id), std::ios::binary);
         char block[65536];
-        for (long left = r.size; left > 0;) {
-            auto n = fread(block, 1, std::min<long>(left, sizeof(block)), stdin);
-            require(n > 0, "interrupted download");
-            out.write(block, n);
-            left -= n;
+        for (const auto &part : r.files) {
+            std::ofstream out(dir / part.filename, std::ios::binary);
+            for (long left = part.size; left > 0;) {
+                auto n = fread(block, 1, std::min<long>(left, sizeof(block)), stdin);
+                require(n > 0, "interrupted download");
+                out.write(block, n);
+                left -= n;
+            }
+            out.close();
+            require(!out.fail(), "payload");
         }
-        out.close();
-        require(!out.fail() && fgetc(stdin) == EOF, "payload");
+        require(fgetc(stdin) == EOF && !ferror(stdin), "unexpected payload");
         verify_asset(r, dir);
         if (id == "manager") {
             install(r, dir);
             fs::remove_all(dir);
             return;
         }
-        unpack(r, dir);
+        if (id != "system") unpack(r, dir);
         inspect(r, dir);
         require(save(dir / "latest.json", header) && save(dir / "component", id), "pending metadata");
         fs::remove_all(pending);
@@ -448,15 +534,17 @@ static void offline() {
     sync();
     try {
         string id = line(pending / "component");
-        require(id == "kernel" || id == "mesa", "component");
+        require(id == "kernel" || id == "mesa" || id == "system", "component");
         auto r = verify(line(pending / "latest.json"), id);
         device_ready();
         require(newer(r), "old release", UpdateIssue::changed);
         verify_asset(r, pending);
-        for (auto &f : fs::directory_iterator(pending))
-            if (f.path().extension() == ".deb" || f.path().filename() == "boot.img")
-                fs::remove(f.path());
-        unpack(r, pending);
+        if (id != "system") {
+            for (auto &f : fs::directory_iterator(pending))
+                if (f.path().extension() == ".deb" || f.path().filename() == "boot.img")
+                    fs::remove(f.path());
+            unpack(r, pending);
+        }
         install(r, pending);
         save(data / "result", id + " OK");
     } catch (const std::exception &e) {
@@ -490,7 +578,7 @@ int main(int argc, char **argv) try {
         fs::path dir = argv[3];
         auto r = verify(line(dir / "latest.json"), id);
         verify_asset(r, dir);
-        if (id != "manager") unpack(r, dir);
+        if (id == "mesa" || id == "kernel") unpack(r, dir);
         inspect(r, dir);
         return 0;
     }
