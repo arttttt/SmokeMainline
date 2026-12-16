@@ -1,0 +1,277 @@
+From b9e4009cd5e5d253a41588971cd3afe02019e22b Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Wed, 16 Dec 2026 22:49:59 +0200
+Subject: [PATCH] ARM: tegra: Trace TLK LP1 across the IRAM dispatcher in debug
+ builds
+
+Reserve six words in the existing reset data for an attempt number
+and observations made by the finisher, CORE_STOP, the CPU0 vector and
+the first DRAM code on return. Do not use PMC scratch or the area
+shared with the AVP. Check the stage words at init before arming LP1.
+
+Keep direct returns separate from a reset, and reject mismatched
+records. A normal reboot or loss of IRAM destroys this diagnostic.
+Neither the low-level code nor the firmware callback writes to UART.
+
+Assisted-by: LLM
+---
+ arch/arm/mach-tegra/pm.c            | 91 ++++++++++++++++++++++++++++-
+ arch/arm/mach-tegra/reset-handler.S |  9 +++
+ arch/arm/mach-tegra/reset.h         | 22 +++++--
+ arch/arm/mach-tegra/sleep-tegra30.S |  4 ++
+ arch/arm/mach-tegra/sleep.h         | 13 +++++
+ 5 files changed, 132 insertions(+), 7 deletions(-)
+
+diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
+index 08be3a87720545254ca425f32a7764f836d63f1c..1e0d3c7538b072e51a3d4c2412dbe58873ea8cd4 100644
+--- a/arch/arm/mach-tegra/pm.c
++++ b/arch/arm/mach-tegra/pm.c
+@@ -237,6 +237,86 @@ enum tegra_suspend_mode tegra_pm_validate_suspend_mode(
+ 	return mode;
+ }
+ 
++#ifdef TEGRA_LP1_TRACE
++/*
++ * Only the reset dispatcher owns this part of IRAM. It survives LP1,
++ * not LP0 or a fresh boot. Never infer a power transition from PSCI alone.
++ */
++static u32 lp1_attempt;
++
++static void tegra_lp1_trace_begin(void)
++{
++	unsigned int i;
++
++	if (!tegra_tlk_present())
++		return;
++
++	lp1_attempt++;
++	if (!lp1_attempt)
++		lp1_attempt++;
++
++	for (i = TEGRA_RESET_LP1_PSCI; i <= TEGRA_RESET_LP1_DRAM; i++)
++		writel(0, tegra_reset_word(i));
++	writel(lp1_attempt, tegra_reset_word(TEGRA_RESET_LP1_ATTEMPT));
++}
++
++static void tegra_lp1_trace_mark(unsigned int slot)
++{
++	writel(lp1_attempt, tegra_reset_word(slot));
++}
++
++static bool tegra_lp1_seen(unsigned int slot)
++{
++	return lp1_attempt && readl(tegra_reset_word(slot)) == lp1_attempt;
++}
++
++/* Verify only the newly reserved words, with no reset vector armed. */
++static void tegra_lp1_trace_check(void)
++{
++	unsigned int i;
++	bool ok = true;
++
++	for (i = TEGRA_RESET_LP1_PSCI; i <= TEGRA_RESET_LP1_DRAM; i++)
++		writel(i, tegra_reset_word(i));
++	for (i = TEGRA_RESET_LP1_PSCI; i <= TEGRA_RESET_LP1_DRAM; i++) {
++		if (readl(tegra_reset_word(i)) != i)
++			ok = false;
++		writel(0, tegra_reset_word(i));
++	}
++
++	pr_info("Tegra LP1: IRAM trace readback %s, dispatcher %u bytes\n",
++		ok ? "ok" : "failed", (u32)tegra_cpu_reset_handler_size);
++}
++
++static void tegra_lp1_trace_end(int ret)
++{
++	bool valid;
++
++	if (!tegra_tlk_present())
++		return;
++
++	valid = tegra_lp1_seen(TEGRA_RESET_LP1_ATTEMPT);
++	writel(0, tegra_reset_word(TEGRA_RESET_LP1_ATTEMPT));
++	if (!valid) {
++		pr_warn("Tegra LP1 request %u: lost IRAM record, Linux ret=%d\n",
++			lp1_attempt, ret);
++		return;
++	}
++
++	pr_info("Tegra LP1 request %u: PSCI=%d direct=%d core=%d vector=%d DRAM=%d Linux ret=%d\n",
++		lp1_attempt, tegra_lp1_seen(TEGRA_RESET_LP1_PSCI),
++		tegra_lp1_seen(TEGRA_RESET_LP1_DIRECT),
++		tegra_lp1_seen(TEGRA_RESET_LP1_CORE),
++		tegra_lp1_seen(TEGRA_RESET_LP1_VECTOR),
++		tegra_lp1_seen(TEGRA_RESET_LP1_DRAM), ret);
++}
++#else
++static inline void tegra_lp1_trace_check(void) {}
++static inline void tegra_lp1_trace_begin(void) {}
++static inline void tegra_lp1_trace_end(int ret) {}
++#define tegra_lp1_trace_mark(slot) do { } while (0)
++#endif
++
+ #if defined(CONFIG_ARCH_TEGRA_124_SOC) && defined(CONFIG_ARM_PSCI_FW) && \
+ 	!defined(CONFIG_THUMB2_KERNEL)
+ #define TEGRA_TLK_REGISTER_VECTORS	ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL, \
+@@ -262,6 +342,7 @@ static bool tegra_tlk_iram_entry(const void *fn, u32 *address)
+ static int tegra_tlk_lp1(unsigned long unused)
+ {
+ 	struct arm_smccc_res res;
++	int ret;
+ 
+ 	/*
+ 	 * The SiP call has no status result. Publish both physical vectors
+@@ -279,7 +360,10 @@ static int tegra_tlk_lp1(unsigned long unused)
+ 		      0, 0, 0, 0, 0, &res);
+ 
+ 	/* Normal wake resumes through the IRAM dispatcher, not this stack. */
+-	return psci_ops.cpu_suspend(TEGRA_TLK_LP1, tlk_resume);
++	tegra_lp1_trace_mark(TEGRA_RESET_LP1_PSCI);
++	ret = psci_ops.cpu_suspend(TEGRA_TLK_LP1, tlk_resume);
++	tegra_lp1_trace_mark(TEGRA_RESET_LP1_DIRECT);
++	return ret;
+ }
+ 
+ static bool tegra_tlk_init_lp1(void)
+@@ -309,6 +393,7 @@ static bool tegra_tlk_init_lp1(void)
+ 
+ 	tlk_resume = TEGRA_IRAM_BASE + TEGRA_IRAM_RESET_HANDLER_OFFSET +
+ 		     tegra_cpu_reset_handler_offset;
++	tegra_lp1_trace_check();
+ 	tegra_sleep_func = tegra_tlk_lp1;
+ 	pr_info("Tegra TLK: LP1 IRAM %u bytes, MC %#x core %#x resume %#x\n",
+ 		iram_save_size, tlk_mc_stop, tlk_core_stop, tlk_resume);
+@@ -465,6 +550,7 @@ static int tegra_suspend_enter(suspend_state_t state)
+ 	switch (mode) {
+ 	case TEGRA_SUSPEND_LP1:
+ 		tegra_suspend_enter_lp1();
++		tegra_lp1_trace_begin();
+ 		break;
+ 	case TEGRA_SUSPEND_LP2:
+ 		tegra_pm_set_cpu_in_lp2();
+@@ -505,6 +591,9 @@ static int tegra_suspend_enter(suspend_state_t state)
+ 
+ 	call_firmware_op(prepare_idle, TF_PM_MODE_NONE);
+ 
++	if (mode == TEGRA_SUSPEND_LP1)
++		tegra_lp1_trace_end(err);
++
+ 	/* ARM returns a positive value if the finisher returned zero. */
+ 	return err > 0 ? -EIO : err;
+ }
+diff --git a/arch/arm/mach-tegra/reset-handler.S b/arch/arm/mach-tegra/reset-handler.S
+index 0ea456264f3e9d856306dddcebbb76b2110f4eff..a603eff1bd93a17e36c6b1e8ba30fa8bf084a876 100644
+--- a/arch/arm/mach-tegra/reset-handler.S
++++ b/arch/arm/mach-tegra/reset-handler.S
+@@ -41,6 +41,10 @@ ENTRY(tegra_resume)
+  THUMB(	it	ne )
+ 	bne	cpu_resume			@ no
+ 
++#ifdef TEGRA_LP1_TRACE
++	/* The dispatcher and EMC restore ran in IRAM. This code is in DRAM. */
++	tegra_lp1_mark RESET_DATA(LP1_DRAM)
++#endif
+ 	tegra_get_soc_id TEGRA_APB_MISC_BASE, r6
+ 	/* Are we on Tegra20? */
+ 	cmp	r6, #TEGRA20
+@@ -196,6 +200,11 @@ after_errata:
+ 	beq	__is_not_lp1
+ 	cmp	r10, #0
+ 	bne	__die				@ only CPU0 can be here
++#ifdef TEGRA_LP1_TRACE
++	ldr	r1, [r12, #RESET_DATA(LP1_ATTEMPT)]
++	str	r1, [r12, #RESET_DATA(LP1_VECTOR)]
++	dsb	sy
++#endif
+ 	ldr	lr, [r12, #RESET_DATA(STARTUP_LP1)]
+ 	cmp	lr, #0
+ 	bleq	__die				@ no LP1 startup handler
+diff --git a/arch/arm/mach-tegra/reset.h b/arch/arm/mach-tegra/reset.h
+index 76057532dc2670e85e8d60f9a9180bcc8aace798..03d66f1865bb6e6eed2b383f9825517a4b6306db 100644
+--- a/arch/arm/mach-tegra/reset.h
++++ b/arch/arm/mach-tegra/reset.h
+@@ -17,7 +17,19 @@
+ #define TEGRA_RESET_STARTUP_LP2		4
+ #define TEGRA_RESET_STARTUP_LP1		5
+ #define TEGRA_RESET_TF_PRESENT		6
++#if defined(CONFIG_DEBUG_LL) && defined(CONFIG_ARCH_TEGRA_124_SOC) && \
++	defined(CONFIG_ARM_PSCI_FW) && !defined(CONFIG_THUMB2_KERNEL)
++#define TEGRA_LP1_TRACE
++#define TEGRA_RESET_LP1_ATTEMPT		7
++#define TEGRA_RESET_LP1_PSCI		8
++#define TEGRA_RESET_LP1_DIRECT		9
++#define TEGRA_RESET_LP1_CORE		10
++#define TEGRA_RESET_LP1_VECTOR		11
++#define TEGRA_RESET_LP1_DRAM		12
++#define TEGRA_RESET_DATA_SIZE		13
++#else
+ #define TEGRA_RESET_DATA_SIZE		7
++#endif
+ 
+ #define RESET_DATA(x)	((TEGRA_RESET_##x)*4)
+ 
+@@ -33,14 +45,12 @@ void __tegra20_cpu1_resettable_status_offset(void);
+ void __tegra_cpu_reset_handler_end(void);
+ 
+ #ifdef CONFIG_PM_SLEEP
+-#define tegra_cpu_lp1_mask \
+-	(IO_ADDRESS(TEGRA_IRAM_BASE + TEGRA_IRAM_RESET_HANDLER_OFFSET + \
+-	((u32)&__tegra_cpu_reset_handler_data[TEGRA_RESET_MASK_LP1] - \
+-	 (u32)__tegra_cpu_reset_handler_start)))
+-#define tegra_cpu_lp2_mask \
++#define tegra_reset_word(index) \
+ 	(IO_ADDRESS(TEGRA_IRAM_BASE + TEGRA_IRAM_RESET_HANDLER_OFFSET + \
+-	((u32)&__tegra_cpu_reset_handler_data[TEGRA_RESET_MASK_LP2] - \
++	((u32)&__tegra_cpu_reset_handler_data[index] - \
+ 	 (u32)__tegra_cpu_reset_handler_start)))
++#define tegra_cpu_lp1_mask tegra_reset_word(TEGRA_RESET_MASK_LP1)
++#define tegra_cpu_lp2_mask tegra_reset_word(TEGRA_RESET_MASK_LP2)
+ #endif
+ 
+ #define tegra_cpu_reset_handler_offset \
+diff --git a/arch/arm/mach-tegra/sleep-tegra30.S b/arch/arm/mach-tegra/sleep-tegra30.S
+index 30b2fa5ad48ce75f15df8d2bffe8cad875f88eaf..73cd10aa6c862d31dae8585d3b4a50e348d2796b 100644
+--- a/arch/arm/mach-tegra/sleep-tegra30.S
++++ b/arch/arm/mach-tegra/sleep-tegra30.S
+@@ -13,6 +13,7 @@
+ #include <asm/cache.h>
+ 
+ #include "irammap.h"
++#include "reset.h"
+ #include "sleep.h"
+ 
+ #define EMC_CFG				0xc
+@@ -650,6 +651,9 @@ tegra_pll_state:
+  */
+ 	.globl tegra30_tear_down_core
+ tegra30_tear_down_core:
++#ifdef TEGRA_LP1_TRACE
++	tegra_lp1_mark RESET_DATA(LP1_CORE)
++#endif
+ 	bl	tegra30_sdram_self_refresh
+ 	bl	tegra30_switch_cpu_to_clk32k
+ 	b	tegra30_enter_sleep
+diff --git a/arch/arm/mach-tegra/sleep.h b/arch/arm/mach-tegra/sleep.h
+index e332d261c1dbdb5061cc6b7179298d7be0ccd834..ef35058135bd59c8a1a8d7d72857c5d50dac6e88 100644
+--- a/arch/arm/mach-tegra/sleep.h
++++ b/arch/arm/mach-tegra/sleep.h
+@@ -77,6 +77,19 @@
+ 	movt	\reg, #:upper16:\val
+ .endm
+ 
++#ifdef TEGRA_LP1_TRACE
++/* MMU off. The data offset is an absolute linker symbol below 1 KiB. */
++.macro tegra_lp1_mark, slot
++	mov32	r1, TEGRA_IRAM_BASE + TEGRA_IRAM_RESET_HANDLER_OFFSET
++	movw	r2, #:lower16:__tegra_cpu_reset_handler_data_offset
++	add	r1, r1, r2
++	ldr	r2, [r1, #RESET_DATA(LP1_ATTEMPT)]
++	cmp	r2, #0
++	strne	r2, [r1, #\slot]
++	dsb	sy
++.endm
++#endif
++
+ /* Marco to check CPU part num */
+ .macro check_cpu_part_num part_num, tmp1, tmp2
+ 	mrc	p15, 0, \tmp1, c0, c0, 0

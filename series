@@ -60,3 +60,5 @@ patches/suspend/0051-arm-tegra124-tlk-lp1.patch
 patches/suspend/0052-dt-bindings-firmware-tegra124-tlk.patch
 patches/suspend/0053-arm-dts-mocha-tlk.patch
 patches/suspend/0054-rtc-tegra-synchronize-alarm-writes.patch
+patches/suspend/0055-arm-tegra-lp1-iram-trace.patch
+patches/suspend/0056-irqchip-tegra-trace-wake-banks.patch
