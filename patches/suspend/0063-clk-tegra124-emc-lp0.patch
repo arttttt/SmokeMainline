@@ -1,0 +1,105 @@
+From 14fd8779d991b3047896278651d2f84b3aa41298 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Thu, 17 Dec 2026 00:48:25 +0200
+Subject: [PATCH] clk: tegra124: Check the live memory clock path before
+ touching MC
+
+Use only CAR and PMC reads while the other CPUs and interrupts are
+off. Compare the actual EMC source, divider and parent PLL state
+including PLLM overrides. Reject other parents until accounted for.
+Do not attempt to switch the live DRAM clock from the resume path.
+
+Assisted-by: LLM
+---
+ drivers/clk/tegra/clk-tegra124.c | 52 ++++++++++++++++++++++++++++++++
+ include/linux/clk/tegra.h        |  7 +++++
+ 2 files changed, 59 insertions(+)
+
+diff --git a/drivers/clk/tegra/clk-tegra124.c b/drivers/clk/tegra/clk-tegra124.c
+index 6c46592d794ec909a8257049cb9cbc398ebadbd9..caa082c9af705eaecd6d19f75c182cc9f427f20c 100644
+--- a/drivers/clk/tegra/clk-tegra124.c
++++ b/drivers/clk/tegra/clk-tegra124.c
+@@ -84,6 +84,9 @@
+ 
+ #define PLLXC_SW_MAX_P 6
+ 
++#define PMC_PLLP_WB0_OVERRIDE 0xf8
++#define PMC_PLLM_OVERRIDE BIT(11)
++#define PMC_PLLM_ENABLE BIT(12)
+ #define PMC_PLLM_WB0_OVERRIDE 0x1dc
+ #define PMC_PLLM_WB0_OVERRIDE_2 0x2b0
+ 
+@@ -1248,6 +1251,55 @@ static void tegra124_disable_cpu_clock(u32 cpu)
+ }
+ 
+ #ifdef CONFIG_PM_SLEEP
++/* Called before CCF and the other CPUs can participate in resume. */
++int tegra124_emc_clk_snapshot(struct tegra124_emc_clk_state *state)
++{
++	const u32 gates = BIT(0) | BIT(25); /* MEM and EMC in bank H */
++	unsigned int base;
++
++	if (!clk_base || !pmc_base)
++		return -ENODEV;
++
++	if ((readl(clk_base + CLK_OUT_ENB_H) & gates) != gates ||
++	    (readl(clk_base + RST_DEVICES_H) & BIT(25)))
++		return -EIO;
++
++	*state = (struct tegra124_emc_clk_state) {
++		.source = readl(clk_base + CLK_SOURCE_EMC),
++	};
++
++	switch (state->source >> 29) {
++	case 0: /* PLLM */
++	case 4: /* PLLM_UD */
++		base = PLLM_BASE;
++		state->override = readl(pmc_base + PMC_PLLP_WB0_OVERRIDE) &
++				  (PMC_PLLM_ENABLE | PMC_PLLM_OVERRIDE);
++		if (state->override & PMC_PLLM_OVERRIDE) {
++			if (!(state->override & PMC_PLLM_ENABLE))
++				return -EIO;
++
++			state->divnm = readl(pmc_base + PMC_PLLM_WB0_OVERRIDE);
++			state->divp = readl(pmc_base + PMC_PLLM_WB0_OVERRIDE_2);
++		}
++		break;
++	case 1: /* PLLC */
++	case 7: /* PLLC_UD */
++		base = PLLC_BASE;
++		break;
++	case 2: /* PLLP */
++		base = PLLP_BASE;
++		break;
++	default:
++		return -EOPNOTSUPP;
++	}
++
++	state->pll = readl(clk_base + base);
++	if (!(state->pll & PLL_BASE_LOCK) || (state->pll & BIT(31)))
++		return -EIO;
++
++	return 0;
++}
++
+ static void tegra124_cpu_clock_suspend(void)
+ {
+ 	/* switch coresite to clk_m, save off original source */
+diff --git a/include/linux/clk/tegra.h b/include/linux/clk/tegra.h
+index 3650e926e93f4472631ac52eb5885940c89c8f22..baeb159bd3a37f2b4c92da09dd64ced68e22fd65 100644
+--- a/include/linux/clk/tegra.h
++++ b/include/linux/clk/tegra.h
+@@ -195,6 +195,13 @@ tegra20_clk_prepare_emc_mc_same_freq(struct clk *emc_clk, bool same)
+ }
+ #endif
+ 
++struct tegra124_emc_clk_state {
++	u32 source, pll;
++	u32 override, divnm, divp;
++};
++
++int tegra124_emc_clk_snapshot(struct tegra124_emc_clk_state *state);
++
+ #ifdef CONFIG_TEGRA124_CLK_EMC
+ void tegra124_clk_set_emc_callbacks(tegra124_emc_prepare_timing_change_cb *prep_cb,
+ 				    tegra124_emc_complete_timing_change_cb *complete_cb);

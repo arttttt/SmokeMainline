@@ -1,0 +1,364 @@
+From cddf0a4f37fa8caedde72a1076735475a6bb318c Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Thu, 17 Dec 2026 00:48:25 +0200
+Subject: [PATCH] memory: tegra124: Save and validate the memory context for
+ LP0
+
+Snapshot the working memory configuration and the Linux-owned MC
+arbitration and latency settings with the DMA clients quiescent.
+Reject clock or timing drift before replaying the MC or SMMU. Do not
+switch DRAM timing, edit the operating point or call CCF with IRQs off.
+
+Disable dynamic self-refresh before waiting for both ranks to leave
+it. Latch EMC_CFG, allow 5 us for the transition, and restore the
+original setting when unwinding.
+
+Keep the snapshot single-use. Only the platform code that knows it
+returned through warm boot may request a restore, and only after it
+has ensured secure translation is available. Drop the snapshot on
+any abort. Leave entry disabled pending that firmware contract.
+
+Reference: SmokeR24.1 c5e2dd865c449eb8a56e693f9c1f2bf885053197
+(drivers/platform/tegra/mc/mc.c).
+
+Assisted-by: LLM
+---
+ drivers/memory/tegra/mc.h           |   3 +
+ drivers/memory/tegra/tegra124-emc.c | 170 ++++++++++++++++++++++++++++
+ drivers/memory/tegra/tegra124.c     |  81 +++++++++++++
+ include/soc/tegra/mc.h              |   7 ++
+ 4 files changed, 261 insertions(+)
+
+diff --git a/drivers/memory/tegra/mc.h b/drivers/memory/tegra/mc.h
+index 01499292dd5f66dc97c570033b9a0194129c6aeb..e04172f591c2bf574a513bd51014eeb529cf647a 100644
+--- a/drivers/memory/tegra/mc.h
++++ b/drivers/memory/tegra/mc.h
+@@ -62,6 +62,7 @@
+ #define MC_EMEM_ARB_MISC0				0xd8
+ #define MC_EMEM_ARB_MISC1				0xdc
+ #define MC_EMEM_ARB_RING1_THROTTLE			0xe0
++#define MC_EMEM_ARB_RING3_THROTTLE			0xe4
+ #define MC_EMEM_ARB_OVERRIDE				0xe8
+ #define MC_EMEM_ARB_OVERRIDE_EACK_MASK			0x3
+ 
+@@ -255,6 +256,8 @@ extern const struct tegra_mc_soc tegra114_mc_soc;
+ 
+ #ifdef CONFIG_ARCH_TEGRA_124_SOC
+ extern const struct tegra_mc_soc tegra124_mc_soc;
++int tegra124_mc_save_context(struct tegra_mc *mc);
++int tegra124_mc_restore_context(struct tegra_mc *mc);
+ #endif
+ 
+ #ifdef CONFIG_ARCH_TEGRA_132_SOC
+diff --git a/drivers/memory/tegra/tegra124-emc.c b/drivers/memory/tegra/tegra124-emc.c
+index a5f08700ea4f596526125a02e77b3e1e68ff3cc7..b1c60b6dba0e045fb5f2b960b0fde18a27414fa2 100644
+--- a/drivers/memory/tegra/tegra124-emc.c
++++ b/drivers/memory/tegra/tegra124-emc.c
+@@ -14,6 +14,7 @@
+ #include <linux/delay.h>
+ #include <linux/interconnect-provider.h>
+ #include <linux/io.h>
++#include <linux/iopoll.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/of_address.h>
+@@ -282,6 +283,9 @@
+ #define EMC_REFCTRL_DEV_SEL(n) (((n > 1) ? 0 : 2) << EMC_REFCTRL_DEV_SEL_SHIFT)
+ #define EMC_DRAM_DEV_SEL(n) ((n > 1) ? DRAM_DEV_SEL_ALL : DRAM_DEV_SEL_0)
+ 
++#define EMC_STATUS_DRAM_IN_DPD			GENMASK(13, 12)
++#define EMC_STATUS_DRAM_IN_SELF_REFRESH		GENMASK(9, 8)
++
+ /* Maximum amount of time in us. to wait for changes to become effective */
+ #define EMC_STATUS_UPDATE_TIMEOUT		1000
+ 
+@@ -496,6 +500,167 @@ struct tegra_emc {
+ 	struct tegra_emc_rate_requests reqs;
+ };
+ 
++#if defined(CONFIG_ARCH_TEGRA_124_SOC) && defined(CONFIG_PM_SLEEP) && \
++	defined(CONFIG_TEGRA124_EMC) && defined(CONFIG_TEGRA_IOMMU_SMMU)
++/*
++ * There is one EMC. It remains bound for the life of this built-in
++ * driver. The platform serializes these operations on the last CPU.
++ */
++static struct tegra_emc *lp0_emc;
++static struct {
++	struct tegra124_emc_clk_state clock;
++	u32 burst[ARRAY_SIZE(emc_burst_regs)];
++	u32 cfg, cfg2;
++	bool valid;
++} emc_context;
++
++static int tegra124_emc_wait_idle(struct tegra_emc *emc, u32 mask)
++{
++	u32 status;
++
++	return readl_poll_timeout_atomic(emc->regs + EMC_STATUS, status,
++					 !(status & mask), 1, EMC_STATUS_UPDATE_TIMEOUT);
++}
++
++/*
++ * K1 TRM 16.4.10. Only change the DSR policy here. Issuing self-refresh
++ * commands and stalling memory traffic require execution from IRAM.
++ */
++static int tegra124_emc_set_dsr(struct tegra_emc *emc, u32 dsr)
++{
++	u32 cfg = readl(emc->regs + EMC_CFG);
++	int err;
++
++	if ((cfg & EMC_CFG_DYN_SREF) == dsr)
++		return 0;
++
++	writel((cfg & ~EMC_CFG_DYN_SREF) | dsr, emc->regs + EMC_CFG);
++	writel(1, emc->regs + EMC_TIMING_CONTROL);
++	readl(emc->regs + EMC_STATUS);
++	if (!dsr)
++		udelay(5);
++
++	err = tegra124_emc_wait_idle(emc, EMC_STATUS_TIMING_UPDATE_STALLED);
++	if (err)
++		return err;
++
++	return (readl(emc->regs + EMC_CFG) & EMC_CFG_DYN_SREF) == dsr ? 0 : -EIO;
++}
++
++static int tegra124_emc_check_state(struct tegra_emc *emc)
++{
++	if (tegra_mc_get_emem_device_count(emc->mc) != emc->dram_num)
++		return -EIO;
++
++	return tegra124_emc_wait_idle(emc, EMC_STATUS_TIMING_UPDATE_STALLED |
++				      EMC_STATUS_DRAM_IN_DPD | EMC_STATUS_DRAM_IN_SELF_REFRESH);
++}
++
++int tegra124_emc_save_context(void)
++{
++	struct tegra_emc *emc = lp0_emc;
++	unsigned int i;
++	int err, rollback;
++
++	if (!emc)
++		return -ENODEV;
++	if (emc_context.valid)
++		return -EBUSY;
++
++	err = tegra124_emc_clk_snapshot(&emc_context.clock);
++	if (err)
++		return err;
++
++	err = tegra124_emc_wait_idle(emc, EMC_STATUS_TIMING_UPDATE_STALLED |
++				      EMC_STATUS_DRAM_IN_DPD);
++	if (err)
++		return err;
++
++	emc_context.cfg = readl(emc->regs + EMC_CFG);
++	err = tegra124_emc_set_dsr(emc, 0);
++	if (err)
++		goto rollback;
++
++	err = tegra124_emc_check_state(emc);
++	if (err)
++		goto rollback;
++
++	emc_context.cfg2 = readl(emc->regs + EMC_CFG_2);
++	for (i = 0; i < ARRAY_SIZE(emc_burst_regs); i++)
++		emc_context.burst[i] = readl(emc->regs + emc_burst_regs[i]);
++
++	err = tegra124_mc_save_context(emc->mc);
++	if (err)
++		goto rollback;
++
++	emc_context.valid = true;
++	return 0;
++
++rollback:
++	rollback = tegra124_emc_set_dsr(emc, emc_context.cfg & EMC_CFG_DYN_SREF);
++	return rollback ?: err;
++}
++
++int tegra124_emc_discard_context(void)
++{
++	if (!emc_context.valid)
++		return -EINVAL;
++
++	emc_context.valid = false;
++	return tegra124_emc_set_dsr(lp0_emc, emc_context.cfg & EMC_CFG_DYN_SREF);
++}
++
++static int tegra124_emc_validate_context(struct tegra_emc *emc)
++{
++	struct tegra124_emc_clk_state clock;
++	unsigned int i;
++	int err;
++
++	err = tegra124_emc_clk_snapshot(&clock);
++	if (err)
++		return err;
++
++	/* Never replay arbitration settings against a different DRAM clock. */
++	if (memcmp(&clock, &emc_context.clock, sizeof(clock)))
++		return -ESTALE;
++
++	err = tegra124_emc_check_state(emc);
++	if (err)
++		return err;
++
++	if (readl(emc->regs + EMC_CFG) != (emc_context.cfg & ~EMC_CFG_DYN_SREF) ||
++	    readl(emc->regs + EMC_CFG_2) != emc_context.cfg2)
++		return -ESTALE;
++
++	for (i = 0; i < ARRAY_SIZE(emc_burst_regs); i++)
++		if (readl(emc->regs + emc_burst_regs[i]) != emc_context.burst[i])
++			return -ESTALE;
++
++	return 0;
++}
++
++/* Only after WB0, with firmware translation enabled and all DMA stopped. */
++int tegra124_emc_restore_context(void)
++{
++	struct tegra_emc *emc = lp0_emc;
++	int err;
++
++	if (!emc_context.valid)
++		return -EINVAL;
++	emc_context.valid = false;
++
++	err = tegra124_emc_validate_context(emc);
++	if (err)
++		return err;
++
++	err = tegra124_mc_restore_context(emc->mc);
++	if (err)
++		return err;
++
++	return tegra124_emc_set_dsr(emc, emc_context.cfg & EMC_CFG_DYN_SREF);
++}
++#endif
++
+ /* Timing change sequence functions */
+ 
+ static void emc_ccfifo_writel(struct tegra_emc *emc, u32 value,
+@@ -1408,6 +1573,11 @@ static int tegra124_emc_probe(struct platform_device *pdev)
+ 	 */
+ 	try_module_get(THIS_MODULE);
+ 
++#if defined(CONFIG_ARCH_TEGRA_124_SOC) && defined(CONFIG_PM_SLEEP) && \
++	defined(CONFIG_TEGRA124_EMC) && defined(CONFIG_TEGRA_IOMMU_SMMU)
++	lp0_emc = emc;
++#endif
++
+ 	return 0;
+ };
+ 
+diff --git a/drivers/memory/tegra/tegra124.c b/drivers/memory/tegra/tegra124.c
+index 577099990588466a236023ecbb296db20b8f4b88..0a5f5627034ca8feba635ea050c786574a3d29d6 100644
+--- a/drivers/memory/tegra/tegra124.c
++++ b/drivers/memory/tegra/tegra124.c
+@@ -1245,6 +1245,87 @@ static const unsigned long tegra124_mc_emem_regs[] = {
+ 	MC_EMEM_ARB_RING1_THROTTLE
+ };
+ 
++#if defined(CONFIG_ARCH_TEGRA_124_SOC) && defined(CONFIG_PM_SLEEP) && \
++	defined(CONFIG_TEGRA124_EMC) && defined(CONFIG_TEGRA_IOMMU_SMMU)
++static struct {
++	u32 arb[ARRAY_SIZE(tegra124_mc_emem_regs)];
++	u32 la[ARRAY_SIZE(tegra124_mc_clients)];
++	u32 ring3, override, intmask;
++} mc_context;
++
++int tegra124_mc_save_context(struct tegra_mc *mc)
++{
++	unsigned int i;
++
++	if (mc->soc != &tegra124_mc_soc || !mc->smmu)
++		return -ENODEV;
++
++	if (mc_readl(mc, MC_TIMING_CONTROL_DBG))
++		return -EBUSY;
++
++	for (i = 0; i < ARRAY_SIZE(tegra124_mc_emem_regs); i++)
++		mc_context.arb[i] = mc_readl(mc, tegra124_mc_emem_regs[i]);
++
++	mc_context.ring3 = mc_readl(mc, MC_EMEM_ARB_RING3_THROTTLE);
++	mc_context.override = mc_readl(mc, MC_EMEM_ARB_OVERRIDE);
++	mc_context.intmask = mc_readl(mc, MC_INTMASK);
++
++	/* Capture each complete LA word once, including its high field. */
++	for (i = 0; i < ARRAY_SIZE(tegra124_mc_clients); i++) {
++		const struct tegra_mc_client *client = &tegra124_mc_clients[i];
++
++		if (client->regs.la.mask && !client->regs.la.shift)
++			mc_context.la[i] = mc_readl(mc, client->regs.la.reg);
++	}
++
++	return tegra_smmu_save(mc->smmu);
++}
++
++int tegra124_mc_restore_context(struct tegra_mc *mc)
++{
++	unsigned int i;
++
++	if (mc_readl(mc, MC_TIMING_CONTROL_DBG))
++		return -EBUSY;
++
++	for (i = 0; i < ARRAY_SIZE(tegra124_mc_emem_regs); i++)
++		mc_writel(mc, mc_context.arb[i], tegra124_mc_emem_regs[i]);
++
++	mc_writel(mc, mc_context.ring3, MC_EMEM_ARB_RING3_THROTTLE);
++	mc_writel(mc, mc_context.override, MC_EMEM_ARB_OVERRIDE);
++
++	/* On Tegra124 each shared LA word has exactly one low field. */
++	for (i = 0; i < ARRAY_SIZE(tegra124_mc_clients); i++) {
++		const struct tegra_mc_client *client = &tegra124_mc_clients[i];
++
++		if (client->regs.la.mask && !client->regs.la.shift)
++			mc_writel(mc, mc_context.la[i], client->regs.la.reg);
++	}
++
++	mc_writel(mc, MC_TIMING_UPDATE, MC_TIMING_CONTROL);
++	mc_readl(mc, MC_TIMING_CONTROL);
++	mc_writel(mc, mc_context.intmask, MC_INTMASK);
++	if (mc_readl(mc, MC_INTMASK) != mc_context.intmask ||
++	    mc_readl(mc, MC_EMEM_ARB_RING3_THROTTLE) != mc_context.ring3 ||
++	    mc_readl(mc, MC_EMEM_ARB_OVERRIDE) != mc_context.override)
++		return -EIO;
++
++	for (i = 0; i < ARRAY_SIZE(tegra124_mc_emem_regs); i++)
++		if (mc_readl(mc, tegra124_mc_emem_regs[i]) != mc_context.arb[i])
++			return -EIO;
++
++	for (i = 0; i < ARRAY_SIZE(tegra124_mc_clients); i++) {
++		const struct tegra_mc_client *client = &tegra124_mc_clients[i];
++
++		if (client->regs.la.mask && !client->regs.la.shift &&
++		    mc_readl(mc, client->regs.la.reg) != mc_context.la[i])
++			return -EIO;
++	}
++
++	return tegra_smmu_restore(mc->smmu);
++}
++#endif
++
+ static const struct tegra_smmu_soc tegra124_smmu_soc = {
+ 	.loses_context = true,
+ 	.clients = tegra124_mc_clients,
+diff --git a/include/soc/tegra/mc.h b/include/soc/tegra/mc.h
+index 97eef25d302199bcec982a385a0f83ad858d9ab1..e30a9efc280d77d0ec9743c0cba3ed1e570ea8fc 100644
+--- a/include/soc/tegra/mc.h
++++ b/include/soc/tegra/mc.h
+@@ -119,6 +119,13 @@ static inline void tegra_smmu_remove(struct tegra_smmu *smmu)
+ }
+ #endif
+ 
++#if defined(CONFIG_ARCH_TEGRA_124_SOC) && defined(CONFIG_PM_SLEEP) && \
++	defined(CONFIG_TEGRA124_EMC) && defined(CONFIG_TEGRA_IOMMU_SMMU)
++int tegra124_emc_save_context(void);
++int tegra124_emc_discard_context(void);
++int tegra124_emc_restore_context(void);
++#endif
++
+ struct tegra_mc_reset {
+ 	const char *name;
+ 	unsigned long id;
