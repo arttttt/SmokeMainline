@@ -35,6 +35,11 @@ COPY --from=smokekernel / /modules/
 COPY public/kernel-package /kernel-package
 RUN sh /kernel-package
 
+FROM tools AS manager
+RUN apt-get update && apt-get install -y --no-install-recommends gettext
+COPY apps/mipad-manager/po/ru.po /ru.po
+RUN msgfmt --check -o /mipad-manager.mo /ru.po
+
 FROM desktop AS configured
 COPY files/etc/hostname files/etc/smokemainline-release /etc/
 COPY files/etc/systemd/system.conf.d/watchdog.conf /etc/systemd/system.conf.d/
@@ -66,8 +71,16 @@ RUN --mount=type=bind,from=tools,source=/usr/bin/qemu-arm-static,target=/usr/bin
     ln -s ../smoke-wifi.service smoke-wifi.service; \
     ln -s ../smoke-radio.service smoke-radio.service
 
+FROM radio AS tablet
+COPY --chmod=0755 apps/mipad-manager/mipad-manager /usr/bin/
+COPY apps/mipad-manager/*.desktop /usr/share/applications/
+COPY apps/mipad-manager/*.svg /usr/share/icons/hicolor/scalable/apps/
+COPY --from=manager /mipad-manager.mo /usr/share/locale/ru/LC_MESSAGES/
+RUN --mount=type=bind,from=tools,source=/usr/bin/qemu-arm-static,target=/usr/bin/qemu-arm-static \
+    gtk-update-icon-cache -f -t /usr/share/icons/hicolor
+
 FROM tools AS pack
-COPY --from=radio / /target/
+COPY --from=tablet / /target/
 RUN set -eu; mkdir -p /out; \
     test ! -s /target/usr/bin/qemu-arm-static; \
     test ! -s /target/etc/machine-id; \

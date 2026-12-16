@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=MiPad Manager
+GenericName=Device Manager
+GenericName[ru]=Менеджер устройства
+Comment=View Mi Pad status and software versions
+Comment[ru]=Состояние Mi Pad и версии программ
+Exec=mipad-manager
+Icon=com.github.arttttt.MiPadManager
+Categories=System;Monitor;
+Keywords=tablet;battery;kernel;Mesa;
+Keywords[ru]=планшет;батарея;ядро;Mesa;
