@@ -180,19 +180,31 @@ static bool newer(const Release &r) {
 
 struct Sink {
     FILE *file;
-    long left;
+    long left, total;
+    unsigned last = 0;
 };
 static size_t receive(char *block, size_t count, size_t width, void *ctx) {
     auto sink = static_cast<Sink *>(ctx);
     auto bytes = count * width;
     if (bytes > size_t(sink->left)) return 0;
-    sink->left -= bytes;
-    return fwrite(block, 1, bytes, sink->file);
+    auto written = fwrite(block, 1, bytes, sink->file);
+    sink->left -= written;
+    // The signed asset size is available even for chunked HTTP responses.
+    // Only fetch reports progress. Metadata checks have a limit, not a size.
+    if (sink->total) {
+        unsigned percent = 100LL * (sink->total - sink->left) / sink->total;
+        if (percent > sink->last) {
+            sink->last = percent;
+            printf("%u\n", percent);
+            fflush(stdout);
+        }
+    }
+    return written;
 }
-static long request(const string &url, FILE *file, long limit, long seconds) {
+static long request(const string &url, FILE *file, long limit, long seconds, bool progress = false) {
     auto curl = curl_easy_init();
     require(curl, "curl init");
-    Sink sink{file, limit};
+    Sink sink{file, limit, progress ? limit : 0};
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "MiPadManager/" MANAGER_VERSION);
     curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "https");
@@ -220,7 +232,6 @@ static bool save_status(const string &id, const char *state, const Release *rele
     put("state", state);
     if (release) {
         put("version", release->version);
-        put("tag", release->tag);
         put("en", release->english);
         put("ru", release->russian);
         g_key_file_set_int64(key, "release", "sequence", release->sequence);
@@ -278,7 +289,9 @@ static void fetch(const string &id, long expected) {
     FILE *file = tmpfile();
     require(file && fprintf(file, "%s\n", text.c_str()) > 0, "temporary file");
     auto offset = ftell(file);
-    require(request(r.url(), file, r.size, 300) == 200, "missing release", UpdateIssue::download);
+    require(request(r.url(), file, r.size, 300, true) == 200, "missing release", UpdateIssue::download);
+    // End the progress stream before pkexec or dpkg can write to it.
+    require(dup2(STDERR_FILENO, STDOUT_FILENO) >= 0, "progress pipe");
     require(!fseek(file, offset, SEEK_SET), "seek");
     validate_file(file, r);
     check_ready();

@@ -45,7 +45,7 @@ static string memory() {
 
 static string mesa() {
     auto version = installed("mesa");
-    return version.empty() ? _("common.unavailable") : version.substr(0, version.find('-'));
+    return version.empty() ? _("common.unavailable") : display_version("mesa", version);
 }
 
 static GtkWidget *power_title, *current, *ram, *disk, *cpu, *cpu_temp, *gpu, *gpu_temp;
@@ -53,6 +53,8 @@ static GtkWindow *window;
 static AdwViewStack *stack;
 static GtkWidget *check_button, *spinner, *headline, *note, *restart_menu;
 static GtkWidget *buttons[3], *states[3], *local[3], *details[3], *notes[3];
+static GtkWidget *progress[3];
+static GDataInputStream *transfer;
 static GFileMonitor *checks;
 static long confirming[3];
 static bool busy = false;
@@ -169,8 +171,7 @@ static GtkWidget *overview() {
     };
     struct utsname kernel{};
     uname(&kernel);
-    string release = kernel.release;
-    auto kernel_label = string(_("device.kernel_name")) + " " + release.substr(0, release.find("-smoke-"));
+    auto kernel_label = string(_("device.kernel_name")) + " " + display_version("kernel", kernel.release);
     info(_("component.kernel"), kernel_label);
     auto graphics_label = string(_("device.mesa_name")) + " " + mesa();
     info(_("device.graphics"), graphics_label);
@@ -191,19 +192,17 @@ static void display_status() {
         const char *description = s.available() ? _("status.available") :
             s.state == "current" ? _("status.current") :
             s.state == "error" ? _("status.failed") : _("status.unknown");
-        auto version = s.local.empty() ? string(_("common.unavailable")) : s.local;
+        auto version = s.local.empty() ? string(_("common.unavailable")) : display_version(components[i], s.local);
         auto current = string(_("status.installed")) + "  " + version;
-        auto target = s.available() ? string(description) + "  " + s.version : string(description);
+        auto target = s.available() ? string(description) + "  " + s.target(components[i]) : string(description);
         set(local[i], current);
         set(states[i], target);
         if (s.available()) gtk_widget_add_css_class(states[i], "accent");
         else gtk_widget_remove_css_class(states[i], "accent");
         if (s.changes.empty()) gtk_expander_set_expanded(GTK_EXPANDER(details[i]), false);
         gtk_widget_set_visible(details[i], !s.changes.empty());
-        auto date = s.tag;
-        if (auto sep = date.find('-'); sep != string::npos) date.erase(0, sep + 1);
         auto title = string(_("updates.changes"));
-        if (!date.empty() && date != s.version) title += " · " + date;
+        if (!s.version.empty()) title += " · " + display_version(components[i], s.version);
         gtk_expander_set_label(GTK_EXPANDER(details[i]), title.c_str());
         set(notes[i], s.changes);
         gtk_widget_set_visible(buttons[i], s.available());
@@ -213,8 +212,8 @@ static void display_status() {
         : unknown ? _("tab.updates") : _("status.current"));
     gtk_widget_set_sensitive(check_button, !busy);
     if (restart_menu) gtk_widget_set_sensitive(restart_menu, !busy);
-    gtk_spinner_set_spinning(GTK_SPINNER(spinner), busy);
-    gtk_widget_set_visible(spinner, busy);
+    gtk_spinner_set_spinning(GTK_SPINNER(spinner), busy && !transfer);
+    gtk_widget_set_visible(spinner, busy && !transfer);
 }
 
 static string install_error(UpdateIssue issue, const Battery &battery) {
@@ -248,15 +247,29 @@ static void show_issue(UpdateIssue issue, const Battery &battery) {
     adw_dialog_present(ADW_DIALOG(dialog), GTK_WIDGET(window));
 }
 
+static void received(GObject *source, GAsyncResult *result, gpointer data) {
+    g_autofree char *line = g_data_input_stream_read_line_finish(
+        G_DATA_INPUT_STREAM(source), result, nullptr, nullptr);
+    if (source != G_OBJECT(transfer) || !line) return;
+    guint64 percent;
+    if (g_ascii_string_to_unsigned(line, 10, 0, 100, &percent, nullptr)) {
+        gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(data), percent / 100.);
+        set(note, percent == 100 ? string(_("updates.verifying")) : units(_("unit.download"), percent));
+    }
+    g_data_input_stream_read_line_async(transfer, G_PRIORITY_DEFAULT, nullptr, received, data);
+}
+
 static void finished(GObject *source, GAsyncResult *result, gpointer data) {
     auto task = G_SUBPROCESS(source);
     bool ok = g_subprocess_wait_check_finish(task, result, nullptr);
     int code = g_subprocess_get_if_exited(task) ? g_subprocess_get_exit_status(task) : 1;
+    g_clear_object(&transfer);
     g_object_unref(task);
     if (!window) return;
     busy = false;
     gtk_window_set_deletable(window, true);
     int index = GPOINTER_TO_INT(data);
+    if (index >= 0) gtk_widget_set_visible(progress[index], false);
     if (ok && index == 2) {
         g_spawn_command_line_async("systemctl --user restart mipad-indicator.service", nullptr);
         execl("/usr/bin/mipad-manager", "mipad-manager", "--updates", nullptr);
@@ -286,13 +299,21 @@ static void run(int index) {
             set(note, _("updates.changed"));
             return;
         }
-        task = g_subprocess_new(G_SUBPROCESS_FLAGS_NONE, nullptr, helper, "fetch",
+        task = g_subprocess_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE, nullptr, helper, "fetch",
                                 components[index], std::to_string(s.sequence).c_str(), nullptr);
     }
     if (!task) { set(note, _("updates.launch_error")); return; }
     busy = true;
     gtk_window_set_deletable(window, false);
-    set(note, index < 0 ? _("updates.checking") : _("updates.downloading"));
+    if (index < 0) {
+        set(note, _("updates.checking"));
+    } else {
+        transfer = g_data_input_stream_new(g_subprocess_get_stdout_pipe(task));
+        gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(progress[index]), 0.);
+        gtk_widget_set_visible(progress[index], true);
+        set(note, units(_("unit.download"), 0));
+        g_data_input_stream_read_line_async(transfer, G_PRIORITY_DEFAULT, nullptr, received, progress[index]);
+    }
     display_status();
     g_subprocess_wait_check_async(task, nullptr, finished, GINT_TO_POINTER(index));
 }
@@ -308,7 +329,7 @@ static void confirm(GtkButton *, gpointer data) {
         return;
     }
     confirming[i] = s.sequence;
-    auto title = label(components[i]) + " · " + s.version;
+    auto title = label(components[i]) + " · " + s.target(components[i]);
     auto msg = i == 2 ? _("updates.confirm_manager") :
         _("updates.confirm_system");
     auto d = ADW_ALERT_DIALOG(adw_alert_dialog_new(title.c_str(), msg));
@@ -338,8 +359,11 @@ static GtkWidget *updates() {
     auto group = box(GTK_ORIENTATION_VERTICAL, 12);
     const char *icons[] = {"system-run-symbolic", "video-display-symbolic", app_id};
     for (int i = 0; i < 3; ++i) {
+        auto card = gtk_overlay_new();
+        gtk_widget_add_css_class(card, "card");
+        gtk_widget_set_overflow(card, GTK_OVERFLOW_HIDDEN);
         auto row = box(GTK_ORIENTATION_VERTICAL, 5);
-        gtk_widget_add_css_class(row, "card");
+        gtk_overlay_set_child(GTK_OVERLAY(card), row);
         gtk_widget_add_css_class(row, "reading");
         auto top = box(GTK_ORIENTATION_HORIZONTAL, 9);
         add(top, icon(icons[i]));
@@ -358,7 +382,6 @@ static GtkWidget *updates() {
         for (auto item : {local[i], states[i], notes[i]}) {
             gtk_label_set_wrap_mode(GTK_LABEL(item), PANGO_WRAP_WORD_CHAR);
             gtk_label_set_max_width_chars(GTK_LABEL(item), 52);
-            gtk_label_set_selectable(GTK_LABEL(item), true);
         }
         add(row, local[i]);
         add(row, states[i]);
@@ -367,7 +390,12 @@ static GtkWidget *updates() {
         gtk_widget_set_margin_top(notes[i], 8);
         gtk_expander_set_child(GTK_EXPANDER(details_row), notes[i]);
         add(row, details_row);
-        add(group, row);
+        auto bar = progress[i] = gtk_progress_bar_new();
+        gtk_widget_set_valign(bar, GTK_ALIGN_END);
+        gtk_widget_add_css_class(bar, "download");
+        gtk_widget_set_visible(bar, false);
+        gtk_overlay_add_overlay(GTK_OVERLAY(card), bar);
+        add(group, card);
     }
     add(page, group);
     check_button = gtk_button_new_with_label(_("action.check"));
@@ -459,7 +487,10 @@ static void show(GtkApplication *app, bool open_updates) {
         gtk_window_set_title(window, _("app.name"));
         gtk_window_set_default_size(window, 540, 690);
         auto css = gtk_css_provider_new();
-        gtk_css_provider_load_from_string(css, ".reading {padding: 15px;} .padded {padding: 22px;}");
+        gtk_css_provider_load_from_string(css,
+            ".reading {padding: 15px;} .padded {padding: 22px;}"
+            "progressbar.download trough, progressbar.download progress {"
+            "  min-height: 3px; border-radius: 0; }");
         gtk_style_context_add_provider_for_display(gtk_widget_get_display(GTK_WIDGET(window)),
             GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
         g_object_unref(css);

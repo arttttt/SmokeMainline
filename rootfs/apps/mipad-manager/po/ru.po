@@ -74,6 +74,9 @@ msgstr "Установлено"
 msgid "status.available"
 msgstr "Доступно"
 
+msgid "status.new_build"
+msgstr "Новая сборка"
+
 msgid "updates.changes"
 msgstr "Что нового"
 
@@ -167,8 +170,11 @@ msgstr "Не удалось запустить службу обновлений
 msgid "updates.checking"
 msgstr "Проверка…"
 
-msgid "updates.downloading"
-msgstr "Загрузка и проверка…"
+msgid "unit.download"
+msgstr "Загрузка… %s%"
+
+msgid "updates.verifying"
+msgstr "Загрузка завершена. Проверяем пакет…"
 
 msgid "updates.confirm_manager"
 msgstr "MiPad Manager перезапустится. Планшет останется включённым."

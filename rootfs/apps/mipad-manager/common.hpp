@@ -86,10 +86,23 @@ inline string installed(const string &id) {
     return {};
 }
 
+// Keep package identities intact for comparisons, signatures and module paths.
+inline string display_version(const string &id, const string &version) {
+    if (id == "kernel") return version.substr(0, version.find("-smoke-"));
+    if (id == "mesa") return version.substr(0, version.find("-0smoke"));
+    return version;
+}
+
 struct Status {
-    string state = "unknown", local, version, tag, changes;
+    string state = "unknown", local, version, changes;
     long sequence = 0;
     bool available() const { return state == "available"; }
+    string target(const string &id) const {
+        auto text = display_version(id, version);
+        if (available() && text == display_version(id, local))
+            text += string(" · ") + _("status.new_build");
+        return text;
+    }
 };
 
 inline Status read_status(const fs::path &path, const string &local) {
@@ -106,7 +119,6 @@ inline Status read_status(const fs::path &path, const string &local) {
     if (get("installed") != s.local) return s;
     s.state = get("state");
     s.version = get("version");
-    s.tag = get("tag");
     s.sequence = g_key_file_get_int64(key, "release", "sequence", nullptr);
     if (s.available() && (s.sequence <= 0 || s.version.empty() || s.version == s.local))
         s.state = "unknown";
