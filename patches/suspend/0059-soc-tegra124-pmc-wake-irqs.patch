@@ -1,6 +1,6 @@
-From 597fef8a03d3ffcef66e478d5f6cf1438440e9b2 Mon Sep 17 00:00:00 2001
+From 7d7eddf93d6dfa420a9306b5ece6c100a06d6754 Mon Sep 17 00:00:00 2001
 From: arttttt <artem-bambalov@yandex.ru>
-Date: Thu, 17 Dec 2026 00:11:03 +0200
+Date: Thu, 17 Dec 2026 00:25:40 +0200
 Subject: [PATCH] soc/tegra: Track Tegra124 PMC wake requests alongside LIC
  interrupts
 
@@ -9,6 +9,10 @@ as an interrupt controller. Track enabled sources and polarity in two
 banks. Forward direct IRQ type and wake requests to the LIC for LP1.
 Keep the GPIO bank's own LIC wake path. Do not write PMC wake registers
 from individual IRQ callbacks.
+
+Keep the original GPIO irq_chip on Tegra124. PMC wake events do not
+provide per-pin CPU routing. Advertising irq_set_affinity for these
+IRQs causes -EINVAL during CPU hotplug on suspend.
 
 Use the K1 TRM sections 9.2.4 and 9.2.89 for pad assignments. In
 particular, event 51 is KB_COL0, not the PMU IRQ found on Tegra210.
@@ -19,15 +23,15 @@ Reference: SmokeR24.1 30f5404609dea2677a4d03a4e9aa24f7f1de4489
 
 Assisted-by: LLM
 ---
- drivers/gpio/gpio-tegra.c |  6 +++
+ drivers/gpio/gpio-tegra.c | 17 +++++--
  drivers/soc/tegra/pmc.c   | 95 ++++++++++++++++++++++++++++++++++++++-
- 2 files changed, 100 insertions(+), 1 deletion(-)
+ 2 files changed, 107 insertions(+), 5 deletions(-)
 
 diff --git a/drivers/gpio/gpio-tegra.c b/drivers/gpio/gpio-tegra.c
-index ccda3a56d5994d5d372e05343028813928291bbb..a925617136a2463134982aafea2d9603b0e286ad 100644
+index ccda3a56d5994d5d372e05343028813928291bbb..3d1b38d6d14ba676ffc5d30970e4f4e9d7ce2033 100644
 --- a/drivers/gpio/gpio-tegra.c
 +++ b/drivers/gpio/gpio-tegra.c
-@@ -669,6 +669,7 @@ static const struct dev_pm_ops tegra_gpio_pm_ops = {
+@@ -669,12 +669,14 @@ static const struct dev_pm_ops tegra_gpio_pm_ops = {
  };
  
  static const struct of_device_id tegra_pmc_of_match[] = {
@@ -35,7 +39,14 @@ index ccda3a56d5994d5d372e05343028813928291bbb..a925617136a2463134982aafea2d9603
  	{ .compatible = "nvidia,tegra210-pmc", },
  	{ /* sentinel */ },
  };
-@@ -755,6 +756,11 @@ static int tegra_gpio_probe(struct platform_device *pdev)
+ 
+ static int tegra_gpio_probe(struct platform_device *pdev)
+ {
++	const struct irq_chip *chip = &tegra_gpio_irq_chip;
+ 	struct tegra_gpio_bank *bank;
+ 	struct tegra_gpio_info *tgi;
+ 	struct gpio_irq_chip *irq;
+@@ -755,18 +757,25 @@ static int tegra_gpio_probe(struct platform_device *pdev)
  	irq->parents = tgi->irqs;
  
  	np = of_find_matching_node(NULL, tegra_pmc_of_match);
@@ -45,8 +56,26 @@ index ccda3a56d5994d5d372e05343028813928291bbb..a925617136a2463134982aafea2d9603
 +		np = NULL;
 +	}
  	if (np) {
++		/* Tegra124 only routes runtime interrupts at bank granularity. */
++		if (of_device_is_compatible(np, "nvidia,tegra210-pmc"))
++			chip = &tegra210_gpio_irq_chip;
++
  		irq->parent_domain = irq_find_host(np);
  		of_node_put(np);
+ 
+ 		if (!irq->parent_domain)
+ 			return -EPROBE_DEFER;
+-
+-		gpio_irq_chip_set_chip(irq, &tegra210_gpio_irq_chip);
+-	} else {
+-		gpio_irq_chip_set_chip(irq, &tegra_gpio_irq_chip);
+ 	}
+ 
++	gpio_irq_chip_set_chip(irq, chip);
++
+ 	tgi->regs = devm_platform_ioremap_resource(pdev, 0);
+ 	if (IS_ERR(tgi->regs))
+ 		return PTR_ERR(tgi->regs);
 diff --git a/drivers/soc/tegra/pmc.c b/drivers/soc/tegra/pmc.c
 index 46a73c26d3d2082173c09460ea1b042d71458b18..67fb35b3beca6349675abbc8023ab63041644914 100644
 --- a/drivers/soc/tegra/pmc.c
