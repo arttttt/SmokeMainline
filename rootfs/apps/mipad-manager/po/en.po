@@ -104,8 +104,56 @@ msgstr "Check your connection and try again."
 msgid "updates.restarting"
 msgstr "Restarting…"
 
+msgid "unit.battery_level"
+msgstr "Battery level is %s%."
+
+msgid "updates.low"
+msgstr "Connect a charger or wait until the battery reaches 30%."
+
+msgid "updates.no_charge"
+msgstr "Power is connected, but the battery is not charging. Use a stronger charger or charge to 30% before trying again."
+
+msgid "updates.unknown_charge"
+msgstr "Cannot read the battery level. Check the battery indicator and try again."
+
+msgid "updates.space"
+msgstr "The system needs at least 512 MiB of free space. Free up some space and try again."
+
+msgid "updates.pending"
+msgstr "A system update is waiting for a restart. Restart the tablet first."
+
+msgid "updates.device"
+msgstr "This update requires SmokeMainline Debian on a first-generation Mi Pad."
+
+msgid "updates.download"
+msgstr "Could not download the update from GitHub. Check your internet connection and retry."
+
+msgid "updates.integrity"
+msgstr "The update failed verification. Check for updates again before retrying."
+
+msgid "updates.changed"
+msgstr "The selected version is no longer available for installation. Check for updates again."
+
+msgid "updates.package"
+msgstr "Debian could not process the update package. Check for unfinished package installations."
+
+msgid "updates.incompatible"
+msgstr "This update requires a different kernel or Mesa version. Check the other updates first."
+
+msgid "updates.busy"
+msgstr "Another update is in progress. Wait for it to finish."
+
+msgid "updates.cancelled"
+msgstr "Installation cancelled."
+
+msgid "updates.denied"
+msgstr "Administrator authorization failed. Try again and confirm the system prompt."
+
+msgid "updates.cannot_install"
+msgstr "Cannot install update"
+
 msgid "updates.install_error"
-msgstr "Update cancelled or failed. Check power and storage."
+msgstr "The update service stopped unexpectedly. Open MiPad Manager again and retry."
 
 msgid "updates.launch_error"
 msgstr "Could not start the update service."

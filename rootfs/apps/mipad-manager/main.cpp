@@ -206,9 +206,41 @@ static void display_status() {
     gtk_widget_set_visible(spinner, busy);
 }
 
+static string install_error(UpdateIssue issue, const Battery &battery) {
+    auto level = [&](const char *message) {
+        if (battery.percent < 0 || battery.percent > 100) return string(_("updates.unknown_charge"));
+        return units(_("unit.battery_level"), battery.percent) + " " + message;
+    };
+    switch (issue) {
+    case UpdateIssue::low: return level(_("updates.low"));
+    case UpdateIssue::no_charge: return level(_("updates.no_charge"));
+    case UpdateIssue::unknown_charge: return _("updates.unknown_charge");
+    case UpdateIssue::space: return _("updates.space");
+    case UpdateIssue::pending: return _("updates.pending");
+    case UpdateIssue::device: return _("updates.device");
+    case UpdateIssue::download: return _("updates.download");
+    case UpdateIssue::integrity: return _("updates.integrity");
+    case UpdateIssue::changed: return _("updates.changed");
+    case UpdateIssue::package: return _("updates.package");
+    case UpdateIssue::incompatible: return _("updates.incompatible");
+    case UpdateIssue::busy: return _("updates.busy");
+    case UpdateIssue::reboot: return _("reboot.failed");
+    case UpdateIssue::denied: return _("updates.denied");
+    default: return _("updates.install_error");
+    }
+}
+static void show_issue(UpdateIssue issue, const Battery &battery) {
+    auto message = install_error(issue, battery);
+    set(note, message);
+    auto dialog = ADW_ALERT_DIALOG(adw_alert_dialog_new(_("updates.cannot_install"), message.c_str()));
+    adw_alert_dialog_add_response(dialog, "close", _("action.close"));
+    adw_dialog_present(ADW_DIALOG(dialog), GTK_WIDGET(window));
+}
+
 static void finished(GObject *source, GAsyncResult *result, gpointer data) {
     auto task = G_SUBPROCESS(source);
     bool ok = g_subprocess_wait_check_finish(task, result, nullptr);
+    int code = g_subprocess_get_if_exited(task) ? g_subprocess_get_exit_status(task) : 1;
     g_object_unref(task);
     if (!window) return;
     busy = false;
@@ -219,10 +251,17 @@ static void finished(GObject *source, GAsyncResult *result, gpointer data) {
         execl("/usr/bin/mipad-manager", "mipad-manager", "--updates", nullptr);
     }
     display_status();
-    if (index < 0)
-        set(note, ok ? string{} : _("updates.network_error"));
-    else
-        set(note, ok ? _("updates.restarting") : _("updates.install_error"));
+    auto issue = static_cast<UpdateIssue>(code);
+    if (index < 0) {
+        if (ok) set(note, {});
+        else if (code == 1 || issue == UpdateIssue::download) set(note, _("updates.network_error"));
+        else set(note, install_error(issue, read_battery()));
+    } else if (!ok) {
+        if (issue == UpdateIssue::cancelled) set(note, _("updates.cancelled"));
+        else show_issue(issue, read_battery());
+    } else {
+        set(note, _("updates.restarting"));
+    }
 }
 static void run(int index) {
     if (busy) return;
@@ -247,6 +286,12 @@ static void confirm(GtkButton *, gpointer data) {
     int i = GPOINTER_TO_INT(data);
     auto s = status(components[i]);
     if (!s.available()) return;
+    auto battery = read_battery();
+    auto issue = readiness(battery);
+    if (issue != UpdateIssue::none) {
+        show_issue(issue, battery);
+        return;
+    }
     auto title = label(components[i]);
     auto msg = i == 2 ? _("updates.confirm_manager") :
         _("updates.confirm_system");
