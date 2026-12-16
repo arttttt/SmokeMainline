@@ -25,9 +25,11 @@ static Value sensor(const char *group, const string &key, const string &attr) {
     return {};
 }
 static string units(const char *format, double value, int precision = 0) {
-    char text[64], result[96];
+    char text[64];
     snprintf(text, sizeof(text), "%.*f", precision, value);
-    snprintf(result, sizeof(result), format, text);
+    string result = format;
+    auto place = result.find("%s");
+    if (place != string::npos) result.replace(place, 2, text);
     return result;
 }
 static string memory() {
@@ -241,7 +243,7 @@ static void confirm(GtkButton *, gpointer data) {
     auto title = label(components[i]);
     auto msg = i == 2 ? _("MiPad Manager will restart. Your tablet will stay on.") :
         _("Save your work. The tablet will restart to install this update. Keep power connected.");
-    auto d = adw_alert_dialog_new(title.c_str(), msg);
+    auto d = ADW_ALERT_DIALOG(adw_alert_dialog_new(title.c_str(), msg));
     adw_alert_dialog_add_responses(d, "cancel", _("Cancel"), "update", _("Update"), nullptr);
     adw_alert_dialog_set_response_appearance(d, "update", ADW_RESPONSE_SUGGESTED);
     adw_alert_dialog_set_close_response(d, "cancel");
