@@ -76,7 +76,8 @@ static string release_date(const string &id, const string &tag) {
     for (size_t i = 0; i < date.size(); ++i)
         if (i != 4 && i != 7 && i != 10)
             require(g_ascii_isdigit(date[i]), "tag digits");
-    require(g_date_valid_dmy(std::stoi(date.substr(8, 2)), std::stoi(date.substr(5, 2)),
+    auto month = static_cast<GDateMonth>(std::stoi(date.substr(5, 2)));
+    require(g_date_valid_dmy(std::stoi(date.substr(8, 2)), month,
                              std::stoi(date.substr(0, 4))), "invalid date");
     return date;
 }
