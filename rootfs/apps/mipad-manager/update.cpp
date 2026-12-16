@@ -145,7 +145,8 @@ static bool check(const string &id) {
     auto path = cache() / (id + ".status");
     auto catalog = cache() / (id + ".json");
     try {
-        std::unique_ptr<FILE, decltype(&fclose)> file(tmpfile(), fclose);
+        auto close_file = [](FILE *f) { fclose(f); };
+        std::unique_ptr<FILE, decltype(close_file)> file(tmpfile(), close_file);
         require(bool(file), "cache");
         if (request(base(id) + "channel/latest.json", file.get(), 8191, 15) == 404) {
             // An unpublished channel has no release. Do not lose a known one.
