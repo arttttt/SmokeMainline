@@ -142,3 +142,24 @@ msgstr "SmokeMainline"
 
 msgid "device.mesa_name"
 msgstr "SmokeMesa"
+
+msgid "reboot.action"
+msgstr "Restart"
+
+msgid "reboot.system"
+msgstr "Restart Debian"
+
+msgid "reboot.recovery"
+msgstr "Restart into OrangeFox"
+
+msgid "reboot.fastboot"
+msgstr "Restart into fastboot"
+
+msgid "reboot.confirm"
+msgstr "Save your work before restarting the tablet."
+
+msgid "reboot.failed"
+msgstr "Could not restart the tablet"
+
+msgid "action.close"
+msgstr "Close"

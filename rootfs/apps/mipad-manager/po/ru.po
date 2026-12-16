@@ -142,3 +142,24 @@ msgstr "SmokeMainline"
 
 msgid "device.mesa_name"
 msgstr "SmokeMesa"
+
+msgid "reboot.action"
+msgstr "Перезагрузить"
+
+msgid "reboot.system"
+msgstr "Перезагрузить Debian"
+
+msgid "reboot.recovery"
+msgstr "Перейти в OrangeFox"
+
+msgid "reboot.fastboot"
+msgstr "Перейти в fastboot"
+
+msgid "reboot.confirm"
+msgstr "Перед перезагрузкой планшета сохраните открытые документы."
+
+msgid "reboot.failed"
+msgstr "Не удалось перезагрузить планшет"
+
+msgid "action.close"
+msgstr "Закрыть"

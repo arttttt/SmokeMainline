@@ -17,6 +17,7 @@ gtk_label_new:1 gtk_label_set_text:2 gtk_label_set_markup:2
 gtk_button_new_with_label:1 gtk_button_set_label:2 gtk_widget_set_tooltip_text:2
 adw_preferences_group_set_title:2 adw_preferences_row_set_title:2
 adw_alert_dialog_new:1 adw_alert_dialog_new:2
+adw_alert_dialog_add_response:3 entry:2
 adw_alert_dialog_add_responses:3 adw_alert_dialog_add_responses:5
 adw_view_stack_add_titled_with_icon:4
 """.split()
