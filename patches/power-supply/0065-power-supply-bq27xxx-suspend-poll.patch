@@ -1,0 +1,44 @@
+From da26eb7383e8b1b8e9fb5a1b5e9d630fbfbb7c0c Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Thu, 17 Dec 2026 00:41:35 +0200
+Subject: [PATCH] power: supply: bq27xxx: Keep poll work disabled across system
+ sleep
+
+On a second suspend the poll ran on the events workqueue after the
+I2C adapter had suspended. Cancelling it synchronously waits for a
+running poll, but external power notifications can still queue it
+again. Keep the work item disabled until the adapter has resumed.
+Request an immediate refresh then, including after an aborted entry.
+
+Reference: Linux a5ed5aa7236f3dbdd65e255953000102805ff53e
+("power: supply: bq27xxx: synchronize work cancellation on suspend")
+
+Assisted-by: LLM
+---
+ drivers/power/supply/bq27xxx_battery.c | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/power/supply/bq27xxx_battery.c b/drivers/power/supply/bq27xxx_battery.c
+index 8c637b71815e11e3fcdab6cb3a7d2444292ea6b8..8b0f2806e381077694e7a792c620815b1fdd9d64 100644
+--- a/drivers/power/supply/bq27xxx_battery.c
++++ b/drivers/power/supply/bq27xxx_battery.c
+@@ -2447,7 +2447,8 @@ static int bq27xxx_battery_suspend(struct device *dev)
+ {
+ 	struct bq27xxx_device_info *di = dev_get_drvdata(dev);
+ 
+-	cancel_delayed_work_sync(&di->work);
++	/* External power changes may queue another poll after cancellation. */
++	disable_delayed_work_sync(&di->work);
+ 	return 0;
+ }
+ 
+@@ -2455,7 +2456,8 @@ static int bq27xxx_battery_resume(struct device *dev)
+ {
+ 	struct bq27xxx_device_info *di = dev_get_drvdata(dev);
+ 
+-	schedule_delayed_work(&di->work, 0);
++	if (enable_delayed_work(&di->work))
++		mod_delayed_work(system_percpu_wq, &di->work, 0);
+ 	return 0;
+ }
+ #endif /* CONFIG_PM_SLEEP */

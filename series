@@ -53,6 +53,7 @@ patches/power-supply/0045-arm-dts-mocha-usb-charger-supply.patch
 patches/power-supply/0046-arm-tegra-mocha-battery-ratings.patch
 patches/power-supply/0047-power-supply-battery-info-temperature-units.patch
 patches/power-supply/0048-arm-tegra-mocha-ina231.patch
+patches/power-supply/0065-power-supply-bq27xxx-suspend-poll.patch
 
 patches/suspend/0049-arm-tegra-propagate-suspend-aborts.patch
 patches/suspend/0050-arm-tegra124-retain-warmboot-image.patch
