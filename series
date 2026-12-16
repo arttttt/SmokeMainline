@@ -40,3 +40,4 @@ patches/0039-arm-dts-tegra124-mocha-radio-lpo.patch
 patches/0040-power-bq24190-charge-enable.patch
 patches/0041-drm-tegra-dsi-reset-inherited-hosts.patch
 patches/0042-power-bq27520g4-recover-ocv.patch
+patches/0043-usb-tegra-utmi-charger-detection.patch
