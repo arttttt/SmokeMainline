@@ -1,85 +1,74 @@
 # SmokeMainline · Debian 13 with GNOME on Xiaomi Mi Pad
 
 This guide covers the first-generation Xiaomi Mi Pad with Tegra K1 (`mocha`).
-Use both images from the same release. The `boot.img` file contains the
-kernel, device tree and Bluetooth firmware. The `debian-armhf.img` file
-contains Debian and the matching kernel modules.
+The installer is still being tested. There is no public release yet.
 
-> **A fresh installation erases all of userdata, including photos, applications
-> and system files.** Back up your files to a computer. Prepare a working
-> recovery package for the previous system and make sure you can enter
-> fastboot using the tablet buttons. Back up the BKB partition, which may
-> contain the factory Wi-Fi and Bluetooth addresses.
+> **A full installation erases all internal storage, including photos and
+> applications.** Back up your files to a computer. Save a copy of the BKB
+> partition, which may contain the factory Wi-Fi and Bluetooth addresses.
+> Make sure you can restore the previous system before you continue.
 
 ## Before you start
 
-You need an unlocked bootloader that supports `fastboot boot` and Android
-sparse images, a reliable USB cable and
-[Android SDK Platform Tools](https://developer.android.com/tools/releases/platform-tools).
-Charge the tablet first. Under load it may draw more power than a computer's
-USB port can supply.
+1. Make sure OrangeFox is installed for `mocha`. If you need to install it,
+   see [Install OrangeFox](#install-orangefox). Testing uses OrangeFox R12.0
+   built on 25 November 2026.
+2. Charge the tablet to at least 50%. Keep it connected to power until the
+   first boot finishes.
+3. Download `SmokeMainline-mocha.zip` from the full release. Compare its
+   SHA-256 checksum with the published value. Use
+   `sha256sum SmokeMainline-mocha.zip` on Linux or
+   `shasum -a 256 SmokeMainline-mocha.zip` on macOS. Stop if they differ.
+4. Copy the ZIP to a partitioned microSD card without extracting it. The
+   installer refuses to run from internal storage because it overwrites that
+   storage during installation.
 
-Open a terminal in the extracted release directory. On Linux, run
+## Install Debian from OrangeFox
 
-```sh
-sha256sum -c SHA256SUMS
-```
-
-On macOS, run
-
-```sh
-shasum -a 256 -c SHA256SUMS
-```
-
-Continue only if every file reports `OK`. If a checksum fails, download the
-release again from a trusted source.
-
-## Install and test the first boot
-
-1. Turn the Mi Pad off. Hold Power and Volume Down until fastboot appears,
-   then connect the USB cable.
-2. Run `fastboot devices -l`. Verify the tablet's serial number and replace
-   `SERIAL` below with that number. Stop if the tablet is missing.
-3. **The following command erases all of userdata.** Write the system image
-   and wait for every part to report `OKAY`.
-
-   ```sh
-   fastboot -s SERIAL flash userdata debian-armhf.img
-   ```
-
-4. Boot the kernel once without writing it to the boot partition.
-
-   ```sh
-   fastboot -s SERIAL boot boot.img
-   ```
-
+1. Turn the tablet off. Hold Power and Volume Up until OrangeFox opens.
+2. Open **Files**, select **Micro SD** and tap `SmokeMainline-mocha.zip`.
+   Check the filename before confirming. You can skip the manual wipe.
+3. Swipe to install. The installer checks power, files and partition layout.
+   It writes Debian to UDA, expands the filesystem to fill the partition
+   and installs the kernel in LNX. It preserves OrangeFox and BKB.
+4. When installation succeeds, select **Reboot → System**. OrangeFox may
+   report that it cannot find Android. Debian boots from UDA. Skip any
+   prompts to install Android add-ons.
 5. Wait for GNOME Initial Setup. Choose a language and keyboard layout,
-   create the owner's account and set a password. The on-screen keyboard
-   is enabled and display scaling is set to 200%. Check input and networking.
-   Until you flash the boot image, always restart into fastboot.
-6. Shut down from GNOME, return to fastboot with the tablet buttons and
-   verify the serial number again. Once the trial boot succeeds, install the
-   kernel and restart.
+   create your account and set a password. The on-screen keyboard is enabled
+   and display scaling is set to 200%.
 
-   ```sh
-   fastboot -s SERIAL flash boot boot.img
-   fastboot -s SERIAL reboot
-   ```
+### Firmware and the first boot
 
-Stop on any write error. The trial boot is temporary. Writing userdata is
-permanent.
+Every full ZIP includes TOS with PSCI 0.2 and the signed MIUI V9.2.4.0
+bootloader package. No separate firmware download is required. The installer
+checks TOS and all six bootloader components, including the backup copies.
+It skips writes when the installed images match.
 
-## If the tablet fails to boot
+If a bootloader update is required, the tablet applies it on the first
+normal boot. **The tablet will restart once more by itself. Keep it on
+and connected to power.**
 
-Return to fastboot. Verify the SHA-256 checksums of both images and check that
-they belong to the same release. Retry `fastboot -s SERIAL boot boot.img`.
-If the bootloader rejects the image, save the error message. Leave the
-partitions and partition table intact.
+If installation fails, stop and save the OrangeFox log. Leave the other
+partitions and partition table intact. Do not flash the bootloader manually.
+To return to the previous system, reinstall it and restore your backup.
 
-To return to an earlier release, use its matching kernel modules and boot
-image. To restore Android, follow the previous system's installation guide,
-then restore your backup. Flashing the old `boot.img` alone cannot restore
-the erased system.
+## Install OrangeFox
+
+Skip this section if you already have OrangeFox. You need an unlocked
+bootloader, [Android SDK Platform Tools](https://developer.android.com/tools/releases/platform-tools)
+and a verified OrangeFox image for `mocha`.
+
+Turn the tablet off. Hold Power and Volume Down until fastboot appears.
+Connect the USB cable and run `fastboot devices -l`. Verify the serial
+number and replace `SERIAL` below with that number. Stop on any error.
+
+```sh
+fastboot -s SERIAL flash recovery OrangeFox-R12.0-25.11.26.img
+fastboot -s SERIAL boot OrangeFox-R12.0-25.11.26.img
+```
+
+Once OrangeFox opens, return to [the microSD installation steps](#install-debian-from-orangefox).
 
 ## Debian updates
 
@@ -96,8 +85,8 @@ APT also blocks attempts to replace the graphics stack with local packages.
 If an application requires an incompatible Mesa version, save the dependency
 error message.
 
-Follow the instructions for the next release to update the kernel or
-graphics stack. Writing userdata again erases your files and user accounts.
+The kernel, graphics stack and MiPad Manager will have separate update
+packages. Reinstalling the full ZIP erases your files and user accounts.
 
 The public kernel disables the UART-D debug console. The public image contains
 no SSH server or developer keys.

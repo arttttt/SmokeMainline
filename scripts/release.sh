@@ -44,7 +44,10 @@ test -d "$kdir/lib/modules/$(cat "$stage/kernel-release")"
 cp "$kdir/boot-test.img" "$stage/boot.img"
 git show "$rev:INSTALL.md" > "$stage/INSTALL.md"
 printf '%s\n' "$rev" > "$stage/recipe-commit"
-(cd "$stage" && sha256sum boot.img debian-armhf.img packages.tsv kernel-release \
+git archive "$rev" installer | tar -x -C "$stage"
+python3 "$stage/installer/pack.py" "$stage"
+rm -rf "$stage/installer"
+(cd "$stage" && sha256sum SmokeMainline-mocha.zip boot.img debian-armhf.img packages.tsv kernel-release \
     mesa-revision recipe-commit INSTALL.md > SHA256SUMS && sha256sum --check SHA256SUMS >&2)
 out="$PWD/output/debian-gnome-${stage##*.}"
 mv "$stage" "$out"

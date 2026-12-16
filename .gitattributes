@@ -2,3 +2,5 @@
 patches/**/*.patch whitespace=-blank-at-eol,-space-before-tab
 rootfs/firmware/mocha/*.hcd binary
 rootfs/firmware/mocha/nvram.txt -text
+installer/firmware/* binary
+installer/update-binary text eol=lf
