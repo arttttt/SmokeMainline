@@ -79,6 +79,12 @@ case "$zip" in
         awk '$5 == "/external_sd" && $(NF-1) ~ /\/mmcblk1(p[0-9]+)?$/ {ok=1}
              END {exit !ok}' /proc/self/mountinfo || fail "microSD" ;;
     /sideload/package.zip) ;;
+    /tmp/SmokeMainline-mocha.zip)
+        # A local recovery install can also run entirely from RAM. Verify the
+        # backing filesystem before unmounting userdata.
+        [ "$(stat -c %d "$zip")" = "$(stat -c %d /tmp)" ] || fail "Archive outside /tmp"
+        awk '$5 == "/tmp" && $(NF-2) == "tmpfs" {ok=1} END {exit !ok}' \
+            /proc/self/mountinfo || fail "No recovery tmpfs" ;;
     *) fail "Используйте microSD / Use microSD or ADB sideload" ;;
 esac
 base=/dev/block/platform/sdhci-tegra.3/by-name
