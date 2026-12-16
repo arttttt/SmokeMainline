@@ -1,0 +1,17 @@
+[Unit]
+Description=Mi Pad USB charging without data endpoints
+Requires=sys-kernel-config.mount
+After=sys-kernel-config.mount systemd-udevd.service
+
+[Service]
+WorkingDirectory=/sys/kernel/config/usb_gadget
+RuntimeDirectory=smoke-charge
+RuntimeDirectoryMode=0700
+PrivateMounts=yes
+NoNewPrivileges=yes
+ExecStart=/usr/local/libexec/smoke-charge
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
