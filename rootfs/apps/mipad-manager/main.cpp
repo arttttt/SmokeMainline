@@ -56,7 +56,7 @@ static string mesa() {
 static GtkWidget *power_title, *current, *ram, *disk, *cpu, *cpu_temp, *gpu, *gpu_temp;
 static GtkWindow *window;
 static AdwViewStack *stack;
-static GtkWidget *check_button, *spinner, *headline, *note;
+static GtkWidget *check_button, *spinner, *headline, *note, *restart_menu;
 static GtkWidget *rows[3], *buttons[3], *states[3];
 static bool busy = false;
 static guint timer = 0;
@@ -201,6 +201,7 @@ static void display_status() {
     set(headline, available ? _("updates.available") : failed ? _("updates.failed")
         : unknown ? _("tab.updates") : _("status.current"));
     gtk_widget_set_sensitive(check_button, !busy);
+    if (restart_menu) gtk_widget_set_sensitive(restart_menu, !busy);
     gtk_spinner_set_spinning(GTK_SPINNER(spinner), busy);
     gtk_widget_set_visible(spinner, busy);
 }
@@ -304,6 +305,68 @@ static GtkWidget *updates() {
     display_status();
     return page;
 }
+enum class Destination { System, Recovery, Fastboot };
+static void restart_error() {
+    auto dialog = ADW_ALERT_DIALOG(adw_alert_dialog_new(_("reboot.failed"), nullptr));
+    adw_alert_dialog_add_response(dialog, "close", _("action.close"));
+    adw_dialog_present(ADW_DIALOG(dialog), GTK_WIDGET(window));
+}
+static void restart_finished(GObject *source, GAsyncResult *result, gpointer) {
+    auto task = G_SUBPROCESS(source);
+    bool ok = g_subprocess_wait_check_finish(task, result, nullptr);
+    g_object_unref(task);
+    if (ok) return;
+    busy = false;
+    gtk_window_set_deletable(window, true);
+    display_status();
+    restart_error();
+}
+static void confirm_restart(GtkButton *, gpointer data) {
+    gtk_menu_button_popdown(GTK_MENU_BUTTON(restart_menu));
+    if (busy) return;
+    auto target = static_cast<Destination>(GPOINTER_TO_INT(data));
+    auto title = target == Destination::Recovery ? _("reboot.recovery") :
+                 target == Destination::Fastboot ? _("reboot.fastboot") : _("reboot.system");
+    auto d = ADW_ALERT_DIALOG(adw_alert_dialog_new(title, _("reboot.confirm")));
+    adw_alert_dialog_add_responses(d, "cancel", _("action.cancel"), "restart", _("reboot.action"), nullptr);
+    adw_alert_dialog_set_close_response(d, "cancel");
+    adw_alert_dialog_set_default_response(d, "cancel");
+    adw_alert_dialog_set_response_appearance(d, "restart", ADW_RESPONSE_SUGGESTED);
+    g_signal_connect(d, "response", G_CALLBACK(+[](AdwAlertDialog *, const char *id, gpointer value) {
+        if (busy || !g_str_equal(id, "restart")) return;
+        auto dest = static_cast<Destination>(GPOINTER_TO_INT(value));
+        const char *arg = dest == Destination::Recovery ? "--reboot-argument=recovery" :
+                          dest == Destination::Fastboot ? "--reboot-argument=bootloader" : nullptr;
+        auto task = g_subprocess_new(G_SUBPROCESS_FLAGS_NONE, nullptr, "/usr/bin/systemctl",
+                                     "reboot", arg, nullptr);
+        if (!task) return restart_error();
+        busy = true;
+        gtk_window_set_deletable(window, false);
+        display_status();
+        g_subprocess_wait_check_async(task, nullptr, restart_finished, nullptr);
+    }), data);
+    adw_dialog_present(ADW_DIALOG(d), GTK_WIDGET(window));
+}
+static GtkWidget *restart_button() {
+    auto button = GTK_MENU_BUTTON(gtk_menu_button_new());
+    gtk_menu_button_set_icon_name(button, "system-reboot-symbolic");
+    gtk_widget_set_tooltip_text(GTK_WIDGET(button), _("reboot.action"));
+    auto popover = gtk_popover_new();
+    auto list = box(GTK_ORIENTATION_VERTICAL, 4);
+    auto entry = [list](Destination destination, const char *label) {
+        auto row = gtk_button_new_with_label(label);
+        gtk_widget_add_css_class(row, "flat");
+        g_signal_connect(row, "clicked", G_CALLBACK(confirm_restart),
+                         GINT_TO_POINTER(static_cast<int>(destination)));
+        add(list, row);
+    };
+    entry(Destination::System, _("reboot.system"));
+    entry(Destination::Recovery, _("reboot.recovery"));
+    entry(Destination::Fastboot, _("reboot.fastboot"));
+    gtk_popover_set_child(GTK_POPOVER(popover), list);
+    gtk_menu_button_set_popover(button, popover);
+    return GTK_WIDGET(button);
+}
 static void show(GtkApplication *app, bool open_updates) {
     if (!window) {
         window = GTK_WINDOW(adw_application_window_new(app));
@@ -324,9 +387,11 @@ static void show(GtkApplication *app, bool open_updates) {
             gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), clamp);
             adw_view_stack_add_titled_with_icon(stack, scroll, name, title, image);
         };
+        restart_menu = restart_button();
         attach(overview(), "overview", _("tab.overview"), "computer-symbolic");
         attach(updates(), "updates", _("tab.updates"), "folder-download-symbolic");
         auto header = adw_header_bar_new();
+        adw_header_bar_pack_start(ADW_HEADER_BAR(header), restart_menu);
         auto tabs = adw_view_switcher_new();
         adw_view_switcher_set_stack(ADW_VIEW_SWITCHER(tabs), stack);
         adw_header_bar_set_title_widget(ADW_HEADER_BAR(header), tabs);
