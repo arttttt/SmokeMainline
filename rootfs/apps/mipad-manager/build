@@ -16,13 +16,7 @@ compile() {
         -D_FILE_OFFSET_BITS=64 -D_TIME_BITS=64 "-DMANAGER_VERSION=\"$version\"" \
         -Wl,-z,relro,-z,now -s "$src.cpp" -o "$usr/$dst" $(pkg-config --cflags --libs "$@")
 }
-xgettext --language=C++ --from-code=UTF-8 --keyword=_ -o /tmp/messages.pot *.cpp *.hpp
-for lang in en ru; do
-    msgcmp --no-fuzzy-matching "po/$lang.po" /tmp/messages.pot
-    dest="$usr/share/locale/$lang/LC_MESSAGES"
-    mkdir -p "$dest"
-    msgfmt --check -o "$dest/mipad-manager.mo" "po/$lang.po"
-done
+python3 check-messages.py "$usr/share/locale"
 compile main bin/mipad-manager libadwaita-1 &
 ui=$!
 compile indicator libexec/mipad-indicator gio-2.0 &
