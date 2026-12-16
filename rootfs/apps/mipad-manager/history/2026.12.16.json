@@ -1,0 +1,10 @@
+{
+  "en": [
+    "Ship the five SmokeMesa graphics packages for the Mi Pad with Mesa 26.3.2.",
+    "Report a GPU reset only once per graphics context and release display handles when screens close."
+  ],
+  "ru": [
+    "Выпущены пять графических пакетов SmokeMesa для Mi Pad на базе Mesa 26.3.2.",
+    "Приложения получают одно уведомление о сбросе GPU на каждый графический контекст. При закрытии экрана освобождаются дескрипторы дисплея."
+  ]
+}

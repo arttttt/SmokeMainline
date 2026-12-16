@@ -103,7 +103,7 @@ def save(directory, plan):
     tmp.replace(directory / 'plan.json')
 
 
-def package(directory, kind, tag, commits, current, peer, manager):
+def package(directory, kind, tag, commits, current, peer, manager, changes):
     with tempfile.TemporaryDirectory(dir=directory) as tmp:
         source = Path(tmp)
         build(kind, tag, commits, manager, source)
@@ -121,7 +121,7 @@ def package(directory, kind, tag, commits, current, peer, manager):
             (directory / 'SHA256SUMS').write_text(sums)
             return versions
         args = argparse.Namespace(component=kind, source=source, output=source / 'signed',
-                                  tag=tag, peer=peer, key=pkg.KEY,
+                                  tag=tag, peer=peer, key=pkg.KEY, changes=changes,
                                   sequence=current['sequence'] + 1 if current else 1)
         out = pkg.prepare(args)
         for file in out.iterdir():
@@ -165,6 +165,8 @@ def validate_release(api, release, plan, partial=False):
     require(release['tag_name'] == plan['tag'] and
             release['target_commitish'] == plan['commit'] and not release['prerelease'] and
             release['id'] == plan['github_id'], 'GitHub release identity changed')
+    if release['draft'] and plan.get('changes'):
+        require(release['body'].replace('\r\n', '\n') == plan['notes'], 'GitHub draft notes changed')
     target = api.tag_target(plan['tag'])
     require(target == plan['commit'] or (release['draft'] and target is None),
             'Tag points to another commit')
@@ -216,13 +218,24 @@ def check_peer(api, kind, peer):
             'A pinned peer must already be published on its channel')
 
 
-def prepare(kind, api, peer='*'):
+def release_text(changes):
+    sections = []
+    for lang, title in [('en', "What's new"), ('ru', 'Что нового')]:
+        lines = '\n'.join('- ' + item for item in changes[lang])
+        sections.append(f'## {title}\n\n{lines}')
+    return '\n\n'.join(sections) + '\n\n---\n\n'
+
+
+def prepare(kind, api, peer='*', notes_file=None, interactive=False):
     require(peer == '*' or (kind in ('kernel', 'mesa') and re.fullmatch(r'[A-Za-z0-9.+:~-]+', peer)),
             'Only kernel and Mesa accept a peer package version')
     for record in STATE.glob('*/plan.json'):
         plan = json.loads(record.read_text())
         if plan['component'] == kind and plan['status'] != 'published':
             require(peer == plan.get('peer'), 'An unfinished release uses another peer')
+            if notes_file:
+                require(pkg.read_changes(plan['tag'], notes_file) == plan.get('changes'),
+                        'Release notes differ from the saved draft')
             return upload_draft(api, record.parent, plan)
     if kind != 'debian':
         pkg.check_signer(pkg.KEY)
@@ -241,6 +254,7 @@ def prepare(kind, api, peer='*'):
     today = datetime.now(timezone.utc).date()
     tags.update(api.tags_today(next_tag(kind, (), today)))
     tag = next_tag(kind, tags, today)
+    changes = pkg.read_changes(tag, notes_file, interactive)
     current = manager = None
     if kind == 'debian':
         _, manager = channel_info(api, 'manager')
@@ -254,15 +268,15 @@ def prepare(kind, api, peer='*'):
     with tempfile.TemporaryDirectory(dir=STATE) as tmp:
         directory = Path(tmp) / tag
         directory.mkdir()
-        versions = package(directory, kind, tag, commits, current, peer, manager)
+        versions = package(directory, kind, tag, commits, current, peer, manager, changes)
         metadata = files(directory)
         require(all(0 < f['size'] < 2**31 for f in metadata.values()), 'Invalid GitHub asset size')
-        notes = '\n'.join(f'- {n} `{v}`' for n, v in versions.items())
+        notes = release_text(changes) + '\n'.join(f'- {n} `{v}`' for n, v in versions.items())
         notes += '\n\n' + '\n'.join(f'- [{n} source](https://github.com/{pkg.OWNER}/{n}/tree/{sha})'
                                     for n, sha in commits.items())
         plan = dict(id=tag, component=kind, tag=tag, repo=api.repo, commit=commit, sources=commits,
                     title=TITLES[kind] + ' ' + pkg.calendar_version(kind, tag),
-                    versions=versions, peer=peer, files=metadata, notes=notes, status='uploading')
+                    versions=versions, peer=peer, files=metadata, notes=notes, changes=changes, status='uploading')
         if kind != 'debian':
             doc = pkg.verify_catalog((directory / 'latest.json').read_bytes(), kind)
             plan['sequence'] = doc['sequence']
@@ -368,6 +382,7 @@ def run(argv):
     parser.add_argument('action', nargs='?', choices=['prepare', 'publish', *TITLES])
     parser.add_argument('target', nargs='?', help='Component to prepare or release ID to publish')
     parser.add_argument('--peer', default='*', help='Required version of the other graphics component')
+    parser.add_argument('--notes', type=Path, help='JSON release notes in English and Russian')
     args = parser.parse_args(argv)
     token = os.environ.pop('SMOKE_GITHUB_TOKEN', '') or os.environ.get('GITHUB_TOKEN', '')
     os.environ.pop('GITHUB_TOKEN', None)
@@ -379,6 +394,7 @@ def run(argv):
     elif args.action == 'prepare':
         kind = args.target
     else:
+        require(not args.notes, 'Notes belong to prepare, not publish')
         require(args.peer == '*' and args.target and re.fullmatch('[a-z0-9.-]+', args.target)
                 and args.target not in ('.', '..'), 'Expected the release ID from prepare')
         plan = json.loads((STATE / args.target / 'plan.json').read_text())
@@ -392,9 +408,9 @@ def run(argv):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if args.action == 'publish':
             return publish(plan, api)
-        plan = prepare(kind, api, args.peer)
+        plan = prepare(kind, api, args.peer, args.notes, interactive)
         if interactive:
-            print(plan['title'], plan['commit'], plan['url'], sep='\n')
+            print(plan['title'], plan['commit'], plan['url'], plan['notes'], sep='\n')
             for name, info in plan['files'].items():
                 print(name, info['sha256'])
             if input('Publish this draft? [y/N] ').strip().lower() in ('y', 'yes'):

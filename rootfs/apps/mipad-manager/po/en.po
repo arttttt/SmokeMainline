@@ -68,8 +68,14 @@ msgstr "Kernel"
 msgid "tab.updates"
 msgstr "Updates"
 
+msgid "status.installed"
+msgstr "Installed"
+
 msgid "status.available"
-msgstr "Update available"
+msgstr "Available"
+
+msgid "updates.changes"
+msgstr "What's new"
 
 msgid "updates.available"
 msgstr "Updates available"

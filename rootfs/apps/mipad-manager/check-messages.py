@@ -14,7 +14,7 @@ VISIBLE = """
 caption:1 set:2 info:1 info:2 tile:4 tile:6 attach:3 units:1
 g_set_application_name:1 g_application_add_main_option:6 gtk_window_set_title:2
 gtk_label_new:1 gtk_label_set_text:2 gtk_label_set_markup:2
-gtk_button_new_with_label:1 gtk_button_set_label:2 gtk_widget_set_tooltip_text:2
+gtk_expander_new:1 gtk_expander_set_label:2 gtk_button_new_with_label:1 gtk_button_set_label:2 gtk_widget_set_tooltip_text:2
 adw_preferences_group_set_title:2 adw_preferences_row_set_title:2
 adw_alert_dialog_new:1 adw_alert_dialog_new:2
 adw_alert_dialog_add_response:3 entry:2

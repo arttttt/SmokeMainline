@@ -4,6 +4,34 @@ Run `./publish.sh` on the Mac and select a component, or start with
 `./publish.sh kernel`. Review the draft, its source commit and its
 checksums. Answering no leaves the draft available for a later release.
 
+## Release notes
+
+Write one short, user-visible change per line in each language. Use the same
+order for the two lists. The publisher reads `releases/<tag>.json` by
+default. See [the manager release](releases/manager-2026.12.16.2.json) for
+an example. You can also keep the file outside the repository.
+
+```json
+{
+  "en": ["Show installed and available versions side by side."],
+  "ru": ["Показываем установленную и доступную версии рядом."]
+}
+```
+
+```sh
+./publish.sh prepare kernel --notes ~/kernel-notes.json
+```
+
+The interactive command prompts for a short change in each language if
+the default file is missing. In non-interactive mode, provide both lists
+before the build starts. Keep the notes under 5,000 UTF-8 bytes combined.
+Use plain text. The release page shows both languages. The signed
+component manifest carries the same text so MiPad Manager can show the
+selected language offline. The installer has no update channel.
+
+Review the notes in the draft. Changing the draft body after signing stops
+publication. An interrupted upload keeps its original notes.
+
 ## Non-interactive use
 
 An agent can prepare a draft and report the JSON result for review.
