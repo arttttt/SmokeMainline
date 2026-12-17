@@ -86,3 +86,4 @@ patches/suspend/0077-drm-nouveau-gk20a-lp0.patch
 patches/suspend/0078-gpio-tegra124-lp0.patch
 patches/suspend/0079-serial-console-termios.patch
 patches/suspend/0080-serial-tegra-console-fifo.patch
+patches/suspend/0081-amba-tegra124-prefetch.patch
