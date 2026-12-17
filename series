@@ -79,3 +79,4 @@ patches/suspend/0070-soc-tegra124-lp0-dram-handoff.patch
 patches/suspend/0071-memory-tegra124-lp0-boot-timing.patch
 patches/suspend/0072-arm-tegra124-lp0-core-stop.patch
 patches/suspend/0073-arm-tegra124-tlk-lp0.patch
+patches/suspend/0074-soc-tegra124-complete-lp0.patch

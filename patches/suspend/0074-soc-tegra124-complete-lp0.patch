@@ -1,0 +1,59 @@
+From 42db3bf0ea2560b17669bc151398f106034a2a8b Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Thu, 17 Dec 2026 03:10:49 +0200
+Subject: [PATCH] soc/tegra: Complete the Tegra124 deep sleep cycle after wake
+
+The ON latch in PMC_DPD_ENABLE survives LP0 on Tegra124. Linux
+must release it before the next request. Snapshot and acknowledge
+the wake banks first, leave pad sampling to the GPIO and pinmux
+callbacks, and preserve the TSC multiplier setting. Reject a new
+entry while the previous deep sleep request is still latched.
+
+Reference: Tegra K1 TRM section 9.2.10
+Original-commit: SmokeR24.1 efc400205f66f52552a9aec12c6b896812863ae3
+
+Assisted-by: LLM
+---
+ drivers/soc/tegra/pmc.c | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/drivers/soc/tegra/pmc.c b/drivers/soc/tegra/pmc.c
+index d6712ac8d6ca8c6db299b652a8dc7ef7a3f383a8..5f0348d65a4e215cc12824cfdef41f5d69f967f5 100644
+--- a/drivers/soc/tegra/pmc.c
++++ b/drivers/soc/tegra/pmc.c
+@@ -3460,6 +3460,10 @@ int tegra124_pmc_dpd_off(void)
+ 	return ret;
+ }
+ 
++#define T124_PMC_DPD_ENABLE		0x024
++#define T124_PMC_DPD_ON			BIT(0)
++#define T124_PMC_DPD_TSC_MULT_EN	BIT(1)
++
+ static int tegra124_dpd_on(struct tegra_pmc *pmc)
+ {
+ 	u32 saved[ARRAY_SIZE(tegra124_dpd_banks)];
+@@ -3471,6 +3475,7 @@ static int tegra124_dpd_on(struct tegra_pmc *pmc)
+ 		return -ENODEV;
+ 
+ 	if (tegra124_dpd.pmc ||
++	    (tegra_pmc_readl(pmc, T124_PMC_DPD_ENABLE) & T124_PMC_DPD_ON) ||
+ 	    (tegra_pmc_readl(pmc, DPD_SAMPLE) & DPD_SAMPLE_ENABLE))
+ 		return -EBUSY;
+ 
+@@ -3778,6 +3783,16 @@ static void tegra124_wake_resume(void *data)
+ 		tegra124_pmc_dpd_off();
+ 
+ 	tegra124_restore_wake(pmc);
++
++	/* Complete the wake only after both banks have been captured. */
++	if (tegra124_dpd.warmboot) {
++		u32 val = tegra_pmc_readl(pmc, T124_PMC_DPD_ENABLE);
++
++		if ((val & T124_PMC_DPD_ON) &&
++		    tegra124_lp0_write(T124_PMC_DPD_ENABLE, val & T124_PMC_DPD_TSC_MULT_EN))
++			dev_err(pmc->dev, "failed to clear LP0 request\n");
++	}
++
+ 	for (i = 0; i < ARRAY_SIZE(tegra124_wake_regs); i++) {
+ 		unsigned long status = pmc->lp0[i].status;
+ 		unsigned int bit;
