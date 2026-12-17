@@ -74,3 +74,8 @@ patches/suspend/0064-memory-tegra124-lp0-context.patch
 patches/suspend/0066-pinctrl-tegra124-suspend.patch
 patches/suspend/0067-mmc-tegra-sdio-context.patch
 patches/suspend/0068-soc-tegra124-lp0-dpd.patch
+patches/suspend/0069-clk-tegra124-lp0-car.patch
+patches/suspend/0070-soc-tegra124-lp0-dram-handoff.patch
+patches/suspend/0071-memory-tegra124-lp0-boot-timing.patch
+patches/suspend/0072-arm-tegra124-lp0-core-stop.patch
+patches/suspend/0073-arm-tegra124-tlk-lp0.patch

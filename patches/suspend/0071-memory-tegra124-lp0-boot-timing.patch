@@ -1,0 +1,243 @@
+From 847dead3ca208a597589643ed96be7db226f0ad3 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Thu, 17 Dec 2026 03:01:37 +0200
+Subject: [PATCH] memory: tegra124: Match the warm boot timing before quiescing
+ EMC
+
+Record the clock handed to the driver before the first OPP request.
+Use the normal request aggregator while regulators are available. Let
+the final CPU reject a changed source, divider, rank or DRAM command
+instead of adjusting a running memory clock with interrupts masked.
+
+Use a separate suspend request to release only our own constraint,
+including on the abort path. No assumption about a board frequency
+is needed.
+
+On return, check the selected clock and effective PMC dividers. WB0
+can leave unused CAR PLLM dividers at reset and re-enable dynamic
+self-refresh. Quiesce DSR before polling both ranks. Check the live
+geometry and burst timings before restoring MC and SMMU state.
+
+Assisted-by: LLM
+---
+ drivers/memory/tegra/tegra-emc-common.h |   2 +
+ drivers/memory/tegra/tegra124-emc.c     | 135 +++++++++++++++++++++++-
+ include/soc/tegra/mc.h                  |   2 +
+ 3 files changed, 137 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/memory/tegra/tegra-emc-common.h b/drivers/memory/tegra/tegra-emc-common.h
+index 157e27024342bfa4c2a97b523310bb0b8f628d7f..9b8add05e7c4da1fecec06aa7059583754522212 100644
+--- a/drivers/memory/tegra/tegra-emc-common.h
++++ b/drivers/memory/tegra/tegra-emc-common.h
+@@ -11,12 +11,14 @@
+  * @TEGRA_EMC_RATE_DEVFREQ: rate requested by devfreq governor
+  * @TEGRA_EMC_RATE_DEBUG: rate requested through debugfs knobs
+  * @TEGRA_EMC_RATE_ICC: rate requested by ICC framework
++ * @TEGRA_EMC_RATE_SUSPEND: warm boot timing for system sleep
+  * @TEGRA_EMC_RATE_TYPE_MAX: number of valid request types
+  */
+ enum tegra_emc_rate_request_type {
+ 	TEGRA_EMC_RATE_DEVFREQ,
+ 	TEGRA_EMC_RATE_DEBUG,
+ 	TEGRA_EMC_RATE_ICC,
++	TEGRA_EMC_RATE_SUSPEND,
+ 	TEGRA_EMC_RATE_TYPE_MAX,
+ };
+ 
+diff --git a/drivers/memory/tegra/tegra124-emc.c b/drivers/memory/tegra/tegra124-emc.c
+index b1c60b6dba0e045fb5f2b960b0fde18a27414fa2..8f23f3cafb55885b5a2d3c6b39ca3f79b869f98d 100644
+--- a/drivers/memory/tegra/tegra124-emc.c
++++ b/drivers/memory/tegra/tegra124-emc.c
+@@ -26,6 +26,7 @@
+ 
+ #include <soc/tegra/fuse.h>
+ #include <soc/tegra/mc.h>
++#include <soc/tegra/pmc.h>
+ 
+ #include "mc.h"
+ #include "tegra-emc-common.h"
+@@ -507,9 +508,93 @@ struct tegra_emc {
+  * driver. The platform serializes these operations on the last CPU.
+  */
+ static struct tegra_emc *lp0_emc;
++static struct {
++	struct tegra124_emc_clk_state clock;
++	unsigned long rate;
++	const struct emc_timing *timing;
++	bool held;
++} lp0_boot;
++
++#define T124_MC_EMEM_CFG		0x50
++#define T124_MC_EMEM_ADR_CFG_DEV0	0x58
++#define T124_MC_EMEM_ADR_CFG_DEV1	0x5c
++
++static int tegra124_emc_check_boot(struct tegra_emc *emc,
++				   const struct tegra124_emc_clk_state *clk)
++{
++	const struct emc_timing *timing = lp0_boot.timing;
++	void __iomem *mc = emc->mc->regs;
++	struct tegra124_lp0_dram dram;
++
++	if (!timing || !clk->override || emc->dram_type != DRAM_TYPE_LPDDR3)
++		return -EOPNOTSUPP;
++
++	if (clk->source != lp0_boot.clock.source ||
++	    clk->divnm != lp0_boot.clock.divnm || clk->divp != lp0_boot.clock.divp ||
++	    clk->override != lp0_boot.clock.override)
++		return -ESTALE;
++
++	dram = (struct tegra124_lp0_dram) {
++		.cfg = readl(mc + T124_MC_EMEM_CFG),
++		.ranks = tegra_mc_get_emem_device_count(emc->mc),
++		.dev = { readl(mc + T124_MC_EMEM_ADR_CFG_DEV0),
++			 readl(mc + T124_MC_EMEM_ADR_CFG_DEV1) },
++		.source = clk->source,
++		.divnm = clk->divnm,
++		.divp = clk->divp,
++		.rfc = readl(emc->regs + EMC_RFC),
++		.mrw1 = timing->emc_mode_1,
++		.mrw2 = timing->emc_mode_2,
++	};
++
++	return tegra124_pmc_check_dram(&dram);
++}
++
++/* Both operations can sleep. Keep the vote across late and noirq callbacks. */
++int tegra124_emc_finish_lp0(void)
++{
++	int err;
++
++	if (!lp0_boot.held)
++		return 0;
++
++	err = tegra_emc_set_min_rate(&lp0_emc->reqs, 0, TEGRA_EMC_RATE_SUSPEND);
++	if (!err)
++		lp0_boot.held = false;
++
++	return err;
++}
++
++int tegra124_emc_prepare_lp0(void)
++{
++	struct tegra124_emc_clk_state clock;
++	struct tegra_emc *emc = lp0_emc;
++	int err;
++
++	if (!emc || !lp0_boot.timing)
++		return -ENODEV;
++	if (lp0_boot.held)
++		return -EBUSY;
++
++	err = tegra_emc_set_min_rate(&emc->reqs, lp0_boot.rate, TEGRA_EMC_RATE_SUSPEND);
++	if (err)
++		return err;
++
++	lp0_boot.held = true;
++	if (clk_get_rate(emc->clk) != lp0_boot.rate)
++		return -ERANGE;
++
++	err = tegra124_emc_clk_snapshot(&clock);
++	if (err)
++		return err;
++
++	return tegra124_emc_check_boot(emc, &clock);
++}
++
+ static struct {
+ 	struct tegra124_emc_clk_state clock;
+ 	u32 burst[ARRAY_SIZE(emc_burst_regs)];
++	u32 size, dev[2];
+ 	u32 cfg, cfg2;
+ 	bool valid;
+ } emc_context;
+@@ -571,11 +656,21 @@ int tegra124_emc_save_context(void)
+ 	if (err)
+ 		return err;
+ 
++	if (!lp0_boot.held)
++		return -EINVAL;
++
++	err = tegra124_emc_check_boot(emc, &emc_context.clock);
++	if (err)
++		return err;
++
+ 	err = tegra124_emc_wait_idle(emc, EMC_STATUS_TIMING_UPDATE_STALLED |
+ 				      EMC_STATUS_DRAM_IN_DPD);
+ 	if (err)
+ 		return err;
+ 
++	emc_context.size = readl(emc->mc->regs + T124_MC_EMEM_CFG);
++	emc_context.dev[0] = readl(emc->mc->regs + T124_MC_EMEM_ADR_CFG_DEV0);
++	emc_context.dev[1] = readl(emc->mc->regs + T124_MC_EMEM_ADR_CFG_DEV1);
+ 	emc_context.cfg = readl(emc->regs + EMC_CFG);
+ 	err = tegra124_emc_set_dsr(emc, 0);
+ 	if (err)
+@@ -620,10 +715,36 @@ static int tegra124_emc_validate_context(struct tegra_emc *emc)
+ 	if (err)
+ 		return err;
+ 
+-	/* Never replay arbitration settings against a different DRAM clock. */
+-	if (memcmp(&clock, &emc_context.clock, sizeof(clock)))
++	/*
++	 * With PMC override, PLLM_BASE still reports lock and bypass,
++	 * but its N, M and P fields no longer select the memory rate.
++	 * The entry snapshot was checked against the same boot profile.
++	 */
++	if (!clock.override || clock.override != emc_context.clock.override ||
++	    clock.source != emc_context.clock.source ||
++	    clock.divnm != emc_context.clock.divnm || clock.divp != emc_context.clock.divp)
++		return -ESTALE;
++
++	/* Verify what BootROM programmed. Scratch is input to the next entry. */
++	if (readl(emc->mc->regs + T124_MC_EMEM_CFG) != emc_context.size ||
++	    readl(emc->mc->regs + T124_MC_EMEM_ADR_CFG_DEV0) != emc_context.dev[0] ||
++	    readl(emc->mc->regs + T124_MC_EMEM_ADR_CFG_DEV1) != emc_context.dev[1])
+ 		return -ESTALE;
+ 
++	/*
++	 * WB0 can arm DSR even though it was disabled for the handoff.
++	 * Do not poll for both ranks to be active while the controller
++	 * is allowed to put them back into self-refresh between reads.
++	 */
++	err = tegra124_emc_wait_idle(emc, EMC_STATUS_TIMING_UPDATE_STALLED |
++				      EMC_STATUS_DRAM_IN_DPD);
++	if (err)
++		return err;
++
++	err = tegra124_emc_set_dsr(emc, 0);
++	if (err)
++		return err;
++
+ 	err = tegra124_emc_check_state(emc);
+ 	if (err)
+ 		return err;
+@@ -1555,6 +1676,16 @@ static int tegra124_emc_probe(struct platform_device *pdev)
+ 		return dev_err_probe(&pdev->dev, PTR_ERR(emc->clk),
+ 				     "failed to get EMC clock\n");
+ 
++#if defined(CONFIG_ARCH_TEGRA_124_SOC) && defined(CONFIG_PM_SLEEP) && \
++	defined(CONFIG_TEGRA124_EMC) && defined(CONFIG_TEGRA_IOMMU_SMMU)
++	lp0_boot.timing = NULL;
++	if (emc->num_timings && emc->dram_type == DRAM_TYPE_LPDDR3 &&
++	    !tegra124_emc_clk_snapshot(&lp0_boot.clock) && (lp0_boot.clock.source >> 29) == 4) {
++		lp0_boot.rate = clk_get_rate(emc->clk);
++		lp0_boot.timing = tegra124_emc_find_timing(emc, lp0_boot.rate);
++	}
++#endif
++
+ 	err = tegra124_emc_opp_table_init(emc);
+ 	if (err)
+ 		return err;
+diff --git a/include/soc/tegra/mc.h b/include/soc/tegra/mc.h
+index e30a9efc280d77d0ec9743c0cba3ed1e570ea8fc..ba7384c8fe273cbc1799dfe54da67894884bb328 100644
+--- a/include/soc/tegra/mc.h
++++ b/include/soc/tegra/mc.h
+@@ -121,6 +121,8 @@ static inline void tegra_smmu_remove(struct tegra_smmu *smmu)
+ 
+ #if defined(CONFIG_ARCH_TEGRA_124_SOC) && defined(CONFIG_PM_SLEEP) && \
+ 	defined(CONFIG_TEGRA124_EMC) && defined(CONFIG_TEGRA_IOMMU_SMMU)
++int tegra124_emc_prepare_lp0(void);
++int tegra124_emc_finish_lp0(void);
+ int tegra124_emc_save_context(void);
+ int tegra124_emc_discard_context(void);
+ int tegra124_emc_restore_context(void);

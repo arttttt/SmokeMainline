@@ -1,0 +1,283 @@
+From 1ef609db8885d440797db6cc0a16e688f3eab4b0 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Thu, 17 Dec 2026 03:01:36 +0200
+Subject: [PATCH] soc: tegra: Validate the LPDDR3 profile and stage WB0 on
+ Tegra124
+
+Check rank geometry, PLLM, EMC and the LPDDR3 mode commands against
+the running controller and its boot profile. Check read permission
+before reading the secure geometry. Accept cleared write locks only
+after an LP0 reset and a verified return within this boot. Repeat the
+field comparisons before every entry and never change firmware locks.
+
+Require armed wake banks, the pad latch and separate power requests.
+Set the vector before its valid bit. Arm LP0 last and unwind state
+even on a direct return. Use the oscillator for the CPU timers.
+
+Reference: SmokeR24.1 711a22f8ea5e, arch/arm/mach-tegra/pm.c
+
+Do not change the validated TLK sleep mode when the legacy DT vector
+is absent. TLK uses a separate WB0 handoff.
+
+Assisted-by: LLM
+---
+ drivers/soc/tegra/pmc.c | 209 ++++++++++++++++++++++++++++++++++++++--
+ include/soc/tegra/pmc.h |  10 ++
+ 2 files changed, 211 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/soc/tegra/pmc.c b/drivers/soc/tegra/pmc.c
+index 6b94f71e2b5c3913a4bfa646bd07644eec049f0d..d6712ac8d6ca8c6db299b652a8dc7ef7a3f383a8 100644
+--- a/drivers/soc/tegra/pmc.c
++++ b/drivers/soc/tegra/pmc.c
+@@ -1925,13 +1925,12 @@ static int tegra_pmc_parse_dt(struct tegra_pmc *pmc, struct device_node *np)
+ 	pmc->cpu_pwr_good_en = of_property_read_bool(np,
+ 				"nvidia,cpu-pwr-good-en");
+ 
+-	if (of_property_read_u32_array(np, "nvidia,lp0-vec", values,
+-				       ARRAY_SIZE(values)))
+-		if (pmc->suspend_mode == TEGRA_SUSPEND_LP0)
+-			pmc->suspend_mode = TEGRA_SUSPEND_LP1;
+-
+-	pmc->lp0_vec_phys = values[0];
+-	pmc->lp0_vec_size = values[1];
++	/* TLK passes WB0 separately. The architecture validates the handoff. */
++	if (!of_property_read_u32_array(np, "nvidia,lp0-vec", values,
++					ARRAY_SIZE(values))) {
++		pmc->lp0_vec_phys = values[0];
++		pmc->lp0_vec_size = values[1];
++	}
+ 
+ 	pmc->invert_irq = of_property_read_bool(np, "nvidia,invert-interrupt");
+ 
+@@ -3538,10 +3537,204 @@ int tegra124_pmc_pad_restore(enum tegra124_pad_client client)
+ }
+ EXPORT_SYMBOL_GPL(tegra124_pmc_pad_restore);
+ 
++/* Tegra124 LPDDR3 warm boot format, not the live EMC register layout. */
++#define T124_PMC_SEC_DISABLE2		0x2c4
++#define T124_PMC_GEOMETRY_LOCKS		(BIT(8) | BIT(10) | BIT(14))
++#define T124_PMC_SEC_SCRATCH12		0x310
++#define T124_PMC_SEC_SCRATCH13		0x314
++#define T124_PMC_SEC_SCRATCH15		0x31c
++#define T124_PMC_SCRATCH2		0x058
++#define T124_PMC_SCRATCH6		0x068
++#define T124_PMC_SCRATCH7		0x06c
++#define T124_PMC_SCRATCH8		0x070
++#define T124_PMC_SCRATCH30		0x114
++#define T124_PMC_SCRATCH107		0x6cc
++
++/* Column count, bank width and device size for a single rank. */
++static u32 tegra124_pack_rank(u32 dev)
++{
++	return (dev & 7) | (((dev >> 8) & 3) << 3) | (((dev >> 16) & 15) << 5);
++}
++
++static u32 tegra124_pack_mrw(u32 cmd)
++{
++	return (cmd & 0xff) | (((cmd >> 16) & 0xff) << 8) |
++	       (((cmd >> 26) & 3) << 16) | ((cmd >> 30) << 18);
++}
++
++static bool tegra124_lp0_returned;
++
++int tegra124_pmc_check_dram(const struct tegra124_lp0_dram *dram)
++{
++	struct tegra_pmc *pmc = early_pmc;
++	u32 mask = T124_PMC_GEOMETRY_LOCKS;
++	u32 locks, size, ranks, geometry, expected, src, div;
++
++	if (!pmc->soc || !pmc->base)
++		return -ENODEV;
++
++	/* Even bits block writes. Odd bits block reads of the same words. */
++	locks = tegra_pmc_readl(pmc, T124_PMC_SEC_DISABLE2);
++	if (locks & (mask << 1))
++		return -EACCES;
++
++	/* LP0 resets the write locks. The contents must still match. */
++	if ((locks & mask) != mask &&
++	    ((locks & mask) || !tegra124_lp0_returned ||
++	     (tegra_pmc_readl(pmc, pmc->soc->regs->rst_status) & 7) != PMC_RST_STATUS_LP0))
++		return -EACCES;
++
++	size = tegra_pmc_readl(pmc, T124_PMC_SEC_SCRATCH12) & GENMASK(14, 0);
++	ranks = tegra_pmc_readl(pmc, T124_PMC_SEC_SCRATCH13) >> 31;
++	geometry = tegra_pmc_readl(pmc, T124_PMC_SEC_SCRATCH15) >> 12;
++	expected = tegra124_pack_rank(dram->dev[0]);
++	if (ranks)
++		expected |= tegra124_pack_rank(dram->dev[1]) << 9;
++
++	if (!(size & GENMASK(13, 0)) || ranks + 1 != dram->ranks ||
++	    size != ((dram->cfg & GENMASK(13, 0)) | ((dram->cfg >> 31) << 14)) ||
++	    (geometry & (ranks ? GENMASK(17, 0) : GENMASK(8, 0))) != expected)
++		return -ESTALE;
++
++	/* Only support PLLM_UD with verified PMC overrides. */
++	src = tegra_pmc_readl(pmc, T124_PMC_SCRATCH6) >> 8;
++	div = tegra_pmc_readl(pmc, T124_PMC_SCRATCH2);
++	if ((dram->source >> 29) != 4 || !(div & 0xff) || !(div & 0xff00))
++		return -EOPNOTSUPP;
++
++	if ((src & 0xff) != (dram->source & 0xff) || ((src >> 8) & 7) != 4 ||
++	    ((src >> 11) & 1) != ((dram->source >> 26) & 1) ||
++	    (div & 0xffff) != (dram->divnm & 0xffff) ||
++	    ((div >> 16) & 1) != ((dram->divp >> 27) & 1))
++		return -ESTALE;
++
++	if (((tegra_pmc_readl(pmc, T124_PMC_SCRATCH107) >> 4) & 7) != 1 ||
++	    (tegra_pmc_readl(pmc, T124_PMC_SCRATCH30) >> 23) != dram->rfc ||
++	    (tegra_pmc_readl(pmc, T124_PMC_SCRATCH7) & GENMASK(19, 0)) !=
++	    tegra124_pack_mrw(dram->mrw1) ||
++	    (tegra_pmc_readl(pmc, T124_PMC_SCRATCH8) & GENMASK(19, 0)) !=
++	    tegra124_pack_mrw(dram->mrw2))
++		return -ESTALE;
++
++	return 0;
++}
++
++#define T124_PMC_CORE_PWRREQ_OE		BIT(9)
++#define T124_PMC_SCRATCH0		0x50
++#define T124_PMC_SCRATCH1		0x54
++#define T124_PMC_SCRATCH4		0x60
++#define T124_PMC_LP_CLUSTER		BIT(31)
++#define T124_PMC_WARMBOOT		BIT(0)
++
++static struct {
++	struct tegra_pmc_suspend_state state;
++	u32 scratch1;
++	bool active;
++} tegra124_handoff;
++
++int tegra124_pmc_check_wake(void)
++{
++	struct tegra_pmc *pmc = tegra124_dpd.pmc;
++	unsigned int i;
++
++	if (!pmc || !pmc->lp0_armed || !pmc->lp0_sampled ||
++	    !(tegra_pmc_readl(pmc, DPD_SAMPLE) & DPD_SAMPLE_ENABLE))
++		return -ENODEV;
++
++	for (i = 0; i < ARRAY_SIZE(tegra124_wake_regs); i++) {
++		u32 enabled = pmc->lp0[i].enabled;
++
++		if (tegra_pmc_readl(pmc, tegra124_wake_regs[i].mask) != enabled)
++			return -EIO;
++		if (tegra_pmc_readl(pmc, tegra124_wake_regs[i].status) & enabled)
++			return -EBUSY;
++	}
++
++	return 0;
++}
++
++static int tegra124_lp0_write(u32 offset, u32 value)
++{
++	struct tegra_pmc *pmc = tegra124_dpd.pmc;
++
++	wke_32kwritel(pmc, value, offset);
++	return tegra_pmc_readl(pmc, offset) == value ? 0 : -EIO;
++}
++
++int tegra124_pmc_disarm_lp0(void)
++{
++	struct tegra_pmc *pmc = tegra124_dpd.pmc;
++	const struct tegra_pmc_suspend_state *old = &tegra124_handoff.state;
++	u32 value;
++	int err;
++
++	if (!tegra124_handoff.active)
++		return 0;
++
++	value = tegra_pmc_readl(pmc, PMC_CNTRL) & ~PMC_CNTRL_SIDE_EFFECT_LP0;
++	err = tegra124_lp0_write(PMC_CNTRL, value);
++	value = tegra_pmc_readl(pmc, T124_PMC_SCRATCH0) & ~T124_PMC_WARMBOOT;
++	err |= tegra124_lp0_write(T124_PMC_SCRATCH0, value);
++	err |= tegra124_lp0_write(T124_PMC_SCRATCH1, tegra124_handoff.scratch1);
++	err |= tegra124_lp0_write(PMC_CPUPWRGOOD_TIMER, old->good_time);
++	err |= tegra124_lp0_write(PMC_CPUPWROFF_TIMER, old->off_time);
++	tegra124_handoff.active = false;
++	return err;
++}
++
++int tegra124_pmc_arm_lp0(phys_addr_t wb0, unsigned long rate)
++{
++	const u32 oe = T124_PMC_CORE_PWRREQ_OE | PMC_CNTRL_CPU_PWRREQ_OE |
++		       PMC_CNTRL_SYSCLK_OE;
++	struct tegra_pmc *pmc = tegra124_dpd.pmc;
++	u64 good, off;
++	u32 ctrl, scratch;
++	int err;
++
++	if (!wb0 || upper_32_bits(wb0) || !IS_ALIGNED(wb0, 4) || !rate)
++		return -EINVAL;
++
++	err = tegra124_pmc_check_wake();
++	if (err)
++		return err;
++
++	if (tegra124_handoff.active)
++		return -EBUSY;
++
++	tegra_pmc_save_suspend_state(&tegra124_handoff.state);
++	ctrl = tegra124_handoff.state.ctrl;
++	if (pmc->combined_req || (ctrl & oe) != oe ||
++	    (tegra_pmc_readl(pmc, T124_PMC_SCRATCH4) & T124_PMC_LP_CLUSTER))
++		return -EOPNOTSUPP;
++
++	scratch = tegra_pmc_readl(pmc, T124_PMC_SCRATCH0);
++	if ((ctrl & PMC_CNTRL_SIDE_EFFECT_LP0) ||
++	    (scratch & (T124_PMC_WARMBOOT | PMC_SCRATCH0_MODE_MASK)))
++		return -EBUSY;
++
++	good = DIV_ROUND_UP_ULL((u64)rate * pmc->cpu_good_time, USEC_PER_SEC);
++	off = DIV_ROUND_UP_ULL((u64)rate * pmc->cpu_off_time, USEC_PER_SEC);
++	if (!good || !off || good > U32_MAX || off > U32_MAX)
++		return -ERANGE;
++
++	tegra124_handoff.scratch1 = tegra_pmc_readl(pmc, T124_PMC_SCRATCH1);
++	tegra124_handoff.active = true;
++	if (tegra124_lp0_write(PMC_CPUPWRGOOD_TIMER, good) ||
++	    tegra124_lp0_write(PMC_CPUPWROFF_TIMER, off) ||
++	    tegra124_lp0_write(T124_PMC_SCRATCH1, lower_32_bits(wb0)) ||
++	    tegra124_lp0_write(T124_PMC_SCRATCH0, scratch | T124_PMC_WARMBOOT) ||
++	    tegra124_lp0_write(PMC_CNTRL, ctrl | PMC_CNTRL_SIDE_EFFECT_LP0))
++		return -EIO;
++
++	return tegra124_pmc_check_wake();
++}
++
+ void tegra124_pmc_warmboot(void)
+ {
+-	if (tegra124_dpd.pmc)
++	if (tegra124_dpd.pmc) {
+ 		tegra124_dpd.warmboot = true;
++		tegra124_lp0_returned = true;
++	}
+ }
+ 
+ bool tegra124_pmc_needs_tristate(void)
+diff --git a/include/soc/tegra/pmc.h b/include/soc/tegra/pmc.h
+index 1a4d0dffe683c3c86040983c70ae58a2e38ba3fe..cd3755ca1d8d29ec1f2ef0869da6fe7377a9932c 100644
+--- a/include/soc/tegra/pmc.h
++++ b/include/soc/tegra/pmc.h
+@@ -212,11 +212,21 @@ enum tegra124_pad_client {
+ };
+ 
+ #if defined(CONFIG_ARM) && defined(CONFIG_SOC_TEGRA_PMC) && defined(CONFIG_PM_SLEEP)
++struct tegra124_lp0_dram {
++	u32 cfg, ranks, dev[2];
++	u32 source, divnm, divp;
++	u32 rfc, mrw1, mrw2;
++};
++
++int tegra124_pmc_check_dram(const struct tegra124_lp0_dram *dram);
+ bool tegra124_pmc_pad_save(enum tegra124_pad_client client);
+ int tegra124_pmc_pad_restore(enum tegra124_pad_client client);
+ bool tegra124_pmc_needs_tristate(void);
+ int tegra124_pmc_dpd_off(void);
+ void tegra124_pmc_warmboot(void);
++int tegra124_pmc_arm_lp0(phys_addr_t wb0, unsigned long rate);
++int tegra124_pmc_disarm_lp0(void);
++int tegra124_pmc_check_wake(void);
+ #else
+ static inline bool tegra124_pmc_pad_save(enum tegra124_pad_client client)
+ {

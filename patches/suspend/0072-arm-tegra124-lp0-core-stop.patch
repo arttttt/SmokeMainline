@@ -1,0 +1,69 @@
+From 2a17d55a8b07d579bea55a10fed4e77a9d117522 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Thu, 17 Dec 2026 03:01:37 +0200
+Subject: [PATCH] ARM: tegra: Give TLK a separate Tegra124 LP0 core stop vector
+
+LP0 returns through BootROM, WB0 and the monitor. Do not execute
+the LP1 clock teardown or depend on an IRAM resume stub. Arm the
+PLLM warm boot override after the common self-refresh sequence.
+The entry checks the divider against SCRATCH2 while DRAM is live,
+so there is no need to change the divider under a running PLL.
+
+Use the documented DDR SEL_DPD fields for both paths. Keep the LP1
+PMC pad requests separate from LP0.
+
+Reference: SmokeR24.1 711a22f8ea5e, arch/arm/mach-tegra/sleep-t30.S
+Reference: Tegra K1 TRM sections 9.2.63, 9.2.118 and 16.7.2.152
+
+Assisted-by: LLM
+---
+ arch/arm/mach-tegra/sleep-tegra30.S | 22 +++++++++++++++++-----
+ 1 file changed, 17 insertions(+), 5 deletions(-)
+
+diff --git a/arch/arm/mach-tegra/sleep-tegra30.S b/arch/arm/mach-tegra/sleep-tegra30.S
+index 592bc19b5a8eccb7c9ed55ff5b34553733ddc95d..54b6a5b8ce53807390f15fe7a18b35fe77b14b4b 100644
+--- a/arch/arm/mach-tegra/sleep-tegra30.S
++++ b/arch/arm/mach-tegra/sleep-tegra30.S
+@@ -878,9 +878,6 @@ padsave_done:
+ enter_self_refresh:
+ 	cmp	r10, #TEGRA124
+ 	bne	1f
+-	ldr	r1, [r4, #PMC_CTRL]
+-	tst	r1, #PMC_CTRL_SIDE_EFFECT_LP0
+-	bne	1f
+ 	ldr	r1, [r8, #SAVED_SEL_DPD]
+ 	orr	r1, r1, #EMC_SEL_DPD_DDR
+ 	str	r1, [r0, #EMC_SEL_DPD_CTRL]
+@@ -968,8 +965,8 @@ pmc_io_dpd_skip:
+ 	!defined(CONFIG_THUMB2_KERNEL)
+ /*
+  * TLK registers MC_CLK_STOP and CORE_STOP together. Only the latter
+- * enters LP1. The monitor supplies the same r4-r7 as the native path.
+- * Keep the two callbacks distinct even though Linux requests only LP1.
++ * enters system sleep. The monitor supplies the same r4-r7 as the
++ * native path. Keep MC_CLK_STOP separate from both CORE_STOP vectors.
+  */
+ 	.arm
+ 	.globl tegra124_stop_mc_clk
+@@ -986,6 +983,21 @@ tegra124_stop_mc_clk:
+ 	bic	r0, r0, #(1 << 30)
+ 	str	r0, [r5, #CLK_RESET_PLLM_BASE]
+ 	b	tegra30_enter_sleep
++
++/*
++ * TLK CORE_STOP for LP0. The boot divider is already live and verified.
++ * Do not gate PLLM or switch SCLK to the LP1 standby source. Only the
++ * monitor's LP0 entry may register this vector.
++ */
++	.globl tegra124_lp0_core_stop
++tegra124_lp0_core_stop:
++	bl	tegra30_sdram_self_refresh
++	ldr	r0, [r4, #PMC_PLLP_WB0_OVERRIDE]
++	orr	r0, r0, #((1 << 12) | (1 << 11))
++	str	r0, [r4, #PMC_PLLP_WB0_OVERRIDE]
++	ldr	r0, [r4, #PMC_PLLP_WB0_OVERRIDE]
++	dsb
++	b	tegra30_enter_sleep
+ #endif
+ 
+ #ifdef TEGRA_LP1_TRACE

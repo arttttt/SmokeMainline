@@ -1,0 +1,374 @@
+From 5f85d82e71587ac329b8567c16fa13bf455eb632 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Thu, 17 Dec 2026 03:01:35 +0200
+Subject: [PATCH] clk: tegra124: Restore bus clocks and peripheral parents
+ after WB0
+
+Keep the system on the oscillator during reconstruction of both PLLP
+divider pairs. Check the oscillator, the fixed PLLP and the supported
+muxes. Avoid changing the working memory parent and the CPU source.
+
+Restore the DFLL inputs and clocks used by storage, USB, thermal,
+display, I2C and serial drivers using masked SET/CLR operations. Give
+the clock enables time to propagate before releasing resets. Reuse
+the PLLU sequence with the known oscillator frequency, without a clock
+name lookup while interrupts are disabled.
+
+The caller must validate the memory context and translations first.
+The peripheral drivers still own their own power and reset sequences.
+
+Reference: SmokeR24.1 711a22f8ea5e, drivers/platform/tegra/tegra12_clocks.c
+
+Assisted-by: LLM
+---
+ drivers/clk/tegra/clk-pll.c      |  18 +-
+ drivers/clk/tegra/clk-tegra124.c | 272 +++++++++++++++++++++++++++++++
+ drivers/clk/tegra/clk.h          |   1 +
+ include/linux/clk/tegra.h        |   3 +
+ 4 files changed, 287 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/clk/tegra/clk-pll.c b/drivers/clk/tegra/clk-pll.c
+index adfb74f111ef1afd0a997a34ee4ff8066a298aaf..f94aedd4fb322636cee0af1a60e9e03e7ec2e50b 100644
+--- a/drivers/clk/tegra/clk-pll.c
++++ b/drivers/clk/tegra/clk-pll.c
+@@ -1750,20 +1750,24 @@ static void clk_plle_tegra114_disable(struct clk_hw *hw)
+ 
+ static int clk_pllu_tegra114_enable(struct clk_hw *hw)
+ {
+-	struct tegra_clk_pll *pll = to_clk_pll(hw);
+-	const struct utmi_clk_param *params = NULL;
+ 	struct clk *osc = __clk_lookup("osc");
+-	unsigned long flags = 0, input_rate;
+-	unsigned int i;
+-	int ret = 0;
+-	u32 value;
+ 
+ 	if (!osc) {
+ 		pr_err("%s: failed to get OSC clock\n", __func__);
+ 		return -EINVAL;
+ 	}
+ 
+-	input_rate = clk_hw_get_rate(__clk_get_hw(osc));
++	return tegra114_pllu_enable(hw, clk_hw_get_rate(__clk_get_hw(osc)));
++}
++
++int tegra114_pllu_enable(struct clk_hw *hw, unsigned long input_rate)
++{
++	struct tegra_clk_pll *pll = to_clk_pll(hw);
++	const struct utmi_clk_param *params = NULL;
++	unsigned long flags = 0;
++	unsigned int i;
++	int ret = 0;
++	u32 value;
+ 
+ 	if (pll->lock)
+ 		spin_lock_irqsave(pll->lock, flags);
+diff --git a/drivers/clk/tegra/clk-tegra124.c b/drivers/clk/tegra/clk-tegra124.c
+index caa082c9af705eaecd6d19f75c182cc9f427f20c..bf01cdb1724d239fe050042599be5733ea31ca3e 100644
+--- a/drivers/clk/tegra/clk-tegra124.c
++++ b/drivers/clk/tegra/clk-tegra124.c
+@@ -1300,6 +1300,278 @@ int tegra124_emc_clk_snapshot(struct tegra124_emc_clk_state *state)
+ 	return 0;
+ }
+ 
++/*
++ * The fixed PLLP and oscillator must already be running when WB0
++ * hands control to Linux. Never retune a live CPU or memory parent.
++ */
++#define T124_OSC_CTRL			0x050
++#define T124_PLLP_OUTA			0x0a4
++#define T124_PLLP_OUTB			0x0a8
++#define T124_SCLK_POLICY		0x028
++#define T124_SCLK_DIV			0x02c
++#define T124_SYS_RATE			0x030
++
++#define T124_OSC_MASK			GENMASK(31, 26)
++#define T124_PLLP_PAIR_MASK		0xff07ff07
++#define T124_SCLK_POLICY_MASK		0xff007777
++#define T124_SCLK_DIV_MASK		0x8f00ffff
++#define T124_BUS_MASK			0xbb
++#define T124_CCLK_RUN_MASK		(GENMASK(31, 28) | GENMASK(7, 4))
++#define T124_CCLK_PLLP			(BIT(29) | (4 << 4))
++#define T124_RUN_CLKM			BIT(29)
++#define T124_RUN_PLLP_OUT2		(BIT(29) | (4 << 4))
++
++struct tegra124_lp0_periph {
++	u16 offset;
++	u8 id;
++	u32 mask;
++};
++
++#define T124_PERIPH_MASK			(GENMASK(31, 29) | GENMASK(7, 0))
++#define T124_I2C_MASK			(GENMASK(31, 29) | GENMASK(15, 0))
++#define T124_UART_MASK			(T124_I2C_MASK | BIT(24))
++
++/* Shared by the DFLL reference and SoC clock inputs. */
++#define T124_DFLL_GATE			155
++
++static const struct tegra124_lp0_periph lp0_periphs[] = {
++	{ 0x150, TEGRA124_CLK_SDMMC1, T124_PERIPH_MASK },
++	{ 0x154, TEGRA124_CLK_SDMMC2, T124_PERIPH_MASK },
++	{ 0x1bc, TEGRA124_CLK_SDMMC3, T124_PERIPH_MASK },
++	{ 0x164, TEGRA124_CLK_SDMMC4, T124_PERIPH_MASK },
++	{ 0x124, TEGRA124_CLK_I2C1, T124_I2C_MASK },
++	{ 0x198, TEGRA124_CLK_I2C2, T124_I2C_MASK },
++	{ 0x1b8, TEGRA124_CLK_I2C3, T124_I2C_MASK },
++	{ 0x3c4, TEGRA124_CLK_I2C4, T124_I2C_MASK },
++	{ 0x128, TEGRA124_CLK_I2C5, T124_I2C_MASK },
++	{ 0x65c, TEGRA124_CLK_I2C6, T124_I2C_MASK },
++	{ 0x178, TEGRA124_CLK_UARTA, T124_UART_MASK },
++	{ 0x17c, 7, T124_UART_MASK }, /* UARTB and VFIR share the same gate */
++	{ 0x1a0, TEGRA124_CLK_UARTC, T124_UART_MASK },
++	{ 0x1c0, TEGRA124_CLK_UARTD, T124_UART_MASK },
++	{ 0, TEGRA124_CLK_APBDMA },
++	{ 0x62c, T124_DFLL_GATE, T124_PERIPH_MASK },
++	{ 0x630, T124_DFLL_GATE, T124_PERIPH_MASK },
++	{ 0x3e8, TEGRA124_CLK_ACTMON, T124_PERIPH_MASK },
++	{ 0x1b4, TEGRA124_CLK_SBC4, T124_PERIPH_MASK },
++	{ 0x110, TEGRA124_CLK_PWM, T124_PERIPH_MASK },
++	{ 0x3fc, TEGRA124_CLK_I2CSLOW, T124_PERIPH_MASK },
++	{ 0x644, TEGRA124_CLK_SOC_THERM, T124_PERIPH_MASK },
++	{ 0x3b8, TEGRA124_CLK_TSENSOR, T124_PERIPH_MASK },
++	{ 0x66c, TEGRA124_CLK_CLK72MHZ, T124_PERIPH_MASK },
++	{ 0x620, TEGRA124_CLK_DSIALP, T124_PERIPH_MASK },
++	{ 0x624, TEGRA124_CLK_DSIBLP, T124_PERIPH_MASK },
++	{ 0, TEGRA124_CLK_MIPI_CAL },
++	{ 0, TEGRA124_CLK_USBD },
++	{ 0x180, TEGRA124_CLK_HOST1X, T124_I2C_MASK },
++};
++
++static struct {
++	u32 osc, pllp, outa, outb, policy, divider, bus;
++	bool pllu;
++	u32 source[ARRAY_SIZE(lp0_periphs)];
++	u32 mask[TEGRA124_CAR_BANK_COUNT];
++	u32 enable[TEGRA124_CAR_BANK_COUNT];
++	u32 reset[TEGRA124_CAR_BANK_COUNT];
++	bool valid;
++} lp0_car;
++
++static bool tegra124_lp0_parent_valid(const struct tegra124_lp0_periph *p, u32 mux)
++{
++	switch (p->id) {
++	case TEGRA124_CLK_HOST1X:
++		return mux == 4; /* PLLP */
++	case TEGRA124_CLK_SOC_THERM:
++		return mux == 2; /* PLLP */
++	case TEGRA124_CLK_PWM:
++	case TEGRA124_CLK_TSENSOR:
++	case TEGRA124_CLK_I2CSLOW:
++	case TEGRA124_CLK_ACTMON:
++		return mux == 0 || mux == 4 || mux == 6;
++	default:
++		return mux == 0 || mux == 6;
++	}
++}
++
++/* Called with all secondary CPUs and DMA clients stopped, before CSITE. */
++int tegra124_car_save_context(void)
++{
++	const struct tegra_clk_periph_regs *bank;
++	unsigned int i;
++
++	if (!clk_base)
++		return -ENODEV;
++	if (lp0_car.valid)
++		return -EBUSY;
++
++	lp0_car.osc = readl(clk_base + T124_OSC_CTRL) & T124_OSC_MASK;
++	lp0_car.pllp = readl(clk_base + PLLP_BASE);
++	lp0_car.pllu = readl(clk_base + PLLU_BASE) & PLL_BASE_LOCK;
++	if (lp0_car.pllu && (!osc_freq || IS_ERR_OR_NULL(clks[TEGRA124_CLK_PLL_U])))
++		return -ENODEV;
++	lp0_car.outa = readl(clk_base + T124_PLLP_OUTA) & T124_PLLP_PAIR_MASK;
++	lp0_car.outb = readl(clk_base + T124_PLLP_OUTB) & T124_PLLP_PAIR_MASK;
++	lp0_car.policy = readl(clk_base + T124_SCLK_POLICY) & T124_SCLK_POLICY_MASK;
++	lp0_car.divider = readl(clk_base + T124_SCLK_DIV) & T124_SCLK_DIV_MASK;
++	lp0_car.bus = readl(clk_base + T124_SYS_RATE) & T124_BUS_MASK;
++
++	/* System bus on PLLP_OUT2, CPU on the undivided PLLP output. */
++	if ((lp0_car.pllp & (BIT(31) | PLL_BASE_LOCK)) != PLL_BASE_LOCK ||
++	    (lp0_car.outa & GENMASK(17, 16)) != GENMASK(17, 16) ||
++	    lp0_car.policy != T124_RUN_PLLP_OUT2 ||
++	    (lp0_car.bus & (BIT(7) | BIT(3))) ||
++	    (readl(clk_base + CCLKG_BURST_POLICY) & T124_CCLK_RUN_MASK) != T124_CCLK_PLLP)
++		return -EOPNOTSUPP;
++
++	for (i = 0; i < ARRAY_SIZE(lp0_periphs); i++) {
++		const struct tegra124_lp0_periph *p = &lp0_periphs[i];
++		u32 val;
++
++		lp0_car.mask[p->id / 32] |= BIT(p->id % 32);
++		if (!p->offset)
++			continue;
++
++		val = readl(clk_base + p->offset);
++		/* These clients must be independent of PLLC/M reconstruction. */
++		if (!tegra124_lp0_parent_valid(p, val >> 29))
++			return -EOPNOTSUPP;
++
++		lp0_car.source[i] = val & p->mask;
++	}
++
++	for (i = 0; i < ARRAY_SIZE(lp0_car.mask); i++) {
++		if (!lp0_car.mask[i])
++			continue;
++
++		bank = get_reg_bank(32 * i);
++		lp0_car.enable[i] = readl(clk_base + bank->enb_reg) & lp0_car.mask[i];
++		lp0_car.reset[i] = readl(clk_base + bank->rst_reg) & lp0_car.mask[i];
++	}
++
++	lp0_car.valid = true;
++	return 0;
++}
++
++void tegra124_car_discard_context(void)
++{
++	lp0_car.valid = false;
++}
++
++static int tegra124_car_update(u32 offset, u32 mask, u32 value)
++{
++	u32 old = readl(clk_base + offset);
++
++	if ((old & mask) == value)
++		return 0;
++
++	writel((old & ~mask) | value, clk_base + offset);
++	return (readl(clk_base + offset) & mask) == value ? 0 : -EIO;
++}
++
++static int tegra124_restore_bus(void)
++{
++	if ((readl(clk_base + T124_OSC_CTRL) & T124_OSC_MASK) != lp0_car.osc ||
++	    readl(clk_base + PLLP_BASE) != lp0_car.pllp)
++		return -EIO;
++
++	if ((readl(clk_base + T124_PLLP_OUTA) & T124_PLLP_PAIR_MASK) == lp0_car.outa &&
++	    (readl(clk_base + T124_PLLP_OUTB) & T124_PLLP_PAIR_MASK) == lp0_car.outb &&
++	    (readl(clk_base + T124_SCLK_DIV) & T124_SCLK_DIV_MASK) == lp0_car.divider &&
++	    (readl(clk_base + T124_SYS_RATE) & T124_BUS_MASK) == lp0_car.bus &&
++	    (readl(clk_base + T124_SCLK_POLICY) & T124_SCLK_POLICY_MASK) == lp0_car.policy)
++		return 0;
++
++	/* Keep HCLK and PCLK on the oscillator until both dividers are safe. */
++	if (tegra124_car_update(T124_SCLK_POLICY, T124_SCLK_POLICY_MASK, T124_RUN_CLKM) ||
++	    tegra124_car_update(T124_PLLP_OUTA, T124_PLLP_PAIR_MASK, lp0_car.outa) ||
++	    tegra124_car_update(T124_PLLP_OUTB, T124_PLLP_PAIR_MASK, lp0_car.outb) ||
++	    tegra124_car_update(T124_SCLK_DIV, T124_SCLK_DIV_MASK, lp0_car.divider) ||
++	    tegra124_car_update(T124_SYS_RATE, T124_BUS_MASK, lp0_car.bus))
++		return -EIO;
++
++	fence_udelay(2, clk_base + T124_SYS_RATE);
++	return tegra124_car_update(T124_SCLK_POLICY, T124_SCLK_POLICY_MASK, lp0_car.policy);
++}
++
++static int tegra124_restore_bank(unsigned int i, bool prepare)
++{
++	const struct tegra_clk_periph_regs *bank = get_reg_bank(32 * i);
++	u32 mask = lp0_car.mask[i];
++	u32 reset = readl(clk_base + bank->rst_reg) & mask;
++	u32 enable = readl(clk_base + bank->enb_reg) & mask;
++	u32 release = reset & ~lp0_car.reset[i];
++	u32 needed = lp0_car.enable[i] | release;
++
++	if (prepare) {
++		if (lp0_car.reset[i] & ~reset)
++			writel(lp0_car.reset[i] & ~reset, clk_base + bank->rst_set_reg);
++		if (needed & ~enable)
++			writel(needed & ~enable, clk_base + bank->enb_set_reg);
++
++		return (readl(clk_base + bank->enb_reg) & needed) == needed ? 0 : -EIO;
++	}
++
++	if (release) {
++		writel(release, clk_base + bank->rst_clr_reg);
++		fence_udelay(2, clk_base + bank->rst_reg);
++	}
++	if ((readl(clk_base + bank->rst_reg) & mask) != lp0_car.reset[i])
++		return -EIO;
++	if (enable & ~lp0_car.enable[i])
++		writel(enable & ~lp0_car.enable[i], clk_base + bank->enb_clr_reg);
++
++	return (readl(clk_base + bank->enb_reg) & mask) == lp0_car.enable[i] ? 0 : -EIO;
++}
++
++/* Restore only after EMC, MC and translations have been checked. */
++int tegra124_car_restore_context(void)
++{
++	unsigned int i;
++	int err;
++
++	if (!lp0_car.valid)
++		return -EINVAL;
++	lp0_car.valid = false;
++
++	err = tegra124_restore_bus();
++	if (err)
++		return err;
++
++	if (lp0_car.pllu) {
++		struct clk_hw *hw = __clk_get_hw(clks[TEGRA124_CLK_PLL_U]);
++
++		err = tegra114_pllu_enable(hw, osc_freq);
++		if (err)
++			return err;
++	}
++
++	for (i = 0; i < ARRAY_SIZE(lp0_car.mask); i++) {
++		if (lp0_car.mask[i] && tegra124_restore_bank(i, true))
++			return -EIO;
++	}
++
++	for (i = 0; i < ARRAY_SIZE(lp0_periphs); i++) {
++		const struct tegra124_lp0_periph *p = &lp0_periphs[i];
++
++		if (!p->offset)
++			continue;
++		err = tegra124_car_update(p->offset, p->mask, lp0_car.source[i]);
++		if (err)
++			return err;
++	}
++
++	fence_udelay(5, clk_base + CLK_OUT_ENB_L);
++	for (i = 0; i < ARRAY_SIZE(lp0_car.mask); i++) {
++		if (!lp0_car.mask[i])
++			continue;
++		err = tegra124_restore_bank(i, false);
++		if (err)
++			return err;
++	}
++
++	return 0;
++}
++
+ static void tegra124_cpu_clock_suspend(void)
+ {
+ 	/* switch coresite to clk_m, save off original source */
+diff --git a/drivers/clk/tegra/clk.h b/drivers/clk/tegra/clk.h
+index 73efd2ff37c98b4b022e87d9fcde79f8af95243e..92a14f4e265aeea7f2ddfe76d91cc364dd69a9b5 100644
+--- a/drivers/clk/tegra/clk.h
++++ b/drivers/clk/tegra/clk.h
+@@ -481,6 +481,7 @@ struct clk *tegra_clk_register_pllu(const char *name, const char *parent_name,
+ 				struct tegra_clk_pll_params *pll_params,
+ 				spinlock_t *lock);
+ 
++int tegra114_pllu_enable(struct clk_hw *hw, unsigned long input_rate);
+ struct clk *tegra_clk_register_pllu_tegra114(const char *name,
+ 				const char *parent_name,
+ 				void __iomem *clk_base, unsigned long flags,
+diff --git a/include/linux/clk/tegra.h b/include/linux/clk/tegra.h
+index baeb159bd3a37f2b4c92da09dd64ced68e22fd65..a3e6b5ce081c4795a353f241a4f072d8354d5207 100644
+--- a/include/linux/clk/tegra.h
++++ b/include/linux/clk/tegra.h
+@@ -201,6 +201,9 @@ struct tegra124_emc_clk_state {
+ };
+ 
+ int tegra124_emc_clk_snapshot(struct tegra124_emc_clk_state *state);
++int tegra124_car_save_context(void);
++void tegra124_car_discard_context(void);
++int tegra124_car_restore_context(void);
+ 
+ #ifdef CONFIG_TEGRA124_CLK_EMC
+ void tegra124_clk_set_emc_callbacks(tegra124_emc_prepare_timing_change_cb *prep_cb,

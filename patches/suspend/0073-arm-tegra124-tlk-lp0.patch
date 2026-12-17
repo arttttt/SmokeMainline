@@ -1,0 +1,488 @@
+From 5ea36f7199153cfdc7dbb373726230d5dec3ea21 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Thu, 17 Dec 2026 03:01:38 +0200
+Subject: [PATCH] ARM: tegra: Implement the Tegra124 TLK LP0 transaction
+
+Validate WB0 before suspending devices and again on CPU0. Stage a
+separate core stop vector for TLK and enter a physical trampoline
+in DRAM that does not depend on the LP1 IRAM reset dispatcher.
+Distinguish a direct PSCI return from a matching physical resume.
+
+Check the reset source, memory initialization and the observable TLK
+cache signature before replacing it with the saved Linux context.
+The signature identifies the firmware path, not the contents of the
+protected translation controls. Reject a bad warm return before
+starting DMA. Unwind a cancelled suspend without replaying lost state.
+
+WB0 releases CPU0 before finishing its I2C5 transfer, resetting the
+controller and gating its clock. Poll HALT_COP_EVENTS for WAITEVENT
+before restoring peripheral clocks so that the last reset cannot
+race the I2C driver's noirq resume.
+
+Allow the validated TLK path to honor an explicit LP0 request from
+DT. Keep the existing LP1 board default pending repeat wake tests.
+
+Reference: Tegra K1 TRM section 15.2.2
+
+Assisted-by: LLM
+---
+ arch/arm/mach-tegra/pm.c            | 238 ++++++++++++++++++++++++++--
+ arch/arm/mach-tegra/pm.h            |   2 +
+ arch/arm/mach-tegra/reset-handler.S |  21 +++
+ drivers/soc/tegra/flowctrl.c        |  13 ++
+ include/soc/tegra/flowctrl.h        |  10 ++
+ 5 files changed, 273 insertions(+), 11 deletions(-)
+
+diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
+index 8f6afb68073d03b60f3f26bded03ed688b97b848..ff5b8f1259815d08c517135292675310321e2662 100644
+--- a/arch/arm/mach-tegra/pm.c
++++ b/arch/arm/mach-tegra/pm.c
+@@ -5,6 +5,7 @@
+  * Copyright (c) 2009-2012, NVIDIA Corporation. All rights reserved.
+  */
+ 
++#include <linux/clk.h>
+ #include <linux/clk/tegra.h>
+ #include <linux/cpumask.h>
+ #include <linux/cpu_pm.h>
+@@ -14,6 +15,7 @@
+ #include <linux/kernel.h>
+ #include <linux/of.h>
+ #include <linux/psci.h>
++#include <linux/reboot.h>
+ #include <linux/slab.h>
+ #include <linux/spinlock.h>
+ #include <linux/suspend.h>
+@@ -24,6 +26,7 @@
+ #include <soc/tegra/flowctrl.h>
+ #include <soc/tegra/fuse.h>
+ #include <soc/tegra/pm.h>
++#include <soc/tegra/mc.h>
+ #include <soc/tegra/pmc.h>
+ 
+ #include <asm/cacheflush.h>
+@@ -40,6 +43,12 @@
+ #include "sleep.h"
+ 
+ #ifdef CONFIG_PM_SLEEP
++#if defined(CONFIG_ARCH_TEGRA_124_SOC) && defined(CONFIG_ARM_PSCI_FW) && \
++	defined(CONFIG_TEGRA124_EMC) && defined(CONFIG_TEGRA_IOMMU_SMMU) && \
++	defined(CONFIG_SOC_TEGRA_PMC) && !defined(CONFIG_THUMB2_KERNEL)
++#define TEGRA124_TLK_LP0
++#endif
++
+ static DEFINE_SPINLOCK(tegra_lp2_lock);
+ static u32 iram_save_size;
+ static void *iram_save_addr;
+@@ -228,9 +237,10 @@ int tegra_pm_enter_lp2(void)
+ enum tegra_suspend_mode tegra_pm_validate_suspend_mode(
+ 				enum tegra_suspend_mode mode)
+ {
+-	/*
+-	 * The Tegra devices support suspending to LP1 or lower currently.
+-	 */
++#ifdef TEGRA124_TLK_LP0
++	if (mode == TEGRA_SUSPEND_LP0 && tegra_tlk_present())
++		return mode;
++#endif
+ 	if (mode > TEGRA_SUSPEND_LP1)
+ 		return tegra_tlk_present() ? TEGRA_SUSPEND_NONE : TEGRA_SUSPEND_LP1;
+ 
+@@ -366,7 +376,7 @@ static int tegra_tlk_lp1(unsigned long unused)
+ 	return ret;
+ }
+ 
+-static bool tegra_tlk_init_lp1(void)
++static bool tegra_tlk_init_suspend(void)
+ {
+ 	struct device_node *np;
+ 	bool smc;
+@@ -395,13 +405,13 @@ static bool tegra_tlk_init_lp1(void)
+ 		     tegra_cpu_reset_handler_offset;
+ 	tegra_lp1_trace_check();
+ 	tegra_sleep_func = tegra_tlk_lp1;
+-	pr_info("Tegra TLK: LP1 IRAM %u bytes, MC %#x core %#x resume %#x\n",
++	pr_info("Tegra TLK: suspend IRAM %u bytes, MC %#x core %#x resume %#x\n",
+ 		iram_save_size, tlk_mc_stop, tlk_core_stop, tlk_resume);
+ 
+ 	return true;
+ }
+ #else
+-static bool tegra_tlk_init_lp1(void)
++static bool tegra_tlk_init_suspend(void)
+ {
+ 	return false;
+ }
+@@ -510,6 +520,197 @@ static void tegra_suspend_exit_lp1(void)
+ 	writel(0, tegra_cpu_lp1_mask);
+ }
+ 
++#ifdef TEGRA124_TLK_LP0
++#define TEGRA_TLK_LP0	0x01010001
++
++/* The physical resume code copies attempt to entered with the MMU off. */
++struct tegra124_lp0_trace {
++	u32 attempt;
++	u32 entered;
++} tegra124_lp0_trace __aligned(L1_CACHE_BYTES);
++
++/* A late failure cannot be unwound into device resume. */
++static void __noreturn tegra124_lp0_failed(void)
++{
++	pr_emerg("Tegra LP0: lost resume context, restarting before DMA\n");
++	machine_restart(NULL);
++	for (;;)
++		cpu_relax();
++}
++
++static struct {
++	phys_addr_t wb0;
++	u32 core_stop;
++	unsigned long osc;
++	u8 reset[TEGRA_IRAM_RESET_HANDLER_SIZE];
++} lp0;
++
++static int tegra124_lp0_begin(suspend_state_t state)
++{
++	struct clk *osc;
++	int err;
++
++	if (tegra_pmc_get_suspend_mode() != TEGRA_SUSPEND_LP0)
++		return 0;
++
++	if (!tegra_tlk_present() || !iram_save_addr || !tlk_mc_stop ||
++	    !tegra_tlk_iram_entry(tegra124_lp0_core_stop, &lp0.core_stop) ||
++	    lp0.core_stop == tlk_mc_stop || lp0.core_stop == tlk_core_stop)
++		return -EOPNOTSUPP;
++
++	err = tegra_wb0_get(&lp0.wb0);
++	if (err)
++		return err;
++
++	osc = clk_get_sys(NULL, "clk_m");
++	if (IS_ERR(osc))
++		return PTR_ERR(osc);
++	lp0.osc = clk_get_rate(osc);
++	clk_put(osc);
++	if (!lp0.osc)
++		return -ENODEV;
++
++	return tegra124_emc_prepare_lp0();
++}
++
++static void tegra124_lp0_end(void)
++{
++	int err;
++
++	if (tegra_pmc_get_suspend_mode() != TEGRA_SUSPEND_LP0)
++		return;
++
++	err = tegra124_emc_finish_lp0();
++	if (err)
++		pr_err("Tegra LP0: failed to release memory clock request: %d\n", err);
++}
++
++static int tegra124_tlk_lp0(unsigned long unused)
++{
++	struct arm_smccc_res res;
++	int ret;
++
++	if (pm_wakeup_pending() || tegra124_pmc_check_wake())
++		return -EBUSY;
++
++	if (!++tegra124_lp0_trace.attempt)
++		tegra124_lp0_trace.attempt++;
++	WRITE_ONCE(tegra124_lp0_trace.entered, 0);
++
++	/* Clean the WB0 copy and CPU suspend data before leaving the CPU. */
++	flush_cache_all();
++	dsb(sy);
++	arm_smccc_smc(TEGRA_TLK_REGISTER_VECTORS, tlk_mc_stop, lp0.core_stop,
++		      0, 0, 0, 0, 0, &res);
++	ret = psci_ops.cpu_suspend(TEGRA_TLK_LP0, __pa_symbol(tegra124_lp0_resume));
++
++	/* A genuine warm boot reaches the cpu_resume trampoline. */
++	return ret < 0 ? ret : -EIO;
++}
++
++#define T124_AHB_XBAR_CTRL		0x6000c0e0
++#define T124_MEM_INIT_DONE		BIT(16)
++#define T124_PMC_RST_STATUS		0x1b4
++#define T124_RST_SOURCE_MASK		GENMASK(2, 0)
++#define T124_RST_LP0			4
++#define T124_MC_BASE			0x70019000
++#define T124_SMMU_TLB_CONFIG		0x14
++#define T124_SMMU_PTC_CONFIG		0x18
++#define T124_TLK_TLB			0x20000010
++#define T124_TLK_PTC			0x2000003f
++
++/*
++ * TLK restores translation policy in secure mode. Its TLB and PTC
++ * programming is visible to the kernel and differs from reset defaults.
++ * Reject an unrecognised return before replacing it with Linux state.
++ */
++static bool tegra124_tlk_warmboot(void)
++{
++	void __iomem *mc = IO_ADDRESS(T124_MC_BASE);
++	void __iomem *pmc = IO_ADDRESS(TEGRA_PMC_BASE);
++
++	return (readl(pmc + T124_PMC_RST_STATUS) & T124_RST_SOURCE_MASK) == T124_RST_LP0 &&
++	       (readl(IO_ADDRESS(T124_AHB_XBAR_CTRL)) & T124_MEM_INIT_DONE) &&
++	       readl(mc + T124_SMMU_TLB_CONFIG) == T124_TLK_TLB &&
++	       readl(mc + T124_SMMU_PTC_CONFIG) == T124_TLK_PTC;
++}
++
++static int tegra124_lp0_enter(void)
++{
++	void __iomem *reset = IO_ADDRESS(TEGRA_IRAM_BASE + TEGRA_IRAM_RESET_HANDLER_OFFSET);
++	void __iomem *iram = IO_ADDRESS(TEGRA_IRAM_LPx_RESUME_AREA);
++	unsigned long flags;
++	phys_addr_t wb0;
++	u32 csr, value;
++	int err, undo;
++
++	err = tegra_wb0_get(&wb0);
++	if (err || wb0 != lp0.wb0)
++		return err ?: -ESTALE;
++
++	err = tegra124_pmc_check_wake();
++	if (err)
++		return err;
++
++	if (!(readl(IO_ADDRESS(T124_AHB_XBAR_CTRL)) & T124_MEM_INIT_DONE))
++		return -EIO;
++
++	err = tegra124_car_save_context();
++	if (err)
++		return err;
++
++	err = tegra124_emc_save_context();
++	if (err) {
++		tegra124_car_discard_context();
++		return err;
++	}
++
++	flags = arch_local_save_flags();
++	local_fiq_disable();
++	memcpy_fromio(lp0.reset, reset, tegra_cpu_reset_handler_size);
++	memcpy_fromio(iram_save_addr, iram, iram_save_size);
++	memcpy_toio(iram, tegra_lp1_iram.start_addr, iram_save_size);
++	dsb(sy);
++
++	csr = flowctrl_read_cpu_csr(0);
++	value = (csr & ~FLOW_CTRL_CSR_ENABLE_EXT_MASK) | FLOW_CTRL_CSR_ENABLE_EXT_CRAIL;
++	flowctrl_write_cpu_csr(0, value);
++	suspend_cpu_complex();
++
++	err = tegra124_pmc_arm_lp0(wb0, lp0.osc);
++	if (!err)
++		err = cpu_suspend(0, tegra124_tlk_lp0);
++
++	undo = tegra124_pmc_disarm_lp0();
++	if (err) {
++		tegra124_car_discard_context();
++		if (tegra124_emc_discard_context() || undo)
++			err = -EIO;
++	} else {
++		if (!tegra124_tlk_warmboot() || !tegra124_lp0_trace.attempt ||
++		    READ_ONCE(tegra124_lp0_trace.entered) != tegra124_lp0_trace.attempt)
++			tegra124_lp0_failed();
++		tegra124_pmc_warmboot();
++		outer_resume();
++		/* WB0 releases CPU0 before its last I2C5 reset and clock gate. */
++		if (undo || flowctrl_wait_for_cop_halt() ||
++		    tegra124_emc_restore_context() ||
++		    tegra124_car_restore_context())
++			tegra124_lp0_failed();
++		memcpy_toio(reset, lp0.reset, tegra_cpu_reset_handler_size);
++	}
++
++	memcpy_toio(iram, iram_save_addr, iram_save_size);
++	restore_cpu_complex();
++	if (err) {
++		csr &= ~(FLOW_CTRL_CSR_INTR_FLAG | FLOW_CTRL_CSR_EVENT_FLAG);
++		flowctrl_write_cpu_csr(0, csr);
++	}
++	arch_local_irq_restore(flags);
++	return err > 0 ? -EIO : err;
++}
++#endif
++
+ static const char *lp_state[TEGRA_MAX_SUSPEND_MODE] = {
+ 	[TEGRA_SUSPEND_NONE] = "none",
+ 	[TEGRA_SUSPEND_LP2] = "LP2",
+@@ -539,6 +740,11 @@ static int tegra_suspend_enter(suspend_state_t state)
+ 
+ 	pr_info("Entering suspend state %s\n", lp_state[mode]);
+ 
++#ifdef TEGRA124_TLK_LP0
++	if (mode == TEGRA_SUSPEND_LP0)
++		return tegra124_lp0_enter();
++#endif
++
+ 	flags = arch_local_save_flags();
+ 	local_fiq_disable();
+ 
+@@ -560,8 +766,6 @@ static int tegra_suspend_enter(suspend_state_t state)
+ 	}
+ 
+ 	err = cpu_suspend(PHYS_OFFSET - PAGE_OFFSET, tegra_sleep_func);
+-	if (!err && mode == TEGRA_SUSPEND_LP0)
+-		tegra124_pmc_warmboot();
+ 
+ 	/*
+ 	 * Resume L2 cache if it wasn't re-enabled early during resume,
+@@ -601,6 +805,10 @@ static int tegra_suspend_enter(suspend_state_t state)
+ }
+ 
+ static const struct platform_suspend_ops tegra_suspend_ops = {
++#ifdef TEGRA124_TLK_LP0
++	.begin		= tegra124_lp0_begin,
++	.end		= tegra124_lp0_end,
++#endif
+ 	.valid		= suspend_valid_only_mem,
+ 	.enter		= tegra_suspend_enter,
+ };
+@@ -615,12 +823,20 @@ void tegra_pm_init_suspend(void)
+ 	tegra_tear_down_cpu_init();
+ 
+ 	if (tegra_tlk_present()) {
+-		if (mode != TEGRA_SUSPEND_LP1 || !tegra_lp1_iram_hook() ||
+-		    !tegra_tlk_init_lp1()) {
++		bool supported = mode == TEGRA_SUSPEND_LP1;
++
++#ifdef TEGRA124_TLK_LP0
++		if (mode == TEGRA_SUSPEND_LP0) {
++			phys_addr_t wb0;
++
++			supported = !tegra_wb0_get(&wb0);
++		}
++#endif
++		if (!supported || !tegra_lp1_iram_hook() || !tegra_tlk_init_suspend()) {
+ 			kfree(iram_save_addr);
+ 			iram_save_addr = NULL;
+ 			tegra_pmc_set_suspend_mode(TEGRA_SUSPEND_NONE);
+-			pr_err("Tegra TLK: suspend ABI or IRAM unavailable\n");
++			pr_err("Tegra TLK: suspend prerequisites unavailable\n");
+ 			return;
+ 		}
+ 		goto ready;
+diff --git a/arch/arm/mach-tegra/pm.h b/arch/arm/mach-tegra/pm.h
+index 8fdf7a791b1806f54ecc8ef30ada74bf4598bb31..df9ba8caa0a5bad1b7ecc065fa22b8a34aaaaa44 100644
+--- a/arch/arm/mach-tegra/pm.h
++++ b/arch/arm/mach-tegra/pm.h
+@@ -13,6 +13,8 @@
+ #if defined(CONFIG_ARCH_TEGRA_124_SOC) && defined(CONFIG_PM_SLEEP)
+ void __init tegra_wb0_check_range(void);
+ int tegra_wb0_get(phys_addr_t *addr);
++extern char tegra124_lp0_core_stop[];
++void tegra124_lp0_resume(void);
+ #else
+ static inline void tegra_wb0_check_range(void) {}
+ #endif
+diff --git a/arch/arm/mach-tegra/reset-handler.S b/arch/arm/mach-tegra/reset-handler.S
+index a603eff1bd93a17e36c6b1e8ba30fa8bf084a876..facde4200bb13564dc154c4fa328b3afd7174855 100644
+--- a/arch/arm/mach-tegra/reset-handler.S
++++ b/arch/arm/mach-tegra/reset-handler.S
+@@ -45,6 +45,7 @@ ENTRY(tegra_resume)
+ 	/* The dispatcher and EMC restore ran in IRAM. This code is in DRAM. */
+ 	tegra_lp1_mark RESET_DATA(LP1_DRAM)
+ #endif
++.Ltegra_cpu0_resume:
+ 	tegra_get_soc_id TEGRA_APB_MISC_BASE, r6
+ 	/* Are we on Tegra20? */
+ 	cmp	r6, #TEGRA20
+@@ -86,6 +87,26 @@ end_ca9_scu_l2_resume:
+ 	b	cpu_resume
+ ENDPROC(tegra_resume)
+ 
++#if defined(CONFIG_ARCH_TEGRA_124_SOC) && defined(CONFIG_ARM_PSCI_FW) && \
++	defined(CONFIG_TEGRA124_EMC) && defined(CONFIG_TEGRA_IOMMU_SMMU) && \
++	defined(CONFIG_SOC_TEGRA_PMC) && !defined(CONFIG_THUMB2_KERNEL)
++/* No virtual addresses, stack, or dependency on the contents of IRAM. */
++ENTRY(tegra124_lp0_resume)
++	adr	r1, .Llp0_delta
++	ldr	r2, [r1]
++	add	r1, r1, r2
++	ldr	r2, [r1]
++	str	r2, [r1, #4]
++	dsb	sy
++	check_cpu_part_num 0xc0f, r8, r9
++	cpu_id	r0
++	b	.Ltegra_cpu0_resume
++	.align	2
++.Llp0_delta:
++	.word	tegra124_lp0_trace - .
++ENDPROC(tegra124_lp0_resume)
++#endif
++
+ /*
+  *	tegra_resume_trusted_foundations
+  *
+diff --git a/drivers/soc/tegra/flowctrl.c b/drivers/soc/tegra/flowctrl.c
+index d5c3af586d31f018bd3e14e9a279b35c0dc8c14e..31083045159df97b2ccfc706aa04084b2453764e 100644
+--- a/drivers/soc/tegra/flowctrl.c
++++ b/drivers/soc/tegra/flowctrl.c
+@@ -10,6 +10,7 @@
+ #include <linux/cpumask.h>
+ #include <linux/init.h>
+ #include <linux/io.h>
++#include <linux/iopoll.h>
+ #include <linux/kernel.h>
+ #include <linux/of.h>
+ #include <linux/of_address.h>
+@@ -48,6 +49,18 @@ static void flowctrl_update(u8 offset, u32 value)
+ 	readl_relaxed(tegra_flowctrl_base + offset);
+ }
+ 
++int flowctrl_wait_for_cop_halt(void)
++{
++	u32 val;
++
++	if (IS_ERR_OR_NULL(tegra_flowctrl_base))
++		return -ENODEV;
++
++	return readl_poll_timeout_atomic(tegra_flowctrl_base + FLOW_CTRL_HALT_COP_EVENTS,
++					 val, (val & FLOW_CTRL_MODE_MASK) == FLOW_CTRL_WAITEVENT,
++					 1, 20000);
++}
++
+ u32 flowctrl_read_cpu_csr(unsigned int cpuid)
+ {
+ 	u8 offset = flowctrl_offset_cpu_csr[cpuid];
+diff --git a/include/soc/tegra/flowctrl.h b/include/soc/tegra/flowctrl.h
+index 2a60bd4934c32f5203d10bfadce92d16fbdaab30..b9a18359fb8840781aeeff864062bfb6463fcf55 100644
+--- a/include/soc/tegra/flowctrl.h
++++ b/include/soc/tegra/flowctrl.h
+@@ -19,6 +19,8 @@
+ #define FLOW_CTRL_HALT_LIC_FIQ		(1 << 10)
+ #define FLOW_CTRL_HALT_GIC_IRQ		(1 << 9)
+ #define FLOW_CTRL_HALT_GIC_FIQ		(1 << 8)
++#define FLOW_CTRL_HALT_COP_EVENTS	0x4
++#define FLOW_CTRL_MODE_MASK		GENMASK(31, 29)
+ #define FLOW_CTRL_CPU0_CSR		0x8
+ #define	FLOW_CTRL_CSR_INTR_FLAG		(1 << 15)
+ #define FLOW_CTRL_CSR_EVENT_FLAG	(1 << 14)
+@@ -40,7 +42,10 @@
+ #define TEGRA30_FLOW_CTRL_CSR_WFI_BITMAP	(0xF << 8)
+ 
+ #ifndef __ASSEMBLER__
++#include <linux/errno.h>
++
+ #ifdef CONFIG_SOC_TEGRA_FLOWCTRL
++int flowctrl_wait_for_cop_halt(void);
+ u32 flowctrl_read_cpu_csr(unsigned int cpuid);
+ void flowctrl_write_cpu_csr(unsigned int cpuid, u32 value);
+ void flowctrl_write_cpu_halt(unsigned int cpuid, u32 value);
+@@ -48,6 +53,11 @@ void flowctrl_write_cpu_halt(unsigned int cpuid, u32 value);
+ void flowctrl_cpu_suspend_enter(unsigned int cpuid);
+ void flowctrl_cpu_suspend_exit(unsigned int cpuid);
+ #else
++static inline int flowctrl_wait_for_cop_halt(void)
++{
++	return -ENODEV;
++}
++
+ static inline u32 flowctrl_read_cpu_csr(unsigned int cpuid)
+ {
+ 	return 0;
