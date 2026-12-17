@@ -1,0 +1,92 @@
+From bc932786a6019b88e7fd41c0a6273d78445095cb Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Thu, 17 Dec 2026 15:33:30 +0200
+Subject: [PATCH] serial: core: Keep console termios across the last tty close
+
+An initialized console stays open when tty_port_close() drops its
+last tty. The normal close path bypasses uart_shutdown(), leaving
+neither console settings nor a live tty for resume. That changes
+the Tegra debug console from eight to five data bits after LP0.
+
+Keep the line settings accepted by the driver, including both
+speeds, and prefer the full termios while the tty is present.
+This also covers a reopened console with different settings.
+
+Fixes: 761ed4a94582 ("tty: serial_core: convert uart_close to use tty_port_close")
+Link: https://lkml.rescloud.iu.edu/hypermail/linux/kernel/1905.1/04837.html
+Assisted-by: LLM
+---
+ drivers/tty/serial/serial_core.c | 37 +++++++++++++++++---------------
+ 1 file changed, 20 insertions(+), 17 deletions(-)
+
+diff --git a/drivers/tty/serial/serial_core.c b/drivers/tty/serial/serial_core.c
+index d13812e795cb2582b955f8354715ea950826b6ca..11fbed327e65eb96c7cfdc0942cf8c869c0f2b3f 100644
+--- a/drivers/tty/serial/serial_core.c
++++ b/drivers/tty/serial/serial_core.c
+@@ -218,12 +218,22 @@ static void uart_change_line_settings(struct tty_struct *tty, struct uart_state
+ 
+ 	termios = &tty->termios;
+ 	uport->ops->set_termios(uport, termios, old_termios);
+ 
++	guard(uart_port_lock_irq)(uport);
++
+ 	/*
+-	 * Set modem status enables based on termios cflag
++	 * Closing the last tty leaves a console initialized and bypasses
++	 * uart_shutdown(). Keep the settings accepted by the driver for
++	 * console restore even after tty_port_close() drops the tty.
+ 	 */
+-	guard(uart_port_lock_irq)(uport);
++	if (uart_console(uport)) {
++		uport->cons->cflag = termios->c_cflag;
++		uport->cons->ispeed = termios->c_ispeed;
++		uport->cons->ospeed = termios->c_ospeed;
++	}
++
++	/* Set modem status enables based on termios cflag. */
+ 	if (termios->c_cflag & CRTSCTS)
+ 		uport->status |= UPSTAT_CTS_ENABLE;
+ 	else
+ 		uport->status &= ~UPSTAT_CTS_ENABLE;
+@@ -327,11 +337,8 @@ static int uart_port_startup(struct tty_struct *tty, struct uart_state *state,
+ 		if (uart_console(uport) && uport->cons->cflag) {
+ 			tty->termios.c_cflag = uport->cons->cflag;
+ 			tty->termios.c_ispeed = uport->cons->ispeed;
+ 			tty->termios.c_ospeed = uport->cons->ospeed;
+-			uport->cons->cflag = 0;
+-			uport->cons->ispeed = 0;
+-			uport->cons->ospeed = 0;
+ 		}
+ 		/*
+ 		 * Initialise the hardware port settings.
+ 		 */
+@@ -2451,21 +2458,17 @@ int uart_resume_port(struct uart_driver *drv, struct uart_port *uport)
+ 	/*
+ 	 * Re-enable the console device after suspending.
+ 	 */
+ 	if (uart_console(uport)) {
+-		/*
+-		 * First try to use the console cflag setting.
+-		 */
+-		memset(&termios, 0, sizeof(struct ktermios));
+-		termios.c_cflag = uport->cons->cflag;
+-		termios.c_ispeed = uport->cons->ispeed;
+-		termios.c_ospeed = uport->cons->ospeed;
+-
+-		/*
+-		 * If that's unset, use the tty termios setting.
+-		 */
+-		if (port->tty && termios.c_cflag == 0)
++		/* An open tty also carries the input and flow-control flags. */
++		if (port->tty) {
+ 			termios = port->tty->termios;
++		} else {
++			memset(&termios, 0, sizeof(struct ktermios));
++			termios.c_cflag = uport->cons->cflag;
++			termios.c_ispeed = uport->cons->ispeed;
++			termios.c_ospeed = uport->cons->ospeed;
++		}
+ 
+ 		if (console_suspend_enabled)
+ 			uart_change_pm(state, UART_PM_STATE_ON);
+ 		uport->ops->set_termios(uport, &termios, NULL);
