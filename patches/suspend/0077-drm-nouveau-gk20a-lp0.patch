@@ -1,0 +1,261 @@
+From 88a6f6e76788f386e95379dbd266f89048bb9c38 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Thu, 17 Dec 2026 04:34:16 +0200
+Subject: [PATCH] drm/nouveau: Restore the GK20A device before polling devfreq
+ after LP0
+
+On Tegra124, WB0 leaves the GPU reset asserted. Resuming the
+frequency monitor first stalls the CPU on a GPU register access.
+Stop polling, quiesce the Nouveau client tree and drain cached GART
+data after the channels become idle. Reuse the initial reset and
+unclamp sequence with clocks and regulators still held. Only restart
+polling after NVKM has restored the device.
+
+Use the PMC policy to limit this sequence to deep LP0 on GK20A
+without an attached power domain. Keep the existing devfreq path
+for LP1, suspend-to-idle and other platform GPUs.
+
+Assisted-by: LLM
+---
+ .../gpu/drm/nouveau/include/nvkm/core/tegra.h |  3 ++
+ drivers/gpu/drm/nouveau/nouveau_drm.c         | 11 ++++-
+ drivers/gpu/drm/nouveau/nouveau_drv.h         |  2 +
+ drivers/gpu/drm/nouveau/nouveau_platform.c    | 41 ++++++++++++++++++-
+ .../drm/nouveau/nvkm/engine/device/tegra.c    | 34 +++++++++++----
+ drivers/soc/tegra/pmc.c                       |  1 +
+ 6 files changed, 80 insertions(+), 12 deletions(-)
+
+diff --git a/drivers/gpu/drm/nouveau/include/nvkm/core/tegra.h b/drivers/gpu/drm/nouveau/include/nvkm/core/tegra.h
+index a57695b9aefcb28b4c6e0f89911c9d2afe4dc75f..d26ab995aa4dcdb66d2c240a5535c3554f79911d 100644
+--- a/drivers/gpu/drm/nouveau/include/nvkm/core/tegra.h
++++ b/drivers/gpu/drm/nouveau/include/nvkm/core/tegra.h
+@@ -51,10 +51,13 @@ struct nvkm_device_tegra_func {
+ 	/*
+ 	 * Whether the chip requires the VDD regulator
+ 	 */
+ 	bool require_vdd;
++	/* LP0 resets the GPU even while the driver holds VDD. */
++	bool loses_context_in_lp0;
+ };
+ 
++int nvkm_device_tegra_reset(struct nvkm_device_tegra *);
+ int nvkm_device_tegra_new(const struct nvkm_device_tegra_func *,
+ 			  struct platform_device *,
+ 			  const char *cfg, const char *dbg,
+ 			  struct nvkm_device **);
+diff --git a/drivers/gpu/drm/nouveau/nouveau_drm.c b/drivers/gpu/drm/nouveau/nouveau_drm.c
+index 6424d0fa1f39b3fc85265e5e729a5c570bff327a..183344b8e06cd88f95085bfc60947f9e61690dcb 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_drm.c
++++ b/drivers/gpu/drm/nouveau/nouveau_drm.c
+@@ -67,8 +67,9 @@
+ #include "nouveau_fence.h"
+ #include "nouveau_debugfs.h"
+ #include "nouveau_connector.h"
+ #include "nouveau_platform.h"
++#include <subdev/ltc.h>
+ #include "nouveau_svm.h"
+ #include "nouveau_dmem.h"
+ #include "nouveau_exec.h"
+ #include "nouveau_uvmm.h"
+@@ -944,9 +945,9 @@ nouveau_drm_remove(struct pci_dev *pdev)
+ 	nouveau_drm_device_remove(drm);
+ 	pci_disable_device(pdev);
+ }
+ 
+-static int
++int
+ nouveau_do_suspend(struct nouveau_drm *drm, bool runtime)
+ {
+ 	struct drm_device *dev = drm->dev;
+ 	struct ttm_resource_manager *man;
+@@ -980,8 +981,14 @@ nouveau_do_suspend(struct nouveau_drm *drm, bool runtime)
+ 		if (ret)
+ 			goto fail_display;
+ 	}
+ 
++	if (READ_ONCE(drm->ttm.gart_l2_used)) {
++		ret = nvkm_ltc_drain(drm->nvkm->ltc);
++		if (ret)
++			goto fail_display;
++	}
++
+ 	NV_DEBUG(drm, "suspending fence...\n");
+ 	if (drm->fence && nouveau_fence(drm)->suspend) {
+ 		if (!nouveau_fence(drm)->suspend(drm)) {
+ 			ret = -ENOMEM;
+@@ -1007,9 +1014,9 @@ fail_display:
+ 	}
+ 	return ret;
+ }
+ 
+-static int
++int
+ nouveau_do_resume(struct nouveau_drm *drm, bool runtime)
+ {
+ 	struct drm_device *dev = drm->dev;
+ 	int ret = 0;
+diff --git a/drivers/gpu/drm/nouveau/nouveau_drv.h b/drivers/gpu/drm/nouveau/nouveau_drv.h
+index 6b52b478862e11b709f0f7917968e03346c5ad42..85de9e8d121b1c774caca8526327fa0a7dd20c3c 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_drv.h
++++ b/drivers/gpu/drm/nouveau/nouveau_drv.h
+@@ -329,8 +329,10 @@ nouveau_drm_use_coherent_gpu_mapping(struct nouveau_drm *drm)
+ 	struct nvif_mmu *mmu = &drm->client.mmu;
+ 	return !(mmu->type[drm->ttm.type_host[0]].type & NVIF_MEM_UNCACHED);
+ }
+ 
++int nouveau_do_suspend(struct nouveau_drm *, bool);
++int nouveau_do_resume(struct nouveau_drm *, bool);
+ int nouveau_pmops_suspend(struct device *);
+ int nouveau_pmops_resume(struct device *);
+ bool nouveau_pmops_runtime(void);
+ 
+diff --git a/drivers/gpu/drm/nouveau/nouveau_platform.c b/drivers/gpu/drm/nouveau/nouveau_platform.c
+index 9fd3512732369f179ddb3cc3acb7b95b6e53b822..20e511a5e2139ba9d03f69783c0a140993f24824 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_platform.c
++++ b/drivers/gpu/drm/nouveau/nouveau_platform.c
+@@ -18,8 +18,11 @@
+  * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+  * DEALINGS IN THE SOFTWARE.
+  */
++#include <linux/suspend.h>
++#include <soc/tegra/pmc.h>
++
+ #include "nouveau_platform.h"
+ 
+ #include <nvkm/subdev/clk/gk20a_devfreq.h>
+ 
+@@ -42,15 +45,50 @@ static void nouveau_platform_remove(struct platform_device *pdev)
+ 	nouveau_drm_device_remove(drm);
+ }
+ 
+ #ifdef CONFIG_PM_SLEEP
++static bool nouveau_platform_loses_context(struct device *dev)
++{
++	const struct nvkm_device_tegra_func *func = of_device_get_match_data(dev);
++
++	return func && func->loses_context_in_lp0 && !dev->pm_domain &&
++	       pm_suspend_target_state == PM_SUSPEND_MEM &&
++	       tegra_pmc_get_suspend_mode() == TEGRA_SUSPEND_LP0;
++}
++
+ static int nouveau_platform_suspend(struct device *dev)
+ {
+-	return gk20a_devfreq_suspend(dev);
++	struct nouveau_drm *drm = dev_get_drvdata(dev);
++	int ret;
++
++	ret = gk20a_devfreq_suspend(dev);
++	if (ret || !nouveau_platform_loses_context(dev))
++		return ret;
++
++	ret = nouveau_do_suspend(drm, false);
++	if (ret)
++		gk20a_devfreq_resume(dev);
++
++	return ret;
+ }
+ 
+ static int nouveau_platform_resume(struct device *dev)
+ {
++	struct nouveau_drm *drm = dev_get_drvdata(dev);
++	struct nvkm_device *device = drm->nvkm;
++	int ret;
++
++	if (nouveau_platform_loses_context(dev)) {
++		/* WB0 leaves GK20A in reset. No GPU MMIO is safe until release. */
++		ret = nvkm_device_tegra_reset(device->func->tegra(device));
++		if (ret)
++			return ret;
++
++		ret = nouveau_do_resume(drm, false);
++		if (ret)
++			return ret;
++	}
++
+ 	return gk20a_devfreq_resume(dev);
+ }
+ 
+ static SIMPLE_DEV_PM_OPS(nouveau_pm_ops, nouveau_platform_suspend,
+@@ -59,8 +97,9 @@ static SIMPLE_DEV_PM_OPS(nouveau_pm_ops, nouveau_platform_suspend,
+ 
+ #if IS_ENABLED(CONFIG_OF)
+ static const struct nvkm_device_tegra_func gk20a_platform_data = {
+ 	.iommu_bit = 34,
++	.loses_context_in_lp0 = true,
+ 	.require_vdd = true,
+ };
+ 
+ static const struct nvkm_device_tegra_func gm20b_platform_data = {
+diff --git a/drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c b/drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c
+index bd764e1edf916bad9dd24cd9231b973656eebaee..757eb058f9444bf4aa0fa152046eb2dc8814d70e 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c
+@@ -29,8 +29,32 @@
+ #if IS_ENABLED(CONFIG_ARM_DMA_USE_IOMMU)
+ #include <asm/dma-iommu.h>
+ #endif
+ 
++/* Keep the existing clock and regulator references across system sleep. */
++int
++nvkm_device_tegra_reset(struct nvkm_device_tegra *tdev)
++{
++	int ret;
++
++	ret = reset_control_assert(tdev->rst);
++	if (ret)
++		return ret;
++	udelay(10);
++
++	ret = tegra_pmc_powergate_remove_clamping(tdev->pmc, TEGRA_POWERGATE_3D);
++	if (ret)
++		return ret;
++	udelay(10);
++
++	ret = reset_control_deassert(tdev->rst);
++	if (ret)
++		return ret;
++	udelay(10);
++
++	return 0;
++}
++
+ static int
+ nvkm_device_tegra_power_up(struct nvkm_device_tegra *tdev)
+ {
+ 	int ret;
+@@ -53,19 +77,11 @@ nvkm_device_tegra_power_up(struct nvkm_device_tegra *tdev)
+ 	clk_set_rate(tdev->clk_pwr, 204000000);
+ 	udelay(10);
+ 
+ 	if (!tdev->pdev->dev.pm_domain) {
+-		reset_control_assert(tdev->rst);
+-		udelay(10);
+-
+-		ret = tegra_pmc_powergate_remove_clamping(tdev->pmc,
+-							  TEGRA_POWERGATE_3D);
++		ret = nvkm_device_tegra_reset(tdev);
+ 		if (ret)
+ 			goto err_clamp;
+-		udelay(10);
+-
+-		reset_control_deassert(tdev->rst);
+-		udelay(10);
+ 	}
+ 
+ 	return 0;
+ 
+diff --git a/drivers/soc/tegra/pmc.c b/drivers/soc/tegra/pmc.c
+index 5f0348d65a4e215cc12824cfdef41f5d69f967f5..59492131182005a31082e7df5d5626da2306942a 100644
+--- a/drivers/soc/tegra/pmc.c
++++ b/drivers/soc/tegra/pmc.c
+@@ -5608,8 +5608,9 @@ bool tegra_pmc_core_domain_state_synced(void)
+ enum tegra_suspend_mode tegra_pmc_get_suspend_mode(void)
+ {
+ 	return early_pmc->suspend_mode;
+ }
++EXPORT_SYMBOL_GPL(tegra_pmc_get_suspend_mode);
+ 
+ void tegra_pmc_set_suspend_mode(enum tegra_suspend_mode mode)
+ {
+ 	if (mode < TEGRA_SUSPEND_NONE || mode >= TEGRA_MAX_SUSPEND_MODE)

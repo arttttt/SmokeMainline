@@ -80,3 +80,6 @@ patches/suspend/0071-memory-tegra124-lp0-boot-timing.patch
 patches/suspend/0072-arm-tegra124-lp0-core-stop.patch
 patches/suspend/0073-arm-tegra124-tlk-lp0.patch
 patches/suspend/0074-soc-tegra124-complete-lp0.patch
+patches/suspend/0075-clk-tegra124-lp0-pllp-out5.patch
+patches/suspend/0076-arm-dts-mocha-suspend-timer.patch
+patches/suspend/0077-drm-nouveau-gk20a-lp0.patch

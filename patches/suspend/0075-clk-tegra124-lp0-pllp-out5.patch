@@ -1,0 +1,67 @@
+From 318d5437ed4c75e5357bf27b9ef4df89c6ad9fa0 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Thu, 17 Dec 2026 04:33:46 +0200
+Subject: [PATCH] clk: tegra124: Restore PLLP_OUT5 after LP0
+
+WB0 restores PLLP but leaves the GPU power clock output at its
+reset divider. Preserve the divider, override and gate bits in the
+upper half of PLLP_OUTC. Restore and verify them before resuming
+peripherals, even if the system clock policy needs no changes.
+
+Reference: Tegra K1 TRM section 5.7.258
+Original-commit: SmokeR24.1 75299292f42e39cfc2289ed395685bd2eff23a00
+
+Assisted-by: LLM
+---
+ drivers/clk/tegra/clk-tegra124.c | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/clk/tegra/clk-tegra124.c b/drivers/clk/tegra/clk-tegra124.c
+index bf01cdb1724d239fe050042599be5733ea31ca3e..f4631afe9a446ef00778e4afaf5fc69bd5e0f706 100644
+--- a/drivers/clk/tegra/clk-tegra124.c
++++ b/drivers/clk/tegra/clk-tegra124.c
+@@ -1306,8 +1306,10 @@ int tegra124_emc_clk_snapshot(struct tegra124_emc_clk_state *state)
+  */
+ #define T124_OSC_CTRL			0x050
+ #define T124_PLLP_OUTA			0x0a4
+ #define T124_PLLP_OUTB			0x0a8
++#define T124_PLLP_OUTC			0x67c
++#define T124_PLLP_OUT5_MASK		(GENMASK(31, 24) | GENMASK(18, 16))
+ #define T124_SCLK_POLICY		0x028
+ #define T124_SCLK_DIV			0x02c
+ #define T124_SYS_RATE			0x030
+ 
+@@ -1366,9 +1368,9 @@ static const struct tegra124_lp0_periph lp0_periphs[] = {
+ 	{ 0x180, TEGRA124_CLK_HOST1X, T124_I2C_MASK },
+ };
+ 
+ static struct {
+-	u32 osc, pllp, outa, outb, policy, divider, bus;
++	u32 osc, pllp, outa, outb, out5, policy, divider, bus;
+ 	bool pllu;
+ 	u32 source[ARRAY_SIZE(lp0_periphs)];
+ 	u32 mask[TEGRA124_CAR_BANK_COUNT];
+ 	u32 enable[TEGRA124_CAR_BANK_COUNT];
+@@ -1410,8 +1412,9 @@ int tegra124_car_save_context(void)
+ 	if (lp0_car.pllu && (!osc_freq || IS_ERR_OR_NULL(clks[TEGRA124_CLK_PLL_U])))
+ 		return -ENODEV;
+ 	lp0_car.outa = readl(clk_base + T124_PLLP_OUTA) & T124_PLLP_PAIR_MASK;
+ 	lp0_car.outb = readl(clk_base + T124_PLLP_OUTB) & T124_PLLP_PAIR_MASK;
++	lp0_car.out5 = readl(clk_base + T124_PLLP_OUTC) & T124_PLLP_OUT5_MASK;
+ 	lp0_car.policy = readl(clk_base + T124_SCLK_POLICY) & T124_SCLK_POLICY_MASK;
+ 	lp0_car.divider = readl(clk_base + T124_SCLK_DIV) & T124_SCLK_DIV_MASK;
+ 	lp0_car.bus = readl(clk_base + T124_SYS_RATE) & T124_BUS_MASK;
+ 
+@@ -1536,8 +1539,12 @@ int tegra124_car_restore_context(void)
+ 	err = tegra124_restore_bus();
+ 	if (err)
+ 		return err;
+ 
++	err = tegra124_car_update(T124_PLLP_OUTC, T124_PLLP_OUT5_MASK, lp0_car.out5);
++	if (err)
++		return err;
++
+ 	if (lp0_car.pllu) {
+ 		struct clk_hw *hw = __clk_get_hw(clks[TEGRA124_CLK_PLL_U]);
+ 
+ 		err = tegra114_pllu_enable(hw, osc_freq);
