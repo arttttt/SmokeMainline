@@ -1,0 +1,674 @@
+From 4f7a535794792091020714d6c7ab0c1a20e1406f Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Thu, 17 Dec 2026 18:20:53 +0200
+Subject: [PATCH] soc/tegra: Seal Tegra124 Security Engine context before LP0
+
+Let the engine seal the BootROM image in a single direct DMA page.
+Keep the secure resume key transfer entirely in hardware. Bound the
+completion wait, reject translated AHB routes and check SCRATCH43
+before CPU hotplug and again before committing the warm boot vector.
+Restore the previous scratch word on abort and return.
+
+Only run for suspend-to-RAM with LP0 selected. This implements the
+Tegra124 handoff without exposing a crypto service or changing the
+translation policy of any other PPCS client.
+
+Reference: SmokeR24.1-kernel 711a22f8ea5ef31da2881cafd50a5b53de79579a
+drivers/crypto/tegra-se.c at 7353392341e6b49435e99ed4d1742bfed90a11d2
+drivers/crypto/tegra-se.h at 9bd2a233b2e7552fa85392c229812c42e603aab5
+Tegra K1 TRM, sections 16.4 and 17.3.1.
+
+Assisted-by: LLM
+---
+ arch/arm/mach-tegra/pm.c        |  54 ++++-
+ drivers/soc/tegra/Makefile      |   3 +
+ drivers/soc/tegra/pmc.c         |  63 +++++
+ drivers/soc/tegra/tegra124-se.c | 413 ++++++++++++++++++++++++++++++++
+ include/soc/tegra/pm.h          |   1 +
+ include/soc/tegra/pmc.h         |   3 +
+ 6 files changed, 536 insertions(+), 1 deletion(-)
+ create mode 100644 drivers/soc/tegra/tegra124-se.c
+
+diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
+index ff5b8f1..c210f5d 100644
+--- a/arch/arm/mach-tegra/pm.c
++++ b/arch/arm/mach-tegra/pm.c
+@@ -520,6 +520,39 @@ static void tegra_suspend_exit_lp1(void)
+ 	writel(0, tegra_cpu_lp1_mask);
+ }
+ 
++#ifdef CONFIG_ARCH_TEGRA_124_SOC
++#define T124_MC_BASE			0x70019000
++#define T124_AHB_MASTER_SWID0		0x6000c018
++#define T124_AHB_MASTER_SWID1		0x6000c038
++#define T124_AHB_SE			BIT(14)
++#define T124_SMMU_ASID_ENABLE		BIT(31)
++
++/*
++ * The SE shares a PPCS route with other AHB clients. Never reassign it
++ * for suspend. The direct DMA mapping requires translation to be off
++ * on the selected route (Tegra K1 TRM 16.4 and 17.3.1).
++ */
++int tegra124_lp0_check_se_dma(void)
++{
++	static const u16 ppcs_asid[] = { 0x270, 0x298, 0xab0 };
++	void __iomem *mc = IO_ADDRESS(T124_MC_BASE);
++	unsigned int swid = 0;
++
++	if (readl(IO_ADDRESS(T124_AHB_MASTER_SWID0)) & T124_AHB_SE)
++		swid |= BIT(0);
++	if (readl(IO_ADDRESS(T124_AHB_MASTER_SWID1)) & T124_AHB_SE)
++		swid |= BIT(1);
++
++	if (swid >= ARRAY_SIZE(ppcs_asid) ||
++	    (readl(mc + ppcs_asid[swid]) & T124_SMMU_ASID_ENABLE)) {
++		pr_err("Tegra LP0: SE requires a direct AHB DMA route\n");
++		return -EOPNOTSUPP;
++	}
++
++	return 0;
++}
++#endif
++
+ #ifdef TEGRA124_TLK_LP0
+ #define TEGRA_TLK_LP0	0x01010001
+ 
+@@ -573,6 +606,21 @@ static int tegra124_lp0_begin(suspend_state_t state)
+ 	return tegra124_emc_prepare_lp0();
+ }
+ 
++/* Check after device suspend, before offlining CPUs or arming WB0. */
++static int tegra124_lp0_prepare(void)
++{
++	int err;
++
++	if (tegra_pmc_get_suspend_mode() != TEGRA_SUSPEND_LP0)
++		return 0;
++
++	err = tegra124_pmc_check_se_context();
++	if (err)
++		pr_err("Tegra LP0: SE context unavailable: %d\n", err);
++
++	return err;
++}
++
+ static void tegra124_lp0_end(void)
+ {
+ 	int err;
+@@ -580,6 +628,10 @@ static void tegra124_lp0_end(void)
+ 	if (tegra_pmc_get_suspend_mode() != TEGRA_SUSPEND_LP0)
+ 		return;
+ 
++	/* Also retry if the failing device never made it to .resume. */
++	if (tegra124_pmc_clear_se_context())
++		pr_err("Tegra LP0: cannot release SE scratch\n");
++
+ 	err = tegra124_emc_finish_lp0();
+ 	if (err)
+ 		pr_err("Tegra LP0: failed to release memory clock request: %d\n", err);
+@@ -613,7 +665,6 @@ static int tegra124_tlk_lp0(unsigned long unused)
+ #define T124_PMC_RST_STATUS		0x1b4
+ #define T124_RST_SOURCE_MASK		GENMASK(2, 0)
+ #define T124_RST_LP0			4
+-#define T124_MC_BASE			0x70019000
+ #define T124_SMMU_TLB_CONFIG		0x14
+ #define T124_SMMU_PTC_CONFIG		0x18
+ #define T124_TLK_TLB			0x20000010
+@@ -807,6 +858,7 @@ static int tegra_suspend_enter(suspend_state_t state)
+ static const struct platform_suspend_ops tegra_suspend_ops = {
+ #ifdef TEGRA124_TLK_LP0
+ 	.begin		= tegra124_lp0_begin,
++	.prepare	= tegra124_lp0_prepare,
+ 	.end		= tegra124_lp0_end,
+ #endif
+ 	.valid		= suspend_valid_only_mem,
+diff --git a/drivers/soc/tegra/Makefile b/drivers/soc/tegra/Makefile
+index 0105961..456ff9c 100644
+--- a/drivers/soc/tegra/Makefile
++++ b/drivers/soc/tegra/Makefile
+@@ -5,6 +5,9 @@ obj-y += cbb/
+ obj-y += common.o
+ obj-$(CONFIG_SOC_TEGRA_FLOWCTRL) += flowctrl.o
+ obj-$(CONFIG_SOC_TEGRA_PMC) += pmc.o
++ifdef CONFIG_PM_SLEEP
++obj-$(CONFIG_ARCH_TEGRA_124_SOC) += tegra124-se.o
++endif
+ obj-$(CONFIG_SOC_TEGRA20_VOLTAGE_COUPLER) += regulators-tegra20.o
+ obj-$(CONFIG_SOC_TEGRA30_VOLTAGE_COUPLER) += regulators-tegra30.o
+ obj-$(CONFIG_ARCH_TEGRA_186_SOC) += ari-tegra186.o
+diff --git a/drivers/soc/tegra/pmc.c b/drivers/soc/tegra/pmc.c
+index bf5275b..5166409 100644
+--- a/drivers/soc/tegra/pmc.c
++++ b/drivers/soc/tegra/pmc.c
+@@ -3628,6 +3628,7 @@ int tegra124_pmc_check_dram(const struct tegra124_lp0_dram *dram)
+ #define T124_PMC_SCRATCH0		0x50
+ #define T124_PMC_SCRATCH1		0x54
+ #define T124_PMC_SCRATCH4		0x60
++#define T124_PMC_SCRATCH43		0x22c
+ #define T124_PMC_LP_CLUSTER		BIT(31)
+ #define T124_PMC_WARMBOOT		BIT(0)
+ 
+@@ -3637,6 +3638,64 @@ static struct {
+ 	bool active;
+ } tegra124_handoff;
+ 
++/*
++ * System suspend serializes the SE device callback, platform prepare and
++ * the final handoff. Preserve the bootloader's scratch word on unwind.
++ */
++static struct {
++	u32 previous;
++	u32 address;
++} tegra124_se_context;
++
++static int tegra124_pmc_write_se_address(u32 value)
++{
++	tegra_pmc_writel(early_pmc, value, T124_PMC_SCRATCH43);
++	udelay(130);
++
++	return tegra_pmc_readl(early_pmc, T124_PMC_SCRATCH43) == value ? 0 : -EIO;
++}
++
++int tegra124_pmc_set_se_context(phys_addr_t address)
++{
++	int err;
++
++	if (!address || upper_32_bits(address) || !PAGE_ALIGNED(address))
++		return -EINVAL;
++	if (tegra124_se_context.address)
++		return -EBUSY;
++
++	tegra124_se_context.previous = tegra_pmc_readl(early_pmc, T124_PMC_SCRATCH43);
++	tegra124_se_context.address = lower_32_bits(address);
++	err = tegra124_pmc_write_se_address(tegra124_se_context.address);
++	if (err && tegra124_pmc_clear_se_context())
++		pr_err("Tegra LP0: failed to undo SE scratch update\n");
++
++	return err;
++}
++
++int tegra124_pmc_clear_se_context(void)
++{
++	int err;
++
++	if (!tegra124_se_context.address)
++		return 0;
++
++	err = tegra124_pmc_write_se_address(tegra124_se_context.previous);
++	if (!err)
++		tegra124_se_context.address = 0;
++
++	return err;
++}
++
++int tegra124_pmc_check_se_context(void)
++{
++	if (!tegra124_se_context.address)
++		return -ENODEV;
++
++	return tegra_pmc_readl(early_pmc, T124_PMC_SCRATCH43) ==
++	       tegra124_se_context.address ? 0 : -ESTALE;
++}
++
+ int tegra124_pmc_check_wake(void)
+ {
+ 	struct tegra_pmc *pmc = tegra124_dpd.pmc;
+@@ -3703,6 +3762,10 @@ int tegra124_pmc_arm_lp0(phys_addr_t wb0, unsigned long rate)
+ 	if (err)
+ 		return err;
+ 
++	err = tegra124_pmc_check_se_context();
++	if (err)
++		return err;
++
+ 	if (tegra124_handoff.active)
+ 		return -EBUSY;
+ 
+diff --git a/drivers/soc/tegra/tegra124-se.c b/drivers/soc/tegra/tegra124-se.c
+new file mode 100644
+index 0000000..a891f81
+--- /dev/null
++++ b/drivers/soc/tegra/tegra124-se.c
+@@ -0,0 +1,413 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Tegra124 Security Engine context handoff to BootROM for LP0. */
++#include <linux/bitops.h>
++#include <linux/clk.h>
++#include <linux/dma-mapping.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/mm.h>
++#include <linux/mod_devicetable.h>
++#include <linux/platform_device.h>
++#include <linux/reset.h>
++#include <linux/scatterlist.h>
++#include <linux/slab.h>
++#include <linux/suspend.h>
++
++#include <soc/tegra/pmc.h>
++
++#define SE_OPERATION			0x008
++#define  SE_ABORT			0
++#define  SE_START			1
++#define  SE_CTX_SAVE			3
++#define SE_INT_ENABLE			0x00c
++#define SE_INT_STATUS			0x010
++#define  SE_DONE			BIT(4)
++#define  SE_ERROR			BIT(16)
++#define SE_CONFIG			0x014
++#define  SE_RNG				(2 << 12)
++#define  SE_RNG_192			BIT(24)
++#define  SE_DST_KEYTABLE		(2 << 2)
++#define  SE_DST_SRK			(3 << 2)
++#define SE_IN_LL			0x018
++#define SE_OUT_LL			0x024
++#define SE_CTX_CONFIG			0x070
++#define  SE_CTX_STICKY(i)		((i) << 24)
++#define  SE_CTX_RSA(i, q)		(BIT(29) | ((i) << 16) | ((q) << 12))
++#define  SE_CTX_AES(i, q)		(BIT(30) | ((i) << 8) | (q))
++#define  SE_CTX_MEMORY			BIT(31)
++#define  SE_CTX_SRK			(BIT(31) | BIT(30))
++#define SE_CRYPTO			0x304
++#define  SE_RANDOM_INPUT		BIT(3)
++#define  SE_UPDATED_IV			BIT(7)
++#define  SE_ENCRYPT			BIT(8)
++#define  SE_SSK				(15 << 24)
++#define SE_LAST_BLOCK			0x318
++#define SE_KEYTABLE_DST			0x330
++#define SE_RNG_CONFIG			0x340
++#define  SE_FORCE_RESEED		BIT(1)
++#define  SE_ENTROPY			BIT(2)
++#define SE_RNG_SRC			0x344
++#define  SE_RO_ENABLE			BIT(1)
++#define  SE_RO_LOCK			BIT(0)
++#define SE_RESEED_INTERVAL		0x348
++#define SE_BLOCK_SIZE			16
++
++/* The first word gives the number of entries minus one. */
++struct tegra_se_list {
++	u32 last;
++	u32 address;
++	u32 length;
++} __aligned(16);
++
++/* BootROM consumes the first 132 blocks. Only the SE handles key data. */
++struct tegra_se_image {
++	u8 random[16];
++	u8 sticky[2][16];
++	u8 aes[16][32];
++	u8 iv[2][16][16];
++	u8 rsa[4][256];
++	u8 pattern[16];
++};
++
++struct tegra_se_buffer {
++	struct tegra_se_image image;
++	struct tegra_se_list src;
++	struct tegra_se_list dst;
++};
++
++static_assert(sizeof(struct tegra_se_image) == 2112);
++static_assert(sizeof(struct tegra_se_buffer) <= PAGE_SIZE);
++
++struct tegra_se {
++	struct device *dev;
++	void __iomem *regs;
++	struct clk *clk;
++	struct clk *entropy;
++	struct reset_control *resets;
++	struct tegra_se_buffer *buf;
++	dma_addr_t dma;
++	phys_addr_t phys;
++	bool saved;
++	bool failed;
++	bool busy;
++};
++
++static int tegra_se_block(struct tegra_se *se, u32 op, unsigned int offset)
++{
++	void __iomem *base = se->regs;
++	u32 address = lower_32_bits(se->dma) + offset;
++	u32 status;
++	int err;
++
++	se->buf->src.address = address;
++	se->buf->dst.address = address;
++	dma_wmb();
++
++	writel(readl(base + SE_INT_STATUS), base + SE_INT_STATUS);
++	writel(se->dma + offsetof(struct tegra_se_buffer, src), base + SE_IN_LL);
++	writel(se->dma + offsetof(struct tegra_se_buffer, dst), base + SE_OUT_LL);
++	writel(0, base + SE_LAST_BLOCK);
++	writel(op, base + SE_OPERATION);
++
++	err = readl_poll_timeout(base + SE_INT_STATUS, status,
++				 status & (SE_DONE | SE_ERROR), 1, 100000);
++	if (err || (status & SE_ERROR)) {
++		/* Do not recycle this DMA page after a failed transfer. */
++		u32 done;
++
++		writel(SE_ABORT, base + SE_OPERATION);
++		if (readl_poll_timeout(base + SE_INT_STATUS, done,
++				       done & SE_DONE, 1, 100000)) {
++			se->busy = true;
++			dev_err(se->dev, "abort unconfirmed, leaving clocks on\n");
++		} else {
++			writel(done, base + SE_INT_STATUS);
++		}
++		dev_err(se->dev, "LP0 transfer failed: op %u block %u status %#x\n",
++			op, offset / SE_BLOCK_SIZE, status & (u32)(SE_DONE | SE_ERROR));
++		se->failed = true;
++		return err ?: -EIO;
++	}
++
++	writel(status, base + SE_INT_STATUS);
++	return 0;
++}
++
++static int tegra_se_generate(struct tegra_se *se)
++{
++	void __iomem *base = se->regs;
++	u32 random = SE_ENCRYPT | SE_RANDOM_INPUT;
++	int err;
++
++	/* Generate the transient slot and the secure resume key in hardware. */
++	writel(SE_RNG | SE_DST_KEYTABLE, base + SE_CONFIG);
++	writel(0, base + SE_KEYTABLE_DST);
++	writel(random | SE_SSK, base + SE_CRYPTO);
++	err = tegra_se_block(se, SE_START, 0);
++	if (err)
++		return err;
++
++	writel(SE_RNG | SE_DST_SRK, base + SE_CONFIG);
++	writel(random | SE_UPDATED_IV, base + SE_CRYPTO);
++	writel(SE_FORCE_RESEED | SE_ENTROPY, base + SE_RNG_CONFIG);
++	writel(0x773594, base + SE_RESEED_INTERVAL);
++	err = tegra_se_block(se, SE_START, 0);
++	if (err)
++		return err;
++
++	/* The Tegra11/124 DRBG uses 192-bit mode for the random prefix. */
++	writel(SE_RNG | SE_RNG_192, base + SE_CONFIG);
++	writel(random, base + SE_CRYPTO);
++	writel(SE_FORCE_RESEED | SE_ENTROPY, base + SE_RNG_CONFIG);
++	return tegra_se_block(se, SE_START, 0);
++}
++
++static int tegra_se_seal(struct tegra_se *se, u32 source, unsigned int offset)
++{
++	writel(source, se->regs + SE_CTX_CONFIG);
++	return tegra_se_block(se, SE_CTX_SAVE, offset);
++}
++
++#define SE_OFFSET(member) offsetof(struct tegra_se_image, member)
++
++static int tegra_se_save_image(struct tegra_se *se)
++{
++	struct tegra_se_image *image = &se->buf->image;
++	unsigned int i, q;
++	int err;
++
++	err = tegra_se_seal(se, SE_CTX_MEMORY, SE_OFFSET(random));
++	if (err)
++		return err;
++
++	for (i = 0; i < ARRAY_SIZE(image->sticky); i++) {
++		err = tegra_se_seal(se, SE_CTX_STICKY(i), SE_OFFSET(sticky[i]));
++		if (err)
++			return err;
++	}
++
++	for (i = 0; i < ARRAY_SIZE(image->aes); i++) {
++		for (q = 0; q < 2; q++) {
++			err = tegra_se_seal(se, SE_CTX_AES(i, q),
++					    SE_OFFSET(aes[i]) + q * SE_BLOCK_SIZE);
++			if (err)
++				return err;
++		}
++	}
++
++	/* All original IVs (quad 2) precede all updated IVs (quad 3). */
++	for (q = 0; q < ARRAY_SIZE(image->iv); q++) {
++		for (i = 0; i < ARRAY_SIZE(image->iv[q]); i++) {
++			err = tegra_se_seal(se, SE_CTX_AES(i, q + 2), SE_OFFSET(iv[q][i]));
++			if (err)
++				return err;
++		}
++	}
++
++	/* BootROM expects modulus, exponent for each slot (indices 1, 0, 3, 2). */
++	for (i = 0; i < ARRAY_SIZE(image->rsa); i++) {
++		for (q = 0; q < 16; q++) {
++			err = tegra_se_seal(se, SE_CTX_RSA(i ^ 1, q),
++					    SE_OFFSET(rsa[i]) + q * SE_BLOCK_SIZE);
++			if (err)
++				return err;
++		}
++	}
++
++	for (i = 0; i < sizeof(image->pattern); i++)
++		image->pattern[i] = i;
++
++	return tegra_se_seal(se, SE_CTX_MEMORY, SE_OFFSET(pattern));
++}
++
++static int tegra_se_enable(struct tegra_se *se)
++{
++	int err;
++
++	err = clk_prepare_enable(se->clk);
++	if (err)
++		return err;
++
++	err = clk_prepare_enable(se->entropy);
++	if (err)
++		goto disable_se;
++
++	err = reset_control_deassert(se->resets);
++	if (err) {
++		clk_disable_unprepare(se->entropy);
++		goto disable_se;
++	}
++
++	writel(SE_RO_ENABLE | SE_RO_LOCK, se->regs + SE_RNG_SRC);
++	return 0;
++
++disable_se:
++	clk_disable_unprepare(se->clk);
++	return err;
++}
++
++static void tegra_se_disable(struct tegra_se *se)
++{
++	readl(se->regs + SE_INT_STATUS);
++	clk_disable_unprepare(se->entropy);
++	clk_disable_unprepare(se->clk);
++}
++
++static int tegra_se_suspend(struct device *dev)
++{
++	struct tegra_se *se = dev_get_drvdata(dev);
++	u32 interrupts;
++	int err;
++
++	if (pm_suspend_target_state != PM_SUSPEND_MEM ||
++	    tegra_pmc_get_suspend_mode() != TEGRA_SUSPEND_LP0)
++		return 0;
++
++	if (se->failed || se->saved)
++		return -EIO;
++
++	err = clk_set_rate(se->clk, 150000000);
++	if (err)
++		return err;
++	err = clk_set_rate(se->entropy, 102000000);
++	if (err)
++		return err;
++
++	err = tegra_se_enable(se);
++	if (err)
++		return err;
++
++	/* Check the live route here, after clock and reset preparation. */
++	err = tegra124_lp0_check_se_dma();
++	if (err) {
++		tegra_se_disable(se);
++		return err;
++	}
++
++	interrupts = readl(se->regs + SE_INT_ENABLE);
++	writel(0, se->regs + SE_INT_ENABLE);
++	err = tegra_se_generate(se);
++	if (!err)
++		err = tegra_se_save_image(se);
++	if (!err)
++		err = tegra124_lp0_check_se_dma();
++	if (!err)
++		err = tegra124_pmc_set_se_context(se->phys);
++	if (!err) {
++		/* SRK goes directly to secure scratch, never to the DMA image. */
++		err = tegra_se_seal(se, SE_CTX_SRK, SE_OFFSET(pattern));
++		if (err && tegra124_pmc_clear_se_context())
++			dev_err(dev, "failed to restore LP0 scratch after abort\n");
++	}
++
++	/* Do not gate a possibly active DMA master or reuse its page. */
++	if (se->busy)
++		return err;
++
++	writel(interrupts, se->regs + SE_INT_ENABLE);
++	tegra_se_disable(se);
++	if (err)
++		return err;
++
++	se->saved = true;
++	dev_dbg(dev, "LP0 context sealed\n");
++	return 0;
++}
++
++static int tegra_se_resume(struct device *dev)
++{
++	struct tegra_se *se = dev_get_drvdata(dev);
++	int err, restore;
++
++	if (!se->saved)
++		return 0;
++
++	se->saved = false;
++	err = tegra124_pmc_clear_se_context();
++	if (!err)
++		memzero_explicit(&se->buf->image, sizeof(se->buf->image));
++	restore = tegra_se_enable(se);
++	if (!restore)
++		tegra_se_disable(se);
++
++	if (err || restore) {
++		se->failed = true;
++		dev_err(dev, "LP0 cleanup failed: scratch %d engine %d\n", err, restore);
++	}
++
++	return err ?: restore;
++}
++
++static int tegra_se_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct sg_table table;
++	struct tegra_se *se;
++	int err;
++
++	se = devm_kzalloc(dev, sizeof(*se), GFP_KERNEL);
++	if (!se)
++		return -ENOMEM;
++
++	se->dev = dev;
++	se->regs = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(se->regs))
++		return PTR_ERR(se->regs);
++
++	se->clk = devm_clk_get(dev, "se");
++	if (IS_ERR(se->clk))
++		return dev_err_probe(dev, PTR_ERR(se->clk), "missing SE clock\n");
++	se->entropy = devm_clk_get(dev, "entropy");
++	if (IS_ERR(se->entropy))
++		return dev_err_probe(dev, PTR_ERR(se->entropy), "missing entropy clock\n");
++	se->resets = devm_reset_control_array_get_exclusive(dev);
++	if (IS_ERR(se->resets))
++		return dev_err_probe(dev, PTR_ERR(se->resets), "missing resets\n");
++
++	err = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
++	if (err)
++		return err;
++
++	se->buf = dmam_alloc_coherent(dev, PAGE_SIZE, &se->dma, GFP_KERNEL);
++	if (!se->buf)
++		return -ENOMEM;
++
++	/* BootROM takes a physical page, while the engine uses DMA addresses. */
++	err = dma_get_sgtable(dev, &table, se->buf, se->dma, PAGE_SIZE);
++	if (err)
++		return err;
++	se->phys = sg_phys(table.sgl);
++	if (table.orig_nents != 1 || table.sgl->length != PAGE_SIZE ||
++	    !se->phys || !PAGE_ALIGNED(se->phys) || upper_32_bits(se->phys) ||
++	    se->dma != se->phys)
++		err = -ERANGE;
++	sg_free_table(&table);
++	if (err)
++		return dev_err_probe(dev, err, "LP0 requires a direct DMA page\n");
++
++	se->buf->src.length = SE_BLOCK_SIZE;
++	se->buf->dst.length = SE_BLOCK_SIZE;
++	platform_set_drvdata(pdev, se);
++	return 0;
++}
++
++static const struct dev_pm_ops tegra_se_pm = {
++	.suspend = tegra_se_suspend,
++	.resume = tegra_se_resume,
++};
++
++static const struct of_device_id tegra_se_match[] = {
++	{ .compatible = "nvidia,tegra124-se" },
++	{ }
++};
++
++static struct platform_driver tegra_se_driver = {
++	.probe = tegra_se_probe,
++	.driver = {
++		.name = "tegra124-se",
++		.of_match_table = tegra_se_match,
++		.pm = &tegra_se_pm,
++		.suppress_bind_attrs = true,
++	},
++};
++builtin_platform_driver(tegra_se_driver);
+diff --git a/include/soc/tegra/pm.h b/include/soc/tegra/pm.h
+index ce4d0b1..632db76 100644
+--- a/include/soc/tegra/pm.h
++++ b/include/soc/tegra/pm.h
+@@ -30,6 +30,7 @@ void tegra_pm_set_cpu_in_lp2(void);
+ int tegra_pm_enter_lp2(void);
+ int tegra_pm_park_secondary_cpu(unsigned long cpu);
+ void tegra_pm_init_suspend(void);
++int tegra124_lp0_check_se_dma(void);
+ #else
+ static inline enum tegra_suspend_mode
+ tegra_pm_validate_suspend_mode(enum tegra_suspend_mode mode)
+diff --git a/include/soc/tegra/pmc.h b/include/soc/tegra/pmc.h
+index cd3755c..fdae40d 100644
+--- a/include/soc/tegra/pmc.h
++++ b/include/soc/tegra/pmc.h
+@@ -227,6 +227,9 @@ void tegra124_pmc_warmboot(void);
+ int tegra124_pmc_arm_lp0(phys_addr_t wb0, unsigned long rate);
+ int tegra124_pmc_disarm_lp0(void);
+ int tegra124_pmc_check_wake(void);
++int tegra124_pmc_set_se_context(phys_addr_t address);
++int tegra124_pmc_clear_se_context(void);
++int tegra124_pmc_check_se_context(void);
+ #else
+ static inline bool tegra124_pmc_pad_save(enum tegra124_pad_client client)
+ {
+-- 
+2.56.1
+

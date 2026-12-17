@@ -1,0 +1,58 @@
+From 4f7820ec088c621100ffeb9fa73b998cc35810b8 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Thu, 17 Dec 2026 18:20:53 +0200
+Subject: [PATCH] ARM: dts: tegra124: Describe SE and enable it on Mi Pad
+
+Provide the engine and entropy clocks and resets for the Tegra124
+LP0 handoff. Keep the existing default suspend mode until end-to-end
+testing of repeated deep sleep on the board is complete.
+
+Reference: SmokeR24.1-kernel 711a22f8ea5ef31da2881cafd50a5b53de79579a
+
+Assisted-by: LLM
+---
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts |  4 ++++
+ arch/arm/boot/dts/nvidia/tegra124.dtsi             | 12 ++++++++++++
+ 2 files changed, 16 insertions(+)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index a2d9845..b252f8e 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -1638,6 +1638,10 @@
+ 		};
+ 	};
+ 
++	crypto@70012000 {
++		status = "okay";
++	};
++
+ 	memory-controller@70019000 {
+ 		emc-timings-0 {
+ 			/* Hynix H9CKNNNBKTMTDR DDR3 924MHz */
+diff --git a/arch/arm/boot/dts/nvidia/tegra124.dtsi b/arch/arm/boot/dts/nvidia/tegra124.dtsi
+index 393e42e..bf9b01c 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124.dtsi
++++ b/arch/arm/boot/dts/nvidia/tegra124.dtsi
+@@ -737,6 +737,18 @@
+ 		reset-names = "fuse";
+ 	};
+ 
++	crypto@70012000 {
++		compatible = "nvidia,tegra124-se";
++		reg = <0x0 0x70012000 0x0 0x2000>;
++		interrupts = <GIC_SPI 58 IRQ_TYPE_LEVEL_HIGH>;
++		clocks = <&tegra_car TEGRA124_CLK_SE>,
++			 <&tegra_car TEGRA124_CLK_ENTROPY>;
++		clock-names = "se", "entropy";
++		resets = <&tegra_car 127>, <&tegra_car 149>;
++		reset-names = "se", "entropy";
++		status = "disabled";
++	};
++
+ 	cec@70015000 {
+ 		compatible = "nvidia,tegra124-cec";
+ 		reg = <0x0 0x70015000 0x0 0x00001000>;
+-- 
+2.56.1
+
