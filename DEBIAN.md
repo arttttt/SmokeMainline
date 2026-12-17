@@ -7,10 +7,11 @@ USB Ethernet. The kernel, DTB, GPU modules and firmware travel together
 in `boot-test.img`. SmokeMesa lives in Debian. You can test another kernel with
 `fastboot boot` while keeping the installed Debian system.
 
-On the USB development image, a short press of Power can wake the
-tablet. [The logind configuration](rootfs/files/etc/systemd/logind.conf.d/60-smoke-wake-key.conf)
-prevents that same press from powering off the test system after resume.
-The public image uses the GNOME session's power policy.
+On the USB development image, press Power briefly to suspend the tablet.
+Press it again to wake it. The [logind configuration](rootfs/files/etc/systemd/logind.conf.d/60-smoke-wake-key.conf)
+handles short presses in the console and standalone GNOME Shell.
+It leaves the sleep mode and idle policy unchanged. The public image
+uses the GNOME session's power policy.
 
 ## Build on the Linux server
 
