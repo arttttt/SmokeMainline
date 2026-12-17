@@ -1,0 +1,45 @@
+From 663b6670bba3b286366695fcd83e50f78c8cef90 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Thu, 17 Dec 2026 15:33:30 +0200
+Subject: [PATCH] serial: 8250_tegra: Restore the console FIFO before enabling
+ interrupts
+
+With no_console_suspend the port and its IRQ stay active. On Tegra124
+an LP0 return loses the FIFO configuration. Enabling RX interrupts
+first can leave the line asserted with IIR.NO_INT until the IRQ core
+disables it. Restore the saved FCR before the serial core reapplies
+termios. The normal suspended port still follows its startup path.
+
+The Tegra debug UART resume sequence in 24.1 programs FIFO mode
+before IER as well.
+
+Reference: SmokeR24.1-kernel 98abb66858a0b673722399c382dbba2d02ccfa25
+Assisted-by: LLM
+---
+ drivers/tty/serial/8250/8250_tegra.c | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/drivers/tty/serial/8250/8250_tegra.c b/drivers/tty/serial/8250/8250_tegra.c
+index 2f3b0075763f28db4fe7e997230f78688d1f2988..71507a623061cfcbd17adbbffa370c5a9b18d351 100644
+--- a/drivers/tty/serial/8250/8250_tegra.c
++++ b/drivers/tty/serial/8250/8250_tegra.c
+@@ -152,8 +152,19 @@ static int tegra_uart_resume(struct device *dev)
+ 
+ 	if (!uart_console(port) || console_suspend_enabled)
+ 		clk_prepare_enable(uart->clk);
+ 
++	/*
++	 * A running console keeps its IRQ across sleep. After power
++	 * loss, set_termios() would restore IER before FIFO mode and
++	 * leave the IRQ asserted with IIR reporting no interrupt.
++	 * Restore the trigger levels without flushing either FIFO.
++	 */
++	if (uart_console(port) && !console_suspend_enabled) {
++		guard(uart_port_lock_irqsave)(port);
++		serial_port_out(port, UART_FCR, port8250->fcr);
++	}
++
+ 	serial8250_resume_port(uart->line);
+ 
+ 	return 0;
+ }
