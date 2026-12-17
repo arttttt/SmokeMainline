@@ -1,0 +1,32 @@
+From ffdec806bd9ad8b159a0e20109ff019960fdbc58 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Thu, 17 Dec 2026 15:46:14 +0200
+Subject: [PATCH] ARM: dts: tegra124: Describe the AHB arbitration controller
+
+Use the Tegra124 compatible and the fallback specified by the
+existing binding so that the AHB driver can retain prefetch state
+across a warm boot.
+
+Assisted-by: LLM
+---
+ arch/arm/boot/dts/nvidia/tegra124.dtsi | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124.dtsi b/arch/arm/boot/dts/nvidia/tegra124.dtsi
+index 002acc735723880e561c48ac744679babc861db7..393e42e94415fc920f8df47ac231be77f436f76a 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124.dtsi
++++ b/arch/arm/boot/dts/nvidia/tegra124.dtsi
+@@ -374,8 +374,13 @@
+ 		compatible = "nvidia,tegra124-flowctrl";
+ 		reg = <0x0 0x60007000 0x0 0x1000>;
+ 	};
+ 
++	ahb@6000c000 {
++		compatible = "nvidia,tegra124-ahb", "nvidia,tegra30-ahb";
++		reg = <0x0 0x6000c000 0x0 0x150>;
++	};
++
+ 	actmon: actmon@6000c800 {
+ 		compatible = "nvidia,tegra124-actmon";
+ 		reg = <0x0 0x6000c800 0x0 0x400>;
+ 		interrupts = <GIC_SPI 45 IRQ_TYPE_LEVEL_HIGH>;

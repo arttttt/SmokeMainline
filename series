@@ -87,3 +87,4 @@ patches/suspend/0078-gpio-tegra124-lp0.patch
 patches/suspend/0079-serial-console-termios.patch
 patches/suspend/0080-serial-tegra-console-fifo.patch
 patches/suspend/0081-amba-tegra124-prefetch.patch
+patches/suspend/0082-arm-dts-tegra124-ahb.patch
