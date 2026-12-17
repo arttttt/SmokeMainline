@@ -1,0 +1,185 @@
+From bfbe5af71f1152044f06a0714aa38aba99653a3e Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Thu, 17 Dec 2026 14:48:18 +0200
+Subject: [PATCH] gpio: tegra: Restore outputs before Tegra124 exits pad
+ isolation
+
+A warm boot resets GPIO ownership, direction and output values. The
+pinctrl noirq resume callback can release E_DPD before the GPIO
+callback runs. Waiting for both callbacks to release the sample
+latch does not enforce the required order at the pads.
+
+Preload the saved GPIO ports in syscore resume on Tegra124 after
+a real LP0 warm boot. Keep interrupt restoration and the final
+sample release in noirq. Leave the normal port restore in place
+for aborted entry and shallower sleep states.
+
+On Mi Pad this order keeps the BCM4354 responsive across repeated
+LP0 cycles without resetting Bluetooth or reloading Wi-Fi firmware.
+Export the warm-boot predicate for modular GPIO builds.
+
+Reference: SmokeR24.1 drivers/gpio/gpio-tegra.c tegra_gpio_resume
+Reference: SmokeR24.1 drivers/pinctrl/pinctrl-tegra124.c
+
+Assisted-by: LLM
+---
+ drivers/gpio/gpio-tegra.c | 83 +++++++++++++++++++++++++++++++++------
+ drivers/soc/tegra/pmc.c   |  1 +
+ 2 files changed, 71 insertions(+), 13 deletions(-)
+
+diff --git a/drivers/gpio/gpio-tegra.c b/drivers/gpio/gpio-tegra.c
+index a6e1329b5dcc3cdce1bd740cdf937b812c32efee..7a533ca4639ed427bf70079a15f361bac6269cdc 100644
+--- a/drivers/gpio/gpio-tegra.c
++++ b/drivers/gpio/gpio-tegra.c
+@@ -23,8 +23,9 @@
+ #include <linux/pinctrl/consumer.h>
+ #include <linux/pm.h>
+ #include <linux/property.h>
+ #include <linux/seq_file.h>
++#include <linux/syscore_ops.h>
+ 
+ #include <soc/tegra/pmc.h>
+ 
+ #define GPIO_BANK(x)		((x) >> 5)
+@@ -100,8 +101,10 @@ struct tegra_gpio_info {
+ 	struct gpio_chip			gc;
+ 	u32					bank_count;
+ 	unsigned int				*irqs;
+ 	bool					lp0;
++	bool					ports_restored;
++	struct syscore				syscore;
+ };
+ 
+ static inline void tegra_gpio_writel(struct tegra_gpio_info *tgi,
+ 				     u32 val, u32 reg)
+@@ -448,8 +451,58 @@ static int tegra_gpio_populate_parent_fwspec(struct gpio_chip *chip,
+ 	return 0;
+ }
+ 
+ #ifdef CONFIG_PM_SLEEP
++static void tegra_gpio_restore_port(struct tegra_gpio_info *tgi,
++				    struct tegra_gpio_bank *bank,
++				    unsigned int p, unsigned int gpio)
++{
++	tegra_gpio_writel(tgi, bank->cnf[p], GPIO_CNF(tgi, gpio));
++
++	if (tgi->soc->debounce_supported) {
++		tegra_gpio_writel(tgi, bank->dbc_cnt[p],
++				  GPIO_DBC_CNT(tgi, gpio));
++		tegra_gpio_writel(tgi, bank->dbc_enb[p],
++				  GPIO_MSK_DBC_EN(tgi, gpio));
++	}
++
++	tegra_gpio_writel(tgi, bank->out[p], GPIO_OUT(tgi, gpio));
++	tegra_gpio_writel(tgi, bank->oe[p], GPIO_OE(tgi, gpio));
++}
++
++/*
++ * Warm boot resets GPIO ownership and output latches. Restore them while
++ * the pads are isolated, before the pinctrl noirq callback can drop E_DPD.
++ * Keep the wake IRQ configuration until the normal GPIO resume callback.
++ */
++static void tegra_gpio_syscore_resume(void *data)
++{
++	struct tegra_gpio_info *tgi = data;
++	unsigned int b, p;
++
++	if (!tgi->lp0 || !tegra124_pmc_needs_tristate())
++		return;
++
++	for (b = 0; b < tgi->bank_count; b++) {
++		struct tegra_gpio_bank *bank = &tgi->bank_info[b];
++
++		for (p = 0; p < ARRAY_SIZE(bank->oe); p++)
++			tegra_gpio_restore_port(tgi, bank, p, (b << 5) | (p << 3));
++	}
++
++	readl(tgi->regs + GPIO_CNF(tgi, 0));
++	tgi->ports_restored = true;
++}
++
++static const struct syscore_ops tegra_gpio_syscore_ops = {
++	.resume = tegra_gpio_syscore_resume,
++};
++
++static void tegra_gpio_unregister_syscore(void *data)
++{
++	unregister_syscore(data);
++}
++
+ static int tegra_gpio_resume(struct device *dev)
+ {
+ 	struct tegra_gpio_info *tgi = dev_get_drvdata(dev);
+ 	unsigned int b, p;
+@@ -459,22 +512,11 @@ static int tegra_gpio_resume(struct device *dev)
+ 
+ 		for (p = 0; p < ARRAY_SIZE(bank->oe); p++) {
+ 			unsigned int gpio = (b << 5) | (p << 3);
+ 
+-			tegra_gpio_writel(tgi, bank->cnf[p],
+-					  GPIO_CNF(tgi, gpio));
++			if (!tgi->ports_restored)
++				tegra_gpio_restore_port(tgi, bank, p, gpio);
+ 
+-			if (tgi->soc->debounce_supported) {
+-				tegra_gpio_writel(tgi, bank->dbc_cnt[p],
+-						  GPIO_DBC_CNT(tgi, gpio));
+-				tegra_gpio_writel(tgi, bank->dbc_enb[p],
+-						  GPIO_MSK_DBC_EN(tgi, gpio));
+-			}
+-
+-			tegra_gpio_writel(tgi, bank->out[p],
+-					  GPIO_OUT(tgi, gpio));
+-			tegra_gpio_writel(tgi, bank->oe[p],
+-					  GPIO_OE(tgi, gpio));
+ 			tegra_gpio_writel(tgi, bank->int_lvl[p],
+ 					  GPIO_INT_LVL(tgi, gpio));
+ 			tegra_gpio_writel(tgi, bank->int_enb[p],
+ 					  GPIO_INT_ENB(tgi, gpio));
+@@ -483,8 +525,11 @@ static int tegra_gpio_resume(struct device *dev)
+ 
+ 	if (!tgi->lp0)
+ 		return 0;
+ 
++	tgi->lp0 = false;
++	tgi->ports_restored = false;
++
+ 	/* Drain the last GPIO write before releasing the LP0 pad sample. */
+ 	readl(tgi->regs + GPIO_CNF(tgi, 0));
+ 	return tegra124_pmc_pad_restore(TEGRA124_PAD_GPIO);
+ }
+@@ -800,8 +845,20 @@ static int tegra_gpio_probe(struct platform_device *pdev)
+ 	ret = devm_gpiochip_add_data(&pdev->dev, &tgi->gc, tgi);
+ 	if (ret < 0)
+ 		return ret;
+ 
++#ifdef CONFIG_PM_SLEEP
++	if (of_machine_is_compatible("nvidia,tegra124")) {
++		tgi->syscore.ops = &tegra_gpio_syscore_ops;
++		tgi->syscore.data = tgi;
++		register_syscore(&tgi->syscore);
++		ret = devm_add_action_or_reset(&pdev->dev,
++					       tegra_gpio_unregister_syscore,
++					       &tgi->syscore);
++		if (ret)
++			return ret;
++	}
++#endif
+ 	tegra_gpio_debuginit(tgi);
+ 
+ 	return 0;
+ }
+diff --git a/drivers/soc/tegra/pmc.c b/drivers/soc/tegra/pmc.c
+index 59492131182005a31082e7df5d5626da2306942a..bf5275b2821deae84fda7b091439c9c94cad0007 100644
+--- a/drivers/soc/tegra/pmc.c
++++ b/drivers/soc/tegra/pmc.c
+@@ -3745,8 +3745,9 @@ void tegra124_pmc_warmboot(void)
+ bool tegra124_pmc_needs_tristate(void)
+ {
+ 	return tegra124_dpd.warmboot;
+ }
++EXPORT_SYMBOL_GPL(tegra124_pmc_needs_tristate);
+ 
+ static int tegra124_wake_suspend(void *data)
+ {
+ 	struct tegra_pmc *pmc = data;
