@@ -1,0 +1,140 @@
+From 7fe937e86d704d71f70451c4c47c5f181e901fb9 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Fri, 18 Dec 2026 01:49:03 +0200
+Subject: [PATCH] clk: tegra124: Restore display clock parents on first enable
+ after LP0
+
+LP0 can reset the display source to clk_m while the clock framework
+still records pll_d_out0. The repeated parent request from DRM then
+leaves the hardware at 12 MHz. On a Tegra124 tablet this stretched
+the frame period from 16.65 ms to 447.55 ms.
+
+Defer checking the two display muxes until their gates are enabled.
+CCF has enabled the requested parent by then. If the mux differs,
+reapply that parent, wait for the switch and check the result before
+the display driver releases reset (Tegra K1 TRM section 5.6.4).
+
+Use this path only for the Tegra124 DISP1/2 non-dividing clocks.
+Their parents are registered by name. Parent lookup in the atomic
+enable callback does not need a device tree provider lookup.
+
+Assisted-by: LLM
+---
+ drivers/clk/tegra/clk-periph.c   | 39 +++++++++++++++++++++++++++++++-
+ drivers/clk/tegra/clk-tegra124.c |  8 +++++++
+ drivers/clk/tegra/clk.h          |  4 ++++
+ 3 files changed, 50 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/clk/tegra/clk-periph.c b/drivers/clk/tegra/clk-periph.c
+index 6ebeaa7cb65648e77f11f2c676aa3428bc490a73..97efa02a1b867b1f959633a99ba0a4e7a71ce8af 100644
+--- a/drivers/clk/tegra/clk-periph.c
++++ b/drivers/clk/tegra/clk-periph.c
+@@ -5,6 +5,7 @@
+ 
+ #include <linux/clk.h>
+ #include <linux/clk-provider.h>
++#include <linux/delay.h>
+ #include <linux/export.h>
+ #include <linux/slab.h>
+ #include <linux/err.h>
+@@ -80,15 +81,51 @@ static int clk_periph_is_enabled(struct clk_hw *hw)
+ 	return gate_ops->is_enabled(gate_hw);
+ }
+ 
++/* Called by the SoC resume path before peripheral users can run. */
++void tegra_clk_periph_defer_parent_restore(struct clk *clk)
++{
++	if (!IS_ERR_OR_NULL(clk))
++		to_clk_periph(__clk_get_hw(clk))->restore_parent = true;
++}
++
+ static int clk_periph_enable(struct clk_hw *hw)
+ {
+ 	struct tegra_clk_periph *periph = to_clk_periph(hw);
+ 	const struct clk_ops *gate_ops = periph->gate_ops;
+ 	struct clk_hw *gate_hw = &periph->gate.hw;
++	int err, parent;
+ 
+ 	__clk_hw_set_clk(gate_hw, hw);
+ 
+-	return gate_ops->enable(gate_hw);
++	err = gate_ops->enable(gate_hw);
++	if (err || !periph->restore_parent)
++		return err;
++
++	/* The parent and module clocks must run during a source change. */
++	parent = clk_hw_get_parent_index(hw);
++	if (parent < 0) {
++		err = parent;
++		goto disable;
++	}
++
++	if (clk_periph_get_parent(hw) != parent) {
++		err = clk_periph_set_parent(hw, parent);
++		if (err)
++			goto disable;
++
++		udelay(2);
++		if (clk_periph_get_parent(hw) != parent) {
++			err = -EIO;
++			goto disable;
++		}
++	}
++
++	periph->restore_parent = false;
++	return 0;
++
++disable:
++	gate_ops->disable(gate_hw);
++	return err;
+ }
+ 
+ static void clk_periph_disable(struct clk_hw *hw)
+diff --git a/drivers/clk/tegra/clk-tegra124.c b/drivers/clk/tegra/clk-tegra124.c
+index a94b84ec2912ac41ad3da7d13f847c3d3a033d6d..8a581d132d24d29a824385796e11dc42b2e42165 100644
+--- a/drivers/clk/tegra/clk-tegra124.c
++++ b/drivers/clk/tegra/clk-tegra124.c
+@@ -1577,6 +1577,14 @@ int tegra124_car_restore_context(void)
+ 			return err;
+ 	}
+ 
++	/*
++	 * LP0 resets the display muxes to clk_m. The clock framework keeps
++	 * the parent selected by DRM, so a later clk_set_parent() may do
++	 * nothing. Wait for the display to power up before switching back.
++	 */
++	tegra_clk_periph_defer_parent_restore(clks[TEGRA124_CLK_DISP1]);
++	tegra_clk_periph_defer_parent_restore(clks[TEGRA124_CLK_DISP2]);
++
+ 	return 0;
+ }
+ 
+diff --git a/drivers/clk/tegra/clk.h b/drivers/clk/tegra/clk.h
+index 92a14f4e265aeea7f2ddfe76d91cc364dd69a9b5..ea55a5469be117cc4b7f45f1b1311f891bba4162 100644
+--- a/drivers/clk/tegra/clk.h
++++ b/drivers/clk/tegra/clk.h
+@@ -606,6 +606,7 @@ struct clk *tegra_clk_register_periph_fixed(const char *name,
+  * struct clk-periph - peripheral clock
+  *
+  * @magic:	magic number to validate type
++ * @restore_parent: reapply the clock parent on the first enable after context loss
+  * @hw:		handle between common and hardware-specific interfaces
+  * @mux:	mux clock
+  * @divider:	divider clock
+@@ -616,6 +617,7 @@ struct clk *tegra_clk_register_periph_fixed(const char *name,
+  */
+ struct tegra_clk_periph {
+ 	u32			magic;
++	bool			restore_parent;
+ 	struct clk_hw		hw;
+ 	struct clk_mux		mux;
+ 	struct tegra_clk_frac_div	divider;
+@@ -630,6 +632,8 @@ struct tegra_clk_periph {
+ 
+ #define TEGRA_CLK_PERIPH_MAGIC 0x18221223
+ 
++void tegra_clk_periph_defer_parent_restore(struct clk *clk);
++
+ struct clk *tegra_clk_register_periph(const char *name,
+ 		const char * const *parent_names, int num_parents,
+ 		struct tegra_clk_periph *periph, void __iomem *clk_base,

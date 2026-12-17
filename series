@@ -92,3 +92,4 @@ patches/suspend/0083-dt-bindings-tegra124-se.patch
 patches/suspend/0084-soc-tegra124-se-lp0.patch
 patches/suspend/0085-arm-dts-tegra124-se.patch
 patches/suspend/0086-clk-tegra124-lp0-nor.patch
+patches/suspend/0087-clk-tegra124-lp0-display.patch
