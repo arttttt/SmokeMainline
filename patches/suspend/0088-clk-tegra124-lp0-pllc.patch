@@ -1,0 +1,95 @@
+From f93e759cf92d2e5a8658fae5dcadc21bce7514c6 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Fri, 18 Dec 2026 02:14:02 +0200
+Subject: [PATCH] clk: tegra124: Restore idle PLLC configuration on LP0 resume
+
+EMC switches to PLLM_UD for LP0. The warm boot path leaves PLLC
+at the reset dividers, while CCF still remembers its previous rate.
+Requesting that same rate can skip programming the dividers and
+enable PLLC with an invalid comparison frequency.
+
+Restore M/N/P, ramp steps and the IDDQ and lock detection controls
+after the active memory clock has been checked. Do not copy status
+bits, retune a running PLL or turn on an unused clock.
+
+Reference: SmokeR24.1-kernel 711a22f8ea5e, tegra12_pllxc_clk_resume_enable()
+Reference: Tegra K1 TRM sections 5.7.23, 5.7.25 and 5.7.26
+
+Assisted-by: LLM
+---
+ drivers/clk/tegra/clk-tegra124.c | 34 ++++++++++++++++++++++++++++++++
+ 1 file changed, 34 insertions(+)
+
+diff --git a/drivers/clk/tegra/clk-tegra124.c b/drivers/clk/tegra/clk-tegra124.c
+index 8a581d132d24d29a824385796e11dc42b2e42165..0605c8a62edcde4387d889c734fbb4a60dae0e97 100644
+--- a/drivers/clk/tegra/clk-tegra124.c
++++ b/drivers/clk/tegra/clk-tegra124.c
+@@ -1304,6 +1304,11 @@ int tegra124_emc_clk_snapshot(struct tegra124_emc_clk_state *state)
+  * The fixed PLLP and oscillator must already be running when WB0
+  * hands control to Linux. Never retune a live CPU or memory parent.
+  */
++#define T124_PLLC_ENABLE		BIT(30)
++#define T124_PLLC_DIVIDERS		(GENMASK(23, 20) | GENMASK(15, 0))
++#define T124_PLLC_RAMP_STEPS		GENMASK(24, 9)
++#define T124_PLLC_CONTROL		(BIT(PLLC_IDDQ_BIT) | BIT(PLLC_MISC_LOCK_ENABLE))
++
+ #define T124_OSC_CTRL			0x050
+ #define T124_PLLP_OUTA			0x0a4
+ #define T124_PLLP_OUTB			0x0a8
+@@ -1371,6 +1376,7 @@ static const struct tegra124_lp0_periph lp0_periphs[] = {
+ 
+ static struct {
+ 	u32 osc, pllp, outa, outb, out5, policy, divider, bus;
++	u32 pllc, pllc_misc, pllc_misc2;
+ 	bool pllu;
+ 	u32 source[ARRAY_SIZE(lp0_periphs)];
+ 	u32 mask[TEGRA124_CAR_BANK_COUNT];
+@@ -1409,6 +1415,9 @@ int tegra124_car_save_context(void)
+ 
+ 	lp0_car.osc = readl(clk_base + T124_OSC_CTRL) & T124_OSC_MASK;
+ 	lp0_car.pllp = readl(clk_base + PLLP_BASE);
++	lp0_car.pllc = readl(clk_base + PLLC_BASE);
++	lp0_car.pllc_misc = readl(clk_base + PLLC_MISC);
++	lp0_car.pllc_misc2 = readl(clk_base + PLLC_MISC2);
+ 	lp0_car.pllu = readl(clk_base + PLLU_BASE) & PLL_BASE_LOCK;
+ 	if (lp0_car.pllu && (!osc_freq || IS_ERR_OR_NULL(clks[TEGRA124_CLK_PLL_U])))
+ 		return -ENODEV;
+@@ -1472,6 +1481,27 @@ static int tegra124_car_update(u32 offset, u32 mask, u32 value)
+ 	return (readl(clk_base + offset) & mask) == value ? 0 : -EIO;
+ }
+ 
++/*
++ * EMC sleeps on PLLM_UD. CCF retains the rate of the idle PLLC, so a
++ * request for the same rate after LP0 can go straight to .enable().
++ * Reinstate its divider and ramp settings while it is still off. Leave
++ * the actual power-up and lock sequence to the first consumer.
++ */
++static int tegra124_restore_idle_pllc(void)
++{
++	if ((lp0_car.pllc | readl(clk_base + PLLC_BASE)) & T124_PLLC_ENABLE)
++		return 0;
++
++	if (tegra124_car_update(PLLC_MISC, T124_PLLC_CONTROL,
++				lp0_car.pllc_misc & T124_PLLC_CONTROL) ||
++	    tegra124_car_update(PLLC_MISC2, T124_PLLC_RAMP_STEPS,
++				lp0_car.pllc_misc2 & T124_PLLC_RAMP_STEPS))
++		return -EIO;
++
++	return tegra124_car_update(PLLC_BASE, T124_PLLC_DIVIDERS,
++				   lp0_car.pllc & T124_PLLC_DIVIDERS);
++}
++
+ static int tegra124_restore_bus(void)
+ {
+ 	if ((readl(clk_base + T124_OSC_CTRL) & T124_OSC_MASK) != lp0_car.osc ||
+@@ -1541,6 +1571,10 @@ int tegra124_car_restore_context(void)
+ 	if (err)
+ 		return err;
+ 
++	err = tegra124_restore_idle_pllc();
++	if (err)
++		return err;
++
+ 	err = tegra124_car_update(T124_PLLP_OUTC, T124_PLLP_OUT5_MASK, lp0_car.out5);
+ 	if (err)
+ 		return err;
