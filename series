@@ -48,6 +48,7 @@ patches/clocks-emc/0090-clk-tegra124-emc-retry.patch
 patches/clocks-emc/0091-memory-tegra124-emc-opp.patch
 
 patches/radio/0039-arm-dts-tegra124-mocha-radio-lpo.patch
+patches/radio/0097-wifi-brcmfmac-bcm4354-kso.patch
 
 patches/power-supply/0040-power-bq24190-charge-enable.patch
 patches/power-supply/0042-power-bq27520g4-recover-ocv.patch

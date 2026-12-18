@@ -1,0 +1,42 @@
+From 02bc88669fce59f47f6c9e785bbf8987ec819cd6 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Fri, 18 Dec 2026 04:44:22 +0200
+Subject: [PATCH] wifi: brcmfmac: Let BCM4354 finish waking before retrying KSO
+
+When the first KSO read returns zero on BCM4354, polling every
+50 us can generate a burst of CMD52 requests and a command timeout
+while the chip is waking up. Both the first wake after LP0 and
+subsequent in-session wakes can take over four milliseconds.
+
+Wait one more wake interval only for the first successful zero
+read. Keep the existing fast path for a ready device, subsequent
+retries, error handling and sleep entry.
+
+Assisted-by: LLM
+---
+ .../net/wireless/broadcom/brcm80211/brcmfmac/sdio.c  | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/sdio.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/sdio.c
+index 381801af3ac9828662bf21a15c713842c84b5777..81d37322068a7ee6730adec89eac345751a90821 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/sdio.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/sdio.c
+@@ -757,7 +757,17 @@ brcmf_sdio_kso_control(struct brcmf_sdio *bus, bool on)
+ 		if (err && (err_cnt++ > BRCMF_SDIO_MAX_ACCESS_ERRORS))
+ 			break;
+ 
+-		udelay(KSO_WAIT_US);
++		/*
++		 * BCM4354 can still return zero on the first read after
++		 * waking its always-on core. Allow a second wake interval
++		 * before retrying instead of issuing CMD52s during startup.
++		 */
++		if (on && !try_cnt && !err && !rd_val &&
++		    bus->ci->chip == BRCM_CC_4354_CHIP_ID)
++			usleep_range(2000, 3000);
++		else
++			udelay(KSO_WAIT_US);
++
+ 		brcmf_sdiod_writeb(bus->sdiodev, SBSDIO_FUNC1_SLEEPCSR, wr_val,
+ 				   &err);
+ 
