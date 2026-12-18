@@ -87,9 +87,12 @@ Each row gives a concrete next check.
 
 ## Existing drivers
 
-The tablet has passed the USB control and display console checks.
-The display results cover boot only. Brightness changes and suspend/resume
-still need testing.
+The tablet passed the USB control and display console checks. On the
+[Debian development build](DEBIAN.md#estimated-battery-drain), the kernel
+completed two LP0 cycles and two `s2idle` cycles with the same GNOME
+session. The display was visible after both `s2idle` cycles. Wi-Fi lost
+its connection after the first LP0 cycle and failed to reconnect during
+the test.
 
 | Function | Downstream reference | Mainline path and current evidence |
 | --- | --- | --- |
