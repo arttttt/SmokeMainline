@@ -1,0 +1,35 @@
+From 35fde82e73c0cc2f1467f6453fe838662a6dcdfa Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Fri, 18 Dec 2026 03:45:15 +0200
+Subject: [PATCH] clk: tegra124: Restore the SE clock across LP0
+
+On Tegra124, WB0 can change CLK_SOURCE_SE while the common clock
+framework retains the rate programmed before suspend. A repeated
+request for the same rounded rate then leaves the divider untouched.
+
+On a Mi Pad the first save used PLLP at 408 MHz and a divider field
+of 4 (136 MHz). Before DMA on the next save, clk_get_rate() still
+reported 136 MHz, but the live divider field was 6 (102 MHz).
+
+Include SE in the existing LP0 peripheral table so CAR restores the
+saved mux, divider, gate and reset state before device resume. Leave
+the rate request and the entropy clock policy to the SE driver.
+
+Reference: SmokeR24.1-kernel 711a22f8ea5ef31da2881cafd50a5b53de79579a
+Assisted-by: LLM
+---
+ drivers/clk/tegra/clk-tegra124.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/drivers/clk/tegra/clk-tegra124.c b/drivers/clk/tegra/clk-tegra124.c
+index 283bc50..f744c89 100644
+--- a/drivers/clk/tegra/clk-tegra124.c
++++ b/drivers/clk/tegra/clk-tegra124.c
+@@ -1371,6 +1371,7 @@ static const struct tegra124_lp0_periph lp0_periphs[] = {
+ 	{ 0x620, TEGRA124_CLK_DSIALP, T124_PERIPH_MASK },
+ 	{ 0x624, TEGRA124_CLK_DSIBLP, T124_PERIPH_MASK },
+ 	{ 0, TEGRA124_CLK_MIPI_CAL },
++	{ 0x42c, TEGRA124_CLK_SE, T124_PERIPH_MASK },
+ 	{ 0, TEGRA124_CLK_NOR },
+ 	{ 0, TEGRA124_CLK_USBD },
+ 	{ 0x180, TEGRA124_CLK_HOST1X, T124_I2C_MASK },

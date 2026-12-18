@@ -100,3 +100,4 @@ patches/suspend/0088-clk-tegra124-lp0-pllc.patch
 patches/suspend/0092-memory-tegra124-lp0-request.patch
 patches/suspend/0093-arm-dts-mocha-default-lp0.patch
 patches/suspend/0094-arm-tegra-tlk-wb0-fallback.patch
+patches/suspend/0095-clk-tegra124-lp0-se.patch
