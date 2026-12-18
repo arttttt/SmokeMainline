@@ -48,6 +48,7 @@ patches/clocks-emc/0089-clk-tegra124-pllc-lock.patch
 patches/clocks-emc/0090-clk-tegra124-emc-retry.patch
 patches/clocks-emc/0091-memory-tegra124-emc-opp.patch
 patches/clocks-emc/0098-memory-tegra124-icc-client.patch
+patches/clocks-emc/0100-memory-tegra124-display-ptsa.patch
 
 patches/radio/0039-arm-dts-tegra124-mocha-radio-lpo.patch
 patches/radio/0097-wifi-brcmfmac-bcm4354-kso.patch

@@ -1,0 +1,287 @@
+Subject: [PATCH] memory: tegra124: Account for active display bandwidth in PTSA
+
+Use the raw peak at each DC client before the ICC fabric margin. Take
+the maximum per head because tegra DRM already includes overlapping
+windows in each vote. A ganged panel still has a single scanout.
+
+Commit after a successful EMC request. Derive DIS, DISB and the
+display contribution to RING1 from the Tegra12x 64-bit DDA model
+in NVIDIA R24.1 tegra12x_la.c. Preserve the two fixed-point rounding
+steps. Saturate rather than wrapping at the field limit. Verify the
+nine fields and roll back failed writes. Restore the original idle
+limits and rates when the last head stops.
+
+Do not take over a ring with existing reservations. Leave camera,
+CPU, global grant decrement and latency allowances to their owners.
+
+diff --git a/drivers/memory/tegra/tegra124.c b/drivers/memory/tegra/tegra124.c
+--- a/drivers/memory/tegra/tegra124.c
++++ b/drivers/memory/tegra/tegra124.c
+@@ -1147,20 +1147,28 @@
+ 
+ static int tegra124_mc_icc_set(struct icc_node *src, struct icc_node *dst)
+ {
+-	/* TODO: program PTSA */
++	/* The EMC endpoint commits display PTSA after the clock request. */
+ 	return 0;
+ }
+ 
+ static int tegra124_mc_icc_aggreate(struct icc_node *node, u32 tag, u32 avg_bw,
+ 				    u32 peak_bw, u32 *agg_avg, u32 *agg_peak)
+ {
++	const struct tegra_mc_client *client = node->data;
++
+ 	/*
+ 	 * ISO clients need to reserve extra bandwidth up-front because
+ 	 * there could be high bandwidth pressure during initial filling
+ 	 * of the client's FIFO buffers.  Secondly, we need to take into
+ 	 * account impurities of the memory subsystem.
++	 *
++	 * Keep the unscaled peak at the display leaf for PTSA. The ICC
++	 * core aggregates the original request independently at each
++	 * node, so the fabric and EMC still get the full ISO margin.
+ 	 */
+-	if (tag & TEGRA_MC_ICC_TAG_ISO)
++	if ((tag & TEGRA_MC_ICC_TAG_ISO) &&
++	    (!client || (client->swgroup != TEGRA_SWGROUP_DC &&
++			 client->swgroup != TEGRA_SWGROUP_DCB)))
+ 		peak_bw = tegra_mc_scale_percents(peak_bw, 400);
+ 
+ 	*agg_avg += avg_bw;
+diff --git a/drivers/memory/tegra/tegra124-emc.c b/drivers/memory/tegra/tegra124-emc.c
+--- a/drivers/memory/tegra/tegra124-emc.c
++++ b/drivers/memory/tegra/tegra124-emc.c
+@@ -22,6 +22,8 @@
+ #include <linux/pm_opp.h>
+ #include <linux/sort.h>
+ #include <linux/string.h>
++
++#include <dt-bindings/memory/tegra124-mc.h>
+ 
+ #include <soc/tegra/fuse.h>
+ #include <soc/tegra/mc.h>
+@@ -468,6 +470,11 @@
+ 	u32 emc_zcal_interval;
+ };
+ 
++struct tegra124_ptsa {
++	u8 dis, disb, ring;
++	u8 min, max;
++};
++
+ struct tegra_emc {
+ 	struct device *dev;
+ 
+@@ -490,6 +497,9 @@
+ 		unsigned long min_rate;
+ 		unsigned long max_rate;
+ 	} debugfs;
++
++	struct tegra124_ptsa ptsa, ptsa_idle;
++	bool display_ptsa;
+ 
+ 	struct icc_provider provider;
+ 
+@@ -1214,6 +1224,179 @@
+ 	return ERR_PTR(-EPROBE_DEFER);
+ }
+ 
++#define MC_DIS_PTSA_RATE	0x41c
++#define MC_DISB_PTSA_RATE	0x428
++#define MC_VE_PTSA_RATE		0x434
++#define MC_RING1_PTSA_RATE	0x47c
++#define MC_VE2_PTSA_RATE	0x494
++#define MC_ISP_PTSA_RATE	0x4a0
++#define MC_PTSA_MIN(rate)	((rate) + 4)
++#define MC_PTSA_MAX(rate)	((rate) + 8)
++#define MC_PTSA_RATE_MASK	GENMASK(7, 0)
++#define MC_PTSA_LIMIT_MASK	GENMASK(5, 0)
++
++/* The Tegra12x DDA uses four cycles per grant and an 8-bit accumulator. */
++static u32 tegra124_ptsa_dda(u32 fraction)
++{
++	return DIV_ROUND_UP((fraction * 10 / 4) * 256, 10000);
++}
++
++static u32 tegra124_ptsa_mbps(u32 peak)
++{
++	/* Decimal MB/s with one unit of headroom, bounded by 1067 MHz DDR. */
++	return peak ? min(peak / 1000 + 1, 1067U * 16) : 0;
++}
++
++static u8 tegra124_ptsa_display(u32 mbps)
++{
++	/*
++	 * Tegra12x 64-bit reference: 200 MB/s at 12.5 MHz DDR, 10% margin.
++	 * The display path uses a grant of 0.0467 in units of 1/10000.
++	 * Convert to thousandths before DDA quantization.
++	 */
++	return min(tegra124_ptsa_dda(467 * 11 * mbps / 20000), 255U);
++}
++
++static u8 tegra124_ptsa_ring(u32 mbps)
++{
++	/* Add half the ISO demand for the feeder. RING1 uses 0.046. */
++	u32 fraction = 46 * 11 * 3 * mbps / 4000;
++
++	return mbps ? min(tegra124_ptsa_dda(fraction) + 1, 255U) : 0;
++}
++
++static bool tegra124_ptsa_limits(struct tegra_mc *mc, u32 reg,
++				 const struct tegra124_ptsa *p)
++{
++	return (mc_readl(mc, MC_PTSA_MIN(reg)) & MC_PTSA_LIMIT_MASK) == p->min &&
++	       (mc_readl(mc, MC_PTSA_MAX(reg)) & MC_PTSA_LIMIT_MASK) == p->max;
++}
++
++static bool tegra124_ptsa_matches(struct tegra_mc *mc, const struct tegra124_ptsa *p)
++{
++	return (mc_readl(mc, MC_DIS_PTSA_RATE) & MC_PTSA_RATE_MASK) == p->dis &&
++	       (mc_readl(mc, MC_DISB_PTSA_RATE) & MC_PTSA_RATE_MASK) == p->disb &&
++	       (mc_readl(mc, MC_RING1_PTSA_RATE) & MC_PTSA_RATE_MASK) == p->ring &&
++	       tegra124_ptsa_limits(mc, MC_DIS_PTSA_RATE, p) &&
++	       tegra124_ptsa_limits(mc, MC_DISB_PTSA_RATE, p) &&
++	       tegra124_ptsa_limits(mc, MC_RING1_PTSA_RATE, p);
++}
++
++static void tegra124_ptsa_field(struct tegra_mc *mc, u32 reg, u32 mask, u32 value)
++{
++	u32 old = mc_readl(mc, reg);
++
++	if ((old & mask) != value)
++		mc_writel(mc, (old & ~mask) | value, reg);
++}
++
++static void tegra124_ptsa_set(struct tegra_mc *mc, u32 reg, u8 rate,
++			      const struct tegra124_ptsa *p)
++{
++	if (!rate)
++		tegra124_ptsa_field(mc, reg, MC_PTSA_RATE_MASK, 0);
++	tegra124_ptsa_field(mc, MC_PTSA_MIN(reg), MC_PTSA_LIMIT_MASK, p->min);
++	tegra124_ptsa_field(mc, MC_PTSA_MAX(reg), MC_PTSA_LIMIT_MASK, p->max);
++	if (rate)
++		tegra124_ptsa_field(mc, reg, MC_PTSA_RATE_MASK, rate);
++}
++
++static bool tegra124_ptsa_apply(struct tegra_mc *mc, const struct tegra124_ptsa *p)
++{
++	u32 ring = mc_readl(mc, MC_RING1_PTSA_RATE) & MC_PTSA_RATE_MASK;
++
++	/* Raise the feeder first and release it last. No EMC timing latch. */
++	if (p->ring >= ring)
++		tegra124_ptsa_set(mc, MC_RING1_PTSA_RATE, p->ring, p);
++	tegra124_ptsa_set(mc, MC_DIS_PTSA_RATE, p->dis, p);
++	tegra124_ptsa_set(mc, MC_DISB_PTSA_RATE, p->disb, p);
++	if (p->ring < ring)
++		tegra124_ptsa_set(mc, MC_RING1_PTSA_RATE, p->ring, p);
++
++	return tegra124_ptsa_matches(mc, p);
++}
++
++/* The ICC core serializes requests, including reapplication on failure. */
++static void tegra124_emc_update_ptsa(struct tegra_emc *emc)
++{
++	static const struct tegra124_ptsa reset = { .min = 0x3f, .max = 0x3f };
++	/* Signed six-bit priority range of -5 to +31. */
++	static const struct tegra124_ptsa idle = { .min = 0x3b, .max = 0x1f };
++	struct tegra124_ptsa target = idle, previous;
++	struct tegra_mc *mc = emc->mc;
++	struct icc_node *node;
++	u32 dc = 0, dcb = 0;
++
++	/* Each DRM plane vote already includes the overlapping windows. */
++	list_for_each_entry(node, &mc->provider.nodes, node_list) {
++		const struct tegra_mc_client *client = node->data;
++
++		if (!client)
++			continue;
++
++		if (node->init_peak)
++			return;
++
++		if (client->swgroup == TEGRA_SWGROUP_DC)
++			dc = max(dc, node->peak_bw);
++		else if (client->swgroup == TEGRA_SWGROUP_DCB)
++			dcb = max(dcb, node->peak_bw);
++	}
++
++	if (!dc && !dcb && !emc->ptsa.ring)
++		return;
++
++	dc = tegra124_ptsa_mbps(dc);
++	dcb = tegra124_ptsa_mbps(dcb);
++	target.dis = tegra124_ptsa_display(dc);
++	target.disb = tegra124_ptsa_display(dcb);
++	target.ring = tegra124_ptsa_ring(dc + dcb);
++
++	mutex_lock(&emc->reqs.rate_lock);
++	/* RING1 is shared. Only claim an idle ring or our own last state. */
++	if ((mc_readl(mc, MC_VE_PTSA_RATE) & MC_PTSA_RATE_MASK) ||
++	    (mc_readl(mc, MC_VE2_PTSA_RATE) & MC_PTSA_RATE_MASK) ||
++	    (mc_readl(mc, MC_ISP_PTSA_RATE) & MC_PTSA_RATE_MASK))
++		goto foreign;
++
++	if (emc->ptsa.ring) {
++		if (!tegra124_ptsa_matches(mc, &emc->ptsa))
++			goto foreign;
++		previous = emc->ptsa;
++	} else if (tegra124_ptsa_matches(mc, &reset)) {
++		previous = reset;
++	} else if (tegra124_ptsa_matches(mc, &idle)) {
++		previous = idle;
++	} else {
++		goto foreign;
++	}
++
++	/* A stopped head has no reservations to replay after warm boot. */
++	if (!emc->ptsa.ring)
++		emc->ptsa_idle = previous;
++	if (!target.ring)
++		target = emc->ptsa_idle;
++
++	if (!memcmp(&target, &previous, sizeof(target)) ||
++	    tegra124_ptsa_apply(mc, &target)) {
++		emc->ptsa = target;
++	} else {
++		bool restored = tegra124_ptsa_apply(mc, &previous);
++
++		/* Keep the accepted EMC floor even when arbitration fails. */
++		emc->display_ptsa = false;
++		dev_err(emc->dev, "PTSA readback failed, rollback %s\n",
++			restored ? "succeeded" : "failed");
++	}
++	goto unlock;
++
++foreign:
++	emc->display_ptsa = false;
++	dev_warn(emc->dev, "leaving existing PTSA reservations intact\n");
++unlock:
++	mutex_unlock(&emc->reqs.rate_lock);
++}
++
+ static int emc_icc_set(struct icc_node *src, struct icc_node *dst)
+ {
+ 	struct tegra_emc *emc = to_tegra_emc_provider(dst->provider);
+@@ -1237,6 +1420,9 @@
+ 	if (err)
+ 		return err;
+ 
++	if (emc->display_ptsa && dst->id == TEGRA_ICC_EMEM && !dst->init_peak)
++		tegra124_emc_update_ptsa(emc);
++
+ 	return 0;
+ }
+ 
+@@ -1246,6 +1432,12 @@
+ 	struct icc_node *node;
+ 	int err;
+ 
++	/* Older DTs have no MC provider or client list. */
++	emc->display_ptsa = emc->mc->provider.dev == emc->mc->dev &&
++			    emc->dram_type == DRAM_TYPE_LPDDR3 &&
++			    emc->dram_bus_width == 64 &&
++			    of_device_is_compatible(emc->dev->of_node, "nvidia,tegra124-emc") &&
++			    !of_device_is_compatible(emc->dev->of_node, "nvidia,tegra132-emc");
+ 	emc->provider.dev = emc->dev;
+ 	emc->provider.set = emc_icc_set;
+ 	emc->provider.data = &emc->provider;
