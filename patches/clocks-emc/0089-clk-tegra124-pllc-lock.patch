@@ -1,0 +1,116 @@
+From 86648abecd8bdfba4ccb673674b94fb27278d98d Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Fri, 18 Dec 2026 02:37:34 +0200
+Subject: [PATCH] clk: tegra124: Roll back a failed PLLC enable before retrying
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A PLLC lock timeout leaves ENABLE set. CCF unwinds its parent
+reference without calling the failed provider’s disable callback.
+A subsequent attempt can then succeed by checking ENABLE alone and
+switch EMC to a source that did not lock.
+
+Opt Tegra124 PLLC into lock verification. Serialize against rate
+changes, undo only an enable issued by this caller and leave an
+already enabled PLL alone if it fails to lock. Keep the existing
+behaviour for PLLX, PLLM, Tegra132 and other users.
+
+Assisted-by: LLM
+---
+ drivers/clk/tegra/clk-pll.c      | 16 ++++++++++++++--
+ drivers/clk/tegra/clk-tegra124.c |  6 +++++-
+ drivers/clk/tegra/clk.h          |  2 ++
+ 3 files changed, 21 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/clk/tegra/clk-pll.c b/drivers/clk/tegra/clk-pll.c
+index f94aedd4fb322636cee0af1a60e9e03e7ec2e50b..28d40fbf270d620696c7bde50f226cfbcf47ad48 100644
+--- a/drivers/clk/tegra/clk-pll.c
++++ b/drivers/clk/tegra/clk-pll.c
+@@ -440,21 +440,33 @@ static void pll_clk_stop_ss(struct tegra_clk_pll *pll)
+ static int clk_pll_enable(struct clk_hw *hw)
+ {
+ 	struct tegra_clk_pll *pll = to_clk_pll(hw);
++	bool verify = pll->params->flags & TEGRA_PLL_REQUIRE_LOCK;
+ 	unsigned long flags = 0;
+ 	int ret;
+ 
+-	if (clk_pll_is_enabled(hw))
++	if (!verify && clk_pll_is_enabled(hw))
+ 		return 0;
+ 
+ 	if (pll->lock)
+ 		spin_lock_irqsave(pll->lock, flags);
+ 
++	/* Never turn off a PLL that was already running on entry. */
++	if (verify && clk_pll_is_enabled(hw)) {
++		ret = clk_pll_wait_for_lock(pll);
++		goto out;
++	}
++
+ 	_clk_pll_enable(hw);
+ 
+ 	ret = clk_pll_wait_for_lock(pll);
+ 
+-	pll_clk_start_ss(pll);
++	/* CCF does not call .disable() when .enable() fails. */
++	if (ret && verify)
++		_clk_pll_disable(hw);
++	else
++		pll_clk_start_ss(pll);
+ 
++out:
+ 	if (pll->lock)
+ 		spin_unlock_irqrestore(pll->lock, flags);
+ 
+diff --git a/drivers/clk/tegra/clk-tegra124.c b/drivers/clk/tegra/clk-tegra124.c
+index 0605c8a62edcde4387d889c734fbb4a60dae0e97..283bc50454306d561e8715cb7890a36acf9c5bdb 100644
+--- a/drivers/clk/tegra/clk-tegra124.c
++++ b/drivers/clk/tegra/clk-tegra124.c
+@@ -125,6 +125,7 @@ static void __iomem *pmc_base;
+ static unsigned long osc_freq;
+ static unsigned long pll_ref_freq;
+ 
++static DEFINE_SPINLOCK(pll_c_lock);
+ static DEFINE_SPINLOCK(pll_d_lock);
+ static DEFINE_SPINLOCK(pll_e_lock);
+ static DEFINE_SPINLOCK(pll_re_lock);
+@@ -1093,7 +1094,8 @@ static void __init tegra124_pll_init(void __iomem *clk_base,
+ 
+ 	/* PLLC */
+ 	clk = tegra_clk_register_pllxc("pll_c", "pll_ref", clk_base,
+-			pmc, 0, &pll_c_params, NULL);
++			pmc, 0, &pll_c_params,
++			(pll_c_params.flags & TEGRA_PLL_REQUIRE_LOCK) ? &pll_c_lock : NULL);
+ 	clk_register_clkdev(clk, "pll_c", NULL);
+ 	clks[TEGRA124_CLK_PLL_C] = clk;
+ 
+@@ -1935,6 +1937,8 @@ static void __init tegra124_132_clock_init_post(struct device_node *np)
+  */
+ static void __init tegra124_clock_init(struct device_node *np)
+ {
++	/* A failed memory clock switch can retry the same PLLC rate. */
++	pll_c_params.flags |= TEGRA_PLL_REQUIRE_LOCK;
+ 	tegra124_132_clock_init_pre(np);
+ 	tegra_clk_apply_init_table = tegra124_clock_apply_init_table;
+ 	tegra124_132_clock_init_post(np);
+diff --git a/drivers/clk/tegra/clk.h b/drivers/clk/tegra/clk.h
+index ea55a5469be117cc4b7f45f1b1311f891bba4162..4c44c12226406de11c691a6e7c10a011e128d977 100644
+--- a/drivers/clk/tegra/clk.h
++++ b/drivers/clk/tegra/clk.h
+@@ -295,6 +295,7 @@ struct tegra_clk_pll;
+  *     it may be more accurate (especially if SDM present)
+  * TEGRA_PLLMB - PLLMB has should be treated similar to PLLM. This
+  *     flag indicated that it is PLLMB.
++ * TEGRA_PLL_REQUIRE_LOCK - Verify running PLLs and undo a failed enable
+  * TEGRA_PLL_VCO_OUT - Used to indicate that the PLL has a VCO output
+  */
+ struct tegra_clk_pll_params {
+@@ -364,6 +365,7 @@ struct tegra_clk_pll_params {
+ #define TEGRA_MDIV_NEW BIT(11)
+ #define TEGRA_PLLMB BIT(12)
+ #define TEGRA_PLL_VCO_OUT BIT(13)
++#define TEGRA_PLL_REQUIRE_LOCK BIT(14)
+ 
+ /**
+  * struct tegra_clk_pll - Tegra PLL clock

@@ -1,0 +1,327 @@
+From 3748d424f709345f55f8f0067c6d3c222f067ec3 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Fri, 18 Dec 2026 02:45:01 +0200
+Subject: [PATCH] memory: tegra124: Check the EMC switch before committing an
+ OPP
+
+The clock core does not propagate all provider errors. A failed
+second step can leave EMC on its backup parent while OPP drops
+the old voltage vote and records success.
+
+Check the parent before touching timings. A rate-gated PLLM may
+still be running at the previous frequency after a successful
+clk_set_rate(). Resolve the expected PLLC output at table load
+time to allow rounding on non-12 MHz reference clocks.
+
+Use the requested timing rather than the frequency ceiling of
+the OPP. Verify the completed timing, CAR source, divider and
+parent before completing a downscale. Leave the initial voltage
+vote and already active timings alone.
+
+Assisted-by: LLM
+---
+ drivers/clk/tegra/clk-tegra124-emc.c | 102 +++++++++++++++++++++------
+ drivers/memory/tegra/tegra124-emc.c  |  65 ++++++++++++++---
+ include/linux/clk/tegra.h            |   6 ++
+ 3 files changed, 144 insertions(+), 29 deletions(-)
+
+diff --git a/drivers/clk/tegra/clk-tegra124-emc.c b/drivers/clk/tegra/clk-tegra124-emc.c
+index 745ad598c9ea60a8a47368108ccf7df4e994c16d..1e665d3557940a72fa04b230776976079a417031 100644
+--- a/drivers/clk/tegra/clk-tegra124-emc.c
++++ b/drivers/clk/tegra/clk-tegra124-emc.c
+@@ -63,7 +63,7 @@ static const char emc_parent_clk_sources[] = {
+ };
+ 
+ struct emc_timing {
+-	unsigned long rate, parent_rate;
++	unsigned long rate, parent_rate, parent_rate_actual;
+ 	u8 parent_index;
+ 	struct clk *parent;
+ 	u32 ram_code;
+@@ -206,6 +206,45 @@ static struct tegra_emc *emc_ensure_emc_driver(struct tegra_clk_emc *tegra)
+ 	return tegra->emc;
+ }
+ 
++static u8 emc_timing_divisor(const struct emc_timing *timing)
++{
++	return timing->parent_rate / (timing->rate / 2) - 2;
++}
++
++static struct emc_timing *emc_find_timing(struct tegra_clk_emc *tegra,
++					  unsigned long rate)
++{
++	u32 ram_code = tegra_read_ram_code();
++	int i;
++
++	for (i = 0; i < tegra->num_timings; i++)
++		if (tegra->timings[i].rate == rate &&
++		    tegra->timings[i].ram_code == ram_code)
++			return &tegra->timings[i];
++
++	return NULL;
++}
++
++/* Called with the memory driver's rate requests serialized. */
++bool tegra124_clk_emc_matches(struct clk *clk, unsigned long rate)
++{
++	struct tegra_clk_emc *tegra = container_of(__clk_get_hw(clk),
++						  struct tegra_clk_emc, hw);
++	struct emc_timing *timing = emc_find_timing(tegra, rate);
++	u32 val;
++
++	if (!timing)
++		return false;
++
++	val = readl(tegra->clk_regs + CLK_SOURCE_EMC);
++	if ((val >> CLK_SOURCE_EMC_EMC_2X_CLK_SRC_SHIFT) != timing->parent_index ||
++	    (val & CLK_SOURCE_EMC_EMC_2X_CLK_DIVISOR_MASK) != emc_timing_divisor(timing))
++		return false;
++
++	return clk_get_rate(timing->parent) == timing->parent_rate_actual;
++}
++EXPORT_SYMBOL_GPL(tegra124_clk_emc_matches);
++
+ static int emc_set_timing(struct tegra_clk_emc *tegra,
+ 			  struct emc_timing *timing)
+ {
+@@ -222,11 +261,11 @@ static int emc_set_timing(struct tegra_clk_emc *tegra,
+ 		 timing->parent_rate, __clk_get_name(timing->parent));
+ 
+ 	if (emc_get_parent(&tegra->hw) == timing->parent_index &&
+-	    clk_get_rate(timing->parent) != timing->parent_rate) {
++	    clk_get_rate(timing->parent) != timing->parent_rate_actual) {
+ 		WARN_ONCE(1, "parent %s rate mismatch %lu %lu\n",
+ 			  __clk_get_name(timing->parent),
+ 			  clk_get_rate(timing->parent),
+-			  timing->parent_rate);
++			  timing->parent_rate_actual);
+ 		return -EINVAL;
+ 	}
+ 
+@@ -246,13 +285,21 @@ static int emc_set_timing(struct tegra_clk_emc *tegra,
+ 		goto out;
+ 	}
+ 
+-	div = timing->parent_rate / (timing->rate / 2) - 2;
++	/*
++	 * CLK_SET_RATE_GATE can leave a protected PLLM at its old rate
++	 * even when clk_set_rate() returned success. Keep the active
++	 * source and timings intact in that case.
++	 */
++	if (clk_get_rate(timing->parent) != timing->parent_rate_actual) {
++		err = -EIO;
++		goto unprepare;
++	}
++
++	div = emc_timing_divisor(timing);
+ 
+ 	err = tegra->prepare_timing_change(emc, timing->rate);
+-	if (err) {
+-		clk_disable_unprepare(timing->parent);
+-		goto out;
+-	}
++	if (err)
++		goto unprepare;
+ 
+ 	spin_lock_irqsave(tegra->lock, flags);
+ 
+@@ -274,7 +321,10 @@ static int emc_set_timing(struct tegra_clk_emc *tegra,
+ 	clk_disable_unprepare(tegra->prev_parent);
+ 
+ 	tegra->prev_parent = timing->parent;
++	goto out;
+ 
++unprepare:
++	clk_disable_unprepare(timing->parent);
+ out:
+ 	tegra->changing_timing = false;
+ 	return err;
+@@ -322,9 +372,8 @@ static int emc_set_rate(struct clk_hw *hw, unsigned long rate,
+ 			unsigned long parent_rate)
+ {
+ 	struct tegra_clk_emc *tegra;
+-	struct emc_timing *timing = NULL;
+-	int i, err;
+-	u32 ram_code = tegra_read_ram_code();
++	struct emc_timing *timing;
++	int err;
+ 
+ 	tegra = container_of(hw, struct tegra_clk_emc, hw);
+ 
+@@ -339,14 +388,7 @@ static int emc_set_rate(struct clk_hw *hw, unsigned long rate,
+ 	if (tegra->changing_timing)
+ 		return 0;
+ 
+-	for (i = 0; i < tegra->num_timings; i++) {
+-		if (tegra->timings[i].rate == rate &&
+-		    tegra->timings[i].ram_code == ram_code) {
+-			timing = tegra->timings + i;
+-			break;
+-		}
+-	}
+-
++	timing = emc_find_timing(tegra, rate);
+ 	if (!timing) {
+ 		pr_err("cannot switch to rate %ld without emc table\n", rate);
+ 		return -EINVAL;
+@@ -354,7 +396,7 @@ static int emc_set_rate(struct clk_hw *hw, unsigned long rate,
+ 
+ 	if (emc_parent_clk_sources[emc_get_parent(hw)] ==
+ 	    emc_parent_clk_sources[timing->parent_index] &&
+-	    clk_get_rate(timing->parent) != timing->parent_rate) {
++	    clk_get_rate(timing->parent) != timing->parent_rate_actual) {
+ 		/*
+ 		 * Parent clock source not changed but parent rate has changed,
+ 		 * need to temporarily switch to another parent
+@@ -362,7 +404,7 @@ static int emc_set_rate(struct clk_hw *hw, unsigned long rate,
+ 
+ 		struct emc_timing *backup_timing;
+ 
+-		backup_timing = get_backup_timing(tegra, i);
++		backup_timing = get_backup_timing(tegra, timing - tegra->timings);
+ 		if (!backup_timing) {
+ 			pr_err("cannot find backup timing\n");
+ 			return -EINVAL;
+@@ -423,6 +465,24 @@ static int load_one_timing_from_dt(struct tegra_clk_emc *tegra,
+ 	}
+ 
+ 	timing->parent_index = i;
++
++	/*
++	 * A 13 MHz reference yields 598 MHz for a nominal 600 MHz PLLC.
++	 * Resolve this once, before EMC starts using the parent. Rounding
++	 * an active rate-gated PLLM would just return its current rate.
++	 * The divider is always calculated from the nominal DT rate.
++	 */
++	timing->parent_rate_actual = timing->parent_rate;
++	if (emc_parent_clk_sources[i] == EMC_SRC_PLL_C) {
++		long rate = clk_round_rate(timing->parent, timing->parent_rate);
++
++		if (rate <= 0) {
++			clk_put(timing->parent);
++			return rate ?: -EINVAL;
++		}
++		timing->parent_rate_actual = rate;
++	}
++
+ 	return 0;
+ }
+ 
+diff --git a/drivers/memory/tegra/tegra124-emc.c b/drivers/memory/tegra/tegra124-emc.c
+index bb0061efb2931e513540be494d19801b9cf6dbfc..2953aa8436b4f9c949ddd12338a8fa3d50b2ef4b 100644
+--- a/drivers/memory/tegra/tegra124-emc.c
++++ b/drivers/memory/tegra/tegra124-emc.c
+@@ -1580,16 +1580,65 @@ remove_nodes:
+ 	return dev_err_probe(emc->dev, err, "failed to initialize ICC\n");
+ }
+ 
++static bool tegra124_emc_timing_active(struct tegra_emc *emc, unsigned long rate)
++{
++	return emc->last_timing.rate == rate &&
++	       tegra124_clk_emc_matches(emc->clk, rate);
++}
++
++static int tegra124_emc_config_clks(struct device *dev, struct opp_table *table,
++				    struct dev_pm_opp *opp, void *data, bool scaling_down)
++{
++	struct tegra_emc *emc = dev_get_drvdata(dev);
++	unsigned long rate;
++	int err;
++
++	/* The requested timing may be below the OPP frequency ceiling. */
++	if (data)
++		rate = *(unsigned long *)data;
++	else if (opp)
++		rate = dev_pm_opp_get_freq(opp);
++	else
++		return -EINVAL;
++
++	/* The initial voltage vote need not run a timing change at all. */
++	if ((!emc->last_timing.rate && clk_get_rate(emc->clk) == rate) ||
++	    tegra124_emc_timing_active(emc, rate))
++		return 0;
++
++	err = clk_set_rate(emc->clk, rate);
++	if (err)
++		return err;
++
++	/*
++	 * CCF can swallow a provider error, even after switching to an
++	 * intermediate parent. Only the completion callback records the
++	 * selected timing. Verify it and the live clock path before OPP
++	 * can lower the voltage or commit the new operating point.
++	 */
++	if (tegra124_emc_timing_active(emc, rate))
++		return 0;
++
++	dev_err_ratelimited(dev, "EMC timing %lu not applied (clock %lu, timing %lu)\n",
++			    rate, clk_get_rate(emc->clk), emc->last_timing.rate);
++	return -EIO;
++}
++
+ static int tegra124_emc_opp_table_init(struct tegra_emc *emc)
+ {
++	static const char * const clk_names[] = { "emc", NULL };
+ 	u32 hw_version = BIT(tegra_sku_info.soc_speedo_id);
++	struct dev_pm_opp_config config = {
++		.clk_names = clk_names,
++		.config_clks = tegra124_emc_config_clks,
++		.supported_hw = &hw_version,
++		.supported_hw_count = 1,
++	};
+ 	int opp_token, err;
+ 
+-	err = dev_pm_opp_set_supported_hw(emc->dev, &hw_version, 1);
+-	if (err < 0)
+-		return dev_err_probe(emc->dev, err, "failed to set OPP supported HW\n");
+-
+-	opp_token = err;
++	opp_token = dev_pm_opp_set_config(emc->dev, &config);
++	if (opp_token < 0)
++		return dev_err_probe(emc->dev, opp_token, "failed to configure OPP table\n");
+ 
+ 	err = dev_pm_opp_of_add_table(emc->dev);
+ 	if (err) {
+@@ -1599,7 +1648,7 @@ static int tegra124_emc_opp_table_init(struct tegra_emc *emc)
+ 		else
+ 			dev_err_probe(emc->dev, err, "failed to add OPP table\n");
+ 
+-		goto put_hw_table;
++		goto clear_config;
+ 	}
+ 
+ 	dev_info_once(emc->dev, "OPP HW ver. 0x%x, current clock rate %lu MHz\n",
+@@ -1616,8 +1665,8 @@ static int tegra124_emc_opp_table_init(struct tegra_emc *emc)
+ 
+ remove_table:
+ 	dev_pm_opp_of_remove_table(emc->dev);
+-put_hw_table:
+-	dev_pm_opp_put_supported_hw(opp_token);
++clear_config:
++	dev_pm_opp_clear_config(opp_token);
+ 
+ 	return err;
+ }
+diff --git a/include/linux/clk/tegra.h b/include/linux/clk/tegra.h
+index 3650e926e93f4472631ac52eb5885940c89c8f22..f261be83b537105fbbec8f00a20866b49f49a7bf 100644
+--- a/include/linux/clk/tegra.h
++++ b/include/linux/clk/tegra.h
+@@ -198,12 +198,18 @@ tegra20_clk_prepare_emc_mc_same_freq(struct clk *emc_clk, bool same)
+ #ifdef CONFIG_TEGRA124_CLK_EMC
+ void tegra124_clk_set_emc_callbacks(tegra124_emc_prepare_timing_change_cb *prep_cb,
+ 				    tegra124_emc_complete_timing_change_cb *complete_cb);
++bool tegra124_clk_emc_matches(struct clk *clk, unsigned long rate);
+ #else
+ static inline void
+ tegra124_clk_set_emc_callbacks(tegra124_emc_prepare_timing_change_cb *prep_cb,
+ 			       tegra124_emc_complete_timing_change_cb *complete_cb)
+ {
+ }
++
++static inline bool tegra124_clk_emc_matches(struct clk *clk, unsigned long rate)
++{
++	return false;
++}
+ #endif
+ 
+ #ifdef CONFIG_ARCH_TEGRA_210_SOC

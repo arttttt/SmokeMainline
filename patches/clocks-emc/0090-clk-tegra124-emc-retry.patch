@@ -1,0 +1,61 @@
+From b44847575ad8135ddd3dd946b0d5654449634531 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Fri, 18 Dec 2026 02:40:35 +0200
+Subject: [PATCH] clk: tegra124: Allow EMC timing changes after a failed switch
+
+An error preparing a new parent or programming its rate leaves
+changing_timing set. All later requests then look like recursion
+from the parent clock and silently return success.
+
+Clear the recursion guard at a common exit. Drop a new reference
+only if preparation succeeded. Keep the last working parent active,
+including when a switch stopped at the intermediate timing.
+
+Assisted-by: LLM
+---
+ drivers/clk/tegra/clk-tegra124-emc.c | 12 ++++++------
+ 1 file changed, 6 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/clk/tegra/clk-tegra124-emc.c b/drivers/clk/tegra/clk-tegra124-emc.c
+index 94ac24ea1e6adc37ee0debe881710a8bbca9e2f6..745ad598c9ea60a8a47368108ccf7df4e994c16d 100644
+--- a/drivers/clk/tegra/clk-tegra124-emc.c
++++ b/drivers/clk/tegra/clk-tegra124-emc.c
+@@ -237,14 +237,13 @@ static int emc_set_timing(struct tegra_clk_emc *tegra,
+ 		pr_err("cannot change parent %s rate to %ld: %d\n",
+ 		       __clk_get_name(timing->parent), timing->parent_rate,
+ 		       err);
+-
+-		return err;
++		goto out;
+ 	}
+ 
+ 	err = clk_prepare_enable(timing->parent);
+ 	if (err) {
+ 		pr_err("cannot enable parent clock: %d\n", err);
+-		return err;
++		goto out;
+ 	}
+ 
+ 	div = timing->parent_rate / (timing->rate / 2) - 2;
+@@ -252,7 +251,7 @@ static int emc_set_timing(struct tegra_clk_emc *tegra,
+ 	err = tegra->prepare_timing_change(emc, timing->rate);
+ 	if (err) {
+ 		clk_disable_unprepare(timing->parent);
+-		return err;
++		goto out;
+ 	}
+ 
+ 	spin_lock_irqsave(tegra->lock, flags);
+@@ -275,9 +274,10 @@ static int emc_set_timing(struct tegra_clk_emc *tegra,
+ 	clk_disable_unprepare(tegra->prev_parent);
+ 
+ 	tegra->prev_parent = timing->parent;
+-	tegra->changing_timing = false;
+ 
+-	return 0;
++out:
++	tegra->changing_timing = false;
++	return err;
+ }
+ 
+ /*
