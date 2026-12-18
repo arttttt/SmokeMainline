@@ -1,0 +1,532 @@
+From acfec6b517879b508ce44797e41c4413df946652 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Fri, 18 Dec 2026 04:30:16 +0200
+Subject: [PATCH] memory: tegra124: Require confirmation of EMC timing changes
+
+The CAR selector can change before the EMC handshake has completed.
+Polling failures currently only print an error, allowing the final
+timing to be recorded and the old parent to be released even when
+the new state is unknown.
+
+Clear and check the sticky completion bit, drain the CAR write,
+wait for the handshake and verify the source before applying the
+post-switch settings. Wait for the final update before publishing
+the timing. Use the same bounded polling for the preparation steps.
+
+Propagate failure through the completion callback and check the
+latched error across clk_set_rate(), which can hide provider errors.
+Block further requests before OPP, including a zero floor that
+would skip the clock callback. Do not retry a partial sequence or
+undo a mux write. Retain both sources and protect their rates after
+an unconfirmed switch until reboot. Ordinary failures before the
+sequence starts remain retryable.
+
+Adapt the other user of the shared completion callback, Tegra114,
+without changing its normal clock sequence.
+
+Assisted-by: LLM
+---
+ drivers/clk/tegra/clk-tegra124-emc.c    |  61 +++++++---
+ drivers/memory/tegra/tegra-emc-common.c |   6 +
+ drivers/memory/tegra/tegra-emc-common.h |   2 +
+ drivers/memory/tegra/tegra114-emc.c     |   8 +-
+ drivers/memory/tegra/tegra124-emc.c     | 141 ++++++++++++++----------
+ include/linux/clk/tegra.h               |   2 +-
+ 6 files changed, 143 insertions(+), 77 deletions(-)
+
+diff --git a/drivers/clk/tegra/clk-tegra124-emc.c b/drivers/clk/tegra/clk-tegra124-emc.c
+index 1e665d3557940a72fa04b230776976079a417031..2e505a17bc67ae00468d978cc47bea57ec30e7ab 100644
+--- a/drivers/clk/tegra/clk-tegra124-emc.c
++++ b/drivers/clk/tegra/clk-tegra124-emc.c
+@@ -74,6 +74,7 @@ struct tegra_clk_emc {
+ 	void __iomem *clk_regs;
+ 	struct clk *prev_parent;
+ 	bool changing_timing;
++	bool timing_failed;
+ 
+ 	struct device_node *emc_node;
+ 	struct tegra_emc *emc;
+@@ -177,12 +178,12 @@ static struct tegra_emc *emc_ensure_emc_driver(struct tegra_clk_emc *tegra)
+ {
+ 	struct platform_device *pdev;
+ 
+-	if (tegra->emc)
+-		return tegra->emc;
+-
+ 	if (!tegra->prepare_timing_change || !tegra->complete_timing_change)
+ 		return NULL;
+ 
++	if (tegra->emc)
++		return tegra->emc;
++
+ 	if (!tegra->emc_node)
+ 		return NULL;
+ 
+@@ -193,8 +194,7 @@ static struct tegra_emc *emc_ensure_emc_driver(struct tegra_clk_emc *tegra)
+ 		return NULL;
+ 	}
+ 
+-	of_node_put(tegra->emc_node);
+-	tegra->emc_node = NULL;
++	/* Keep the node for a fresh lookup if the EMC probe is retried. */
+ 
+ 	tegra->emc = platform_get_drvdata(pdev);
+ 	put_device(&pdev->dev);
+@@ -225,23 +225,24 @@ static struct emc_timing *emc_find_timing(struct tegra_clk_emc *tegra,
+ 	return NULL;
+ }
+ 
++static bool emc_timing_selected(struct tegra_clk_emc *tegra,
++				const struct emc_timing *timing)
++{
++	u32 val = readl(tegra->clk_regs + CLK_SOURCE_EMC);
++
++	return (val >> CLK_SOURCE_EMC_EMC_2X_CLK_SRC_SHIFT) == timing->parent_index &&
++	       (val & CLK_SOURCE_EMC_EMC_2X_CLK_DIVISOR_MASK) == emc_timing_divisor(timing);
++}
++
+ /* Called with the memory driver's rate requests serialized. */
+ bool tegra124_clk_emc_matches(struct clk *clk, unsigned long rate)
+ {
+ 	struct tegra_clk_emc *tegra = container_of(__clk_get_hw(clk),
+ 						  struct tegra_clk_emc, hw);
+ 	struct emc_timing *timing = emc_find_timing(tegra, rate);
+-	u32 val;
+-
+-	if (!timing)
+-		return false;
+ 
+-	val = readl(tegra->clk_regs + CLK_SOURCE_EMC);
+-	if ((val >> CLK_SOURCE_EMC_EMC_2X_CLK_SRC_SHIFT) != timing->parent_index ||
+-	    (val & CLK_SOURCE_EMC_EMC_2X_CLK_DIVISOR_MASK) != emc_timing_divisor(timing))
+-		return false;
+-
+-	return clk_get_rate(timing->parent) == timing->parent_rate_actual;
++	return timing && emc_timing_selected(tegra, timing) &&
++	       clk_get_rate(timing->parent) == timing->parent_rate_actual;
+ }
+ EXPORT_SYMBOL_GPL(tegra124_clk_emc_matches);
+ 
+@@ -269,6 +270,10 @@ static int emc_set_timing(struct tegra_clk_emc *tegra,
+ 		return -EINVAL;
+ 	}
+ 
++	/* Rewriting the same selector and divisor cannot start a handshake. */
++	if (emc_timing_selected(tegra, timing))
++		return -EALREADY;
++
+ 	tegra->changing_timing = true;
+ 
+ 	err = clk_set_rate(timing->parent, timing->parent_rate);
+@@ -298,8 +303,12 @@ static int emc_set_timing(struct tegra_clk_emc *tegra,
+ 	div = emc_timing_divisor(timing);
+ 
+ 	err = tegra->prepare_timing_change(emc, timing->rate);
+-	if (err)
++	if (err) {
++		/* Do not change another PLL after a stalled shadow update. */
++		if (err == -ETIMEDOUT)
++			tegra->timing_failed = true;
+ 		goto unprepare;
++	}
+ 
+ 	spin_lock_irqsave(tegra->lock, flags);
+ 
+@@ -312,10 +321,23 @@ static int emc_set_timing(struct tegra_clk_emc *tegra,
+ 	car_value |= CLK_SOURCE_EMC_EMC_2X_CLK_DIVISOR(div);
+ 
+ 	writel(car_value, tegra->clk_regs + CLK_SOURCE_EMC);
++	readl(tegra->clk_regs + CLK_SOURCE_EMC);
+ 
+ 	spin_unlock_irqrestore(tegra->lock, flags);
+ 
+-	tegra->complete_timing_change(emc, timing->rate);
++	err = tegra->complete_timing_change(emc, timing->rate);
++	if (err) {
++		/*
++		 * The mux write has reached CAR. Keep both sources enabled
++		 * and protect their rates for the rest of this boot. This
++		 * also stops a failed backup hop from reprogramming a PLL.
++		 */
++		tegra->timing_failed = true;
++		clk_rate_exclusive_get(tegra->prev_parent);
++		if (tegra->prev_parent != timing->parent)
++			clk_rate_exclusive_get(timing->parent);
++		goto out;
++	}
+ 
+ 	clk_hw_reparent(&tegra->hw, __clk_get_hw(timing->parent));
+ 	clk_disable_unprepare(tegra->prev_parent);
+@@ -377,6 +399,9 @@ static int emc_set_rate(struct clk_hw *hw, unsigned long rate,
+ 
+ 	tegra = container_of(hw, struct tegra_clk_emc, hw);
+ 
++	if (tegra->timing_failed)
++		return -EIO;
++
+ 	if (clk_hw_get_rate(hw) == rate)
+ 		return 0;
+ 
+@@ -625,6 +650,8 @@ void tegra124_clk_set_emc_callbacks(tegra124_emc_prepare_timing_change_cb *prep_
+ 
+ 		tegra->prepare_timing_change = prep_cb;
+ 		tegra->complete_timing_change = complete_cb;
++		if (!prep_cb)
++			tegra->emc = NULL;
+ 	}
+ }
+ EXPORT_SYMBOL_GPL(tegra124_clk_set_emc_callbacks);
+diff --git a/drivers/memory/tegra/tegra-emc-common.c b/drivers/memory/tegra/tegra-emc-common.c
+index bbe86cb4942c562d7b05989688654277916f22ae..7af1203c9a6efecd199ab4b97b5860f0fa2841d3 100644
+--- a/drivers/memory/tegra/tegra-emc-common.c
++++ b/drivers/memory/tegra/tegra-emc-common.c
+@@ -23,6 +23,7 @@ void tegra_emc_rate_requests_init(struct tegra_emc_rate_requests *reqs,
+ 
+ 	mutex_init(&reqs->rate_lock);
+ 	reqs->dev = dev;
++	reqs->rate_error = 0;
+ 
+ 	for (i = 0; i < TEGRA_EMC_RATE_TYPE_MAX; i++) {
+ 		reqs->requested_rate[i].min_rate = 0;
+@@ -44,6 +45,11 @@ static int tegra_emc_request_rate(struct tegra_emc_rate_requests *reqs,
+ 
+ 	lockdep_assert_held(&reqs->rate_lock);
+ 
++	/* A zero request can release the OPP without calling config_clks. */
++	err = READ_ONCE(reqs->rate_error);
++	if (err)
++		return err;
++
+ 	/* select minimum and maximum rates among the requested rates */
+ 	for (i = 0; i < TEGRA_EMC_RATE_TYPE_MAX; i++, req++) {
+ 		if (i == type) {
+diff --git a/drivers/memory/tegra/tegra-emc-common.h b/drivers/memory/tegra/tegra-emc-common.h
+index 9b8add05e7c4da1fecec06aa7059583754522212..d1797cd256591f16866c8e6ca8a6a156ec8f2160 100644
+--- a/drivers/memory/tegra/tegra-emc-common.h
++++ b/drivers/memory/tegra/tegra-emc-common.h
+@@ -32,6 +32,8 @@ struct tegra_emc_rate_requests {
+ 	/* Protects @requested_rate. */
+ 	struct mutex rate_lock;
+ 	struct device *dev;
++	/* Latched if the controller can no longer confirm its timings. */
++	int rate_error;
+ };
+ 
+ void tegra_emc_rate_requests_init(struct tegra_emc_rate_requests *reqs,
+diff --git a/drivers/memory/tegra/tegra114-emc.c b/drivers/memory/tegra/tegra114-emc.c
+index e50d71842d3aaeae75e8a102c7d18057f8ea50b6..679d44bd41ca9e872d245ab46f3624aeb12585f8 100644
+--- a/drivers/memory/tegra/tegra114-emc.c
++++ b/drivers/memory/tegra/tegra114-emc.c
+@@ -708,14 +708,14 @@ static int tegra114_emc_prepare_timing_change(struct tegra_emc *emc,
+ 	return 0;
+ }
+ 
+-static void tegra114_emc_complete_timing_change(struct tegra_emc *emc,
+-						unsigned long rate)
++static int tegra114_emc_complete_timing_change(struct tegra_emc *emc,
++					       unsigned long rate)
+ {
+ 	struct emc_timing *timing = tegra114_emc_find_timing(emc, rate);
+ 	struct emc_timing *last = &emc->last_timing;
+ 
+ 	if (!timing)
+-		return;
++		return -ENOENT;
+ 
+ 	/* Wait until the state machine has settled */
+ 	emc_seq_wait_clkchange(emc);
+@@ -740,6 +740,8 @@ static void tegra114_emc_complete_timing_change(struct tegra_emc *emc,
+ 	emc_seq_update_timing(emc);
+ 
+ 	emc->last_timing = *timing;
++
++	return 0;
+ }
+ 
+ /* Initialization and deinitialization */
+diff --git a/drivers/memory/tegra/tegra124-emc.c b/drivers/memory/tegra/tegra124-emc.c
+index 2953aa8436b4f9c949ddd12338a8fa3d50b2ef4b..deac648365b45d67b6c5a77745cfec77768bdac5 100644
+--- a/drivers/memory/tegra/tegra124-emc.c
++++ b/drivers/memory/tegra/tegra124-emc.c
+@@ -501,6 +501,14 @@ struct tegra_emc {
+ 	struct tegra_emc_rate_requests reqs;
+ };
+ 
++static int tegra124_emc_wait_idle(struct tegra_emc *emc, u32 mask)
++{
++	u32 status;
++
++	return readl_poll_timeout_atomic(emc->regs + EMC_STATUS, status,
++					 !(status & mask), 1, EMC_STATUS_UPDATE_TIMEOUT);
++}
++
+ #if defined(CONFIG_ARCH_TEGRA_124_SOC) && defined(CONFIG_PM_SLEEP) && \
+ 	defined(CONFIG_TEGRA124_EMC) && defined(CONFIG_TEGRA_IOMMU_SMMU)
+ /*
+@@ -602,14 +610,6 @@ static struct {
+ 	bool valid;
+ } emc_context;
+ 
+-static int tegra124_emc_wait_idle(struct tegra_emc *emc, u32 mask)
+-{
+-	u32 status;
+-
+-	return readl_poll_timeout_atomic(emc->regs + EMC_STATUS, status,
+-					 !(status & mask), 1, EMC_STATUS_UPDATE_TIMEOUT);
+-}
+-
+ /*
+  * K1 TRM 16.4.10. Only change the DSR policy here. Issuing self-refresh
+  * commands and stalling memory traffic require execution from IRAM.
+@@ -654,6 +654,8 @@ int tegra124_emc_save_context(void)
+ 		return -ENODEV;
+ 	if (emc_context.valid)
+ 		return -EBUSY;
++	if (READ_ONCE(emc->reqs.rate_error))
++		return -EIO;
+ 
+ 	err = tegra124_emc_clk_snapshot(&emc_context.clock);
+ 	if (err)
+@@ -794,53 +796,46 @@ static void emc_ccfifo_writel(struct tegra_emc *emc, u32 value,
+ 	writel(offset, emc->regs + EMC_CCFIFO_ADDR);
+ }
+ 
+-static void emc_seq_update_timing(struct tegra_emc *emc)
++/*
++ * The active and shadow settings may now disagree. In particular, another
++ * request must not overwrite a pending timing update (TRM 16.7.2).
++ * Keep the last confirmed operating point until the next boot.
++ */
++static int emc_timing_failed(struct tegra_emc *emc, const char *step, int err)
+ {
+-	unsigned int i;
+-	u32 value;
+-
+-	writel(1, emc->regs + EMC_TIMING_CONTROL);
+-
+-	for (i = 0; i < EMC_STATUS_UPDATE_TIMEOUT; ++i) {
+-		value = readl(emc->regs + EMC_STATUS);
+-		if ((value & EMC_STATUS_TIMING_UPDATE_STALLED) == 0)
+-			return;
+-		udelay(1);
+-	}
+-
+-	dev_err(emc->dev, "timing update timed out\n");
++	WRITE_ONCE(emc->reqs.rate_error, err);
++	dev_err(emc->dev,
++		"%s failed (%d), disabling EMC rate changes (int %#x, status %#x, fifo %#x)\n",
++		step, err, readl(emc->regs + EMC_INTSTATUS),
++		readl(emc->regs + EMC_STATUS), readl(emc->regs + EMC_CCFIFO_STATUS));
++	return err;
+ }
+ 
+-static void emc_seq_disable_auto_cal(struct tegra_emc *emc)
++static int emc_seq_update_timing(struct tegra_emc *emc)
+ {
+-	unsigned int i;
+-	u32 value;
+-
+-	writel(0, emc->regs + EMC_AUTO_CAL_INTERVAL);
++	int err;
+ 
+-	for (i = 0; i < EMC_STATUS_UPDATE_TIMEOUT; ++i) {
+-		value = readl(emc->regs + EMC_AUTO_CAL_STATUS);
+-		if ((value & EMC_AUTO_CAL_STATUS_ACTIVE) == 0)
+-			return;
+-		udelay(1);
+-	}
++	writel(1, emc->regs + EMC_TIMING_CONTROL);
++	err = tegra124_emc_wait_idle(emc, EMC_STATUS_TIMING_UPDATE_STALLED);
++	if (err)
++		return emc_timing_failed(emc, "timing update", err);
+ 
+-	dev_err(emc->dev, "auto cal disable timed out\n");
++	return 0;
+ }
+ 
+-static void emc_seq_wait_clkchange(struct tegra_emc *emc)
++static int emc_seq_disable_auto_cal(struct tegra_emc *emc)
+ {
+-	unsigned int i;
+ 	u32 value;
++	int err;
+ 
+-	for (i = 0; i < EMC_STATUS_UPDATE_TIMEOUT; ++i) {
+-		value = readl(emc->regs + EMC_INTSTATUS);
+-		if (value & EMC_INTSTATUS_CLKCHANGE_COMPLETE)
+-			return;
+-		udelay(1);
+-	}
++	writel(0, emc->regs + EMC_AUTO_CAL_INTERVAL);
++	err = readl_poll_timeout_atomic(emc->regs + EMC_AUTO_CAL_STATUS, value,
++					!(value & EMC_AUTO_CAL_STATUS_ACTIVE),
++					1, EMC_STATUS_UPDATE_TIMEOUT);
++	if (err)
++		return emc_timing_failed(emc, "auto calibration stop", err);
+ 
+-	dev_err(emc->dev, "clock change timed out\n");
++	return 0;
+ }
+ 
+ static struct emc_timing *tegra124_emc_find_timing(struct tegra_emc *emc,
+@@ -874,7 +869,15 @@ static int tegra124_emc_prepare_timing_change(struct tegra_emc *emc,
+ 	u32 val, val2, mask;
+ 	bool update = false;
+ 	unsigned int i;
++	int err;
+ 
++	err = READ_ONCE(emc->reqs.rate_error);
++	if (err)
++		return err;
++
++	/* The clock provider needs the callbacks before it allows clk_get(). */
++	if (IS_ERR_OR_NULL(emc->clk))
++		return -EPROBE_DEFER;
+ 	if (!timing)
+ 		return -ENOENT;
+ 
+@@ -885,8 +888,10 @@ static int tegra124_emc_prepare_timing_change(struct tegra_emc *emc,
+ 	else
+ 		dll_change = DLL_CHANGE_OFF;
+ 
+-	/* Clear CLKCHANGE_COMPLETE interrupts */
++	/* The sticky completion bit must belong to this switch. */
+ 	writel(EMC_INTSTATUS_CLKCHANGE_COMPLETE, emc->regs + EMC_INTSTATUS);
++	if (readl(emc->regs + EMC_INTSTATUS) & EMC_INTSTATUS_CLKCHANGE_COMPLETE)
++		return -EIO;
+ 
+ 	/* Disable dynamic self-refresh */
+ 	val = readl(emc->regs + EMC_CFG);
+@@ -952,16 +957,22 @@ static int tegra124_emc_prepare_timing_change(struct tegra_emc *emc,
+ 
+ 	/* Wait to settle */
+ 	if (pre_wait) {
+-		emc_seq_update_timing(emc);
++		err = emc_seq_update_timing(emc);
++		if (err)
++			return err;
+ 		udelay(pre_wait);
+ 	}
+ 
+ 	/* Program CTT_TERM control */
+ 	if (last->emc_ctt_term_ctrl != timing->emc_ctt_term_ctrl) {
+-		emc_seq_disable_auto_cal(emc);
++		err = emc_seq_disable_auto_cal(emc);
++		if (err)
++			return err;
+ 		writel(timing->emc_ctt_term_ctrl,
+ 		       emc->regs + EMC_CTT_TERM_CTRL);
+-		emc_seq_update_timing(emc);
++		err = emc_seq_update_timing(emc);
++		if (err)
++			return err;
+ 	}
+ 
+ 	/* Program burst shadow registers */
+@@ -1085,7 +1096,9 @@ static int tegra124_emc_prepare_timing_change(struct tegra_emc *emc,
+ 		emc_ccfifo_writel(emc, timing->emc_cfg_2, EMC_CFG_2);
+ 
+ 	/* Disable AUTO_CAL for clock change */
+-	emc_seq_disable_auto_cal(emc);
++	err = emc_seq_disable_auto_cal(emc);
++	if (err)
++		return err;
+ 
+ 	/* Read register to wait until programming has settled */
+ 	readl(emc->regs + EMC_INTSTATUS);
+@@ -1093,18 +1106,25 @@ static int tegra124_emc_prepare_timing_change(struct tegra_emc *emc,
+ 	return 0;
+ }
+ 
+-static void tegra124_emc_complete_timing_change(struct tegra_emc *emc,
+-						unsigned long rate)
++static int tegra124_emc_complete_timing_change(struct tegra_emc *emc,
++					       unsigned long rate)
+ {
+ 	struct emc_timing *timing = tegra124_emc_find_timing(emc, rate);
+ 	struct emc_timing *last = &emc->last_timing;
+ 	u32 val;
++	int err;
+ 
+ 	if (!timing)
+-		return;
++		return emc_timing_failed(emc, "timing lookup", -ENOENT);
+ 
+-	/* Wait until the state machine has settled */
+-	emc_seq_wait_clkchange(emc);
++	/* CAR can show the new selector before EMC completes the handshake. */
++	err = readl_poll_timeout_atomic(emc->regs + EMC_INTSTATUS, val,
++					val & EMC_INTSTATUS_CLKCHANGE_COMPLETE,
++					1, EMC_STATUS_UPDATE_TIMEOUT);
++	if (err)
++		return emc_timing_failed(emc, "clock change", err);
++	if (!tegra124_clk_emc_matches(emc->clk, rate))
++		return emc_timing_failed(emc, "clock readback", -EIO);
+ 
+ 	/* Restore AUTO_CAL */
+ 	if (timing->emc_ctt_term_ctrl != last->emc_ctt_term_ctrl)
+@@ -1143,9 +1163,13 @@ static void tegra124_emc_complete_timing_change(struct tegra_emc *emc,
+ 
+ 	/* Reprogram SEL_DPD_CTRL */
+ 	writel(timing->emc_sel_dpd_ctrl, emc->regs + EMC_SEL_DPD_CTRL);
+-	emc_seq_update_timing(emc);
++	err = emc_seq_update_timing(emc);
++	if (err)
++		return err;
+ 
+ 	emc->last_timing = *timing;
++
++	return 0;
+ }
+ 
+ /* Initialization and deinitialization */
+@@ -1593,6 +1617,10 @@ static int tegra124_emc_config_clks(struct device *dev, struct opp_table *table,
+ 	unsigned long rate;
+ 	int err;
+ 
++	err = READ_ONCE(emc->reqs.rate_error);
++	if (err)
++		return err;
++
+ 	/* The requested timing may be below the OPP frequency ceiling. */
+ 	if (data)
+ 		rate = *(unsigned long *)data;
+@@ -1607,6 +1635,8 @@ static int tegra124_emc_config_clks(struct device *dev, struct opp_table *table,
+ 		return 0;
+ 
+ 	err = clk_set_rate(emc->clk, rate);
++	if (!err)
++		err = READ_ONCE(emc->reqs.rate_error);
+ 	if (err)
+ 		return err;
+ 
+@@ -1714,6 +1744,7 @@ static int tegra124_emc_probe(struct platform_device *pdev)
+ 	emc_init(emc);
+ 
+ 	platform_set_drvdata(pdev, emc);
++	tegra_emc_rate_requests_init(&emc->reqs, &pdev->dev);
+ 
+ 	tegra124_clk_set_emc_callbacks(tegra124_emc_prepare_timing_change,
+ 				       tegra124_emc_complete_timing_change);
+@@ -1742,8 +1773,6 @@ static int tegra124_emc_probe(struct platform_device *pdev)
+ 	if (err)
+ 		return err;
+ 
+-	tegra_emc_rate_requests_init(&emc->reqs, &pdev->dev);
+-
+ 	if (IS_ENABLED(CONFIG_DEBUG_FS))
+ 		emc_debugfs_init(&pdev->dev, emc);
+ 
+diff --git a/include/linux/clk/tegra.h b/include/linux/clk/tegra.h
+index a27a41abe1ca228b7e1c6cf685af96119ae7e627..2ca2b41bb4a79941d5e521c3647aa8eba663535d 100644
+--- a/include/linux/clk/tegra.h
++++ b/include/linux/clk/tegra.h
+@@ -154,7 +154,7 @@ typedef long (tegra20_clk_emc_round_cb)(unsigned long rate,
+ 					void *arg);
+ typedef int (tegra124_emc_prepare_timing_change_cb)(struct tegra_emc *emc,
+ 						    unsigned long rate);
+-typedef void (tegra124_emc_complete_timing_change_cb)(struct tegra_emc *emc,
++typedef int (tegra124_emc_complete_timing_change_cb)(struct tegra_emc *emc,
+ 						      unsigned long rate);
+ 
+ struct tegra210_clk_emc_config {
