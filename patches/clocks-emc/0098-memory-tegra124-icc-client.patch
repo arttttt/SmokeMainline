@@ -1,0 +1,30 @@
+Subject: [PATCH] memory: tegra124: Get the ICC client from the matched node
+
+The hardware ID in a phandle is not an index into the compact client
+array. For example, DISPLAYHC has ID 16 and follows AVPCARM7R in the
+array. Using the ID as an index loses its ISO tag. Some IDs even
+exceed the number of entries.
+
+Use the descriptor installed by tegra_mc_interconnect_setup() and
+reject the internal fabric node, which has no client descriptor.
+
+diff --git a/drivers/memory/tegra/tegra124.c b/drivers/memory/tegra/tegra124.c
+--- a/drivers/memory/tegra/tegra124.c
++++ b/drivers/memory/tegra/tegra124.c
+@@ -1182,11 +1182,15 @@
+ 		if (node->id != idx)
+ 			continue;
+ 
++		/* Client IDs are sparse. Only client nodes carry a descriptor. */
++		client = node->data;
++		if (!client)
++			return ERR_PTR(-EINVAL);
++
+ 		ndata = kzalloc_obj(*ndata);
+ 		if (!ndata)
+ 			return ERR_PTR(-ENOMEM);
+ 
+-		client = &mc->soc->clients[idx];
+ 		ndata->node = node;
+ 
+ 		switch (client->swgroup) {
