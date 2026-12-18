@@ -18,16 +18,19 @@ This applies [series](series) in order in a temporary Git index and checks for
 A successful check establishes that the patches apply. Compilation and booting
 on the tablet require separate validation.
 
-Each directory under [patches/](patches/) groups a related series.
-The root [series](series) file lists every default patch in application
-order. Blank lines separate groups. A patch number is a stable identifier,
-so gaps are intentional. The builder never sorts or scans directories.
+Keep each feature in its own directory under [patches/](patches/).
+Each series starts at `0001`. To add a patch, increment the highest number
+in that directory only. Keep the numbers of existing patches when a gap
+opens. Refer to a patch by its full path or by series and local number,
+for example `display-ptsa/0001`.
 
-To extend a series, use a number above the highest one in the repository.
-Insert the path after its dependencies in `series`. For a new topic,
-create a directory and add a block to the same file. Commit the patches
-and the updated list together. Run `./build.sh --check` and also check
-`./build.sh --check --usb-console` when changing the defconfig.
+The root [series](series) file sets the application order across features.
+List each path after its dependencies and separate feature blocks with a
+blank line. The builder reads the file in order without sorting the names.
+For a new feature, add a directory and a corresponding block. Commit the
+patches and `series` together.
+
+Run `./build.sh --check` and also `./build.sh --check --usb-console` when changing the defconfig.
 
 Keep device support and driver fixes in the default series.
 `patches/public/` holds the public build's UART override. Put only
@@ -181,15 +184,15 @@ return to fastboot.
 
 The tablet ran both the offscreen pixel checks and the animated demo on
 Linux 7.3.9. The demo uses a temporary image and replaces the text console
-until stopped. All modes use the same [GK20A device tree](patches/gk20a/0016-arm-tegra-mocha-gk20a.patch)
+until stopped. All modes use the same [GK20A device tree](patches/gk20a-power/0002-arm-tegra-mocha-gk20a.patch)
 settings. Full builds include Nouveau as a module.
 
-The [FUSE clock](patches/gk20a/0012-arm-tegra124-gpu-fuse-clock.patch) stays
-[enabled while Nouveau is bound](patches/gk20a/0013-drm-nouveau-tegra-fuse-clock.patch).
-The [GPU supply patch](patches/gk20a/0015-arm-tegra-mocha-gpu-supply.patch)
+The [FUSE clock](patches/gk20a-fuse/0001-arm-tegra124-gpu-fuse-clock.patch) stays
+[enabled while Nouveau is bound](patches/gk20a-fuse/0002-drm-nouveau-tegra-fuse-clock.patch).
+The [GPU supply patch](patches/gk20a-power/0001-arm-tegra-mocha-gpu-supply.patch)
 requests SMPS45 at boot and allows 600 µs to settle on each enable. Linux
 can still turn the unused supply off about 30 seconds after late init.
-The [channel progress patch](patches/gk20a/0014-drm-nouveau-coherent-channel-progress.patch)
+The [channel progress patch](patches/nouveau-channel-sync/0001-drm-nouveau-coherent-channel-progress.patch)
 requests coherent storage for the word the CPU polls as the GPU consumes
 commands.
 
@@ -262,7 +265,7 @@ confirm a visible image. For the latter, run `mesa-stop`, `panel-cycle`,
 then `mesa-show`. Use `panel-light` and `panel-restore` separately to
 isolate the effect of brightness.
 
-In register mode the [LP855x driver](patches/panel/0011-backlight-lp855x-register-readback.patch)
+In register mode the [LP855x driver](patches/lp855x-backlight/0001-backlight-lp855x-register-readback.patch)
 reads the brightness register over I²C. A nonzero value records the controller
 setting. Check the actual light output on the panel. The GPU regulator can similarly retain a
 voltage setting while disabled. Read its state and user count together.

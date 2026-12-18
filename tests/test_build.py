@@ -186,7 +186,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual((self.repo / "series").read_text(), "patches/bad.patch\n")
 
     def test_series_depends_on_previous_patch(self):
-        second = self.repo / "patches/display/0002.patch"
+        second = self.repo / "patches/display/0001.patch"
         second.parent.mkdir()
         path = "arch/arm/configs/mocha_defconfig"
         second.write_text(f"--- a/{path}\n+++ b/{path}\n@@ -1,2 +1,3 @@\n"
@@ -194,11 +194,11 @@ class WorkflowTests(unittest.TestCase):
         original = self.cli("--check")
         order = self.repo / "series"
         first = order.read_text()
-        order.write_text(first + "\npatches/display/0002.patch\n")
+        order.write_text(first + "\npatches/display/0001.patch\n")
         modified = self.cli("--check")
         self.assertNotEqual(original["source_tree"], modified["source_tree"])
         self.assertTrue(modified["dirty"])
-        order.write_text("patches/display/0002.patch\n\n" + first)
+        order.write_text("patches/display/0001.patch\n\n" + first)
         self.cli("--check", code=4)
 
     def test_options_and_invalid_base(self):
