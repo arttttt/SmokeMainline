@@ -98,3 +98,4 @@ patches/suspend/0086-clk-tegra124-lp0-nor.patch
 patches/suspend/0087-clk-tegra124-lp0-display.patch
 patches/suspend/0088-clk-tegra124-lp0-pllc.patch
 patches/suspend/0092-memory-tegra124-lp0-request.patch
+patches/suspend/0093-arm-dts-mocha-default-lp0.patch

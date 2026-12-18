@@ -1,0 +1,28 @@
+From 7dbb1a1582d815b40d6e50b8a4d48c1313391ad5 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Fri, 18 Dec 2026 03:03:37 +0200
+Subject: [PATCH] ARM: dts: tegra124: Select LP0 by default on Mocha
+
+Use the PMC suspend mode tested with the TLK warm boot path,
+display clock restoration and EMC recovery. Select LP0 in the
+board device tree so normal and public builds use the same
+deep suspend mode.
+
+Assisted-by: LLM
+---
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index b252f8e7eeecd5965bcbcea099b0e04aa593be34..bbd891b0dce0b078fd7c71f51927e8e0ced9e6eb 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -1620,7 +1620,7 @@
+ 		interrupt-controller;
+ 		#interrupt-cells = <2>;
+ 
+-		nvidia,suspend-mode = <1>;
++		nvidia,suspend-mode = <0>;
+ 		nvidia,cpu-pwr-good-time = <500>;
+ 		nvidia,cpu-pwr-off-time = <300>;
+ 		nvidia,core-pwr-good-time = <3845 3845>;
