@@ -21,6 +21,7 @@ patches/gk20a/0016-arm-tegra-mocha-gk20a.patch
 patches/display/0017-arm-mocha-console-font.patch
 patches/display/0018-drm-tegra-dsi-firmware-stream.patch
 patches/display/0019-drm-tegra-prime-reservation.patch
+patches/display/0099-drm-tegra-scanout-votes.patch
 
 patches/gpu-devfreq/0020-drm-nouveau-gk20a-pmu-devfreq.patch
 patches/gpu-devfreq/0021-drm-nouveau-devfreq-shared-request.patch

@@ -1,0 +1,145 @@
+Subject: [PATCH] drm/tegra: Bracket scanout with the display bandwidth vote
+
+A full disable can leave the new plane mask empty. Iterate the old
+mask after a successful DC suspend, before hardware completion is
+signalled. Keep the reservation through active-to-active modesets.
+DPMS with attached planes still drops its votes. On each enable
+reserve bandwidth before starting DC. The RPM tail would otherwise
+delay the first request until after the encoder enable sequence.
+Report failures of the existing best-effort ICC requests.
+
+Exclude planes with no window coverage from the three-window overlap
+test so attaching a cursor cannot remove a real window from the peak.
+
+diff --git a/drivers/gpu/drm/tegra/dc.c b/drivers/gpu/drm/tegra/dc.c
+--- a/drivers/gpu/drm/tegra/dc.c
++++ b/drivers/gpu/drm/tegra/dc.c
+@@ -2101,6 +2101,15 @@
+ 	return -ETIMEDOUT;
+ }
+ 
++static void tegra_dc_set_bw(struct tegra_dc *dc, struct icc_path *path, u32 avg, u32 peak)
++{
++	int err = icc_set_bw(path, avg, peak);
++
++	if (err)
++		dev_err_ratelimited(dc->dev, "bandwidth request %u/%u failed: %d\n",
++				    avg, peak, err);
++}
++
+ static void
+ tegra_crtc_update_memory_bandwidth(struct drm_crtc *crtc,
+ 				   struct drm_atomic_commit *state,
+@@ -2120,24 +2129,8 @@
+ 
+ 	old_crtc_state = drm_atomic_get_old_crtc_state(state, crtc);
+ 
+-	if (!crtc->state->active) {
+-		if (!old_crtc_state->active)
+-			return;
+-
+-		/*
+-		 * When CRTC is disabled on DPMS, the state of attached planes
+-		 * is kept unchanged. Hence we need to enforce removal of the
+-		 * bandwidths from the ICC paths.
+-		 */
+-		drm_atomic_crtc_for_each_plane(plane, crtc) {
+-			tegra = to_tegra_plane(plane);
+-
+-			icc_set_bw(tegra->icc_mem, 0, 0);
+-			icc_set_bw(tegra->icc_mem_vfilter, 0, 0);
+-		}
+-
++	if (!crtc->state->active)
+ 		return;
+-	}
+ 
+ 	for_each_old_plane_in_state(old_crtc_state->state, plane,
+ 				    old_plane_state, i) {
+@@ -2160,9 +2153,8 @@
+ 		old_peak_bw = old_tegra_state->total_peak_memory_bandwidth;
+ 
+ 		/*
+-		 * See the comment related to !crtc->state->active above,
+-		 * which explains why bandwidths need to be updated when
+-		 * CRTC is turning ON.
++		 * Re-enable requests released at CRTC disable even when
++		 * DPMS preserved the plane state.
+ 		 */
+ 		if (new_avg_bw == old_avg_bw && new_peak_bw == old_peak_bw &&
+ 		    old_crtc_state->active)
+@@ -2189,12 +2181,12 @@
+ 				window = old_window;
+ 		}
+ 
+-		icc_set_bw(tegra->icc_mem, new_avg_bw, new_peak_bw);
++		tegra_dc_set_bw(dc, tegra->icc_mem, new_avg_bw, new_peak_bw);
+ 
+ 		if (tegra_plane_use_vertical_filtering(tegra, &window))
+-			icc_set_bw(tegra->icc_mem_vfilter, new_avg_bw, new_peak_bw);
++			tegra_dc_set_bw(dc, tegra->icc_mem_vfilter, new_avg_bw, new_peak_bw);
+ 		else
+-			icc_set_bw(tegra->icc_mem_vfilter, 0, 0);
++			tegra_dc_set_bw(dc, tegra->icc_mem_vfilter, 0, 0);
+ 	}
+ }
+ 
+@@ -2251,8 +2243,24 @@
+ 	spin_unlock_irq(&crtc->dev->event_lock);
+ 
+ 	err = host1x_client_suspend(&dc->client);
+-	if (err < 0)
++	if (err < 0) {
+ 		dev_err(dc->dev, "failed to suspend: %d\n", err);
++	} else if (!dc->soc->has_nvdisplay && !crtc->state->active) {
++		struct drm_crtc_state *old = drm_atomic_get_old_crtc_state(state, crtc);
++		struct drm_plane *plane;
++
++		/*
++		 * Scanout has stopped. A full disable detaches all planes
++		 * before this callback, whereas DPMS can keep them attached.
++		 * Release the paths of the old scanout in both cases.
++		 */
++		drm_atomic_crtc_state_for_each_plane(plane, old) {
++			struct tegra_plane *tegra = to_tegra_plane(plane);
++
++			tegra_dc_set_bw(dc, tegra->icc_mem, 0, 0);
++			tegra_dc_set_bw(dc, tegra->icc_mem_vfilter, 0, 0);
++		}
++	}
+ 
+ 	if (dc->has_opp_table) {
+ 		err = dev_pm_genpd_set_performance_state(dc->dev, 0);
+@@ -2279,6 +2287,12 @@
+ 		dev_err(dc->dev, "failed to resume: %d\n", err);
+ 		return;
+ 	}
++
++	/*
++	 * The RPM commit tail enables the CRTC and encoders before
++	 * atomic_begin. Reserve scanout bandwidth before starting DC.
++	 */
++	tegra_crtc_update_memory_bandwidth(crtc, state, true);
+ 
+ 	/* initialize display controller */
+ 	if (dc->syncpt) {
+@@ -2398,7 +2412,8 @@
+ {
+ 	unsigned long flags;
+ 
+-	tegra_crtc_update_memory_bandwidth(crtc, state, true);
++	if (!drm_atomic_crtc_needs_modeset(crtc->state))
++		tegra_crtc_update_memory_bandwidth(crtc, state, true);
+ 
+ 	if (crtc->state->event) {
+ 		spin_lock_irqsave(&crtc->dev->event_lock, flags);
+@@ -2540,7 +2555,8 @@
+ 		mask = tegra_plane_overlap_mask(new_state, plane_state);
+ 		overlap_mask[tegra->index] = mask;
+ 
+-		if (hweight_long(mask) != 3)
++		/* A cursor or invisible plane has no window overlap mask. */
++		if (mask && hweight_long(mask) != 3)
+ 			all_planes_overlap_simultaneously = false;
+ 	}
+ 
