@@ -1,0 +1,72 @@
+From 391abd5a618d7643c1a853be0b2a7be424ae1073 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Fri, 18 Dec 2026 03:10:06 +0200
+Subject: [PATCH] ARM: tegra: Fall back to LP1 at boot when TLK lacks WB0
+
+A missing or invalid warm boot vector prevents LP0 but does not
+prevent the TLK LP1 path from restoring the CPU through IRAM.
+Validate the shared suspend prerequisites first, then select LP1
+in both the PMC and the suspend entry path if WB0 is unavailable.
+
+Do this only at registration. A later WB0 error must abort the
+current attempt and unwind its LP0 state. Keep deep sleep disabled
+when the shared prerequisites are unavailable.
+
+Assisted-by: LLM
+---
+ arch/arm/mach-tegra/pm.c | 30 +++++++++++++++++++++++++++---
+ 1 file changed, 27 insertions(+), 3 deletions(-)
+
+diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
+index c210f5d515d7d975b939ca6080395399a1f19ea3..6056c6f3143461dfdec16a95dcd1274c33ff000d 100644
+--- a/arch/arm/mach-tegra/pm.c
++++ b/arch/arm/mach-tegra/pm.c
+@@ -876,21 +876,45 @@ void tegra_pm_init_suspend(void)
+ 
+ 	if (tegra_tlk_present()) {
+ 		bool supported = mode == TEGRA_SUSPEND_LP1;
++		const char *failure = NULL;
++		int wb0_err = 0;
+ 
+ #ifdef TEGRA124_TLK_LP0
+ 		if (mode == TEGRA_SUSPEND_LP0) {
+ 			phys_addr_t wb0;
+ 
+-			supported = !tegra_wb0_get(&wb0);
++			supported = true;
++			wb0_err = tegra_wb0_get(&wb0);
+ 		}
+ #endif
+-		if (!supported || !tegra_lp1_iram_hook() || !tegra_tlk_init_suspend()) {
++		if (!supported)
++			failure = "unsupported suspend mode";
++		else if (!tegra_lp1_iram_hook())
++			failure = "LP1 IRAM unavailable";
++		else if (!tegra_tlk_init_suspend())
++			failure = "invalid suspend ABI or IRAM layout";
++
++		if (failure) {
+ 			kfree(iram_save_addr);
+ 			iram_save_addr = NULL;
+ 			tegra_pmc_set_suspend_mode(TEGRA_SUSPEND_NONE);
+-			pr_err("Tegra TLK: suspend prerequisites unavailable\n");
++			pr_err("Tegra TLK: deep suspend disabled (%s)\n", failure);
+ 			return;
+ 		}
++
++		/*
++		 * Both modes need the TLK suspend ABI and LP1 IRAM. Only LP0
++		 * needs the bootloader's warm boot vector. Choose once, before
++		 * registering suspend ops, so all callbacks use the same mode.
++		 */
++		if (wb0_err) {
++			mode = TEGRA_SUSPEND_LP1;
++			tegra_pmc_set_suspend_mode(mode);
++			pr_warn("Tegra TLK: WB0 unavailable (%d), falling back to LP1\n",
++				wb0_err);
++		} else {
++			pr_info("Tegra TLK: selected %s for deep suspend\n", lp_state[mode]);
++		}
+ 		goto ready;
+ 	}
+ 
