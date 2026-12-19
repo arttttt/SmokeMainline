@@ -1,0 +1,237 @@
+From e222056e138dfbddcb528c2b6ae9de58e604a309 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Sat, 19 Dec 2026 03:21:28 +0200
+Subject: [PATCH] ARM: tegra: Count the Tegra124 TLK LP1 power-good delay at
+ wake PCLK
+
+An LP1 wake IRQ selects CLK_M while the HCLK and PCLK divisors
+survive. The old 32 kHz conversion gives the CPU rail 17 ticks for
+a 500 us request. On Tegra124 with a 12 MHz oscillator and PCLK
+divided by two, 60000 extra ticks delayed the return from the same
+RTC alarm by 10 ms. At that rate 17 ticks allow only about 3 us.
+
+Use the CAR divisors and the saved oscillator rate on the Tegra124
+TLK path. Pass this rate to the PMC only for the power-good timer.
+Leave the pre-wake power-off count, LP0 and LP2 unchanged. Reject
+an unavailable wake clock before changing suspend state.
+
+Jerome Berclaz identified the clock transition on Tegra30. Tegra124
+also needs the bus divisors to translate the requested interval.
+
+Link: https://lore.kernel.org/r/20261217-tegra-pmc-lp1-cpu-good-time-v2-1-c654a2177d71@proton.me
+Fixes: 9c65b8463f41 ("ARM: tegra: Use clk_m CPU on Tegra124 LP1 resume")
+---
+ arch/arm/mach-tegra/pm.c         | 23 ++++++++++++++++++-----
+ drivers/clk/tegra/clk-tegra124.c | 24 ++++++++++++++++++++++++
+ drivers/soc/tegra/pmc.c          | 16 +++++++++++++---
+ include/linux/clk/tegra.h        |  1 +
+ include/soc/tegra/pmc.h          |  7 +++++--
+ 5 files changed, 61 insertions(+), 10 deletions(-)
+
+diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
+index 6056c6f31434..4b9ee8d6faf6 100644
+--- a/arch/arm/mach-tegra/pm.c
++++ b/arch/arm/mach-tegra/pm.c
+@@ -187,7 +187,7 @@ static int tegra_sleep_cpu(unsigned long v2p)
+ 	return 0;
+ }
+ 
+-static void tegra_pm_set(enum tegra_suspend_mode mode)
++static int tegra_pm_set(enum tegra_suspend_mode mode, unsigned long wake_pclk)
+ {
+ 	u32 value;
+ 
+@@ -204,14 +204,14 @@ static void tegra_pm_set(enum tegra_suspend_mode mode)
+ 		break;
+ 	}
+ 
+-	tegra_pmc_enter_suspend_mode(mode);
++	return tegra_pmc_enter_suspend_mode(mode, wake_pclk);
+ }
+ 
+ int tegra_pm_enter_lp2(void)
+ {
+ 	int err;
+ 
+-	tegra_pm_set(TEGRA_SUSPEND_LP2);
++	tegra_pm_set(TEGRA_SUSPEND_LP2, 0);
+ 
+ 	cpu_cluster_pm_enter();
+ 	suspend_cpu_complex();
+@@ -773,6 +773,8 @@ static int tegra_suspend_enter(suspend_state_t state)
+ {
+ 	enum tegra_suspend_mode mode = tegra_pmc_get_suspend_mode();
+ 	struct tegra_pmc_suspend_state pmc;
++	unsigned long wake_pclk = 0;
++	bool traced = false;
+ 	unsigned long flags;
+ 	u32 csr;
+ 	int err;
+@@ -796,18 +798,28 @@ static int tegra_suspend_enter(suspend_state_t state)
+ 		return tegra124_lp0_enter();
+ #endif
+ 
++	if (IS_ENABLED(CONFIG_ARCH_TEGRA_124_SOC) &&
++	    mode == TEGRA_SUSPEND_LP1 && tegra_tlk_present()) {
++		wake_pclk = tegra124_lp1_wake_pclk();
++		if (!wake_pclk)
++			return -EIO;
++	}
++
+ 	flags = arch_local_save_flags();
+ 	local_fiq_disable();
+ 
+ 	tegra_pmc_save_suspend_state(&pmc);
+ 	csr = flowctrl_read_cpu_csr(0);
+-	tegra_pm_set(mode);
++	err = tegra_pm_set(mode, wake_pclk);
++	if (err)
++		goto restore;
+ 
+ 	suspend_cpu_complex();
+ 	switch (mode) {
+ 	case TEGRA_SUSPEND_LP1:
+ 		tegra_suspend_enter_lp1();
+ 		tegra_lp1_trace_begin();
++		traced = true;
+ 		break;
+ 	case TEGRA_SUSPEND_LP2:
+ 		tegra_pm_set_cpu_in_lp2();
+@@ -838,6 +850,7 @@ static int tegra_suspend_enter(suspend_state_t state)
+ 	}
+ 	restore_cpu_complex();
+ 
++restore:
+ 	if (err) {
+ 		/* Do not acknowledge additional write-one-to-clear events. */
+ 		csr &= ~(FLOW_CTRL_CSR_INTR_FLAG | FLOW_CTRL_CSR_EVENT_FLAG);
+@@ -848,7 +861,7 @@ static int tegra_suspend_enter(suspend_state_t state)
+ 
+ 	call_firmware_op(prepare_idle, TF_PM_MODE_NONE);
+ 
+-	if (mode == TEGRA_SUSPEND_LP1)
++	if (traced)
+ 		tegra_lp1_trace_end(err);
+ 
+ 	/* ARM returns a positive value if the finisher returned zero. */
+diff --git a/drivers/clk/tegra/clk-tegra124.c b/drivers/clk/tegra/clk-tegra124.c
+index f744c899ee0c..0838aef711c6 100644
+--- a/drivers/clk/tegra/clk-tegra124.c
++++ b/drivers/clk/tegra/clk-tegra124.c
+@@ -3,6 +3,7 @@
+  * Copyright (c) 2012-2014 NVIDIA CORPORATION.  All rights reserved.
+  */
+ 
++#include <linux/bitfield.h>
+ #include <linux/io.h>
+ #include <linux/clk-provider.h>
+ #include <linux/clkdev.h>
+@@ -1405,6 +1406,29 @@ static bool tegra124_lp0_parent_valid(const struct tegra124_lp0_periph *p, u32 m
+ 	}
+ }
+ 
++/*
++ * tegra30_switch_cpu_to_clk32k() selects CLK_M on a wake IRQ and
++ * clears the SCLK divider. HCLK and PCLK retain their divisors.
++ * Use the crystal rate saved at init, without taking clock locks
++ * on the last CPU. On Tegra124 CLK_M is the undivided oscillator.
++ */
++unsigned long tegra124_lp1_wake_pclk(void)
++{
++	u32 rate, hdiv, pdiv;
++
++	if (!clk_base || !osc_freq)
++		return 0;
++
++	rate = readl(clk_base + T124_SYS_RATE);
++	if (rate & (BIT(7) | BIT(3)))
++		return 0;
++
++	hdiv = FIELD_GET(GENMASK(5, 4), rate) + 1;
++	pdiv = FIELD_GET(GENMASK(1, 0), rate) + 1;
++
++	return DIV_ROUND_UP(osc_freq, hdiv * pdiv);
++}
++
+ /* Called with all secondary CPUs and DMA clients stopped, before CSITE. */
+ int tegra124_car_save_context(void)
+ {
+diff --git a/drivers/soc/tegra/pmc.c b/drivers/soc/tegra/pmc.c
+index 516640905a9e..c9ea43e79871 100644
+--- a/drivers/soc/tegra/pmc.c
++++ b/drivers/soc/tegra/pmc.c
+@@ -5700,7 +5700,8 @@ void tegra_pmc_restore_suspend_state(const struct tegra_pmc_suspend_state *state
+ 	tegra_pmc_writel(early_pmc, state->off_time, PMC_CPUPWROFF_TIMER);
+ }
+ 
+-void tegra_pmc_enter_suspend_mode(enum tegra_suspend_mode mode)
++int tegra_pmc_enter_suspend_mode(enum tegra_suspend_mode mode,
++				 unsigned long wake_pclk)
+ {
+ 	unsigned long long rate = 0;
+ 	u64 ticks;
+@@ -5722,8 +5723,15 @@ void tegra_pmc_enter_suspend_mode(enum tegra_suspend_mode mode)
+ 	if (WARN_ON_ONCE(rate == 0))
+ 		rate = 100000000;
+ 
+-	ticks = early_pmc->cpu_good_time * rate + USEC_PER_SEC - 1;
+-	do_div(ticks, USEC_PER_SEC);
++	/* An LP1 wake IRQ can change PCLK before the power-good wait. */
++	if (mode == TEGRA_SUSPEND_LP1 && wake_pclk) {
++		ticks = DIV_ROUND_UP_ULL((u64)early_pmc->cpu_good_time * wake_pclk,
++					 USEC_PER_SEC);
++		if (!ticks || ticks > U32_MAX)
++			return -ERANGE;
++	} else {
++		ticks = DIV_ROUND_UP_ULL(early_pmc->cpu_good_time * rate, USEC_PER_SEC);
++	}
+ 	tegra_pmc_writel(early_pmc, ticks, PMC_CPUPWRGOOD_TIMER);
+ 
+ 	ticks = early_pmc->cpu_off_time * rate + USEC_PER_SEC - 1;
+@@ -5734,6 +5742,8 @@ void tegra_pmc_enter_suspend_mode(enum tegra_suspend_mode mode)
+ 	value &= ~PMC_CNTRL_SIDE_EFFECT_LP0;
+ 	value |= PMC_CNTRL_CPU_PWRREQ_OE;
+ 	tegra_pmc_writel(early_pmc, value, PMC_CNTRL);
++
++	return 0;
+ }
+ #endif /* CONFIG_PM_SLEEP */
+ 
+diff --git a/include/linux/clk/tegra.h b/include/linux/clk/tegra.h
+index 2ca2b41bb4a7..a68a9b0ab444 100644
+--- a/include/linux/clk/tegra.h
++++ b/include/linux/clk/tegra.h
+@@ -201,6 +201,7 @@ struct tegra124_emc_clk_state {
+ };
+ 
+ int tegra124_emc_clk_snapshot(struct tegra124_emc_clk_state *state);
++unsigned long tegra124_lp1_wake_pclk(void);
+ int tegra124_car_save_context(void);
+ void tegra124_car_discard_context(void);
+ int tegra124_car_restore_context(void);
+diff --git a/include/soc/tegra/pmc.h b/include/soc/tegra/pmc.h
+index fdae40d8820c..5a313afd3e9b 100644
+--- a/include/soc/tegra/pmc.h
++++ b/include/soc/tegra/pmc.h
+@@ -263,7 +263,8 @@ void tegra_pmc_save_suspend_state(struct tegra_pmc_suspend_state *state);
+ void tegra_pmc_restore_suspend_state(const struct tegra_pmc_suspend_state *state);
+ enum tegra_suspend_mode tegra_pmc_get_suspend_mode(void);
+ void tegra_pmc_set_suspend_mode(enum tegra_suspend_mode mode);
+-void tegra_pmc_enter_suspend_mode(enum tegra_suspend_mode mode);
++int tegra_pmc_enter_suspend_mode(enum tegra_suspend_mode mode,
++				 unsigned long wake_pclk);
+ #else
+ static inline void
+ tegra_pmc_save_suspend_state(struct tegra_pmc_suspend_state *state)
+@@ -284,8 +285,10 @@ static inline void tegra_pmc_set_suspend_mode(enum tegra_suspend_mode mode)
+ {
+ }
+ 
+-static inline void tegra_pmc_enter_suspend_mode(enum tegra_suspend_mode mode)
++static inline int tegra_pmc_enter_suspend_mode(enum tegra_suspend_mode mode,
++					       unsigned long wake_pclk)
+ {
++	return 0;
+ }
+ #endif
+ #endif
