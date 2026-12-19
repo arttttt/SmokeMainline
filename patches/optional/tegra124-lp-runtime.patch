@@ -29,7 +29,7 @@ diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
  
  extern void tegra124_tlk_c0nc_resume(void);
  
-+static bool trial_live, trial_sleeping, trial_peer_waiting;
++static bool trial_live, trial_sleeping, trial_peer_waiting, trial_capped;
 +static int trial_peer(unsigned int cpu);
  static bool c0nc_allowed;
  static bool c0nc_failed;
@@ -39,7 +39,7 @@ diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
  	int ret = -EBUSY;
  
 -	if (c0nc_failed || !tegra124_last_cpu() || readl(tegra_cpu_lp2_mask) ||
-+	if (READ_ONCE(trial_live) || READ_ONCE(trial_sleeping) ||
++	if (READ_ONCE(trial_live) || READ_ONCE(trial_sleeping) || READ_ONCE(trial_capped) ||
 +	    READ_ONCE(trial_peer_waiting) || c0nc_failed || !tegra124_last_cpu() || readl(tegra_cpu_lp2_mask) ||
  	    readl(tegra_cpu_lp1_mask) || tegra124_irq_pending())
  		goto shallow;
@@ -61,7 +61,7 @@ diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
  	return 0;
  }
  
-@@ -1314,4 +1330,990 @@
+@@ -1314,4 +1330,1059 @@
  		.power_usage = UINT_MAX,
  	};
  }
@@ -218,6 +218,49 @@ diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
 +static u64 trial_first, trial_limit_time;
 +static u32 trial_req_mpidr, trial_g_typer;
 +static int trial_status;
++static unsigned int trial_users;
++static bool trial_broken;
++
++/* Keep a diagnostic cap in force until the caller explicitly drops it. */
++static DEFINE_MUTEX(trial_vote_lock);
++static struct freq_qos_request trial_vote;
++static struct cpufreq_policy *trial_voter;
++
++static int trial_cap(bool enable)
++{
++	int ret = 0;
++
++	mutex_lock(&trial_vote_lock);
++	if (enable) {
++		if (trial_voter) {
++			ret = -EALREADY;
++			goto out;
++		}
++		trial_voter = cpufreq_cpu_get(0);
++		if (!trial_voter) {
++			ret = -ENODEV;
++			goto out;
++		}
++		WRITE_ONCE(trial_capped, true);
++		ret = freq_qos_add_request(&trial_voter->constraints, &trial_vote,
++					   FREQ_QOS_MAX, 408000);
++		if (ret < 0) {
++			cpufreq_cpu_put(trial_voter);
++			trial_voter = NULL;
++			WRITE_ONCE(trial_capped, false);
++		}
++	} else if (trial_voter) {
++		ret = freq_qos_remove_request(&trial_vote);
++		if (ret >= 0) {
++			cpufreq_cpu_put(trial_voter);
++			trial_voter = NULL;
++			WRITE_ONCE(trial_capped, false);
++		}
++	}
++out:
++	mutex_unlock(&trial_vote_lock);
++	return ret;
++}
 +
 +
 +static void trial_mark(unsigned int reason)
@@ -264,7 +307,7 @@ diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
 +	if (ret)
 +		goto min;
 +	spin_lock_irqsave(&trial_lock, flags);
-+	if (trial_sleeping || trial_live) {
++	if (trial_sleeping || trial_live || trial_users || trial_broken) {
 +		spin_unlock_irqrestore(&trial_lock, flags);
 +		ret = -EBUSY;
 +		goto max;
@@ -291,11 +334,22 @@ diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
 +{
 +	unsigned long flags;
 +	u64 stamp;
-+	u32 car = readl(T124_CAR + T124_CCLKG_POLICY);
-+	u32 typer = readl(T124_DIST + GIC_DIST_CTR);
++	u32 car, typer;
++	s32 min_vote, max_vote;
 +
 +	cpuidle_driver_state_disabled(c0nc_driver, 1, false);
 +	spin_lock_irqsave(&trial_lock, flags);
++	car = readl(T124_CAR + T124_CCLKG_POLICY);
++	typer = readl(T124_DIST + GIC_DIST_CTR);
++	if (!trial_cpu(false) || !trial_power() || typer != trial_g_typer ||
++	    (car & LP_SRC_MASK) != LP_RUN_D)
++		trial_broken = true;
++	min_vote = freq_qos_read_value(&p->constraints, FREQ_QOS_MIN);
++	max_vote = freq_qos_read_value(&p->constraints, FREQ_QOS_MAX);
++	if (trial_broken || min < min_vote || max > max_vote ||
++	    READ_ONCE(p->cur) < min_vote || READ_ONCE(p->cur) > max_vote ||
++	    READ_ONCE(p->max) > max_vote || READ_ONCE(p->min) < min_vote)
++		status = -EIO;
 +	stamp = ktime_get_ns();
 +	trial_status = status;
 +	smp_store_release(&trial_live, false);
@@ -310,8 +364,7 @@ diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
 +
 +static int trial_request(unsigned int reason, unsigned int cpu)
 +{
-+	struct freq_qos_request cap = {};
-+	struct cpufreq_policy *p = NULL;
++	long left;
 +	unsigned long flags;
 +	unsigned int seq;
 +	bool inject;
@@ -324,10 +377,13 @@ diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
 +		WRITE_ONCE(trial_sleeping, true);
 +	if (!trial_live) {
 +		spin_unlock_irqrestore(&trial_lock, flags);
++		if (READ_ONCE(trial_broken))
++			return -EIO;
 +		return reason == EXIT_TEST ? -EAGAIN : 0;
 +	}
 +	id = trial_mpidr();
 +	begin = ktime_get_ns();
++	trial_users++;
 +	seq = trial_seq;
 +	inject = reason == EXIT_TEST || trial_mode == 13;
 +	if (reason != EXIT_TEST)
@@ -335,28 +391,31 @@ diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
 +	spin_unlock_irqrestore(&trial_lock, flags);
 +
 +	/* A separate caller applies a real MAX vote in the overlap test. */
-+	if (inject) {
-+		p = cpufreq_cpu_get(0);
-+		rc = p ? freq_qos_add_request(&p->constraints, &cap, FREQ_QOS_MAX,
-+					       408000) : -ENODEV;
++	if (inject)
++		rc = trial_cap(true);
++	if (reason == EXIT_TEST && rc <= 0) {
++		ret = rc ?: -EALREADY;
++		goto finish;
 +	}
 +	wake_up_all(&trial_wait);
-+	wait_event(trial_wait, !smp_load_acquire(&trial_live) ||
-+		   READ_ONCE(trial_seq) != seq);
-+	ret = READ_ONCE(trial_status);
++	left = wait_event_timeout(trial_wait, !smp_load_acquire(&trial_live), HZ);
++	ret = left ? READ_ONCE(trial_status) : -ETIMEDOUT;
++	if (!ret && (trial_mode == 17 || (inject && rc <= 0)))
++		ret = -EBUSY;
 +	flow = readl(T124_FLOW + T124_CLUSTER_CONTROL);
 +	car = readl(T124_CAR + T124_CCLKG_POLICY);
 +	typer = readl(T124_DIST + GIC_DIST_CTR);
-+	if (!trial_cpu(false) || (car & LP_SRC_MASK) != LP_RUN_D ||
-+	    typer != trial_g_typer)
++	if (!ret && (((trial_mpidr() & MPIDR_HWID_BITMASK) >> 8) ||
++	    (flow & 1) || (car & LP_SRC_MASK) != LP_RUN_D ||
++	    typer != trial_g_typer))
 +		ret = -EIO;
 +	pr_info("lp-pass id=%u cause=%x cpu=%u from=%08x begin=%llu pass=%llu to=%08x flow=%08x car=%08x typer=%x ret=%d vote=%d\n",
 +		seq, reason, cpu, id, begin, ktime_get_ns(), trial_mpidr(),
 +		flow, car, typer, ret, rc);
-+	if (freq_qos_request_active(&cap))
-+		freq_qos_remove_request(&cap);
-+	if (p)
-+		cpufreq_cpu_put(p);
++finish:
++	spin_lock_irqsave(&trial_lock, flags);
++	trial_users--;
++	spin_unlock_irqrestore(&trial_lock, flags);
 +	return ret;
 +}
 +
@@ -514,7 +573,8 @@ diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
 +	local_fiq_disable();
 +	h->begin = readl(IO_ADDRESS(TEGRA_TMRUS_BASE));
 +	csr = flowctrl_read_cpu_csr(0);
-+	if (!trial_cpu(how == 2) || !trial_power() || !trial_clock() ||
++	if ((how == 1 && trial_live && READ_ONCE(trial_reasons)) ||
++	    !trial_cpu(how == 2) || !trial_power() || !trial_clock() ||
 +	    readl(tegra_cpu_lp1_mask) || readl(tegra_cpu_lp2_mask) ||
 +	    (csr & (T124_FLOW_SWITCH | T124_FLOW_IMMEDIATE | FLOW_CTRL_CSR_ENABLE)))
 +		goto out;
@@ -663,7 +723,7 @@ diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
 +	};
 +	struct trial_rate r[4] = {};
 +	struct trial_limit cap = {};
-+	struct trial_hop h[2] = {};
++	static struct trial_hop h[2];
 +	struct perf_event *event;
 +	struct cpufreq_policy *p;
 +	struct clk *lp, *out, *pll, *old_lp, *dfll;
@@ -676,17 +736,22 @@ diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
 +	int restart = -1, ret = -EBUSY;
 +	bool opened = false;
 +
-+	if (kstrtouint(buf, 10, &mode) || (mode > 3 && mode < 11) || mode > 14)
++	if (kstrtouint(buf, 10, &mode) || (mode > 3 && mode < 11) || mode > 17)
 +		return -EINVAL;
 +	if ((mode > 1 && !READ_ONCE(trial_ready)) ||
 +	    ((mode == 3 || mode >= 6) && !READ_ONCE(trial_pair_ok)))
 +		return -EAGAIN;
++	if (mode == 15) {
++		ret = trial_cap(false);
++		return ret < 0 ? ret : (ssize_t)count;
++	}
 +	if (mode == 14) {
 +		ret = trial_request(EXIT_TEST, 0);
 +		return ret ?: (ssize_t)count;
 +	}
-+	if (!mutex_trylock(&trial_one))
++	if (READ_ONCE(trial_broken) || !mutex_trylock(&trial_one))
 +		return -EBUSY;
++	memset(h, 0, sizeof(h));
 +	events = mode >= 11;
 +	if (!events)
 +		pm = lock_system_sleep();
@@ -831,6 +896,8 @@ diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
 +		/* The CPUHP writer must be able to reach its BP callback. */
 +		cpus_read_unlock();
 +		held = false;
++		if (mode == 16)
++			wait_event_timeout(trial_wait, READ_ONCE(trial_reasons), HZ);
 +	}
 +	for (tries = 0; tries < 8; tries++) {
 +		if (events && READ_ONCE(trial_reasons)) {
@@ -955,6 +1022,8 @@ diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
 +			ret = -EIO;
 +	}
 +	if (events) {
++		if (restart > 0 || (stage >= 2 && restart < 0) || h[1].changed)
++			WRITE_ONCE(trial_broken, true);
 +		khz = clk_get_rate(p->clk) / 1000;
 +		floor = p->min;
 +		ceiling = p->max;
@@ -1006,7 +1075,6 @@ diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
 +release_pm:
 +	if (!events)
 +		unlock_system_sleep(pm);
-+	mutex_unlock(&trial_one);
 +	pr_info("lp-trial mode=%d stage=%u ret=%d restart=%d req=%08x/%08x mon=%u/%u reads=%u ns=%llu\n",
 +		mode, stage, ret, restart, initial, final, m, last, trial_reads, end - start);
 +	for (i = 0; i < ARRAY_SIZE(h); i++)
@@ -1035,6 +1103,7 @@ diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
 +			pr_info("lp-trial point=%u mpidr=%08x car=%08x err=%d cycles=%llu ns=%llu enabled=%llu running=%llu\n",
 +				i, r[i].mpidr, r[i].car, r[i].error, r[i].cycles,
 +				r[i].ns, r[i].enabled, r[i].running);
++	mutex_unlock(&trial_one);
 +	return ret ?: (ssize_t)count;
 +}
 +
