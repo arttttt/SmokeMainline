@@ -1,0 +1,33 @@
+From ea32ec14ceafe100095955f9f06dd93b73420606 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Sat, 19 Dec 2026 03:50:45 +0200
+Subject: [PATCH] ARM: dts: tegra124: Request the off state for Mocha CPU
+ supply in sleep
+
+SMPS123 follows CPU_PWR_REQ through ENABLE1. Forced PWM keeps
+the converter enabled when the PMIC selects its sleep setting.
+Request the off state explicitly, as configured by the Mocha
+board support in R24.1. Keep the active state, external control
+and phase assignment unchanged.
+
+The Tegra124 TLK suspend paths now count the CPU power-good
+delay at the wake clock rate on this board.
+
+Link: https://github.com/arttttt/SmokeR24.1-kernel/blob/26efd3919ceaf491b9635c33acbb772ed46c9809/arch/arm/boot/dts/tegra124-platforms/tegra124-mocha-pmic-e1736.dtsi#L199-L207
+---
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index bbd891b0dce0..5d30f20cab66 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -1463,7 +1463,7 @@
+ 						regulator-always-on;
+ 						regulator-boot-on;
+ 						ti,roof-floor = <1>;
+-						ti,mode-sleep = <3>;
++						ti,mode-sleep = <0>;
+ 					};
+ 
+ 					vdd_gpu: smps45 {
