@@ -3,3 +3,7 @@
 __pycache__/
 *.pyc
 .DS_Store
+
+# Local NVIDIA Tegra K1 reference manual and text extraction
+TegraK1_TRM_DP06905001*.pdf
+trm.txt
