@@ -1,126 +1,77 @@
-# Mi Pad driver support
+# Mi Pad hardware support
 
-This file tracks which Tegra124 and Mi Pad functions need new kernel code,
-which have an upstream implementation to adapt, and which have run on the
-tablet. Start with the [open driver gaps](#open-driver-gaps) when choosing
-a patch. Check the [existing drivers](#existing-drivers) before starting a port.
+These results cover the [development branch](series) on the Xiaomi Mi Pad
+(`mocha`). The [public image](INSTALL.md) may include an older kernel.
 
-| Source | What it establishes |
-| --- | --- |
-| [NVIDIA Tegra K1 Technical Reference Manual](https://developer.nvidia.com/embedded/tegra-k1-reference) · DP-06905-001, v03p, 15 October 2014 | Chapter 5 covers clocks and resets, chapter 8 describes LP0 and LP1, and chapter 9 defines the PMC registers. Cite the section and register name in patches. Registered developers can download the manual from NVIDIA. Keep the PDF and extracted text local. |
-| [Linux 7.3.9](https://github.com/arttttt/SmokeMainline/blob/d88db0afbbce4f1e9d73fcd16ec4ed872b6a5bc5/arch/arm/boot/dts/nvidia/tegra124.dtsi) · [Mi Pad DTS](https://github.com/arttttt/SmokeMainline/blob/d88db0afbbce4f1e9d73fcd16ec4ed872b6a5bc5/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts) | Baseline from [kernel.lock](kernel.lock). A device tree node or schema alone does not establish driver support. |
-| [SmokeR24.1](https://github.com/arttttt/SmokeR24.1-kernel/blob/ab205e8e377d892bcc24982de8aa510f8ca33546/arch/arm/boot/dts/tegra124-mocha.dts) · [camera wiring](https://github.com/arttttt/SmokeR24.1-kernel/blob/ab205e8e377d892bcc24982de8aa510f8ca33546/arch/arm/boot/dts/tegra124-platforms/tegra124-mocha-camera-mc.dtsi) | Downstream hardware reference at `ab205e8e377d`. This tree includes board-specific work alongside NVIDIA drivers. |
-| [TPS65913 and TPS65914 Register Mapping](Documentation/hardware/TPS65913-TPS65914-SWCU132.pdf) · Texas Instruments SWCU132, May 2013 · [Original PDF](https://e2e.ti.com/cfs-file/__key/communityserver-discussions-components-files/196/swcu132.pdf#page=35) · [TI terms](https://www.ti.com/en-us/legal/terms-conditions/terms-of-use) | Table 1-43 (p. 35) covers `SMPS45_CTRL` for `vdd_gpu`. Use the [Mi Pad Palmas client](https://github.com/arttttt/SmokeMainline/blob/d88db0afbbce4f1e9d73fcd16ec4ed872b6a5bc5/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts#L1220-L1223) at `0x58` (the guide lists `0x48`). Register `0x28` reports the current mode in bits 5–4 and the configured sleep and active modes in bits 3–2 and 1–0. It does not measure voltage. |
-| [Earlier mainline port](https://github.com/Insei/linux/blob/be57de5fc4052996f0efa5c11b29b0aeb70ccd4f/arch/arm/boot/dts/tegra124-mocha.dts) | Prior experiments on this board. Compare the wiring and driver assumptions with both trees. |
-| [SmokeMainline USB build](https://github.com/arttttt/SmokeMainline/commit/de5c068a1187e6b9c15a67de8f1f1b29292ffb86) | Two temporary boots of `7.3.9-smoke-cb33953f38b5`. Four CPUs online, diagnostic init running, USB commands working. |
-| [First display build](https://github.com/arttttt/SmokeMainline/commit/c2dc8ec2d4e160d5f775a65628c85bdb89df8b72) | `7.3.9-smoke-2a928e1137f5` showed readable text on both halves. The second DSI controller timed out during calibration on all three boots. |
-| [Pad mapping alone](https://github.com/arttttt/SmokeMainline/commit/d118466af47e49fa0cce670c574315748e8e0784) | `7.3.9-smoke-1d863d752a18` cleared the timeout on two boots. On the second boot the screen was dark despite a registered framebuffer and a connected DSI panel. Loading the first display build restored the text. |
-| [Pad mapping and DSI bias](https://github.com/arttttt/SmokeMainline/commit/224293f752ee67e05f1a0a207d64c03718794bf6) | One boot of `7.3.9-smoke-28aeac512d33` with the same DTB showed readable text on both halves without a calibration error. USB reported four CPUs online and a 1536 × 2048 framebuffer. The 96 × 64 console appeared 404 ms after DRM initialization. |
-| [Nouveau stage trace](https://github.com/arttttt/SmokeMainline/commit/c02cd5f2cf3195dcc1058e69abf5a23378864323) | On `7.3.9-smoke-0c86d18602ee` the first 128 KiB instance allocation timed out in `gf100_ltc_flush`. The [Tegra FUSE clock discussion](https://lists.openwall.net/linux-kernel/2026/10/16/2362) suggested checking this clock before GPU power-up. |
-| [GPU test build](https://github.com/arttttt/SmokeMainline/commit/14c417a0cf8c83cfb09d74c27840247058602174) | Two boots of `7.3.9-smoke-ac76a8bd1fa9` passed both pixel checks. Later, the [live demo](https://github.com/arttttt/SmokeMainline/commit/e1dd728659c611fa2c729b9093f8bcb6205be3f0) on this kernel completed over 4,000 flips. One boot had a dark console despite an enabled DSI connector and reported brightness 31. Later runs isolated panel startup from rendering progress. |
-| [Channel progress](https://github.com/arttttt/SmokeMainline/commit/3666de033e9b596c222d05f37769fed0cac74bf5) | After 40 earlier `nv50cal_space: -110` reports, two runs completed 2,703 and 5,864 flips. The longest interval was 50 ms in each run, with no repeats of the timeout. One run had a dark panel. |
-| [Brightness readback](https://github.com/arttttt/SmokeMainline/commit/05f3675aa6217a1c4e12b38282fffed684f10a5b) | KMS counted 2,825 flips on a dark screen. With brightness held at 31, `panel-cycle` restored motion on both halves. LP8556 read back 31 → 0 → 31. |
-| [GK20A power](https://github.com/arttttt/SmokeMainline/commit/4e16de1422761cdcaede64c992752f3c3d4fc15a) | Four probe stalls preceded Mesa, including one on the earlier panel driver. Two boots with early SMPS45 activation reached Nouveau. With a 600 µs enable delay alone, a late probe succeeded after the unused rail switched off. The test did not isolate the cause of every stall. |
-| [Sharp handoff and GK20A](https://github.com/arttttt/SmokeMainline/commit/cb48319f8f145c9150fbabab31a81ac0e6d3390c) | On `7.3.9-smoke-92c58246fb38`, both an early probe and a probe after the GPU supply turned off passed both pixel checks. The panel driver detected active bias supplies on both boots. On the second boot, both halves showed the scene at 31/255 without manual blanking. A full power-off remains untested. |
-| [Debian on eMMC](DEBIAN.md) | With [the block device check](https://github.com/arttttt/SmokeMainline/commit/9ad26640bd5b1f559b759a8b613612279ec70a6e), kernel `7.3.9-smoke-dd57505cff7e` started Debian 13 armhf both from a temporary boot image and from the installed boot partition. The USB ECM interface provided SSH. systemd reported a 30-second hardware watchdog. |
-| [Weston](rootfs/files/usr/local/sbin/smoke-weston) | Weston 14.0.2 used EGL 1.5, OpenGL ES 3.2 and Mesa 26.3.2 with renderer `tegra`. Both Weston and `weston-simple-egl` had the GK20A render node open. The client loaded Debian Mesa 25.0.7. The rotating triangle was visible. [Scale 2](rootfs/files/etc/xdg/weston/weston.ini) yields 768 × 1024 logical pixels at 1536 × 2048, 60 Hz. |
-| [GNOME and Mesa](DEBIAN.md#native-gnome-shell) | With Linux 7.3.9 unchanged, GNOME Shell 48.7 produced `DATA_ERROR 0000009c` on Debian Mesa 25.0.7. Mesa 26.3.2 with !45355 stopped those messages. The [SmokeMesa series](https://github.com/arttttt/SmokeMesa/blob/patches/series) fixes GART slab visibility, supports explicit NVIDIA block-linear aliases and preserves clipped clears. The resulting GNOME session used the GK20A render node. Linear stencil remains unsupported. |
-| Touch input | Four corners, center and a diagonal confirmed orientation on the tested maXTouch unit. Weston delivered five touch sequences to an application. GNOME accepted the overview gesture. Other sensor profiles remain unverified. |
-| [PRIME import](patches/prime-import/0001-drm-tegra-prime-reservation.patch) | Tegra now shares the dma-buf reservation with its exporter so DRM can wait for GPU writes. In the [direct KMS test](DEBIAN.md#pixel-and-synchronization-checks), 2 of 480 flips on the previous kernel completed while the writer fence was still pending. The patched kernel had 0 of 480. The same issue was [reported on Tegra X1](https://lore-kernel.gnuweeb.org/dri-devel/20261211132939.190237-1-manu4.2012%40gmail.com/). Visible artifacts during GNOME gestures still need a panel check. |
-| Sharp startup regression | The panel stayed dark on two temporary boots despite active bias detection. In one case even a colored console pattern was invisible before starting Nouveau. Blanking and unblanking restored the picture with brightness 31. The installed image also showed a readable console on a separate boot. This does not isolate a boot method as the cause. |
-| [Initial DSI handoff experiment](https://github.com/arttttt/SmokeMainline/commit/41a74f59313bc0e1b964c9d3dbd206e5adfaf48d) | On `7.3.9-smoke-53f032892269` the first powered DSI host was detected. Disconnecting video before calibration still left the panel dark. Cycling only LP8556 from 31 to 0 and back with DSI active did not restore the test pattern. |
-| [DC stop request](https://github.com/arttttt/SmokeMainline/commit/37f4c17d45ce2861d70566bf2aed9debfabc8f76) | With the same DTB, kernel config and init as [the control](https://github.com/arttttt/SmokeMainline/commit/ee233b127a4776b924d71f903f45945353d53818), `7.3.9-smoke-c486775ad866` cleared `GENERAL_ACT_REQ` before calibration on two boots. A temporary boot displayed console stripes on both halves. The installed boot showed Weston at scale 2, also on both halves. Neither run needed a manual blank. The control was visible once too. More boots are needed to measure reliability. |
+[Battery drain](#estimated-battery-drain) · [Hardware references](#hardware-references)
 
-## Frame timing at display startup
-
-There are two distinct synchronization points in the reference code.
-
-* [Mocha requests a flip when registering fbdev](https://github.com/arttttt/SmokeR24.1-kernel/blob/ab205e8e377d892bcc24982de8aa510f8ca33546/arch/arm/boot/dts/tegra124-mocha.dts#L125).
-  The [framebuffer registration](https://github.com/arttttt/SmokeR24.1-kernel/blob/ab205e8e377d892bcc24982de8aa510f8ca33546/drivers/video/tegra/fb.c#L1135-L1140)
-  waits for the pending window update. In continuous mode the
-  [frame-end handler](https://github.com/arttttt/SmokeR24.1-kernel/blob/ab205e8e377d892bcc24982de8aa510f8ca33546/drivers/video/tegra/dc/dc.c#L4325-L4346)
-  calls [the window completion check](https://github.com/arttttt/SmokeR24.1-kernel/blob/ab205e8e377d892bcc24982de8aa510f8ca33546/drivers/video/tegra/dc/window.c#L1292-L1328).
-* During [full DSI initialization](https://github.com/arttttt/SmokeR24.1-kernel/blob/ab205e8e377d892bcc24982de8aa510f8ca33546/drivers/video/tegra/dc/dsi.c#L2846-L2859),
-  the [stop sequence](https://github.com/arttttt/SmokeR24.1-kernel/blob/ab205e8e377d892bcc24982de8aa510f8ca33546/drivers/video/tegra/dc/dsi.c#L1831-L1847)
-  checks when the DC consumes the stop request, with a two-frame timeout.
-  [The already initialized path](https://github.com/arttttt/SmokeR24.1-kernel/blob/ab205e8e377d892bcc24982de8aa510f8ca33546/drivers/video/tegra/dc/dsi.c#L4276-L4341)
-  can keep the existing stream and recalibrate pads.
-
-[The DSI handoff patch](patches/dsi-handoff/0001-drm-tegra-dsi-firmware-stream.patch) now
-includes the [host reset](https://github.com/arttttt/SmokeMainline/commit/6cebb0581c6aa357040d203f4ebb32f86f27b169).
-The [Linux DC probe](https://github.com/arttttt/SmokeMainline/blob/d88db0afbbce4f1e9d73fcd16ec4ed872b6a5bc5/drivers/gpu/drm/tegra/dc.c#L3322-L3352)
-resets the head before its first modeset. Both DSI hosts can still be busy.
-The handoff checks STOP in the active register bank and disables both links
-before resetting the hosts. Verify the image on each half of the panel.
-
-## Open driver gaps
-
-The rows below cover the Mi Pad and selected Tegra124 blocks. The search
-included driver match tables, related chip families, staging drivers and the
-board device trees. A missing match is a finding for this Linux revision.
-Each row gives a concrete next check.
-
-### Tegra124 engines
-
-| Hardware | Downstream reference | Linux 7.3.9 evidence and next step |
+| Hardware | Status | What to expect |
 | --- | --- | --- |
-| Camera capture, VI and CSI | [VI](https://github.com/arttttt/SmokeR24.1-kernel/blob/ab205e8e377d892bcc24982de8aa510f8ca33546/drivers/media/platform/tegra/vi/vi.c) | [VI](https://github.com/arttttt/SmokeMainline/blob/d88db0afbbce4f1e9d73fcd16ec4ed872b6a5bc5/drivers/staging/media/tegra-video/vi.c) covers Tegra20 and 210. [CSI](https://github.com/arttttt/SmokeMainline/blob/d88db0afbbce4f1e9d73fcd16ec4ed872b6a5bc5/drivers/staging/media/tegra-video/csi.c) also covers Tegra30. Neither lists Tegra124. Establish a raw capture path with one sensor before tackling the ISP. |
-| ISP A and B | [ISP](https://github.com/arttttt/SmokeR24.1-kernel/blob/ab205e8e377d892bcc24982de8aa510f8ca33546/drivers/video/tegra/host/isp/isp.c) · [T124 interface](https://github.com/arttttt/SmokeR24.1-kernel/blob/ab205e8e377d892bcc24982de8aa510f8ca33546/drivers/media/platform/tegra/camera/isp_t124.c) | Both `nvidia,tegra124-isp` nodes are disabled. The [binding](https://github.com/arttttt/SmokeMainline/blob/d88db0afbbce4f1e9d73fcd16ec4ed872b6a5bc5/Documentation/devicetree/bindings/display/tegra/nvidia,tegra20-isp.yaml) lists them, but no matching driver was found. Identify the firmware and image processing requirements separately from capture. |
-| MSENC video encoder | [Falcon driver](https://github.com/arttttt/SmokeR24.1-kernel/blob/ab205e8e377d892bcc24982de8aa510f8ca33546/drivers/video/tegra/host/flcn/flcn.c) · [T124 data](https://github.com/arttttt/SmokeR24.1-kernel/blob/ab205e8e377d892bcc24982de8aa510f8ca33546/drivers/video/tegra/host/t124/t124.c) | The [binding](https://github.com/arttttt/SmokeMainline/blob/d88db0afbbce4f1e9d73fcd16ec4ed872b6a5bc5/Documentation/devicetree/bindings/display/tegra/nvidia,tegra20-mpe.yaml) includes `tegra124-msenc`. No matching encoder driver found. Check firmware availability and the V4L2 encoder interface before planning a port. |
-| TSEC | [TSEC](https://github.com/arttttt/SmokeR24.1-kernel/blob/ab205e8e377d892bcc24982de8aa510f8ca33546/drivers/video/tegra/host/tsec/tsec.c) | The [binding](https://github.com/arttttt/SmokeMainline/blob/d88db0afbbce4f1e9d73fcd16ec4ed872b6a5bc5/Documentation/devicetree/bindings/display/tegra/nvidia,tegra114-tsec.yaml) includes `tegra124-tsec`. No matching driver found. Identify a consumer before scheduling work. |
+| Display and backlight | ✅ Working | The Sharp panel displays 1536 × 2048 at 60 Hz across both halves. Brightness is adjustable. |
+| 3D graphics · GK20A | ✅ Working | Nouveau and [SmokeMesa](https://github.com/arttttt/SmokeMesa) accelerate GNOME on Wayland and OpenGL ES apps. |
+| Touch · Atmel mXT1664T | ✅ Working | Gestures work on the `no_dummy` variant (firmware `1.0.AA`, user ID `0x00`). See LP0 below. |
+| CPU and memory | ✅ Working | All four Cortex-A15 cores run. CPU and memory clocks scale with load. |
+| Internal storage · eMMC | ✅ Working | Debian boots from eMMC. File contents matched after repeated sleep cycles. |
+| Temperature and cooling | ✅ Working | Temperature readings are available. CPU and GPU clocks respond to thermal limits. |
+| Battery monitoring | ✅ Working | The BQ27520 reports charge level. The INA231 measures current into or out of the battery. |
+| Wall charging · BQ24192 | ✅ Working | The battery gained charge after switching from a computer to a wall adapter. |
+| USB device mode | ✅ Working | The public image uses USB for charging only. The [development image](DEBIAN.md#connect-over-usb) also provides Ethernet and SSH. |
+| Reboot | ✅ Working | Debian can restart normally or reboot into OrangeFox or fastboot. |
+| Power button and RTC alarms | ✅ Working | A short press wakes the tablet. Both the Tegra and Palmas alarms can wake it from LP1. |
+| LP1 and suspend to idle | ✅ Working | Both resume into GNOME. The kernel selects LP1 if the warm boot image is missing at startup. |
+| Deep sleep · LP0 | 🟡 Partial | GNOME resumes from the default deep sleep mode. Wi-Fi can stay offline. Touch stopped responding once after two cycles. |
+| Wi-Fi · BCM4354 | 🟡 Partial | Scanning and data transfer work. Connecting can time out at startup or after wake. |
+| Bluetooth · BCM4354 | 🟡 Partial | GNOME detects the controller and BLE scans work. Pairing and reconnecting accessories still need testing. |
+| Charging from a computer | 🟡 Partial | The battery can drain with the screen on, even when the USB port supplies power. |
+| Audio · RT5671 and TFA9890 | ❌ Unsupported | Speakers, headphones and microphone are unavailable. |
+| Front and rear cameras | ❌ Unsupported | No capture from the OV5693 or IMX179. |
+| Touch · Synaptics | ❌ Unsupported | The current kernel only enables the Atmel touchscreen. |
+| Motion sensors · LSM6DB0 | ❌ Unsupported | Automatic screen rotation is unavailable. |
+| Video decoding and encoding | ❌ Unsupported | Hardware video codecs are unavailable. Video playback uses the CPU. |
+| Power off via PSCI | ❌ Unsupported | The tested firmware halted on `SYSTEM_OFF` and left the tablet powered on. |
+| Touch · other Atmel variants | ⚪ Unverified | The mXT1664T `with_dummy` and mXT1066T still need tests on matching tablets. |
+| microSD | ⚪ Unverified | Debian detects the controller. Card access and hotplug remain untested. |
+| USB host · OTG | ⚪ Unverified | No test with a USB peripheral attached. |
+| Video compositor · VIC | ⚪ Unverified | The driver loads. Hardware frame processing remains untested. |
+| Ambient light · ISL29035 | ⚪ Unverified | The driver loads. Light readings and automatic brightness remain untested. |
+| Volume keys and cover sensors | ⚪ Unverified | The input drivers load. Button presses and lid events need checking in Debian. |
+| Status LED and key backlight | ⚪ Unverified | The LP5521 and PWM drivers load. The lights still need a visual check. |
 
-### Board peripherals
+## Estimated battery drain
 
-| Hardware | Downstream reference | Linux 7.3.9 evidence and next step |
-| --- | --- | --- |
-| Sony IMX179 rear camera | [IMX179](https://github.com/arttttt/SmokeR24.1-kernel/blob/ab205e8e377d892bcc24982de8aa510f8ca33546/drivers/media/i2c/imx179_mocha.c) | No IMX179 sensor driver found. Document the clock, supplies, reset sequence and four-lane mode for a V4L2 subdevice. |
-| ST LSM6DB0 sensor hub | [ST hub](https://github.com/arttttt/SmokeR24.1-kernel/blob/ab205e8e377d892bcc24982de8aa510f8ca33546/drivers/iio/imu/st_sensor_hub/st_sensor_hub.c) | No LSM6DB0 hub match found in IIO. Check the hub firmware and transport before considering reuse of [lsm6dsx](https://github.com/arttttt/SmokeMainline/blob/d88db0afbbce4f1e9d73fcd16ec4ed872b6a5bc5/drivers/iio/imu/st_lsm6dsx/st_lsm6dsx_core.c). |
+These estimates use the measured full charge capacity of **4,812 mAh** on
+one tablet. Each row projects a short sample to one hour at the same rate.
 
-## Partial support
+| Mode | Measured without USB | Estimated use in 1 h | Share of capacity |
+| --- | --- | ---: | ---: |
+| Deep sleep (LP0) | 6 mAh in 360.77 s | ≈60 mAh | 1.2% |
+| Suspend to idle (`s2idle`) | 6 mAh in 120.35 s | ≈180 mAh | 3.7% |
+| GNOME idle, screen on | 514 mA average over 60 s | ≈514 mAh | 10.7% |
 
-| Function | What exists | Next check |
-| --- | --- | --- |
-| OV5693 front camera | [Downstream](https://github.com/arttttt/SmokeR24.1-kernel/blob/ab205e8e377d892bcc24982de8aa510f8ca33546/drivers/media/i2c/ov5693_mocha.c) uses a one-lane configuration. [Linux](https://github.com/arttttt/SmokeMainline/blob/d88db0afbbce4f1e9d73fcd16ec4ed872b6a5bc5/drivers/media/i2c/ov5693.c#L1239) rejects lane counts other than two. | Confirm the sensor mode on the board. The 24.1 camera DTS heading says two lanes, but its mode and endpoint properties both select one. Check link frequency and timings before extending the sensor driver. |
-| AD5823 autofocus | [Downstream](https://github.com/arttttt/SmokeR24.1-kernel/blob/ab205e8e377d892bcc24982de8aa510f8ca33546/drivers/media/i2c/ad5823_mocha.c) drives the rear lens. The [binding](https://github.com/arttttt/SmokeMainline/blob/d88db0afbbce4f1e9d73fcd16ec4ed872b6a5bc5/Documentation/devicetree/bindings/media/i2c/adi,ad5820.yaml) lists AD5823. The [driver](https://github.com/arttttt/SmokeMainline/blob/d88db0afbbce4f1e9d73fcd16ec4ed872b6a5bc5/drivers/media/i2c/ad5820.c#L349) matches AD5820 and AD5821 only. | Compare the command format, supply and shutdown sequencing before adding a device ID. |
-| VDE video decoder | [Linux VDE](https://github.com/arttttt/SmokeMainline/blob/d88db0afbbce4f1e9d73fcd16ec4ed872b6a5bc5/drivers/media/platform/nvidia/tegra-vde/vde.c#L465) has a Tegra124 match but its decoded format list is empty. The driver notes a tiled output format. | Establish how to represent decoded buffers and check the DT resources. A compiled driver alone cannot establish working playback. |
-| Audio codec and routing | [RT5671](https://github.com/arttttt/SmokeR24.1-kernel/blob/ab205e8e377d892bcc24982de8aa510f8ca33546/sound/soc/codecs/rt5671.c) and [machine driver](https://github.com/arttttt/SmokeR24.1-kernel/blob/ab205e8e377d892bcc24982de8aa510f8ca33546/sound/soc/tegra/tegra_rt5671.c) in 24.1. [RT5670](https://github.com/arttttt/SmokeMainline/blob/d88db0afbbce4f1e9d73fcd16ec4ed872b6a5bc5/sound/soc/codecs/rt5670.c) already lists the RT5671 I²C ID. | Map the codec, clocks and routes to [Tegra ASoC](https://github.com/arttttt/SmokeMainline/blob/d88db0afbbce4f1e9d73fcd16ec4ed872b6a5bc5/sound/soc/tegra/tegra_asoc_machine.c). The Mi Pad DTS has amplifier nodes but lacks a complete card. |
-| Touchscreen variants | 24.1 selects [Synaptics DSX](https://github.com/arttttt/SmokeR24.1-kernel/blob/ab205e8e377d892bcc24982de8aa510f8ca33546/drivers/input/touchscreen/synaptics_dsx/synaptics_dsx_i2c.c). The [earlier port](https://github.com/Insei/linux/commit/5edbaa6cccd08c57b650cc22ac4565471f633ecc) also added a Synaptics node. Linux describes [Atmel maXTouch](https://github.com/arttttt/SmokeMainline/blob/d88db0afbbce4f1e9d73fcd16ec4ed872b6a5bc5/drivers/input/touchscreen/atmel_mxt_ts.c) at `0x4a`. | The [24.1 board file](https://github.com/arttttt/SmokeR24.1-kernel/blob/ab205e8e377d892bcc24982de8aa510f8ca33546/arch/arm/boot/dts/tegra124-mocha.dts#L210-L258) has two mXT1664T profiles distinguished by user ID and one mXT1066T profile. The test tablet reports maXTouch firmware `1.0.AA` at `2-004a`. The driver registered a touchscreen with X/Y maxima 2047/1535 despite a missing `maxtouch.cfg`. [Touch events and orientation](BUILD.md#sample-touchscreen-coordinates) were correct on this profile without a transform. For Synaptics at `0x20`, evaluate [RMI4 I²C](https://github.com/arttttt/SmokeMainline/blob/d88db0afbbce4f1e9d73fcd16ec4ed872b6a5bc5/drivers/input/rmi4/rmi_i2c.c). This build has RMI4 disabled. |
+**Conditions.** The [test build](https://github.com/arttttt/SmokeMainline/commit/897e9190ac8a5c4081d5c58a4f8bb19dd8019f37)
+ran `7.3.9-smoke-4e7bb538485f` from eMMC with UART logging enabled.
+The battery was at 53% and about 30 °C. Bluetooth was on. Wi-Fi was on
+but disconnected. Screen brightness was 12/255 while awake.
 
-## Existing drivers
+**Accuracy.** Each sleep sample covers one cycle, including entry and wake.
+A 1 mAh step in the gauge changes the hourly estimate by about 10 mAh for
+LP0 or 30 mAh for `s2idle`. There is no comparable LP1 sample yet.
+Overnight drain needs longer measurements.
 
-The tablet passed the USB control and display console checks. On the
-[Debian development build](DEBIAN.md#estimated-battery-drain), the kernel
-completed two LP0 cycles and two `s2idle` cycles with the same GNOME
-session. The display was visible after both `s2idle` cycles. Wi-Fi lost
-its connection after the first LP0 cycle and failed to reconnect during
-the test.
+<details>
+<summary>How to reproduce the estimates</summary>
 
-| Function | Downstream reference | Mainline path and current evidence |
-| --- | --- | --- |
-| USB device mode | [UDC](https://github.com/arttttt/SmokeR24.1-kernel/blob/ab205e8e377d892bcc24982de8aa510f8ca33546/drivers/usb/gadget/udc/tegra_udc.c#L437) · [PMU setting](https://github.com/arttttt/SmokeR24.1-kernel/blob/ab205e8e377d892bcc24982de8aa510f8ca33546/arch/arm/boot/dts/tegra124-mocha.dts#L452) | [ChipIdea](https://github.com/arttttt/SmokeMainline/blob/d88db0afbbce4f1e9d73fcd16ec4ed872b6a5bc5/drivers/usb/chipidea/ci_hdrc_tegra.c) with the [binding](patches/usb-vbus/0001-dt-bindings-usb-tegra-pmu-vbus.patch), [driver change](patches/usb-vbus/0002-usb-chipidea-tegra-pmu-vbus.patch) and [board setting](patches/usb-vbus/0003-arm-tegra-mocha-pmu-vbus.patch). High-speed CDC ACM, status, logs and restart to fastboot verified. Host mode remains untested. The [old XUSB path](https://github.com/Insei/linux/blob/be57de5fc4052996f0efa5c11b29b0aeb70ccd4f/arch/arm/boot/dts/tegra124-mocha-usb.dtsi) used a different controller. |
-| Sharp LQ079L1SX01 | [Panel](https://github.com/arttttt/SmokeR24.1-kernel/blob/ab205e8e377d892bcc24982de8aa510f8ca33546/arch/arm/mach-tegra/panel-s-wqxga-7-9-x6.c) · [DSI](https://github.com/arttttt/SmokeR24.1-kernel/blob/ab205e8e377d892bcc24982de8aa510f8ca33546/drivers/video/tegra/dc/dsi.c) | [Sharp](https://github.com/arttttt/SmokeMainline/blob/d88db0afbbce4f1e9d73fcd16ec4ed872b6a5bc5/drivers/gpu/drm/panel/panel-sharp-lq079l1sx01.c) and [dual DSI video mode](https://github.com/arttttt/SmokeMainline/blob/d88db0afbbce4f1e9d73fcd16ec4ed872b6a5bc5/drivers/gpu/drm/tegra/dsi.c#L547) work with the [panel probe fix](patches/dual-dsi/0001-drm-tegra-ganged-panel-probe.patch). The kernel registers `tegradrmfb` and reports `DSI-1` connected. The [power sequence](patches/sharp-panel/0001-drm-panel-sharp-lq079-power-sequence.patch) holds reset while sequencing the bias supplies, including when both are already active. The [earlier link swap](https://github.com/Insei/linux/commit/a17e334e3662c5ffc977bf471cab868ed1b6c837) was unnecessary. |
-| MIPI pad calibration | [Tegra124 pad mapping](https://github.com/arttttt/SmokeR24.1-kernel/blob/ab205e8e377d892bcc24982de8aa510f8ca33546/drivers/media/platform/tegra/mipical/mipi_cal_t124.c#L179-L221) | The [second DSI link](https://github.com/arttttt/SmokeMainline/blob/d88db0afbbce4f1e9d73fcd16ec4ed872b6a5bc5/arch/arm/boot/dts/nvidia/tegra124.dtsi#L244) requests bits 7 and 8 (`0x180`). The [original table](https://github.com/arttttt/SmokeMainline/blob/d88db0afbbce4f1e9d73fcd16ec4ed872b6a5bc5/drivers/gpu/host1x/tegra114-mipi.c#L361-L369) ends at bit 6. The [calibration fix](patches/dual-dsi/0002-host1x-tegra124-dsi-pad-calibration.patch) maps the missing pads to CIL C/D and clears unused lanes before selecting shared registers. On Tegra124 it sets the DSI pull-up reference to 3 and preserves the pull-down reference. Camera capture on CSI remains untested. |
-| GK20A graphics | [NVGPU](https://github.com/arttttt/SmokeR24.1-kernel/blob/ab205e8e377d892bcc24982de8aa510f8ca33546/drivers/gpu/nvgpu/gk20a/gk20a.c) | [Nouveau](https://github.com/arttttt/SmokeMainline/blob/d88db0afbbce4f1e9d73fcd16ec4ed872b6a5bc5/drivers/gpu/drm/nouveau/nouveau_platform.c#L80) matches GK20A. The [board patch](patches/gk20a-power/0002-arm-tegra-mocha-gk20a.patch) enables GK20A in every build. The [supply timing](patches/gk20a-power/0001-arm-tegra-mocha-gpu-supply.patch) follows the [early SMPS45 request](https://github.com/arttttt/SmokeR24.1-kernel/blob/711a22f8ea5ef31da2881cafd50a5b53de79579a/arch/arm/boot/dts/tegra124-platforms/tegra124-mocha-pmic-e1736.dtsi#L215-L225) and [600 µs settling time](https://github.com/arttttt/SmokeR24.1-kernel/commit/8a53d2ce0265b1c6584cc21dc286248c2571a62b). Nouveau uses [coherent channel progress](patches/nouveau-channel-sync/0001-drm-nouveau-coherent-channel-progress.patch). The [GPU test image](BUILD.md#run-the-gk20a-and-mesa-checks) packages the module and firmware for loading on demand. With the [GPU fuse clock](https://github.com/arttttt/SmokeMainline/commit/14c417a0cf8c83cfb09d74c27840247058602174) held through driver binding, Nouveau registered a render node. Mesa 26.3.2 plus [!45355](https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/45355) reported NVEA and GLES 3.2. Both pixel checks passed and the [animated scene](scripts/mesa-show.c) was visible on both halves. |
-| VIC compositor | [Falcon](https://github.com/arttttt/SmokeR24.1-kernel/blob/ab205e8e377d892bcc24982de8aa510f8ca33546/drivers/video/tegra/host/flcn/flcn.c) | [Tegra DRM](https://github.com/arttttt/SmokeMainline/blob/d88db0afbbce4f1e9d73fcd16ec4ed872b6a5bc5/drivers/gpu/drm/tegra/vic.c#L426) expects `nvidia/tegra124/vic03_ucode.bin`. Confirm firmware loading before testing a job. |
-| Stereo speakers | [TFA98xx](https://github.com/arttttt/SmokeR24.1-kernel/blob/ab205e8e377d892bcc24982de8aa510f8ca33546/sound/soc/codecs/tfa98xx.c) | [TFA989x](https://github.com/arttttt/SmokeMainline/blob/d88db0afbbce4f1e9d73fcd16ec4ed872b6a5bc5/sound/soc/codecs/tfa989x.c) matches TFA9890. Verify routing and channel assignment on both amplifiers. |
-| Bluetooth | [Bluedroid PM](https://github.com/arttttt/SmokeR24.1-kernel/blob/ab205e8e377d892bcc24982de8aa510f8ca33546/drivers/misc/bluedroid_pm.c) | [Broadcom HCI](https://github.com/arttttt/SmokeMainline/blob/d88db0afbbce4f1e9d73fcd16ec4ed872b6a5bc5/drivers/bluetooth/hci_bcm.c) matches BCM43540. Reading the local version timed out with `-110`. Check UART, clocks, reset and power sequencing. |
-| Wi-Fi | [BCMDHD](https://github.com/arttttt/SmokeR24.1-kernel/blob/ab205e8e377d892bcc24982de8aa510f8ca33546/drivers/net/wireless/bcmdhd/dhd_sdio.c) | [brcmfmac SDIO](https://github.com/arttttt/SmokeMainline/blob/d88db0afbbce4f1e9d73fcd16ec4ed872b6a5bc5/drivers/net/wireless/broadcom/brcm80211/brcmfmac/sdio.c) is modular. Check SDIO enumeration and board firmware in Linux. |
-| Charger and fuel gauge | [BQ2419x](https://github.com/arttttt/SmokeR24.1-kernel/blob/ab205e8e377d892bcc24982de8aa510f8ca33546/drivers/power/bq2419x-charger.c) · [BQ27x00](https://github.com/arttttt/SmokeR24.1-kernel/blob/ab205e8e377d892bcc24982de8aa510f8ca33546/drivers/power/bq27x00_battery.c) | [BQ24190](https://github.com/arttttt/SmokeMainline/blob/d88db0afbbce4f1e9d73fcd16ec4ed872b6a5bc5/drivers/power/supply/bq24190_charger.c) and [BQ27xxx](https://github.com/arttttt/SmokeMainline/blob/d88db0afbbce4f1e9d73fcd16ec4ed872b6a5bc5/drivers/power/supply/bq27xxx_battery_i2c.c) report charger and battery status separately. The [USB PHY](patches/usb-charging/0003-arm-dts-mocha-usb-charger-supply.patch) supplied a 500 mA input limit on two warm boots with a standard USB host attached. Dedicated charger detection and OTG still need hardware tests. |
-| Battery current and USB voltage | [INA231 on the battery return](https://github.com/arttttt/SmokeR24.1-kernel/blob/711a22f8ea5ef31da2881cafd50a5b53de79579a/arch/arm/boot/dts/tegra124-mocha.dts#L158-L183) | [U902](patches/ina231-monitor/0001-arm-tegra-mocha-ina231.patch) shares the 10 mΩ shunt with the gauge. Both measure net battery current. [Palmas channel 10](https://github.com/arttttt/SmokeMainline/blob/d88db0afbbce4f1e9d73fcd16ec4ed872b6a5bc5/Documentation/devicetree/bindings/iio/adc/ti,palmas-gpadc.yaml) measures VBUS voltage. USB input current remains unmeasured. |
-| Ambient light | [ISL29035](https://github.com/arttttt/SmokeR24.1-kernel/blob/ab205e8e377d892bcc24982de8aa510f8ca33546/drivers/input/misc/isl29035.c) | [ISL29018 family](https://github.com/arttttt/SmokeMainline/blob/d88db0afbbce4f1e9d73fcd16ec4ed872b6a5bc5/drivers/iio/light/isl29018.c) matches ISL29035. Check IIO data and scale. |
-| Temperature | [NCT72 node](https://github.com/arttttt/SmokeR24.1-kernel/blob/ab205e8e377d892bcc24982de8aa510f8ca33546/arch/arm/boot/dts/tegra124-platforms/tegra124-mocha-nct72.dtsi) | [LM90](https://github.com/arttttt/SmokeMainline/blob/d88db0afbbce4f1e9d73fcd16ec4ed872b6a5bc5/drivers/hwmon/lm90.c) supports both NCT72 and TMP451. Check which part is fitted before changing the current TMP451 node. |
-| Display backlight | [LP855x](https://github.com/arttttt/SmokeR24.1-kernel/blob/ab205e8e377d892bcc24982de8aa510f8ca33546/drivers/video/backlight/lp855x_bl.c) | [LP855x](https://github.com/arttttt/SmokeMainline/blob/d88db0afbbce4f1e9d73fcd16ec4ed872b6a5bc5/drivers/video/backlight/lp855x_bl.c) covers LP8556. In register mode [actual brightness](patches/lp855x-backlight/0001-backlight-lp855x-register-readback.patch) reads back the controller setting over I²C. Check the lit panel separately. |
+For sleep, read `charge_now` before requesting suspend and immediately
+after waking. Convert the difference from µAh to mAh, then multiply by
+3,600 and divide by elapsed seconds. The table rounds the two sleep
+estimates to the nearest 10 mAh. For GNOME, average the INA231 discharge
+current sampled once per second over a minute. Divide the unrounded
+one-hour drain by `charge_full` in mAh and multiply by 100.
 
-## Vendor interfaces with different upstream equivalents
+</details>
 
-| Downstream code | Upstream path to evaluate |
-| --- | --- |
-| [NVMap](https://github.com/arttttt/SmokeR24.1-kernel/blob/ab205e8e377d892bcc24982de8aa510f8ca33546/drivers/video/tegra/nvmap/nvmap_dev.c) and [nvhost](https://github.com/arttttt/SmokeR24.1-kernel/blob/ab205e8e377d892bcc24982de8aa510f8ca33546/drivers/video/tegra/host/nvhost_channel.c) | [GEM](https://github.com/arttttt/SmokeMainline/blob/d88db0afbbce4f1e9d73fcd16ec4ed872b6a5bc5/drivers/gpu/drm/tegra/gem.c), [DMA-BUF](https://github.com/arttttt/SmokeMainline/blob/d88db0afbbce4f1e9d73fcd16ec4ed872b6a5bc5/drivers/dma-buf/dma-buf.c) and [host1x](https://github.com/arttttt/SmokeMainline/blob/d88db0afbbce4f1e9d73fcd16ec4ed872b6a5bc5/drivers/gpu/host1x/dev.c). Compare allocation, sharing and submission requirements before considering vendor ABI compatibility. |
-| [EMC](https://github.com/arttttt/SmokeR24.1-kernel/blob/ab205e8e377d892bcc24982de8aa510f8ca33546/drivers/platform/tegra/mc/tegra12_emc.c) and [isomgr](https://github.com/arttttt/SmokeR24.1-kernel/blob/ab205e8e377d892bcc24982de8aa510f8ca33546/drivers/platform/tegra/mc/isomgr.c) | Check [EMC](https://github.com/arttttt/SmokeMainline/blob/d88db0afbbce4f1e9d73fcd16ec4ed872b6a5bc5/drivers/memory/tegra/tegra124-emc.c) and [interconnect bandwidth requests](https://github.com/arttttt/SmokeMainline/blob/d88db0afbbce4f1e9d73fcd16ec4ed872b6a5bc5/drivers/memory/tegra/tegra124.c) under display and camera load. |
-| [SysEDP](https://github.com/arttttt/SmokeR24.1-kernel/blob/ab205e8e377d892bcc24982de8aa510f8ca33546/drivers/edp/sysedp.c) and [dynamic capping](https://github.com/arttttt/SmokeR24.1-kernel/blob/ab205e8e377d892bcc24982de8aa510f8ca33546/drivers/edp/sysedp_dynamic_capping.c) | The [board model](https://github.com/arttttt/SmokeR24.1-kernel/blob/711a22f8ea5ef31da2881cafd50a5b53de79579a/arch/arm/boot/dts/tegra124-platforms/tegra124-mocha-sysedp.dtsi#L71-L146) estimates the battery budget and accounts for peripheral loads. Linux exposes CPU, GPU and EMC limits separately. The board lacks a policy that allocates available battery power across those devices. On a 500 mA USB host, battery discharge averaged 572 mA with one CPU busy while all cooling states stayed at zero. |
+## Hardware references
 
-## Updating the list
-
-1. On a [base update](kernel.lock), check the actual driver match tables, SoC fallbacks and board nodes again. Update the baseline links for the rows reviewed.
-2. Compare the earlier mainline port and the 24.1 implementation. Keep wiring in DT and put shared behavior in the appropriate subsystem.
-3. Link a local fix to its entry in the [patch series](series). Record the kernel release, test performed and observed result before marking a function verified. Retire a patch when the new base provides the same behavior and the device check passes.
+- [NVIDIA Tegra K1 Technical Reference Manual](https://developer.nvidia.com/embedded/tegra-k1-reference) · DP-06905-001, v03p, 15 October 2014. See chapters 5, 8 and 9 for clocks, sleep modes and PMC registers. Keep downloaded copies local.
+- [TI TPS65913 and TPS65914 register map](Documentation/hardware/TPS65913-TPS65914-SWCU132.pdf) · SWCU132. [Original PDF](https://e2e.ti.com/cfs-file/__key/communityserver-discussions-components-files/196/swcu132.pdf) · [TI terms](https://www.ti.com/en-us/legal/terms-conditions/terms-of-use)
+- [Mi Pad device tree](https://github.com/arttttt/SmokeMainline/blob/d88db0afbbce4f1e9d73fcd16ec4ed872b6a5bc5/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts) · [Tegra124 device tree](https://github.com/arttttt/SmokeMainline/blob/d88db0afbbce4f1e9d73fcd16ec4ed872b6a5bc5/arch/arm/boot/dts/nvidia/tegra124.dtsi) · [SmokeR24.1 board wiring](https://github.com/arttttt/SmokeR24.1-kernel/blob/26efd3919ceaf491b9635c33acbb772ed46c9809/arch/arm/boot/dts/tegra124-mocha.dts)

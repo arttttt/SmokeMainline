@@ -13,4 +13,4 @@ Debian boots from eMMC and runs GNOME on Wayland with hardware acceleration.
 The development kernel uses LP0 for deep sleep when warm boot is available.
 Wi-Fi may fail to reconnect after waking.
 
-[Installation](INSTALL.md) · [Battery drain](DEBIAN.md#estimated-battery-drain) · [Build guide](BUILD.md) · [Driver support](DRIVERS.md) · [Patch series](series) · [Publishing](PUBLISHING.md)
+[Installation](INSTALL.md) · [Hardware support](DRIVERS.md) · [Battery drain](DRIVERS.md#estimated-battery-drain) · [Build guide](BUILD.md) · [Patch series](series) · [Publishing](PUBLISHING.md)

@@ -233,36 +233,6 @@ patched kernel showed no blocked wait in `drm_atomic_helper_wait_for_fences`.
 The direct KMS measurements establish a synchronization issue. Confirm
 the effect on gestures separately by watching the panel.
 
-## Estimated battery drain
-
-These hourly estimates assume the average drain from each short test
-stays constant. The BQ27520 estimated this tablet's full charge capacity
-at **4,812 mAh**.
-
-| Mode | Measurement | Estimated use in one hour | Share of full charge |
-| --- | --- | ---: | ---: |
-| LP0 (deep sleep) | 6 mAh in 360.77 s | 60 mAh | 1.2% |
-| Suspend to idle (`s2idle`) | 6 mAh in 120.35 s | 180 mAh | 3.7% |
-| GNOME idle, screen on | 514 mA average over 60 s | 514 mAh | 10.7% |
-
-The [development build](https://github.com/arttttt/SmokeMainline/commit/897e9190ac8a5c4081d5c58a4f8bb19dd8019f37)
-ran `7.3.9-smoke-4e7bb538485f` from eMMC with UART logging enabled.
-USB was disconnected. The battery was at 53% and about 30 °C. Bluetooth
-was on. Wi-Fi was enabled but disconnected. Screen brightness was 12/255
-while awake.
-
-For each sleep mode, we used one complete cycle. We read `charge_now`
-just before requesting suspend and immediately after waking, so the
-estimate includes both transitions. A single gauge step (1 mAh) changes
-the hourly estimate by about 10 mAh for LP0 or 30 mAh for `s2idle`.
-For GNOME, we averaged INA231 current samples taken once a second.
-
-To repeat the calculation, multiply the charge used in mAh by 3,600 and
-divide by elapsed seconds. Divide the unrounded hourly estimate by
-`charge_full` in mAh and multiply by 100 for the percentage. Both Linux
-charge readings use µAh, so divide by 1,000 to convert to mAh.
-Longer runs are needed to estimate overnight drain.
-
 ## Recover a dark display
 
 A running compositor and nonzero brightness do not prove that the panel
