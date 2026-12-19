@@ -2,20 +2,23 @@ From: arttttt <artem-bambalov@yandex.ru>
 Subject: [PATCH] ARM: tegra: Describe CPU power-down on the Xiaomi Mi Pad
 
 Use the PSCI CPU-level power-down state supported by the Tegra124
-TLK firmware. Leave the cluster powered and use broadcast timers
-while the local timer is stopped. Use the board power-off and
-power-good delays for entry and exit, and the 1 ms residency of
-the Tegra124 C7 state.
+TLK firmware. The Cortex-A15 generic timer and GIC remain powered
+when an individual CPU enters C7. Allow its virtual timer to wake
+the CPU directly instead of requiring a broadcast from a peer.
+
+Use the board power-off and power-good delays for entry and exit,
+and the 1 ms residency of the Tegra124 C7 state.
 
 The PSCI state follows SmokeR24.1 commit ccff52d3f5af
 ("arm: tegra124: support for PSCIv0.2").
 
+Link: https://lkml.iu.edu/1907.0/05451.html
 Assisted-by: LLM
 ---
 diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
 --- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
 +++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
-@@ -3558,23 +3558,40 @@
+@@ -3558,23 +3558,39 @@
  	cpus {
  		cpu0: cpu@0 {
  			enable-method = "psci";
@@ -48,7 +51,6 @@ diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/
 +			cpu_lp2: cpu-power-down {
 +				compatible = "arm,idle-state";
 +				arm,psci-suspend-param = <0x00010005>;
-+				local-timer-stop;
 +				entry-latency-us = <300>;
 +				exit-latency-us = <500>;
 +				min-residency-us = <1000>;
