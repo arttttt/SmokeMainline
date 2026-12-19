@@ -166,3 +166,8 @@ patches/mocha-cpu-sleep/0001-arm-dts-tegra124-mocha-cpu-sleep.patch
 
 patches/cpu-idle/0001-arm-tegra124-tlk-idle-vectors.patch
 patches/cpu-idle/0002-arm-tegra124-mocha-psci-idle.patch
+
+patches/tegra-wake-timer/0001-watchdog-tegra-resources.patch
+patches/tegra-wake-timer/0002-tick-paired-wakeup.patch
+patches/tegra-wake-timer/0003-irqchip-tegra-lic-route.patch
+patches/tegra-wake-timer/0004-clocksource-tegra124-cpu0.patch

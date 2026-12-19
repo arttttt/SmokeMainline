@@ -1,0 +1,53 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] irqchip/tegra: Check the CPU interrupt route in the LIC
+
+When the GIC loses power the Flow Controller needs a live interrupt
+from the LIC. Let the idle path verify the hardware enable bit without
+modifying any interrupt masks or system suspend wake sources.
+
+Assisted-by: LLM
+---
+diff --git a/include/soc/tegra/irq.h b/include/soc/tegra/irq.h
+--- a/include/soc/tegra/irq.h
++++ b/include/soc/tegra/irq.h
+@@ -10,6 +10,7 @@
+ 
+ #if defined(CONFIG_ARM) && defined(CONFIG_ARCH_TEGRA)
+ bool tegra_pending_sgi(void);
++bool tegra_ictlr_irq_enabled(unsigned int irq);
+ #else
+ static inline bool tegra_pending_sgi(void)
+ {
+diff --git a/drivers/irqchip/irq-tegra.c b/drivers/irqchip/irq-tegra.c
+--- a/drivers/irqchip/irq-tegra.c
++++ b/drivers/irqchip/irq-tegra.c
+@@ -20,6 +20,7 @@
+ #include <linux/of_address.h>
+ #include <linux/slab.h>
+ #include <linux/syscore_ops.h>
++#include <soc/tegra/irq.h>
+ 
+ #include <dt-bindings/interrupt-controller/arm-gic.h>
+ 
+@@ -216,6 +217,21 @@
+ #endif
+ };
+ 
++/* The GIC may lose power while the LIC remains the wakeup proxy. */
++#ifdef CONFIG_ARM
++bool tegra_ictlr_irq_enabled(unsigned int irq)
++{
++	struct irq_data *d = irq_get_irq_data(irq);
++	void __iomem *base;
++
++	if (!d || irq_data_get_irq_chip(d) != &tegra_ictlr_chip)
++		return false;
++
++	base = (void __iomem __force *)irq_data_get_irq_chip_data(d);
++	return readl(base + ICTLR_CPU_IER) & BIT(d->hwirq % 32);
++}
++#endif
++
+ static int tegra_ictlr_domain_translate(struct irq_domain *d,
+ 					struct irq_fwspec *fwspec,
+ 					unsigned long *hwirq,

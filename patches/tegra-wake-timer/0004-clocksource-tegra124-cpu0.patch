@@ -1,0 +1,258 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] clocksource/drivers/tegra: Use TMR3 for the last CPU wakeup
+
+Keep the architected timer as the primary clockevent. Provide a
+CPU0 wakeup device for the last online CPU only. Check the shared
+divider, ownership and LIC route, and leave the other CPUs on their
+normal timers. The lifetime of this timer is independent of tegra-wdt.
+
+The Tegra124 Flow Controller uses LIC interrupts as a proxy while
+the cluster GIC is off (Tegra K1 TRM sections 3.4.1.5 and 3.4.2.3).
+
+Assisted-by: LLM
+---
+diff --git a/include/soc/tegra/cpuidle.h b/include/soc/tegra/cpuidle.h
+--- a/include/soc/tegra/cpuidle.h
++++ b/include/soc/tegra/cpuidle.h
+@@ -5,6 +5,13 @@
+ 
+ #ifndef __SOC_TEGRA_CPUIDLE_H__
+ #define __SOC_TEGRA_CPUIDLE_H__
++
++#include <linux/types.h>
++
++#if defined(CONFIG_ARCH_TEGRA_124_SOC) && defined(CONFIG_GENERIC_CLOCKEVENTS_BROADCAST) && defined(CONFIG_TICK_ONESHOT)
++bool tegra124_wake_timer_enter(s64 min_ns);
++void tegra124_wake_timer_exit(void);
++#endif
+ 
+ #ifdef CONFIG_ARM_TEGRA_CPUIDLE
+ void tegra_cpuidle_pcie_irqs_in_use(void);
+diff --git a/drivers/clocksource/timer-tegra.c b/drivers/clocksource/timer-tegra.c
+--- a/drivers/clocksource/timer-tegra.c
++++ b/drivers/clocksource/timer-tegra.c
+@@ -15,6 +15,10 @@
+ #include <linux/delay.h>
+ #include <linux/err.h>
+ #include <linux/interrupt.h>
++#include <linux/irq.h>
++#include <linux/tick.h>
++#include <soc/tegra/cpuidle.h>
++#include <soc/tegra/irq.h>
+ #include <linux/of_address.h>
+ #include <linux/of_irq.h>
+ #include <linux/percpu.h>
+@@ -413,3 +417,213 @@
+ 	return clocksource_register_hz(&suspend_rtc_clocksource, 1000);
+ }
+ TIMER_OF_DECLARE(tegra20_rtc, "nvidia,tegra20-rtc", tegra20_init_rtc);
++
++#if defined(CONFIG_ARCH_TEGRA_124_SOC) && defined(CONFIG_GENERIC_CLOCKEVENTS_BROADCAST) && defined(CONFIG_TICK_ONESHOT)
++
++#define T124_TIMER3_IRQ_IDX	2
++#define T124_TIMER3_SPI		41
++#define T124_TIMER3_SIZE	8
++#define T124_WDT_CONFIG(n)	(0x100 + 0x20 * (n))
++#define T124_TIMER_SECURE	0x1a4
++
++static bool tegra124_armed;
++
++static bool tegra124_wake_pending(struct clock_event_device *evt, bool fallback)
++{
++	bool pending;
++
++	if (irq_get_irqchip_state(evt->irq, IRQCHIP_STATE_PENDING, &pending))
++		return fallback;
++	return pending;
++}
++
++static int tegra124_wake_stop(struct clock_event_device *evt)
++{
++	void __iomem *base = timer_of_base(to_timer_of(evt));
++
++	writel(0, base + TIMER_PTV);
++	writel(TIMER_PCR_INTR_CLR, base + TIMER_PCR);
++	readl(base + TIMER_PCR);
++	tegra124_armed = false;
++	/* Clear only this SPI, and only after the level source is down. */
++	return irq_set_irqchip_state(evt->irq, IRQCHIP_STATE_PENDING, false);
++}
++
++static int tegra124_wake_arm(unsigned long cycles, struct clock_event_device *evt)
++{
++	void __iomem *base = timer_of_base(to_timer_of(evt));
++
++	/* clockevents can retry at minimum delta without leaving ONESHOT. */
++	if (tegra124_wake_stop(evt) || tegra124_wake_pending(evt, true))
++		return -ETIME;
++
++	tegra_timer_set_next_event(cycles, evt);
++	/* Flush the posted write. Decline entry if no count remains. */
++	if (!(readl(base + TIMER_PCR) & GENMASK(28, 0))) {
++		tegra124_wake_stop(evt);
++		return -ETIME;
++	}
++
++	tegra124_armed = true;
++	return 0;
++}
++
++static void tegra124_wake_quiesce(struct clock_event_device *evt)
++{
++	tegra124_wake_stop(evt);
++}
++
++static irqreturn_t tegra124_wake_irq(int irq, void *arg)
++{
++	struct clock_event_device *evt = arg;
++	void __iomem *base = timer_of_base(to_timer_of(evt));
++	bool armed = tegra124_armed;
++
++	/* A stale interrupt must not cancel a newer countdown. */
++	if (armed && (readl(base + TIMER_PCR) & GENMASK(28, 0)))
++		return IRQ_HANDLED;
++
++	tegra124_wake_stop(evt);
++	if (armed && clockevent_state_oneshot(evt))
++		evt->event_handler(evt);
++	return IRQ_HANDLED;
++}
++
++static struct timer_of tegra124_wake = {
++	.flags = TIMER_OF_BASE | TIMER_OF_CLOCK | TIMER_OF_IRQ,
++	.of_irq = {
++		.index = T124_TIMER3_IRQ_IDX,
++		.flags = IRQF_NO_THREAD | IRQF_NOBALANCING | IRQF_NO_AUTOEN,
++		.handler = tegra124_wake_irq,
++	},
++	.clkevt = {
++		.name = "tegra-tmr3",
++		.features = CLOCK_EVT_FEAT_ONESHOT | CLOCK_EVT_FEAT_PERCPU,
++		.rating = 300,
++		.set_next_event = tegra124_wake_arm,
++		.set_state_shutdown = tegra124_wake_stop,
++		.set_state_oneshot = tegra124_wake_stop,
++		.suspend = tegra124_wake_quiesce,
++		.resume = tegra124_wake_quiesce,
++	},
++};
++
++static bool tegra124_wake_registered __ro_after_init;
++static u32 tegra124_usec_cfg __ro_after_init;
++
++static void __init tegra124_register_wake(void *arg)
++{
++	struct clock_event_device *evt = arg;
++
++	if (tick_wakeup_can_register(evt)) {
++		clockevents_config_and_register(evt, TIMER_1MHz, 8, 0x20000000);
++		tegra124_wake_registered = true;
++	}
++}
++
++/*
++ * This is a second client of the timer node, independent of WDT0.
++ * Claim only TMR3. Keep the mapping and clock for the clockevent lifetime.
++ */
++static int __init tegra124_wake_timer_init(void)
++{
++	struct timer_of *to = &tegra124_wake;
++	struct clock_event_device *evt = &to->clkevt;
++	struct device_node *np __free(device_node) =
++		of_find_compatible_node(NULL, NULL, "nvidia,tegra124-timer");
++	struct device_node *tlk __free(device_node) =
++		of_find_compatible_node(NULL, NULL, "nvidia,tegra124-tlk");
++	struct irq_data *data;
++	struct resource res;
++	void __iomem *base;
++	unsigned int i;
++	u32 cfg;
++	int err;
++
++	if (!of_device_is_available(tlk) || !of_device_is_available(np))
++		return 0;
++
++	if (of_address_to_resource(np, 0, &res) ||
++	    resource_size(&res) < T124_TIMER_SECURE + sizeof(u32))
++		return -ENODEV;
++
++	if (!request_mem_region(res.start + TIMER3_BASE, T124_TIMER3_SIZE, evt->name))
++		return -EBUSY;
++
++	err = timer_of_init(np, to);
++	if (err)
++		goto release;
++
++	base = timer_of_base(to);
++	data = irq_get_irq_data(evt->irq);
++	err = -EINVAL;
++	if (!data || data->hwirq != T124_TIMER3_SPI || !data->parent_data ||
++	    data->parent_data->hwirq != T124_TIMER3_SPI + 32 ||
++	    irq_get_trigger_type(evt->irq) != IRQ_TYPE_LEVEL_HIGH)
++		goto cleanup;
++
++	/* The watchdog uses the same divider. Never reprogram it here. */
++	cfg = readl(base + TIMERUS_USEC_CFG);
++	if ((u64)timer_of_rate(to) * (((cfg >> 8) & 0xff) + 1) !=
++	    TIMER_1MHz * ((cfg & 0xff) + 1))
++		goto cleanup;
++
++	err = -EBUSY;
++	if (readl(base + T124_TIMER_SECURE) & BIT(3))
++		goto cleanup;
++	for (i = 0; i < 5; i++)
++		if ((readl(base + T124_WDT_CONFIG(i)) & GENMASK(3, 0)) == 3)
++			goto cleanup;
++
++	if (readl(base + TIMER3_BASE + TIMER_PTV) & TIMER_PTV_EN)
++		goto cleanup;
++
++	evt->cpumask = cpumask_of(0);
++	err = irq_set_affinity(evt->irq, evt->cpumask);
++	if (err)
++		goto cleanup;
++
++	tegra124_usec_cfg = cfg;
++	to->of_base.base = base + TIMER3_BASE;
++	err = tegra124_wake_stop(evt);
++	if (!err)
++		err = smp_call_function_single(0, tegra124_register_wake, evt, 1);
++	if (!err && tegra124_wake_registered) {
++		enable_irq(evt->irq);
++		return 0;
++	}
++
++	err = err ?: -ENODEV;
++	to->of_base.base = base;
++cleanup:
++	timer_of_cleanup(to);
++release:
++	release_mem_region(res.start + TIMER3_BASE, T124_TIMER3_SIZE);
++	return err;
++}
++
++subsys_initcall(tegra124_wake_timer_init);
++
++/* Pair across cluster PM, with local IRQs masked until the GIC is back. */
++bool tegra124_wake_timer_enter(s64 min_ns)
++{
++	struct timer_of *to = &tegra124_wake;
++	struct clock_event_device *evt = &to->clkevt;
++
++	if (!tegra124_wake_registered || smp_processor_id() || num_online_cpus() != 1)
++		return false;
++
++	if (tegra124_armed || !tegra_ictlr_irq_enabled(evt->irq) ||
++	    readl(timer_of_base(to) - TIMER3_BASE + TIMERUS_USEC_CFG) != tegra124_usec_cfg)
++		return false;
++
++	return !tick_wakeup_enter(evt, min_ns);
++}
++
++void tegra124_wake_timer_exit(void)
++{
++	struct clock_event_device *evt = &tegra124_wake.clkevt;
++
++	tick_wakeup_exit(evt, tegra124_wake_pending(evt, false));
++}
++#endif

@@ -1,0 +1,101 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] tick/broadcast: Support a bounded handoff to a specific wakeup device
+
+Some idle transitions depend on a particular wakeup IRQ. A fallback
+broadcast cannot reach them. Let the caller arm the designated device
+before stopping the local one, and decline idle if the deadline cannot
+be represented. On an early wake or abort give the deadline back to
+the local timer before cancelling the wakeup interrupt.
+
+Keep the existing broadcast path and its lazy exit policy unchanged.
+
+Assisted-by: LLM
+---
+diff --git a/include/linux/tick.h b/include/linux/tick.h
+--- a/include/linux/tick.h
++++ b/include/linux/tick.h
+@@ -71,6 +71,11 @@
+ 
+ #ifdef CONFIG_GENERIC_CLOCKEVENTS_BROADCAST
+ extern void tick_broadcast_control(enum tick_broadcast_mode mode);
++#ifdef CONFIG_TICK_ONESHOT
++extern bool tick_wakeup_can_register(struct clock_event_device *wd);
++extern int tick_wakeup_enter(struct clock_event_device *wd, s64 min_ns);
++extern void tick_wakeup_exit(struct clock_event_device *wd, bool pending);
++#endif
+ #else
+ static inline void tick_broadcast_control(enum tick_broadcast_mode mode) { }
+ #endif /* BROADCAST */
+diff --git a/kernel/time/tick-broadcast.c b/kernel/time/tick-broadcast.c
+--- a/kernel/time/tick-broadcast.c
++++ b/kernel/time/tick-broadcast.c
+@@ -114,6 +114,69 @@
+ 	 * meantime then this may be spurious but harmless.
+ 	 */
+ 	tick_receive_broadcast();
++}
++
++/* Called on the target CPU just before clockevent registration. */
++bool tick_wakeup_can_register(struct clock_event_device *wd)
++{
++	struct clock_event_device *dev = this_cpu_read(tick_cpu_device.evtdev);
++
++	lockdep_assert_irqs_disabled();
++	return dev && dev->set_state_oneshot_stopped &&
++		!tick_check_replacement(dev, wd) &&
++		!tick_get_oneshot_wakeup_device(smp_processor_id());
++}
++
++/*
++ * Pair these calls on the same CPU, with interrupts disabled, around an
++ * idle state that needs a specific wake IRQ. Never substitute a broadcast.
++ */
++int tick_wakeup_enter(struct clock_event_device *wd, s64 min_ns)
++{
++	struct tick_device *td = this_cpu_ptr(&tick_cpu_device);
++	struct clock_event_device *dev = td->evtdev;
++	s64 delta;
++
++	lockdep_assert_irqs_disabled();
++	if (!wd || !dev || wd != tick_get_oneshot_wakeup_device(smp_processor_id()) ||
++	    td->mode != TICKDEV_MODE_ONESHOT || !clockevent_state_oneshot(dev) ||
++	    !dev->set_state_oneshot_stopped)
++		return -ENODEV;
++
++	delta = ktime_to_ns(ktime_sub(dev->next_event, ktime_get()));
++	min_ns = max_t(s64, min_ns, wd->min_delta_ns);
++	if (delta <= min_ns || delta > (s64)wd->max_delta_ns)
++		return -ETIME;
++
++	/* A minimum-delta retry cannot be used as the idle deadline. */
++	wd->next_event_forced = 0;
++	clockevents_switch_state(wd, CLOCK_EVT_STATE_ONESHOT);
++	if (!clockevent_state_oneshot(wd) ||
++	    clockevents_program_event(wd, dev->next_event, false) ||
++	    wd->next_event_forced ||
++	    ktime_to_ns(ktime_sub(dev->next_event, ktime_get())) <= min_ns) {
++		clockevents_shutdown(wd);
++		return -ETIME;
++	}
++
++	clockevents_switch_state(dev, CLOCK_EVT_STATE_ONESHOT_STOPPED);
++	if (!clockevent_state_oneshot_stopped(dev)) {
++		clockevents_shutdown(wd);
++		return -EBUSY;
++	}
++	dev->next_event_forced = 0;
++	return 0;
++}
++
++void tick_wakeup_exit(struct clock_event_device *wd, bool pending)
++{
++	struct clock_event_device *dev = this_cpu_read(tick_cpu_device.evtdev);
++
++	lockdep_assert_irqs_disabled();
++	/* A due wakeup is already on its way to tick_receive_broadcast(). */
++	if ((!pending || ktime_before(ktime_get(), wd->next_event)) &&
++	    !tick_program_event(dev->next_event, true))
++		clockevents_shutdown(wd);
+ }
+ 
+ static bool tick_set_oneshot_wakeup_device(struct clock_event_device *newdev,

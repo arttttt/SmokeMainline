@@ -1,0 +1,54 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] watchdog: tegra: Reserve only WDT0 and its timer
+
+The watchdog shares its DT resource with other timers. Reserve the
+two register ranges actually used by this driver, leaving independent
+channels available to the clockevent driver. Keep TMR5 and all
+watchdog programming unchanged.
+
+Assisted-by: LLM
+---
+diff --git a/drivers/watchdog/tegra_wdt.c b/drivers/watchdog/tegra_wdt.c
+--- a/drivers/watchdog/tegra_wdt.c
++++ b/drivers/watchdog/tegra_wdt.c
+@@ -184,25 +184,27 @@
+ 	struct device *dev = &pdev->dev;
+ 	struct watchdog_device *wdd;
+ 	struct tegra_wdt *wdt;
+-	void __iomem *regs;
++	struct resource *res, block;
+ 	int ret;
+ 
+-	/* This is the timer base. */
+-	regs = devm_platform_ioremap_resource(pdev, 0);
+-	if (IS_ERR(regs))
+-		return PTR_ERR(regs);
+-
+-	/*
+-	 * Allocate our watchdog driver data, which has the
+-	 * struct watchdog_device nested within it.
+-	 */
++	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	if (!res || resource_size(res) < WDT_BASE + WDT_UNLOCK + sizeof(u32))
++		return -EINVAL;
++
+ 	wdt = devm_kzalloc(dev, sizeof(*wdt), GFP_KERNEL);
+ 	if (!wdt)
+ 		return -ENOMEM;
+ 
+-	/* Initialize struct tegra_wdt. */
+-	wdt->wdt_regs = regs + WDT_BASE;
+-	wdt->tmr_regs = regs + WDT_TIMER_BASE;
++	/* The timer node also contains independent clockevent channels. */
++	block = (struct resource)DEFINE_RES_MEM(res->start + WDT_BASE, WDT_UNLOCK + sizeof(u32));
++	wdt->wdt_regs = devm_ioremap_resource(dev, &block);
++	if (IS_ERR(wdt->wdt_regs))
++		return PTR_ERR(wdt->wdt_regs);
++
++	block = (struct resource)DEFINE_RES_MEM(res->start + WDT_TIMER_BASE, 2 * sizeof(u32));
++	wdt->tmr_regs = devm_ioremap_resource(dev, &block);
++	if (IS_ERR(wdt->tmr_regs))
++		return PTR_ERR(wdt->tmr_regs);
+ 
+ 	/* Initialize struct watchdog_device. */
+ 	wdd = &wdt->wdd;
