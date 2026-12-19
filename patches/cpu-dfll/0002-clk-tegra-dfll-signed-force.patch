@@ -1,0 +1,34 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] clk: tegra: Keep DFLL frequency transition force signed
+
+The DFLL uses a signed offset from the safe LUT index to force the
+initial output during a rate change. Dividing by the unsigned DT value
+of CG turns a negative offset into a large positive quotient. With
+index 0, safe index 1 and CG 2, the hardware gets the maximum positive
+force (0x7ff) instead of -64 (0xfc0).
+
+Use the signed 8-bit CG field for the division. Leave the offset at
+zero if the gain is zero to avoid dividing by zero.
+
+Fixes: c4fe70ada40f ("clk: tegra: Add closed loop support for the DFLL")
+Assisted-by: LLM
+---
+diff --git a/drivers/clk/tegra/clk-dfll.c b/drivers/clk/tegra/clk-dfll.c
+--- a/drivers/clk/tegra/clk-dfll.c
++++ b/drivers/clk/tegra/clk-dfll.c
+@@ -884,10 +884,13 @@
+ 				       struct dfll_rate_req *req)
+ {
+ 	u32 val = 0;
+-	int force_val;
++	int force_val = 0;
++	s8 cg = td->cg;
+ 	int coef = 128; /* FIXME: td->cg_scale? */
+ 
+-	force_val = (req->lut_index - td->lut_safe) * coef / td->cg;
++	/* CG is signed. Keep the LUT offset signed through division. */
++	if (cg)
++		force_val = (req->lut_index - td->lut_safe) * coef / cg;
+ 	force_val = clamp(force_val, FORCE_MIN, FORCE_MAX);
+ 
+ 	val |= req->mult_bits << DFLL_FREQ_REQ_MULT_SHIFT;
