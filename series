@@ -177,3 +177,5 @@ patches/cpu-cluster-idle/0001-tegra124-idle-readiness.patch
 patches/cpu-cluster-idle/0002-arm-tegra124-tlk-c0nc.patch
 
 patches/gic-cluster-switch/0001-irqchip-gic-preserve-spi-targets.patch
+
+patches/optional/tegra124-lp-runtime.patch

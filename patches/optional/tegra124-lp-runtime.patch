@@ -1,0 +1,1150 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] ARM: tegra: exercise runtime LP exit on CPUHP, PM and QoS
+
+Use a bounded, explicitly requested test with the G rail held on.
+Move G to PLLP before opening the DFLL. Preserve G interrupt routing
+across the single-core cluster and pair the wake timer on each hop.
+No automatic policy or system sleep changes.
+
+Assisted-by: LLM
+---
+diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
+--- a/arch/arm/mach-tegra/pm.c
++++ b/arch/arm/mach-tegra/pm.c
+@@ -8,6 +8,13 @@
+ #include <linux/clk.h>
+ #include <linux/clk/tegra.h>
+ #include <linux/cpuidle.h>
++#include <linux/cpufreq.h>
++#include <linux/perf_event.h>
++#include <linux/ktime.h>
++#include <linux/kobject.h>
++#include <linux/sysfs.h>
++#include <linux/tick.h>
++#include <asm/cputype.h>
+ #include <linux/cpuhotplug.h>
+ #include <linux/context_tracking.h>
+ #include <linux/irqchip/arm-gic.h>
+@@ -1078,6 +1085,8 @@
+ 
+ extern void tegra124_tlk_c0nc_resume(void);
+ 
++static bool trial_live, trial_sleeping, trial_peer_waiting;
++static int trial_peer(unsigned int cpu);
+ static bool c0nc_allowed;
+ static bool c0nc_failed;
+ 
+@@ -1165,7 +1174,8 @@
+ 	u32 csr, halt, old_entry, value;
+ 	int ret = -EBUSY;
+ 
+-	if (c0nc_failed || !tegra124_last_cpu() || readl(tegra_cpu_lp2_mask) ||
++	if (READ_ONCE(trial_live) || READ_ONCE(trial_sleeping) ||
++	    READ_ONCE(trial_peer_waiting) || c0nc_failed || !tegra124_last_cpu() || readl(tegra_cpu_lp2_mask) ||
+ 	    readl(tegra_cpu_lp1_mask) || tegra124_irq_pending())
+ 		goto shallow;
+ 
+@@ -1258,9 +1268,15 @@
+ 
+ static int tegra124_peer_starting(unsigned int cpu)
+ {
+-	if (cpu)
++	if (cpu) {
++		int ret = trial_peer(cpu);
++
++		if (ret)
++			return ret;
+ 		cpumask_set_cpu(cpu, &c0nc_peers);
++	}
+ 	tegra124_c0nc_update();
++	WRITE_ONCE(trial_peer_waiting, false);
+ 	return 0;
+ }
+ 
+@@ -1314,4 +1330,990 @@
+ 		.power_usage = UINT_MAX,
+ 	};
+ }
++
++/*
++ * Development kernel only, with one online CPU. No voltage changes,
++ * no automatic switching and no change of the CPU rail enable.
++ */
++#define LP_POLICY	0x370
++#define LP_CRAIL	BIT(TEGRA_POWERGATE_CPU)
++#define LP_SPI_WORDS	64
++#define LP_PMC		IO_ADDRESS(TEGRA_PMC_BASE)
++#define LP_T3		IO_ADDRESS(TEGRA_TMR3_BASE)
++#define LP_SRC_MASK	0xf00000f0
++#define LP_RUN_P	0x20000040
++#define LP_RUN_D	0x200000f0
++
++extern s64 tegra_trial_next_tick(void);
++extern int tegra_trial_dfll(u32 *req, u32 *sample);
++
++struct trial_hop {
++	u32 mpidr, flow, power, clamp, repair, g, lp, v, pwr;
++	u32 begin, end, armed, left, pending, changed, marker;
++	u32 from_type, to_type, nz_before, nz_after, after00, pre00;
++	u32 pd0, pd1, act0, act1, en_diff, cfg_diff, act_diff, patched;
++	u32 cfg[16], en[8], act[8];
++	s64 deadline, finish;
++	int ret;
++};
++
++static u32 trial_mpidr(void)
++{
++	u32 v;
++
++	asm volatile("mrc p15, 0, %0, c0, c0, 5" : "=r"(v) : : "memory");
++	return v;
++}
++
++static bool trial_cpu(bool lp)
++{
++	return (trial_mpidr() & MPIDR_HWID_BITMASK) == (lp ? BIT(8) : 0) &&
++	       (readl(T124_FLOW + T124_CLUSTER_CONTROL) & 1) == lp;
++}
++
++static bool trial_power(void)
++{
++	return (readl(LP_PMC + T124_PG_STATUS) & LP_CRAIL) &&
++	       !(readl(LP_PMC + 0x2c) & LP_CRAIL) &&
++	       (readl(T124_FLOW + 0x38) & 7) == 6 &&
++	       (readl(T124_FLOW + 0x40) & 7) == 2;
++}
++
++static bool trial_clock(void)
++{
++	return (readl(T124_CAR + T124_CCLKG_POLICY) & LP_SRC_MASK) == LP_RUN_P &&
++	       (readl(T124_CAR + LP_POLICY) & 0xff) == 0x55 &&
++	       !readl(T124_CAR + LP_POLICY + 4) &&
++	       (readl(T124_CAR + 0x360) & 3) == 3 &&
++	       (readl(T124_CAR + 0xa8) & 0xff070000) == 0x06070000 &&
++	       !(readl(T124_CAR + 0xac) & BIT(27));
++}
++
++static bool trial_qos(struct cpufreq_policy *p)
++{
++	return freq_qos_read_value(&p->constraints, FREQ_QOS_MAX) >= 408000 &&
++	       freq_qos_read_value(&p->constraints, FREQ_QOS_MIN) <= 408000;
++}
++
++static void trial_point(struct trial_hop *h)
++{
++	h->mpidr = trial_mpidr();
++	h->flow = readl(T124_FLOW + T124_CLUSTER_CONTROL);
++	h->power = readl(LP_PMC + T124_PG_STATUS);
++	h->clamp = readl(LP_PMC + 0x2c);
++	h->repair = readl(T124_FLOW + 0x40);
++	h->pwr = readl(T124_FLOW + 0x38);
++	h->g = readl(T124_CAR + T124_CCLKG_POLICY);
++	h->lp = readl(T124_CAR + LP_POLICY);
++	h->v = readl(T124_CAR + 0x360);
++}
++
++static u32 trial_spi[LP_SPI_WORDS];
++static unsigned int trial_nr;
++extern unsigned int gic_trial_calls, gic_trial_seed;
++void tegra_trial_target(unsigned int hwirq, u8 mask);
++void tegra_trial_target(unsigned int hwirq, u8 mask)
++{
++	unsigned int i = hwirq / 4, shift = 8 * (hwirq % 4);
++
++	if (trial_cpu(true) && i >= 8 && i < trial_nr)
++		trial_spi[i] = (trial_spi[i] & ~(0xffU << shift)) | (mask << shift);
++}
++
++extern unsigned int gic_trial_last;
++
++static void trial_routes_record(struct trial_hop *h, bool before)
++{
++	u32 t = readl(T124_DIST + GIC_DIST_CTR), a = 0, p = 0;
++	unsigned int i, nz = 0;
++
++	for (i = 8; i < trial_nr; i++)
++		nz += !!readl(T124_DIST + GIC_DIST_TARGET + i * 4);
++	for (i = 1; i < trial_nr / 8; i++) {
++		u32 active = readl(T124_DIST + GIC_DIST_ACTIVE_SET + i * 4);
++		u32 pend = readl(T124_DIST + GIC_DIST_PENDING_SET + i * 4);
++		u32 enabled = readl(T124_DIST + GIC_DIST_ENABLE_SET + i * 4);
++
++		a += hweight32(active);
++		p += hweight32(pend);
++		if (before) {
++			h->en[i] = enabled;
++			h->act[i] = active;
++		} else {
++			h->en_diff += hweight32(h->en[i] ^ enabled);
++			h->act_diff += hweight32(h->act[i] ^ active);
++		}
++	}
++	for (i = 2; i < trial_nr / 4; i++) {
++		u32 cfg = readl(T124_DIST + GIC_DIST_CONFIG + i * 4);
++
++		if (before)
++			h->cfg[i] = cfg;
++		else
++			h->cfg_diff += hweight32(h->cfg[i] ^ cfg);
++	}
++	if (before) {
++		h->from_type = t;
++		h->nz_before = nz;
++		h->pre00 = readl(T124_DIST + GIC_DIST_TARGET + 52);
++		h->pd0 = p;
++		h->act0 = a;
++	} else {
++		h->to_type = t;
++		h->nz_after = nz;
++		h->after00 = readl(T124_DIST + GIC_DIST_TARGET + 52);
++		h->pd1 = p;
++		h->act1 = a;
++	}
++}
++static struct cpufreq_policy *trial_policy;
++/*
++ * The owner never takes the CPU hotplug or sleep locks on its way
++ * back. CPUHP may hold the former for write, PM the latter.
++ */
++#define EXIT_PEER BIT(0)
++#define EXIT_PM BIT(1)
++#define EXIT_MAX BIT(2)
++#define EXIT_MIN BIT(3)
++#define EXIT_TEST BIT(4)
++static DECLARE_WAIT_QUEUE_HEAD(trial_wait);
++static DEFINE_SPINLOCK(trial_lock);
++static DEFINE_MUTEX(trial_one);
++static unsigned int trial_reasons, trial_seq, trial_mode;
++static u64 trial_first, trial_limit_time;
++static u32 trial_req_mpidr, trial_g_typer;
++static int trial_status;
++
++
++static void trial_mark(unsigned int reason)
++{
++	if (!trial_reasons) {
++		trial_first = ktime_get_ns();
++		trial_req_mpidr = trial_mpidr();
++	}
++	if (reason & (EXIT_MAX | EXIT_MIN))
++		trial_limit_time = ktime_get_ns();
++	WRITE_ONCE(trial_reasons, trial_reasons | reason);
++}
++
++static int trial_qos_event(struct notifier_block *nb, unsigned long value, void *data);
++static struct notifier_block trial_min_nb = { .notifier_call = trial_qos_event };
++static struct notifier_block trial_max_nb = { .notifier_call = trial_qos_event };
++
++static int trial_qos_event(struct notifier_block *nb, unsigned long value, void *data)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&trial_lock, flags);
++	if (trial_live)
++		trial_mark(nb == &trial_max_nb ? EXIT_MAX : EXIT_MIN);
++	spin_unlock_irqrestore(&trial_lock, flags);
++	wake_up_all(&trial_wait);
++	return NOTIFY_OK;
++}
++
++static int trial_open(struct cpufreq_policy *p, unsigned int mode)
++{
++	struct cpuidle_device *dev = per_cpu(cpuidle_devices, 0);
++	unsigned long flags;
++	int ret;
++
++	if (!dev || !c0nc_driver || c0nc_driver->state_count != 3 ||
++	    !READ_ONCE(c0nc_allowed) || !cpumask_empty(&c0nc_peers) ||
++	    (dev->states_usage[1].disable & CPUIDLE_STATE_DISABLED_BY_DRIVER))
++		return -EBUSY;
++	ret = freq_qos_add_notifier(&p->constraints, FREQ_QOS_MIN, &trial_min_nb);
++	if (ret)
++		return ret;
++	ret = freq_qos_add_notifier(&p->constraints, FREQ_QOS_MAX, &trial_max_nb);
++	if (ret)
++		goto min;
++	spin_lock_irqsave(&trial_lock, flags);
++	if (trial_sleeping || trial_live) {
++		spin_unlock_irqrestore(&trial_lock, flags);
++		ret = -EBUSY;
++		goto max;
++	}
++	trial_first = trial_limit_time = trial_req_mpidr = 0;
++	trial_reasons = 0;
++	trial_status = -EBUSY;
++	trial_seq++;
++	trial_mode = mode;
++	WRITE_ONCE(trial_live, true);
++	spin_unlock_irqrestore(&trial_lock, flags);
++	/* CPU0 is the only CPU online. Keep user disable bits intact. */
++	cpuidle_driver_state_disabled(c0nc_driver, 1, true);
++	return 0;
++max:
++	freq_qos_remove_notifier(&p->constraints, FREQ_QOS_MAX, &trial_max_nb);
++min:
++	freq_qos_remove_notifier(&p->constraints, FREQ_QOS_MIN, &trial_min_nb);
++	return ret;
++}
++
++static void trial_release(struct cpufreq_policy *p, int status, u64 on, u64 off,
++			  u64 until, u32 rate, u32 min, u32 max)
++{
++	unsigned long flags;
++	u64 stamp;
++	u32 car = readl(T124_CAR + T124_CCLKG_POLICY);
++	u32 typer = readl(T124_DIST + GIC_DIST_CTR);
++
++	cpuidle_driver_state_disabled(c0nc_driver, 1, false);
++	spin_lock_irqsave(&trial_lock, flags);
++	stamp = ktime_get_ns();
++	trial_status = status;
++	smp_store_release(&trial_live, false);
++	spin_unlock_irqrestore(&trial_lock, flags);
++	wake_up_all(&trial_wait);
++	pr_info("lp-exit id=%u cause=%x src=%08x enter=%llu req=%llu qos=%llu exit=%llu ack=%llu until=%llu ok=%d typer=%x car=%08x rate=%u limits=%u/%u\n",
++		trial_seq, trial_reasons, trial_req_mpidr, on, trial_first,
++		trial_limit_time, off, stamp, until, !status, typer, car, rate, min, max);
++	freq_qos_remove_notifier(&p->constraints, FREQ_QOS_MAX, &trial_max_nb);
++	freq_qos_remove_notifier(&p->constraints, FREQ_QOS_MIN, &trial_min_nb);
++}
++
++static int trial_request(unsigned int reason, unsigned int cpu)
++{
++	struct freq_qos_request cap = {};
++	struct cpufreq_policy *p = NULL;
++	unsigned long flags;
++	unsigned int seq;
++	bool inject;
++	int ret, rc = 0;
++	u64 begin;
++	u32 id, car, typer, flow;
++
++	spin_lock_irqsave(&trial_lock, flags);
++	if (reason == EXIT_PM)
++		WRITE_ONCE(trial_sleeping, true);
++	if (!trial_live) {
++		spin_unlock_irqrestore(&trial_lock, flags);
++		return reason == EXIT_TEST ? -EAGAIN : 0;
++	}
++	id = trial_mpidr();
++	begin = ktime_get_ns();
++	seq = trial_seq;
++	inject = reason == EXIT_TEST || trial_mode == 13;
++	if (reason != EXIT_TEST)
++		trial_mark(reason);
++	spin_unlock_irqrestore(&trial_lock, flags);
++
++	/* A separate caller applies a real MAX vote in the overlap test. */
++	if (inject) {
++		p = cpufreq_cpu_get(0);
++		rc = p ? freq_qos_add_request(&p->constraints, &cap, FREQ_QOS_MAX,
++					       408000) : -ENODEV;
++	}
++	wake_up_all(&trial_wait);
++	wait_event(trial_wait, !smp_load_acquire(&trial_live) ||
++		   READ_ONCE(trial_seq) != seq);
++	ret = READ_ONCE(trial_status);
++	flow = readl(T124_FLOW + T124_CLUSTER_CONTROL);
++	car = readl(T124_CAR + T124_CCLKG_POLICY);
++	typer = readl(T124_DIST + GIC_DIST_CTR);
++	if (!trial_cpu(false) || (car & LP_SRC_MASK) != LP_RUN_D ||
++	    typer != trial_g_typer)
++		ret = -EIO;
++	pr_info("lp-pass id=%u cause=%x cpu=%u from=%08x begin=%llu pass=%llu to=%08x flow=%08x car=%08x typer=%x ret=%d vote=%d\n",
++		seq, reason, cpu, id, begin, ktime_get_ns(), trial_mpidr(),
++		flow, car, typer, ret, rc);
++	if (freq_qos_request_active(&cap))
++		freq_qos_remove_request(&cap);
++	if (p)
++		cpufreq_cpu_put(p);
++	return ret;
++}
++
++static int trial_peer(unsigned int cpu)
++{
++	int ret;
++
++	WRITE_ONCE(trial_peer_waiting, true);
++	ret = trial_request(EXIT_PEER, cpu);
++	if (ret)
++		WRITE_ONCE(trial_peer_waiting, false);
++	return ret;
++}
++
++static int trial_pm_event(struct notifier_block *nb, unsigned long action, void *data)
++{
++	unsigned long flags;
++
++	if (action == PM_SUSPEND_PREPARE) {
++		if (!trial_request(EXIT_PM, 0))
++			return NOTIFY_OK;
++		WRITE_ONCE(trial_sleeping, false);
++		return notifier_from_errno(-EBUSY);
++	}
++	if (action == PM_POST_SUSPEND) {
++		spin_lock_irqsave(&trial_lock, flags);
++		WRITE_ONCE(trial_sleeping, false);
++		spin_unlock_irqrestore(&trial_lock, flags);
++	}
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block trial_pm_nb = {
++	.notifier_call = trial_pm_event,
++	.priority = INT_MAX,
++};
++
++
++struct trial_limit {
++	struct freq_qos_request req;
++	s64 sent, posted, limits, sampled;
++	u32 sender, aggregate, prior, ceiling, rate;
++	int rc;
++};
++
++static void trial_max(struct cpufreq_policy *p, struct trial_limit *t)
++{
++	t->sender = trial_mpidr();
++	t->sent = ktime_get_ns();
++	t->rc = freq_qos_add_request(&p->constraints, &t->req,
++				     FREQ_QOS_MAX, 408000);
++	t->posted = ktime_get_ns();
++	t->aggregate = freq_qos_read_value(&p->constraints, FREQ_QOS_MAX);
++}
++
++struct trial_alarm {
++	struct hrtimer timer;
++	s64 due, delivered;
++	u32 mpidr, flow, count;
++};
++
++static struct trial_alarm trial_alarms[4];
++static unsigned int trial_interval;
++
++static enum hrtimer_restart trial_deliver(struct hrtimer *timer)
++{
++	struct trial_alarm *a = container_of(timer, struct trial_alarm, timer);
++
++	a->delivered = ktime_get_ns();
++	a->mpidr = trial_mpidr();
++	a->flow = readl(T124_FLOW + T124_CLUSTER_CONTROL);
++	a->count++;
++	return HRTIMER_NORESTART;
++}
++
++static void trial_arm(unsigned int first)
++{
++	unsigned int i;
++	s64 start = ktime_get_ns();
++
++	for (i = first; i < first + 2; i++) {
++		struct trial_alarm *a = &trial_alarms[i];
++
++		if (a->due)
++			continue;
++		a->due = start + trial_interval + (i - first) * 4000000;
++		hrtimer_start(&a->timer, a->due, HRTIMER_MODE_ABS_PINNED);
++	}
++}
++
++static int trial_finish(unsigned long how)
++{
++	struct arm_smccc_res res;
++	int ret;
++
++	if (!trial_cpu(how == 2) || !trial_power() || !trial_clock() ||
++	    readl(tegra_cpu_lp2_mask) != BIT(0) || readl(tegra_cpu_lp1_mask) ||
++	    readl(tegra_reset_word(TEGRA_RESET_STARTUP_LP2)) !=
++			__pa_symbol(tegra124_tlk_c0nc_resume))
++		return -EINVAL;
++	if (!how)
++		return -ECANCELED;
++	if (how == 2 && trial_interval &&
++	    (tegra124_irq_pending() || !tegra124_wake_timer_ready(100)))
++		return -EAGAIN;
++	if (how == 1 && ((trial_live && READ_ONCE(trial_reasons)) ||
++			 !trial_qos(trial_policy) || tegra124_irq_pending() ||
++			 !tegra124_wake_timer_ready(200)))
++		return -EAGAIN;
++
++	arm_smccc_smc(TEGRA_TLK_REGISTER_VECTORS, tlk_mc_stop, tlk_core_stop,
++		      0, 0, 0, 0, 0, &res);
++	dsb(sy);
++	ret = psci_ops.cpu_suspend(T124_TLK_CLUSTER, tlk_resume);
++	return ret < 0 ? ret : -EIO;
++}
++
++/* Return targets saved on G. The one-core distributor may read back zeros. */
++static void trial_routes(struct trial_hop *h)
++{
++	void __iomem *base = T124_DIST + GIC_DIST_TARGET;
++	unsigned int i;
++	u32 ctrl = readl(T124_DIST + GIC_DIST_CTRL);
++
++	for (i = 8; i < trial_nr; i++)
++		h->changed += readl(base + 4 * i) != trial_spi[i];
++	if (!h->changed)
++		return;
++	/* Emergency fallback only. Count any repair as a failed trial. */
++	writel(0, T124_DIST + GIC_DIST_CTRL);
++	for (i = 8; i < trial_nr; i++) {
++		if (readl(base + 4 * i) == trial_spi[i])
++			continue;
++		writel(trial_spi[i], base + 4 * i);
++		h->patched++;
++	}
++	dsb(sy);
++	for (i = 8; i < trial_nr; i++)
++		if (readl(base + 4 * i) != trial_spi[i])
++			tegra124_lp0_failed();
++	writel(ctrl, T124_DIST + GIC_DIST_CTRL);
++	dsb(sy);
++}
++
++/* how = 0 abort at the finisher, 1 G to LP, 2 LP to G. */
++static int trial_hop(unsigned int how, struct trial_hop *h, bool pair)
++{
++	void __iomem *entry = tegra_reset_word(TEGRA_RESET_STARTUP_LP2);
++	unsigned long flags;
++	u32 csr, halt, old, val;
++	int ret = -EAGAIN;
++	unsigned int i;
++
++	local_irq_save(flags);
++	local_fiq_disable();
++	h->begin = readl(IO_ADDRESS(TEGRA_TMRUS_BASE));
++	csr = flowctrl_read_cpu_csr(0);
++	if (!trial_cpu(how == 2) || !trial_power() || !trial_clock() ||
++	    readl(tegra_cpu_lp1_mask) || readl(tegra_cpu_lp2_mask) ||
++	    (csr & (T124_FLOW_SWITCH | T124_FLOW_IMMEDIATE | FLOW_CTRL_CSR_ENABLE)))
++		goto out;
++	if ((!pair || how != 2) && tegra124_irq_pending())
++		goto out;
++	if (how != 2 && !trial_qos(trial_policy))
++		goto out;
++	if (trial_interval)
++		trial_arm(how == 2 ? 2 : 0);
++	h->deadline = tegra_trial_next_tick();
++	if (!(pair && how == 2) &&
++	    !tegra124_wake_timer_enter(how == 2 ? 20000 : 400000))
++		goto out;
++	h->armed = readl(LP_T3 + 4);
++	if (cpu_pm_enter())
++		goto timer;
++	if (cpu_cluster_pm_enter())
++		goto cpu;
++	if (how != 2)
++		for (i = 8; i < trial_nr; i++)
++			trial_spi[i] = readl(T124_DIST + GIC_DIST_TARGET + i * 4);
++	trial_routes_record(h, true);
++	halt = readl(T124_FLOW + FLOW_CTRL_HALT_CPU0_EVENTS);
++	old = readl(entry);
++	writel(__pa_symbol(tegra124_tlk_c0nc_resume), entry);
++	writel(BIT(0), tegra_cpu_lp2_mask);
++	dsb(sy);
++	tegra_cpu_clock_suspend();
++	val = csr & ~(FLOW_CTRL_CSR_ENABLE_EXT_MASK | TEGRA30_FLOW_CTRL_CSR_WFI_BITMAP |
++		      TEGRA30_FLOW_CTRL_CSR_WFE_BITMAP);
++	val |= FLOW_CTRL_CSR_ENABLE_EXT_NCPU | TEGRA30_FLOW_CTRL_CSR_WFI_CPU0 |
++	       T124_FLOW_SWITCH | T124_FLOW_IMMEDIATE | FLOW_CTRL_CSR_ENABLE |
++	       T124_EVENT_FLAGS;
++	flowctrl_write_cpu_csr(0, val);
++	writel(0, T124_DIST + GIC_DIST_CTRL);
++	dsb(sy);
++	ret = cpu_suspend(how, trial_finish);
++	h->marker = readl(tegra_cpu_lp2_mask);
++	trial_point(h);
++	writel(0, tegra_cpu_lp2_mask);
++	writel(old, entry);
++	flowctrl_write_cpu_halt(0, halt);
++	flowctrl_write_cpu_csr(0, csr | T124_EVENT_FLAGS);
++	tegra_cpu_clock_resume();
++	cpu_cluster_pm_exit();
++	dsb(sy);
++	trial_routes_record(h, false);
++	if (trial_cpu(false))
++		trial_routes(h);
++	else if (!trial_cpu(true))
++		tegra124_lp0_failed();
++	/* Never release interrupts to an unverified CPU or clock state. */
++	if (!trial_power() || !trial_clock() ||
++	    (!ret && (h->marker || !trial_cpu(how == 1))) ||
++	    (ret && !trial_cpu(how == 2)))
++		tegra124_lp0_failed();
++	if (h->patched)
++		ret = -EUCLEAN;
++cpu:
++	cpu_pm_exit();
++timer:
++	h->left = readl(LP_T3 + 4);
++	h->pending = readl(T124_DIST + GIC_DIST_PENDING_SET + 8) & BIT(9);
++	h->finish = ktime_get_ns();
++	if (!pair || !trial_cpu(true))
++		tegra124_wake_timer_exit();
++out:
++	h->end = readl(IO_ADDRESS(TEGRA_TMRUS_BASE));
++	h->ret = ret;
++	local_irq_restore(flags);
++	return ret;
++}
++
++struct trial_rate {
++	u64 ns, cycles, enabled, running;
++	u32 car, mpidr;
++	int error;
++};
++
++static void trial_measure(struct perf_event *event, struct trial_rate *r)
++{
++	unsigned long flags;
++	u64 a, b, e, f, u, v, start, end;
++
++	local_irq_save(flags);
++	r->mpidr = trial_mpidr();
++	r->car = readl(T124_CAR + (trial_cpu(true) ? LP_POLICY : T124_CCLKG_POLICY));
++	r->error = perf_event_read_local(event, &a, &e, &u);
++	if (r->error)
++		goto out;
++	start = ktime_get_ns();
++	do {
++		end = ktime_get_ns();
++	} while (end - start < 200000);
++	r->error = perf_event_read_local(event, &b, &f, &v);
++	if (r->error)
++		goto out;
++	r->cycles = b - a;
++	r->ns = end - start;
++	r->enabled = f - e;
++	r->running = v - u;
++	if (!r->cycles || !r->running || r->running != r->enabled ||
++	    trial_mpidr() != r->mpidr)
++		r->error = -EIO;
++out:
++	local_irq_restore(flags);
++}
++
++static bool trial_ready, trial_pair_ok;
++static unsigned int trial_reads;
++
++static ssize_t lp_trial_show(struct kobject *obj, struct kobj_attribute *attr, char *buf)
++{
++	unsigned long flags;
++	u32 mpidr, flow, lp, g;
++
++	local_irq_save(flags);
++	mpidr = trial_mpidr();
++	flow = readl(T124_FLOW + T124_CLUSTER_CONTROL);
++	lp = readl(T124_CAR + LP_POLICY);
++	g = readl(T124_CAR + T124_CCLKG_POLICY);
++	if ((flow & 1) && (mpidr & BIT(8)))
++		trial_reads++;
++	local_irq_restore(flags);
++	return sysfs_emit(buf, "%08x %08x %08x %08x\n", mpidr, flow, g, lp);
++}
++
++static int trial_sync(u32 *req, u32 *sample)
++{
++	int i;
++
++	for (i = 0; i < 4; i++) {
++		usleep_range(850, 1050);
++		if (!tegra_trial_dfll(req, sample))
++			return 0;
++	}
++	return -EIO;
++}
++
++static ssize_t lp_trial_store(struct kobject *obj, struct kobj_attribute *attr,
++			      const char *buf, size_t count)
++{
++	struct perf_event_attr a = {
++		.type = PERF_TYPE_HARDWARE, .size = sizeof(a),
++		.config = PERF_COUNT_HW_CPU_CYCLES, .pinned = 1,
++	};
++	struct trial_rate r[4] = {};
++	struct trial_limit cap = {};
++	struct trial_hop h[2] = {};
++	struct perf_event *event;
++	struct cpufreq_policy *p;
++	struct clk *lp, *out, *pll, *old_lp, *dfll;
++	unsigned int mode, pm = 0, stage = 0, tries, i;
++	unsigned long flags;
++	u32 prelp, preg, v, initial = 0, final = 0, m = 0, last = 0;
++	u64 limit = 0, start = 0, end = 0;
++	u32 khz = 0, floor = 0, ceiling = 0;
++	bool events, held = true, restored = true;
++	int restart = -1, ret = -EBUSY;
++	bool opened = false;
++
++	if (kstrtouint(buf, 10, &mode) || (mode > 3 && mode < 11) || mode > 14)
++		return -EINVAL;
++	if ((mode > 1 && !READ_ONCE(trial_ready)) ||
++	    ((mode == 3 || mode >= 6) && !READ_ONCE(trial_pair_ok)))
++		return -EAGAIN;
++	if (mode == 14) {
++		ret = trial_request(EXIT_TEST, 0);
++		return ret ?: (ssize_t)count;
++	}
++	if (!mutex_trylock(&trial_one))
++		return -EBUSY;
++	events = mode >= 11;
++	if (!events)
++		pm = lock_system_sleep();
++	event = perf_event_create_kernel_counter(&a, 0, NULL, NULL, NULL);
++	if (IS_ERR(event)) {
++		ret = PTR_ERR(event);
++		goto release_pm;
++	}
++	cpus_read_lock();
++	if (num_online_cpus() != 1 || !cpu_online(0) ||
++	    cpu_logical_map(0) || (mpidr_hash.mask & GENMASK(23, 8)) ||
++	    !trial_cpu(false) || !trial_power() || !tegra_tlk_present() ||
++	    !tlk_mc_stop || !tlk_core_stop || !tlk_resume || c0nc_failed ||
++	    (readl(T124_FLOW + 0x3c) & 3))
++		goto release_cpu;
++	trial_nr = ((readl(T124_DIST + GIC_DIST_CTR) & 31) + 1) * 8;
++	if (trial_nr > LP_SPI_WORDS || trial_nr <= 8)
++		goto release_cpu;
++	p = cpufreq_cpu_get(0);
++	if (!p)
++		goto release_cpu;
++	if (events) {
++		ret = trial_open(p, mode);
++		if (ret)
++			goto put_cpu;
++		ret = -EBUSY;
++	} else {
++		cpuidle_pause_and_lock();
++	}
++	trial_reads = 0;
++	gic_trial_calls = 0;
++	gic_trial_last = 0;
++	gic_trial_seed = mode == 10;
++	trial_interval = mode == 8 ? 1150000 : mode == 9 ? 4900000 : 0;
++	if (trial_interval) {
++		memset(trial_alarms, 0, sizeof(trial_alarms));
++		for (i = 0; i < ARRAY_SIZE(trial_alarms); i++)
++			hrtimer_setup(&trial_alarms[i].timer, trial_deliver,
++				      CLOCK_MONOTONIC, HRTIMER_MODE_ABS_PINNED);
++	}
++	if (mode == 4 || mode == 5) {
++		trial_max(p, &cap);
++		if (mode == 4)
++			flush_work(&p->update);
++	}
++	down_write(&p->rwsem);
++	cap.prior = p->max;
++	if (mode == 4) {
++		ret = p->max <= 408000 && p->cur <= 408000 ? 0 : -EIO;
++		cap.limits = ktime_get_ns();
++		goto release_policy;
++	}
++	stage = 1;
++	if (policy_is_inactive(p) || p->suspended || !p->cur ||
++	    !p->governor || strcmp(p->governor->name, "ondemand") ||
++	    !p->governor_data || p->fast_switch_enabled ||
++	    strcmp(cpufreq_get_current_driver(), "cpufreq-dt") ||
++	    !p->clk || !tegra124_last_cpu())
++		goto release_policy;
++	trial_policy = p;
++	cpufreq_stop_governor(p);
++	refresh_frequency_limits(p);
++	stage = 2;
++	if (mode == 5 || p->max != p->cpuinfo.max_freq || !trial_qos(p))
++		goto restart;
++	ret = __cpufreq_driver_target(p, 408000, CPUFREQ_RELATION_L);
++	if (ret)
++		goto restart;
++	ret = -ERANGE;
++	if (p->cur != 408000 || trial_sync(&initial, &m))
++		goto restart;
++	preg = readl(T124_CAR + T124_CCLKG_POLICY);
++	prelp = readl(T124_CAR + LP_POLICY);
++	stage = 3;
++	if ((preg & LP_SRC_MASK) != LP_RUN_D || prelp != BIT(28) ||
++	    readl(T124_CAR + LP_POLICY + 4) || (readl(T124_CAR + 0x360) & 3) != 3 ||
++	    (readl(T124_CAR + 0x390) & 3) || (readl(T124_CAR + 0xe4) & GENMASK(29, 28)))
++		goto restart;
++	lp = clk_get_sys(NULL, "cclk_lp");
++	out = clk_get_sys(NULL, "pll_p_out4");
++	pll = clk_get_sys(NULL, "pll_p");
++	if (IS_ERR(lp) || IS_ERR(out) || IS_ERR(pll))
++		goto put;
++	old_lp = clk_get_parent(lp);
++	dfll = clk_get_parent(p->clk);
++	stage = 4;
++	if (IS_ERR_OR_NULL(old_lp) || IS_ERR_OR_NULL(dfll) ||
++	    clk_get_rate(pll) != 408000000 || clk_get_rate(out) != 102000000 ||
++	    clk_get_rate(p->clk) != 408000000)
++		goto put;
++	ret = clk_prepare_enable(lp);
++	if (ret)
++		goto put;
++	ret = clk_rate_exclusive_get(out);
++	if (ret)
++		goto disable;
++	ret = clk_set_parent(lp, out);
++	if (ret)
++		goto unprotect;
++	/* On inactive LP, CCF changes IDLE only. Mirror it into RUN. */
++	stage = 5;
++	ret = -ERANGE;
++	v = readl(T124_CAR + LP_POLICY);
++	if (v != (BIT(28) | 5) || clk_get_rate(lp) != 102000000)
++		goto revert_lp;
++	writel(v | (5 << 4), T124_CAR + LP_POLICY);
++	udelay(2);
++	if (!trial_qos(p))
++		goto revert_lp;
++	ret = clk_set_parent(p->clk, pll);
++	if (ret)
++		goto revert_lp;
++	stage = 6;
++	ret = -ERANGE;
++	if (!trial_clock() || clk_get_rate(p->clk) != 408000000 ||
++	    trial_sync(&initial, &m) || !trial_qos(p))
++		goto revert_g;
++	trial_measure(event, &r[0]);
++	if (r[0].error)
++		goto revert_g;
++	local_irq_save(flags);
++	ret = tegra124_dfll_idle_enter();
++	local_irq_restore(flags);
++	if (ret)
++		goto revert_g;
++	opened = true;
++	stage = 7;
++	trial_measure(event, &r[1]);
++	if (r[1].error || !trial_clock() || !trial_qos(p)) {
++		ret = -ERANGE;
++		goto revert_g;
++	}
++	if (mode == 6) {
++		trial_max(p, &cap);
++		ret = -ECANCELED;
++		goto revert_g;
++	}
++	if (!mode)
++		goto revert_g;
++	stage = 8;
++	if (events) {
++		/* The CPUHP writer must be able to reach its BP callback. */
++		cpus_read_unlock();
++		held = false;
++	}
++	for (tries = 0; tries < 8; tries++) {
++		if (events && READ_ONCE(trial_reasons)) {
++			ret = -EAGAIN;
++			break;
++		}
++		if (mode == 2)
++			local_irq_save(flags);
++		ret = trial_hop(mode == 1 ? 0 : 1, &h[0], mode == 2);
++		if (mode == 2) {
++			if (trial_cpu(true)) {
++				int back;
++
++				trial_measure(event, &r[2]);
++				back = trial_hop(2, &h[1], true);
++				if (!trial_cpu(false) || !trial_power())
++					tegra124_lp0_failed();
++				ret = ret ?: back ?: r[2].error;
++			}
++			local_irq_restore(flags);
++		}
++		if (ret != -EAGAIN || !trial_cpu(false))
++			break;
++		usleep_range(500, 750);
++	}
++	if (trial_cpu(true)) {
++		stage = 9;
++		start = ktime_get_ns();
++		if (!ret) {
++			trial_measure(event, &r[2]);
++			ret = r[2].error;
++			if (!ret && (r[2].cycles * 1000 < 95 * r[2].running ||
++				     r[2].cycles * 1000 > 110 * r[2].running))
++				ret = -ERANGE;
++			if (!ret && events) {
++				limit = start + (mode == 11 ? 1200ULL : 12000ULL) * NSEC_PER_MSEC;
++				wait_event_hrtimeout(trial_wait, READ_ONCE(trial_reasons),
++						     ns_to_ktime(max_t(s64, 1, (s64)limit - ktime_get_ns())));
++			} else if (!ret && mode >= 3) {
++				limit = start + 80000000;
++				while (ktime_get_ns() < limit && trial_qos(p)) {
++					if (mode == 7 && ktime_get_ns() - start >= 30000000) {
++						trial_max(p, &cap);
++						break;
++					}
++					usleep_range(1000, 1300);
++				}
++				if (mode == 7 ? !cap.sent : ktime_get_ns() < limit)
++					ret = -EAGAIN;
++			}
++		}
++		end = ktime_get_ns();
++		for (tries = 0; tries < 20; tries++) {
++			int err = trial_hop(2, &h[1], false);
++
++			if (trial_cpu(false)) {
++				ret = ret ?: err;
++				break;
++			}
++			if (err != -EAGAIN)
++				break;
++			udelay(50);
++		}
++	} else if (mode == 1 && ret == -ECANCELED && h[0].marker == 1) {
++		ret = 0;
++	}
++	if (!trial_cpu(false) || !trial_power())
++		tegra124_lp0_failed();
++revert_g:
++	if (opened) {
++		local_irq_save(flags);
++		if (!tegra124_dfll_idle_exit())
++			tegra124_lp0_failed();
++		local_irq_restore(flags);
++		if (trial_sync(&final, &last))
++			tegra124_lp0_failed();
++	}
++	if (clk_set_parent(p->clk, dfll) ||
++	    readl(T124_CAR + T124_CCLKG_POLICY) != preg)
++		tegra124_lp0_failed();
++	trial_measure(event, &r[3]);
++	ret = ret ?: r[3].error;
++revert_lp:
++	if (!trial_cpu(false))
++		tegra124_lp0_failed();
++	/* Restore the inactive RUN slot, leaving current IDLE to CCF. */
++	v = readl(T124_CAR + LP_POLICY);
++	if ((v & GENMASK(31, 28)) != BIT(28))
++		tegra124_lp0_failed();
++	writel((v & ~0xf0) | (prelp & 0xf0), T124_CAR + LP_POLICY);
++	if (clk_set_parent(lp, old_lp) || readl(T124_CAR + LP_POLICY) != prelp)
++		tegra124_lp0_failed();
++unprotect:
++	clk_rate_exclusive_put(out);
++disable:
++	clk_disable_unprepare(lp);
++put:
++	if (!IS_ERR(pll))
++		clk_put(pll);
++	if (!IS_ERR(out))
++		clk_put(out);
++	if (!IS_ERR(lp))
++		clk_put(lp);
++restart:
++	refresh_frequency_limits(p);
++	cap.limits = ktime_get_ns();
++	restart = cpufreq_start_governor(p);
++	trial_policy = NULL;
++	if (!ret && (restart || p->suspended || !p->cur))
++		ret = -EIO;
++	if (!ret && mode == 2 && h[0].mpidr == 0x80000100 &&
++	    (h[0].flow & 1) && h[1].mpidr == 0x80000000 && !(h[1].flow & 1))
++		WRITE_ONCE(trial_pair_ok, true);
++	if (!ret && mode == 1)
++		WRITE_ONCE(trial_ready, true);
++release_policy:
++	if (cap.sent) {
++		cap.ceiling = p->max;
++		cap.rate = clk_get_rate(p->clk) / 1000;
++		cap.sampled = ktime_get_ns();
++		if (cap.rc < 0 || cap.ceiling > 408000 || cap.rate > 408000)
++			ret = -EIO;
++	}
++	if (events) {
++		khz = clk_get_rate(p->clk) / 1000;
++		floor = p->min;
++		ceiling = p->max;
++		restored = trial_cpu(false) && trial_power() &&
++			(readl(T124_CAR + T124_CCLKG_POLICY) & LP_SRC_MASK) == LP_RUN_D &&
++			readl(T124_DIST + GIC_DIST_CTR) == trial_g_typer &&
++			(!stage || !restart || (stage == 1 && restart < 0)) &&
++			khz >= floor && khz <= ceiling &&
++			khz >= freq_qos_read_value(&p->constraints, FREQ_QOS_MIN) &&
++			khz <= freq_qos_read_value(&p->constraints, FREQ_QOS_MAX) &&
++			!h[1].changed;
++		if (!restored)
++			ret = -EIO;
++	}
++	up_write(&p->rwsem);
++	if (freq_qos_request_active(&cap.req)) {
++		flush_work(&p->update);
++		if (freq_qos_remove_request(&cap.req) < 0)
++			tegra124_lp0_failed();
++		flush_work(&p->update);
++	}
++	if (trial_interval) {
++		usleep_range(11500, 12500);
++		for (i = 0; i < ARRAY_SIZE(trial_alarms); i++) {
++			struct trial_alarm *a = &trial_alarms[i];
++
++			hrtimer_cancel(&a->timer);
++			if (a->count != 1 || a->delivered < a->due ||
++			    (a->mpidr & MPIDR_HWID_BITMASK) != (i < 2 ? BIT(8) : 0))
++				ret = ret ?: -EIO;
++			pr_info("lp-trial alarm=%u due=%lld fired=%lld id=%08x flow=%08x count=%u\n",
++				i, a->due, a->delivered, a->mpidr, a->flow, a->count);
++		}
++		trial_interval = 0;
++	}
++	if (mode == 10 && gic_trial_seed != 0x201)
++		ret = ret ?: -ENODATA;
++	if (events)
++		trial_release(p, restored ? 0 : -EIO, start, end, limit,
++			      khz, floor, ceiling);
++	else
++		cpuidle_resume_and_unlock();
++put_cpu:
++	cpufreq_cpu_put(p);
++release_cpu:
++	if (held)
++		cpus_read_unlock();
++	perf_event_release_kernel(event);
++release_pm:
++	if (!events)
++		unlock_system_sleep(pm);
++	mutex_unlock(&trial_one);
++	pr_info("lp-trial mode=%d stage=%u ret=%d restart=%d req=%08x/%08x mon=%u/%u reads=%u ns=%llu\n",
++		mode, stage, ret, restart, initial, final, m, last, trial_reads, end - start);
++	for (i = 0; i < ARRAY_SIZE(h); i++)
++		if (h[i].begin)
++			pr_info("lp-trial route=%u typer=%08x/%08x nz=%u/%u usb=%08x/%08x pending=%u/%u active=%u/%u diff=%u/%u/%u repaired=%u affinity=%u last=%08x seed=%x\n",
++				i, h[i].from_type, h[i].to_type, h[i].nz_before, h[i].nz_after,
++				h[i].pre00, h[i].after00, h[i].pd0, h[i].pd1, h[i].act0,
++				h[i].act1, h[i].en_diff, h[i].cfg_diff, h[i].act_diff,
++				h[i].patched, gic_trial_calls, gic_trial_last, gic_trial_seed);
++	if (cap.sent)
++		pr_info("lp-trial cap=%d id=%08x at=%lld posted=%lld max=%u prior=%u limits=%lld sample=%lld ceiling=%u rate=%u\n",
++			cap.rc, cap.sender, cap.sent, cap.posted, cap.aggregate, cap.prior,
++			cap.limits, cap.sampled, cap.ceiling, cap.rate);
++	for (i = 0; i < ARRAY_SIZE(h); i++)
++		if (h[i].begin)
++			pr_info("lp-trial hop=%u rc=%d us=%u id=%08x flow=%08x g=%08x lp=%08x v=%08x power=%08x clamp=%08x pwr=%08x repair=%08x marker=%u changed=%u\n",
++				i, h[i].ret, h[i].end - h[i].begin, h[i].mpidr, h[i].flow,
++				h[i].g, h[i].lp, h[i].v, h[i].power, h[i].clamp, h[i].pwr,
++				h[i].repair, h[i].marker, h[i].changed);
++	for (i = 0; i < ARRAY_SIZE(h); i++)
++		if (h[i].begin)
++			pr_info("lp-trial tick=%u due=%lld exit=%lld arm=%08x left=%08x pending=%x\n",
++				i, h[i].deadline, h[i].finish, h[i].armed, h[i].left, h[i].pending);
++	for (i = 0; i < ARRAY_SIZE(r); i++)
++		if (r[i].ns || r[i].error)
++			pr_info("lp-trial point=%u mpidr=%08x car=%08x err=%d cycles=%llu ns=%llu enabled=%llu running=%llu\n",
++				i, r[i].mpidr, r[i].car, r[i].error, r[i].cycles,
++				r[i].ns, r[i].enabled, r[i].running);
++	return ret ?: (ssize_t)count;
++}
++
++static struct kobj_attribute lp_trial_attr = __ATTR(lp_trial, 0600, lp_trial_show, lp_trial_store);
++
++static int __init trial_init(void)
++{
++	if (!tegra_tlk_present() || !tlk_resume)
++		return 0;
++	trial_g_typer = readl(T124_DIST + GIC_DIST_CTR);
++	if (!c0nc_driver || register_pm_notifier(&trial_pm_nb))
++		return -ENODEV;
++	return sysfs_create_file(kernel_kobj, &lp_trial_attr.attr);
++}
++late_initcall(trial_init);
++
+ #endif
+diff --git a/drivers/clk/tegra/clk-dfll.c b/drivers/clk/tegra/clk-dfll.c
+--- a/drivers/clk/tegra/clk-dfll.c
++++ b/drivers/clk/tegra/clk-dfll.c
+@@ -2007,6 +2007,32 @@
+ 
+ 	return 0;
+ }
++int tegra_trial_dfll(u32 *req, u32 *sample);
++int tegra_trial_dfll(u32 *req, u32 *sample)
++{
++	struct tegra_dfll *td = READ_ONCE(tegra124_idle_dfll);
++	unsigned int i, seen = 0, target;
++
++	if (!td || !dfll_idle_locked(td) ||
++	    dfll_readl(td, DFLL_MONITOR_CTRL) != DFLL_MONITOR_CTRL_FREQ)
++		return -EINVAL;
++	*req = dfll_readl(td, DFLL_FREQ_REQ);
++	target = 2 * (*req & DFLL_FREQ_REG_MULT_MASK);
++	dfll_readl(td, DFLL_MONITOR_DATA);
++	for (i = 0; i < 500; i++) {
++		u32 v = dfll_readl(td, DFLL_MONITOR_DATA);
++
++		if ((v & DFLL_MONITOR_DATA_NEW_MASK) && ++seen >= 2) {
++			*sample = v & 0xffff;
++			if (*sample + 4 < target || *sample > target + 4)
++				return -ERANGE;
++			if (seen == 4)
++				return 0;
++		}
++		udelay(2);
++	}
++	return -ETIMEDOUT;
++}
+ #endif
+ 
+ /**
+diff --git a/kernel/time/tick-broadcast.c b/kernel/time/tick-broadcast.c
+--- a/kernel/time/tick-broadcast.c
++++ b/kernel/time/tick-broadcast.c
+@@ -166,6 +166,14 @@
+ 	}
+ 	dev->next_event_forced = 0;
+ 	return 0;
++}
++
++s64 tegra_trial_next_tick(void);
++s64 tegra_trial_next_tick(void)
++{
++	struct clock_event_device *dev = this_cpu_read(tick_cpu_device.evtdev);
++
++	return dev ? ktime_to_ns(dev->next_event) : 0;
+ }
+ 
+ void tick_wakeup_exit(struct clock_event_device *wd, bool pending)
+diff --git a/drivers/irqchip/irq-gic.c b/drivers/irqchip/irq-gic.c
+--- a/drivers/irqchip/irq-gic.c
++++ b/drivers/irqchip/irq-gic.c
+@@ -809,6 +809,9 @@
+ 	raw_spin_unlock_irqrestore(&rmw_lock, flags);
+ }
+ 
++unsigned int gic_trial_calls, gic_trial_last, gic_trial_seed;
++extern void tegra_trial_target(unsigned int hwirq, u8 mask);
++
+ static int gic_set_affinity(struct irq_data *d, const struct cpumask *mask_val,
+ 			    bool force)
+ {
+@@ -835,6 +838,8 @@
+ 			return -EINVAL;
+ 
+ 		WRITE_ONCE(gic->target_shadow[hwirq], gic_cpu_map[cpu]);
++		tegra_trial_target(hwirq, gic_cpu_map[cpu]);
++		gic_trial_calls++;
+ 	} else if (static_branch_unlikely(&needs_rmw_access)) {
+ 		rmw_writeb(gic_cpu_map[cpu], reg);
+ 	} else {
+diff --git a/arch/arm/kernel/psci_smp.c b/arch/arm/kernel/psci_smp.c
+--- a/arch/arm/kernel/psci_smp.c
++++ b/arch/arm/kernel/psci_smp.c
+@@ -11,6 +11,8 @@
+ #include <linux/of.h>
+ #include <linux/delay.h>
+ #include <linux/psci.h>
++#include <linux/ktime.h>
++#include <asm/cputype.h>
+ 
+ #include <uapi/linux/psci.h>
+ 
+@@ -44,6 +46,7 @@
+ 
+ static int psci_boot_secondary(unsigned int cpu, struct task_struct *idle)
+ {
++	pr_info("lp-cpuon cpu=%u id=%08x at=%llu\n", cpu, read_cpuid_mpidr(), ktime_get_ns());
+ 	if (psci_ops.cpu_on)
+ #ifdef CONFIG_XIP_KERNEL
+ 		return psci_ops.cpu_on(cpu_logical_map(cpu),
