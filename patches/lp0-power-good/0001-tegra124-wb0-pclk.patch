@@ -1,0 +1,52 @@
+From b45c682dc3c077239e95d8e603c6645e8ed5c8a6 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Sat, 19 Dec 2026 03:22:36 +0200
+Subject: [PATCH] soc: tegra: Use the warm boot PCLK for Tegra124 TLK LP0 CPU
+ power-good
+
+The NVIDIA WB0 path starts CRAIL before Linux resumes. It leaves
+the CPU power-good count intact. CLK_M converts the 500 us request
+to 6000 ticks, allowing only about 29 us at the warm boot rate.
+
+Time the same Tegra RTC alarm to CPU return with longer counts.
+Adding 1020000 and 4080000 ticks adds 5 ms and 20 ms, respectively.
+This agrees with the 204 MHz PLLP_OUT2 rate after BootROM documented
+by NVIDIA. Use that rate for the Tegra124 TLK G-cluster handoff.
+Leave the power-off calculation and original register restoration
+alone. A WB0 implementation that scales the count itself would need
+a different handoff.
+
+Link: https://chromium.googlesource.com/chromiumos/third_party/coreboot/+/99aaf8d4c023da1c0dae5cd5ab2ec3b503eda50c
+---
+ drivers/soc/tegra/pmc.c | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/soc/tegra/pmc.c b/drivers/soc/tegra/pmc.c
+index c9ea43e79871..6797a66d9680 100644
+--- a/drivers/soc/tegra/pmc.c
++++ b/drivers/soc/tegra/pmc.c
+@@ -3632,6 +3632,9 @@ int tegra124_pmc_check_dram(const struct tegra124_lp0_dram *dram)
+ #define T124_PMC_LP_CLUSTER		BIT(31)
+ #define T124_PMC_WARMBOOT		BIT(0)
+ 
++/* BootROM leaves the Tegra124 warm boot path on PLLP_OUT2. */
++#define T124_WB0_PCLK_HZ		204000000ULL
++
+ static struct {
+ 	struct tegra_pmc_suspend_state state;
+ 	u32 scratch1;
+@@ -3780,7 +3783,13 @@ int tegra124_pmc_arm_lp0(phys_addr_t wb0, unsigned long rate)
+ 	    (scratch & (T124_PMC_WARMBOOT | PMC_SCRATCH0_MODE_MASK)))
+ 		return -EBUSY;
+ 
+-	good = DIV_ROUND_UP_ULL((u64)rate * pmc->cpu_good_time, USEC_PER_SEC);
++	/*
++	 * NVIDIA WB0 starts the G cluster without rescaling the timer
++	 * that Linux programmed. Account for the warm boot PCLK here,
++	 * before CPU0 stops. The entry clock still times power-off.
++	 */
++	good = DIV_ROUND_UP_ULL(T124_WB0_PCLK_HZ * pmc->cpu_good_time,
++				USEC_PER_SEC);
+ 	off = DIV_ROUND_UP_ULL((u64)rate * pmc->cpu_off_time, USEC_PER_SEC);
+ 	if (!good || !off || good > U32_MAX || off > U32_MAX)
+ 		return -ERANGE;

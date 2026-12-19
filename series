@@ -159,3 +159,5 @@ patches/lp0-policy/0001-arm-dts-mocha-default-lp0.patch
 patches/lp0-policy/0002-arm-tegra-tlk-wb0-fallback.patch
 
 patches/lp1-power-good/0001-tegra124-lp1-wake-pclk.patch
+
+patches/lp0-power-good/0001-tegra124-wb0-pclk.patch
