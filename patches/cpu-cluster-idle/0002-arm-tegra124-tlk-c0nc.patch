@@ -1,0 +1,336 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] ARM: tegra: Gate the G cluster non-CPU partition with CPU0 alone
+
+Use the TLK cluster ABI and IRAM handoff described by Tegra R24.1
+mach-tegra/{cpuidle-t11x.c,pm.c,headsmp.S} at 26efd3919cea. Publish the
+state only on CPU0, gate it across hotplug and check hardware placement
+again immediately before the call. Keep CRAIL on per Tegra K1 TRM 15.1.8.
+Undo the TMR3, FLOW, DFLL, clock and GIC transitions on abort as well
+as on resume. The per-CPU state retains its generic PSCI path.
+
+Assisted-by: LLM
+---
+diff --git a/arch/arm/mach-tegra/reset-handler.S b/arch/arm/mach-tegra/reset-handler.S
+--- a/arch/arm/mach-tegra/reset-handler.S
++++ b/arch/arm/mach-tegra/reset-handler.S
+@@ -86,6 +86,20 @@
+ 
+ 	b	cpu_resume
+ ENDPROC(tegra_resume)
++
++#if defined(CONFIG_ARCH_TEGRA_124_SOC) && defined(CONFIG_ARM_PSCI_FW) && !defined(CONFIG_THUMB2_KERNEL)
++/* TLK restores the secure L2 configuration. r12 points to the IRAM data. */
++ENTRY(tegra124_tlk_c0nc_resume)
++	mov	r0, #0
++	mov32	r1, TEGRA_FLOW_CTRL_BASE
++	str	r0, [r1, #FLOW_CTRL_CPU0_CSR]
++	str	r0, [r1, #FLOW_CTRL_HALT_CPU0_EVENTS]
++	ldr	r2, [r1, #FLOW_CTRL_HALT_CPU0_EVENTS]
++	str	r0, [r12, #RESET_DATA(MASK_LP2)]
++	dsb	sy
++	b	cpu_resume
++ENDPROC(tegra124_tlk_c0nc_resume)
++#endif
+ 
+ #if defined(CONFIG_ARCH_TEGRA_124_SOC) && defined(CONFIG_ARM_PSCI_FW) && \
+ 	defined(CONFIG_TEGRA124_EMC) && defined(CONFIG_TEGRA_IOMMU_SMMU) && \
+diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
+--- a/arch/arm/mach-tegra/pm.c
++++ b/arch/arm/mach-tegra/pm.c
+@@ -8,6 +8,10 @@
+ #include <linux/clk.h>
+ #include <linux/clk/tegra.h>
+ #include <linux/cpuidle.h>
++#include <linux/cpuhotplug.h>
++#include <linux/context_tracking.h>
++#include <linux/irqchip/arm-gic.h>
++#include <soc/tegra/cpuidle.h>
+ #include <linux/cpumask.h>
+ #include <linux/cpu_pm.h>
+ #include <linux/delay.h>
+@@ -1052,3 +1056,262 @@
+ }
+ arch_initcall(tegra_tlk_init_idle);
+ #endif
++
++#ifdef TEGRA124_TLK_C0NC
++#define T124_TLK_CLUSTER	0x01010004
++#define T124_CCLKG_POLICY	0x368
++#define T124_CPU_STATUS		0x470
++#define T124_CLUSTER_CONTROL	0x2c
++#define T124_FLOW_SWITCH	BIT(2)
++#define T124_FLOW_IMMEDIATE	BIT(3)
++#define T124_CPU_PWR_OFF_TIMER	0xcc
++#define T124_CPU_PWR_REQ_OE	BIT(16)
++#define T124_LP0_SIDE_EFFECT	BIT(14)
++#define T124_CORE_PWR_REQ_OE	BIT(9)
++#define T124_PG_STATUS		0x38
++#define T124_CPU_PEERS		GENMASK(11, 9)
++#define T124_CPU_POWER		(BIT(TEGRA_POWERGATE_C0NC) | BIT(TEGRA_POWERGATE_CPU))
++#define T124_EVENT_FLAGS	(FLOW_CTRL_CSR_INTR_FLAG | FLOW_CTRL_CSR_EVENT_FLAG)
++#define T124_DIST		IO_ADDRESS(TEGRA_ARM_INT_DIST_BASE)
++#define T124_FLOW		IO_ADDRESS(TEGRA_FLOW_CTRL_BASE)
++#define T124_CAR		IO_ADDRESS(TEGRA_CLK_RESET_BASE)
++
++extern void tegra124_tlk_c0nc_resume(void);
++
++static bool c0nc_allowed;
++static bool c0nc_failed;
++
++static __always_inline bool tegra124_last_cpu(void)
++{
++	u32 status, policy;
++
++	if (!READ_ONCE(c0nc_allowed) || num_online_cpus() != 1 ||
++	    smp_processor_id() || cpu_logical_map(0) ||
++	    pm_suspend_target_state != PM_SUSPEND_ON || need_resched())
++		return false;
++
++	if (!readl(IO_ADDRESS(TEGRA_PMC_BASE + T124_CPU_PWR_OFF_TIMER)) ||
++	    (readl(T124_FLOW + T124_CLUSTER_CONTROL) & BIT(0)))
++		return false;
++	if ((readl(T124_CAR + T124_CPU_STATUS) & GENMASK(3, 1)) != GENMASK(3, 1))
++		return false;
++
++	/* Require both power request outputs and no LP0 side effect. */
++	status = readl(IO_ADDRESS(TEGRA_PMC_BASE));
++	if ((status & (T124_CPU_PWR_REQ_OE | T124_CORE_PWR_REQ_OE | T124_LP0_SIDE_EFFECT)) !=
++	    (T124_CPU_PWR_REQ_OE | T124_CORE_PWR_REQ_OE))
++		return false;
++	status = readl(IO_ADDRESS(TEGRA_PMC_BASE + T124_PG_STATUS));
++	if ((status & (T124_CPU_POWER | T124_CPU_PEERS)) != T124_CPU_POWER)
++		return false;
++
++	/* G cluster, RUN policy, DFLL source. */
++	policy = readl(T124_CAR + T124_CCLKG_POLICY);
++	return (policy & (GENMASK(31, 28) | GENMASK(7, 4))) ==
++	       (BIT(29) | GENMASK(7, 4));
++}
++
++static __always_inline bool tegra124_irq_pending(void)
++{
++	unsigned int i, words = (readl(T124_DIST + GIC_DIST_CTR) & 31) + 1;
++
++	for (i = 0; i < words; i++) {
++		u32 mask = readl_relaxed(T124_DIST + GIC_DIST_ENABLE_SET + i * 4);
++
++		if (!i)
++			mask |= GENMASK(15, 0); /* Include every SGI. */
++		if ((mask & readl_relaxed(T124_DIST + GIC_DIST_PENDING_SET + i * 4)) ||
++		    (mask & readl_relaxed(T124_DIST + GIC_DIST_ACTIVE_SET + i * 4)))
++			return true;
++	}
++
++	return false;
++}
++
++static int __cpuidle tegra124_c0nc_finisher(unsigned long min_us)
++{
++	struct arm_smccc_res res;
++	int ret;
++
++	if (!tegra124_last_cpu() || readl(tegra_cpu_lp1_mask) ||
++	    readl(tegra_cpu_lp2_mask) != BIT(0) ||
++	    readl(tegra_reset_word(TEGRA_RESET_STARTUP_LP2)) !=
++	    __pa_symbol(tegra124_tlk_c0nc_resume) ||
++	    (flowctrl_read_cpu_csr(0) & (FLOW_CTRL_CSR_ENABLE_EXT_MASK |
++	     TEGRA30_FLOW_CTRL_CSR_WFI_BITMAP | TEGRA30_FLOW_CTRL_CSR_WFE_BITMAP |
++	     T124_FLOW_SWITCH | T124_FLOW_IMMEDIATE | FLOW_CTRL_CSR_ENABLE)) !=
++	    (FLOW_CTRL_CSR_ENABLE_EXT_NCPU | TEGRA30_FLOW_CTRL_CSR_WFI_CPU0 |
++	     FLOW_CTRL_CSR_ENABLE) || tegra124_irq_pending())
++		return -EBUSY;
++
++	/* LP0 registers a different core-stop vector. Restore the idle pair. */
++	arm_smccc_smc(TEGRA_TLK_REGISTER_VECTORS, tlk_mc_stop, tlk_core_stop,
++		      0, 0, 0, 0, 0, &res);
++	if (!tegra124_wake_timer_ready(min_us) || tegra124_irq_pending())
++		return -EBUSY;
++
++	/* TLK cleans the integrated L2, exits coherency and selects LIC wake. */
++	dsb(sy);
++	ret = psci_ops.cpu_suspend(T124_TLK_CLUSTER, tlk_resume);
++	return ret < 0 ? ret : -EIO;
++}
++
++static int __cpuidle tegra124_enter_c0nc(struct cpuidle_device *dev,
++			      struct cpuidle_driver *drv, int idx)
++{
++	struct cpuidle_state *state = &drv->states[idx];
++	void __iomem *entry = tegra_reset_word(TEGRA_RESET_STARTUP_LP2);
++	unsigned long flags;
++	u32 csr, halt, old_entry, value;
++	int ret = -EBUSY;
++
++	if (c0nc_failed || !tegra124_last_cpu() || readl(tegra_cpu_lp2_mask) ||
++	    readl(tegra_cpu_lp1_mask) || tegra124_irq_pending())
++		goto shallow;
++
++	csr = flowctrl_read_cpu_csr(0);
++	if (csr & (T124_FLOW_SWITCH | T124_FLOW_IMMEDIATE | FLOW_CTRL_CSR_ENABLE))
++		goto shallow;
++
++	if (!tegra124_wake_timer_enter(state->target_residency_ns))
++		goto shallow;
++
++	flags = arch_local_save_flags();
++	local_fiq_disable();
++	if (cpu_pm_enter())
++		goto restore_timer;
++	ret = tegra124_dfll_idle_enter();
++	if (ret)
++		goto restore_cpu;
++	ret = -EBUSY;
++	if (cpu_cluster_pm_enter())
++		goto restore_dfll;
++
++	halt = readl(T124_FLOW + FLOW_CTRL_HALT_CPU0_EVENTS);
++	old_entry = readl(entry);
++	writel(__pa_symbol(tegra124_tlk_c0nc_resume), entry);
++	writel(BIT(0), tegra_cpu_lp2_mask);
++	dsb(sy);
++
++	tegra_cpu_clock_suspend();
++	/* Tegra K1 TRM 15.1.8: never request CRAIL from the last G CPU. */
++	value = csr & ~(FLOW_CTRL_CSR_ENABLE_EXT_MASK |
++			TEGRA30_FLOW_CTRL_CSR_WFI_BITMAP |
++			TEGRA30_FLOW_CTRL_CSR_WFE_BITMAP);
++	value |= FLOW_CTRL_CSR_ENABLE_EXT_NCPU | TEGRA30_FLOW_CTRL_CSR_WFI_CPU0 |
++		 FLOW_CTRL_CSR_ENABLE | T124_EVENT_FLAGS;
++	flowctrl_write_cpu_csr(0, value);
++
++	/* Distributor context is saved by CPU_CLUSTER_PM_ENTER. */
++	writel(0, T124_DIST + GIC_DIST_CTRL);
++	dsb(sy);
++	ct_cpuidle_enter();
++	ret = cpu_suspend(state->exit_latency, tegra124_c0nc_finisher);
++	ct_cpuidle_exit();
++
++	/* Only the LP2 branch of the IRAM dispatcher consumes this token. */
++	if (!ret && readl(tegra_cpu_lp2_mask)) {
++		c0nc_failed = true;
++		ret = -EIO;
++	}
++	writel(0, tegra_cpu_lp2_mask);
++	writel(old_entry, entry);
++	flowctrl_write_cpu_halt(0, halt);
++	/* Event and interrupt flags are write-one-to-clear. */
++	flowctrl_write_cpu_csr(0, csr | T124_EVENT_FLAGS);
++	tegra_cpu_clock_resume();
++	cpu_cluster_pm_exit();
++restore_dfll:
++	if (WARN_ON_ONCE(!tegra124_dfll_idle_exit()))
++		ret = -EIO;
++restore_cpu:
++	cpu_pm_exit();
++restore_timer:
++	tegra124_wake_timer_exit();
++	arch_local_irq_restore(flags);
++	if (!ret)
++		return idx;
++	if (ret != -EBUSY)
++		c0nc_failed = true;
++	return ret;
++
++shallow:
++	if (!dev->states_usage[idx - 1].disable)
++		return drv->states[idx - 1].enter(dev, drv, idx - 1);
++	ct_cpuidle_enter();
++	cpu_do_idle();
++	ct_cpuidle_exit();
++	return 0;
++}
++
++/* Block the state before CPU bring-up and until the last peer is dead. */
++static struct cpuidle_driver *c0nc_driver;
++static cpumask_t c0nc_peers;
++
++static void tegra124_c0nc_update(void)
++{
++	bool allow = cpumask_empty(&c0nc_peers) && num_online_cpus() == 1;
++
++	WRITE_ONCE(c0nc_allowed, allow);
++	cpuidle_driver_state_disabled(c0nc_driver, c0nc_driver->state_count - 1, !allow);
++}
++
++static int tegra124_peer_starting(unsigned int cpu)
++{
++	if (cpu)
++		cpumask_set_cpu(cpu, &c0nc_peers);
++	tegra124_c0nc_update();
++	return 0;
++}
++
++static int tegra124_peer_dead(unsigned int cpu)
++{
++	cpumask_clear_cpu(cpu, &c0nc_peers);
++	tegra124_c0nc_update();
++	return 0;
++}
++
++static int __init tegra124_c0nc_hotplug(void)
++{
++	struct cpuidle_device *dev;
++	struct cpuidle_driver *drv;
++	int ret;
++
++	if (!tegra_tlk_present())
++		return 0;
++	dev = per_cpu(cpuidle_devices, 0);
++	if (!dev)
++		return 0;
++	drv = cpuidle_get_cpu_driver(dev);
++	if (!drv || !drv->state_count ||
++	    drv->states[drv->state_count - 1].enter != tegra124_enter_c0nc)
++		return 0;
++	c0nc_driver = drv;
++	ret = cpuhp_setup_state(CPUHP_BP_PREPARE_DYN, "tegra/c0nc:prepare",
++				tegra124_peer_starting, tegra124_peer_dead);
++	return ret < 0 ? ret : 0;
++}
++late_initcall(tegra124_c0nc_hotplug);
++
++void tegra124_tlk_add_c0nc(struct cpuidle_driver *drv, u32 cpu_state)
++{
++	if (!tegra_tlk_present() || !tlk_resume || !tlk_core_stop || !tlk_mc_stop ||
++	    cpu_state != TEGRA_TLK_CPU_POWER_DOWN || drv->state_count != 2)
++		return;
++
++	/*
++	 * A paired handoff to TMR3 is mandatory. Generic broadcast cannot
++	 * substitute for it, nor can this state be used for suspend-to-idle.
++	 */
++	drv->states[drv->state_count++] = (struct cpuidle_state) {
++		.name = "C0NC",
++		.desc = "G cluster non-CPU power down",
++		.enter = tegra124_enter_c0nc,
++		.flags = CPUIDLE_FLAG_RCU_IDLE | CPUIDLE_FLAG_UNUSABLE,
++		/* Conservative initial budget, minimum residency from R24.1. */
++		.exit_latency = 2000,
++		.target_residency = 8000,
++		.power_usage = UINT_MAX,
++	};
++}
++#endif
+diff --git a/drivers/cpuidle/cpuidle-psci.c b/drivers/cpuidle/cpuidle-psci.c
+--- a/drivers/cpuidle/cpuidle-psci.c
++++ b/drivers/cpuidle/cpuidle-psci.c
+@@ -11,6 +11,7 @@
+ #include <linux/cpuhotplug.h>
+ #include <linux/cpu_cooling.h>
+ #include <linux/cpuidle.h>
++#include <soc/tegra/cpuidle.h>
+ #include <linux/cpumask.h>
+ #include <linux/cpu_pm.h>
+ #include <linux/kernel.h>
+@@ -409,6 +410,11 @@
+ 		return ret;
+ 	}
+ 
++#ifdef TEGRA124_TLK_C0NC
++	/* The TLK cluster state needs the platform reset dispatcher. */
++	if (!cpu && drv->state_count == 2 && !psci_has_osi_support())
++		tegra124_tlk_add_c0nc(drv, per_cpu(psci_cpuidle_data, cpu).psci_states[1]);
++#endif
+ 	ret = cpuidle_register(drv, NULL);
+ 	if (ret)
+ 		goto deinit;

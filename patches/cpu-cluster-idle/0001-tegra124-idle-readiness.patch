@@ -1,0 +1,175 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] soc: tegra: Check the DFLL and wake timer before cluster idle
+
+Follow the open-loop interval in Tegra R24.1 mach-tegra/pm.c
+(26efd3919cea). Drain I2C as in tegra_cl_dvfs.c and check the
+request after idle. Check the remaining TMR3 budget after CPU and
+cluster context save, while the architectural timer is stopped.
+
+Assisted-by: LLM
+---
+diff --git a/include/soc/tegra/cpuidle.h b/include/soc/tegra/cpuidle.h
+--- a/include/soc/tegra/cpuidle.h
++++ b/include/soc/tegra/cpuidle.h
+@@ -11,6 +11,18 @@
+ #if defined(CONFIG_ARCH_TEGRA_124_SOC) && defined(CONFIG_GENERIC_CLOCKEVENTS_BROADCAST) && defined(CONFIG_TICK_ONESHOT)
+ bool tegra124_wake_timer_enter(s64 min_ns);
+ void tegra124_wake_timer_exit(void);
++
++#if defined(CONFIG_ARM_PSCI_CPUIDLE) && defined(CONFIG_ARM_PSCI_FW) && \
++	defined(CONFIG_PM_SLEEP) && defined(CONFIG_CPU_PM) && \
++	defined(CONFIG_TEGRA_CLK_DFLL) && defined(CONFIG_TEGRA_TIMER) && \
++	defined(CONFIG_SOC_TEGRA_FLOWCTRL) && !defined(CONFIG_THUMB2_KERNEL)
++#define TEGRA124_TLK_C0NC
++struct cpuidle_driver;
++int tegra124_dfll_idle_enter(void);
++bool tegra124_dfll_idle_exit(void);
++bool tegra124_wake_timer_ready(unsigned long min_us);
++void tegra124_tlk_add_c0nc(struct cpuidle_driver *drv, u32 cpu_state);
++#endif
+ #endif
+ 
+ #ifdef CONFIG_ARM_TEGRA_CPUIDLE
+diff --git a/drivers/clk/tegra/clk-dfll.c b/drivers/clk/tegra/clk-dfll.c
+--- a/drivers/clk/tegra/clk-dfll.c
++++ b/drivers/clk/tegra/clk-dfll.c
+@@ -29,6 +29,9 @@
+  */
+ 
+ #include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/cpuidle.h>
++#include <soc/tegra/cpuidle.h>
+ #include <linux/clk-provider.h>
+ #include <linux/debugfs.h>
+ #include <linux/device.h>
+@@ -1927,6 +1930,82 @@
+  * API exported to per-SoC platform drivers
+  */
+ 
++#ifdef TEGRA124_TLK_C0NC
++/*
++ * CPU0 is the only online CPU, with interrupts disabled. No clock or
++ * regulator operation that sleeps is permitted in this interval.
++ */
++static struct tegra_dfll *tegra124_idle_dfll;
++
++static bool dfll_idle_locked(struct tegra_dfll *td)
++{
++	const struct dfll_rate_req *req = &td->last_req;
++	u32 v = dfll_readl(td, DFLL_FREQ_REQ);
++	u32 mask = DFLL_FREQ_REQ_FORCE_ENABLE | DFLL_FREQ_REQ_FREQ_VALID |
++		   DFLL_FREQ_REQ_SCALE_MASK | DFLL_FREQ_REG_MULT_MASK;
++	u32 expected = DFLL_FREQ_REQ_FORCE_ENABLE | DFLL_FREQ_REQ_FREQ_VALID |
++		       (req->mult_bits << DFLL_FREQ_REQ_MULT_SHIFT) |
++		       (req->scale_bits << DFLL_FREQ_REQ_SCALE_SHIFT);
++
++	return td->mode == DFLL_CLOSED_LOOP && req->rate &&
++	       (v & mask) == expected &&
++	       (dfll_readl(td, DFLL_CTRL) & DFLL_CTRL_MODE_MASK) == DFLL_CLOSED_LOOP - 1 &&
++	       !(dfll_readl(td, DFLL_OUTPUT_FORCE) & DFLL_OUTPUT_FORCE_ENABLE) &&
++	       (dfll_i2c_readl(td, DFLL_OUTPUT_CFG) & DFLL_OUTPUT_CFG_I2C_ENABLE);
++}
++
++static bool dfll_idle_vmin(struct tegra_dfll *td, u32 sts)
++{
++	return ((sts >> DFLL_I2C_STS_I2C_LAST_SHIFT) & OUT_MASK) >= td->lut_min;
++}
++
++bool tegra124_dfll_idle_exit(void)
++{
++	struct tegra_dfll *td = READ_ONCE(tegra124_idle_dfll);
++
++	return td && !dfll_lock(td) && dfll_idle_locked(td);
++}
++
++int tegra124_dfll_idle_enter(void)
++{
++	struct tegra_dfll *td = READ_ONCE(tegra124_idle_dfll);
++	unsigned int i;
++	u32 sts;
++
++	lockdep_assert_irqs_disabled();
++	if (!td || !dfll_idle_locked(td))
++		return -EBUSY;
++
++	/* The Tegra124 I2C controller can drain its last request disabled. */
++	dfll_set_open_loop_config(td);
++	sts = dfll_i2c_readl(td, DFLL_I2C_STS);
++	if (!dfll_idle_vmin(td, sts))
++		udelay(2 * DIV_ROUND_UP(USEC_PER_SEC, td->sample_rate));
++	dfll_i2c_set_output_enabled(td, false);
++
++	/* As in R24.1, require two quiet samples 2 us apart, bounded to 1 ms. */
++	for (i = 0; i < 500; i++) {
++		sts = dfll_i2c_readl(td, DFLL_I2C_STS);
++		udelay(2);
++		if (sts & DFLL_I2C_STS_I2C_REQ_PENDING)
++			continue;
++		sts = dfll_i2c_readl(td, DFLL_I2C_STS);
++		if (!(sts & DFLL_I2C_STS_I2C_REQ_PENDING))
++			break;
++	}
++	dfll_set_mode(td, DFLL_OPEN_LOOP);
++	if (i == 500 || !dfll_idle_vmin(td, sts) ||
++	    (dfll_i2c_readl(td, DFLL_OUTPUT_CFG) & DFLL_OUTPUT_CFG_I2C_ENABLE) ||
++	    (dfll_readl(td, DFLL_CTRL) & DFLL_CTRL_MODE_MASK) != DFLL_OPEN_LOOP - 1) {
++		if (WARN_ON_ONCE(!tegra124_dfll_idle_exit()))
++			return -EIO;
++		return -EBUSY;
++	}
++
++	return 0;
++}
++#endif
++
+ /**
+  * tegra_dfll_register - probe a Tegra DFLL device
+  * @pdev: DFLL platform_device *
+@@ -2064,6 +2143,11 @@
+ 	}
+ 
+ 	dfll_debug_init(td);
++#ifdef TEGRA124_TLK_C0NC
++	if (td->pmu_if == TEGRA_DFLL_PMU_I2C &&
++	    of_device_is_compatible(pdev->dev.of_node, "nvidia,tegra124-dfll"))
++		WRITE_ONCE(tegra124_idle_dfll, td);
++#endif
+ 
+ 	return 0;
+ }
+@@ -2080,6 +2164,13 @@
+ struct tegra_dfll_soc_data *tegra_dfll_unregister(struct platform_device *pdev)
+ {
+ 	struct tegra_dfll *td = platform_get_drvdata(pdev);
++
++#ifdef TEGRA124_TLK_C0NC
++	cpuidle_pause_and_lock();
++	if (tegra124_idle_dfll == td)
++		WRITE_ONCE(tegra124_idle_dfll, NULL);
++	cpuidle_resume_and_unlock();
++#endif
+ 
+ 	/*
+ 	 * Note that exiting early here doesn't prevent unbinding the driver.
+diff --git a/drivers/clocksource/timer-tegra.c b/drivers/clocksource/timer-tegra.c
+--- a/drivers/clocksource/timer-tegra.c
++++ b/drivers/clocksource/timer-tegra.c
+@@ -620,6 +620,17 @@
+ 	return !tick_wakeup_enter(evt, min_ns);
+ }
+ 
++#ifdef TEGRA124_TLK_C0NC
++bool tegra124_wake_timer_ready(unsigned long min_us)
++{
++	struct timer_of *to = &tegra124_wake;
++
++	return tegra124_armed && tegra_ictlr_irq_enabled(to->clkevt.irq) &&
++	       readl(timer_of_base(to) - TIMER3_BASE + TIMERUS_USEC_CFG) == tegra124_usec_cfg &&
++	       (readl(timer_of_base(to) + TIMER_PCR) & GENMASK(28, 0)) > min_us;
++}
++#endif
++
+ void tegra124_wake_timer_exit(void)
+ {
+ 	struct clock_event_device *evt = &tegra124_wake.clkevt;

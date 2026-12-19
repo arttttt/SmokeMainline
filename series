@@ -171,3 +171,6 @@ patches/tegra-wake-timer/0001-watchdog-tegra-resources.patch
 patches/tegra-wake-timer/0002-tick-paired-wakeup.patch
 patches/tegra-wake-timer/0003-irqchip-tegra-lic-route.patch
 patches/tegra-wake-timer/0004-clocksource-tegra124-cpu0.patch
+
+patches/cpu-cluster-idle/0001-tegra124-idle-readiness.patch
+patches/cpu-cluster-idle/0002-arm-tegra124-tlk-c0nc.patch
