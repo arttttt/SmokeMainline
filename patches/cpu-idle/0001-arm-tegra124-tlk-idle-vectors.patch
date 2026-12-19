@@ -1,0 +1,149 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] ARM: tegra: Prepare TLK suspend vectors before PSCI CPU idle
+
+Publish the LPx entry addresses before the PSCI idle driver can use
+TLK CPU power-down. The PMC probe may be deferred and system suspend
+may never have run. Validate the same layout as system suspend but
+leave IRAM and its backup alone. If the TLK ABI or layout cannot be
+validated, keep the architectural WFI path.
+
+Follow the early registration in the Tegra124 BSP. System suspend
+continues to stage and register the selected LP1 or LP0 image.
+
+Assisted-by: LLM
+---
+diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
+--- a/arch/arm/mach-tegra/pm.c
++++ b/arch/arm/mach-tegra/pm.c
+@@ -7,6 +7,7 @@
+ 
+ #include <linux/clk.h>
+ #include <linux/clk/tegra.h>
++#include <linux/cpuidle.h>
+ #include <linux/cpumask.h>
+ #include <linux/cpu_pm.h>
+ #include <linux/delay.h>
+@@ -356,7 +357,7 @@
+ 
+ 	/*
+ 	 * The SiP call has no status result. Publish both physical vectors
+-	 * only after staging the image and marking CPU0 in the dispatcher.
++	 * for LP1 after staging the image and marking CPU0 in the dispatcher.
+ 	 */
+ 	if (readl(IO_ADDRESS(TEGRA_PMC_BASE + PMC_SCRATCH41)) !=
+ 	    __pa_symbol(tegra_resume))
+@@ -376,7 +377,7 @@
+ 	return ret;
+ }
+ 
+-static bool tegra_tlk_init_suspend(void)
++static bool tegra_tlk_prepare_vectors(void)
+ {
+ 	struct device_node *np;
+ 	bool smc;
+@@ -403,6 +404,14 @@
+ 
+ 	tlk_resume = TEGRA_IRAM_BASE + TEGRA_IRAM_RESET_HANDLER_OFFSET +
+ 		     tegra_cpu_reset_handler_offset;
++	return true;
++}
++
++static bool tegra_tlk_init_suspend(void)
++{
++	if (!tegra_tlk_prepare_vectors())
++		return false;
++
+ 	tegra_lp1_trace_check();
+ 	tegra_sleep_func = tegra_tlk_lp1;
+ 	pr_info("Tegra TLK: suspend IRAM %u bytes, MC %#x core %#x resume %#x\n",
+@@ -445,7 +454,7 @@
+  * copy these code to IRAM before LP0/LP1 suspend and restore the content
+  * of IRAM after resume.
+  */
+-static bool tegra_lp1_iram_hook(void)
++static bool tegra_lp1_iram_layout(void)
+ {
+ 	switch (tegra_get_chip_id()) {
+ 	case TEGRA20:
+@@ -468,6 +477,14 @@
+ 		return false;
+ 
+ 	iram_save_size = tegra_lp1_iram.end_addr - tegra_lp1_iram.start_addr;
++	return true;
++}
++
++static bool tegra_lp1_iram_hook(void)
++{
++	if (!tegra_lp1_iram_layout())
++		return false;
++
+ 	iram_save_addr = kmalloc(iram_save_size, GFP_KERNEL);
+ 	if (!iram_save_addr)
+ 		return false;
+@@ -972,3 +989,66 @@
+ 	return -EINVAL;
+ }
+ #endif
++
++#if defined(CONFIG_ARCH_TEGRA_124_SOC) && defined(CONFIG_ARM_PSCI_CPUIDLE)
++#define TEGRA_TLK_CPU_POWER_DOWN	0x00010005
++
++static bool __init tegra_tlk_has_cpu_idle(void)
++{
++	int cpu;
++
++	for_each_possible_cpu(cpu) {
++		struct device_node *np __free(device_node) = of_cpu_device_node_get(cpu);
++		int i;
++
++		if (!np)
++			continue;
++
++		for (i = 0; ; i++) {
++			struct device_node *state __free(device_node) =
++				of_get_cpu_state_node(np, i);
++			u32 param;
++
++			if (!state)
++				break;
++			if (!of_device_is_available(state) ||
++			    !of_device_is_compatible(state, "arm,idle-state"))
++				continue;
++			if (!of_property_read_u32(state, "arm,psci-suspend-param", &param) &&
++			    param == TEGRA_TLK_CPU_POWER_DOWN)
++				return true;
++		}
++	}
++
++	return false;
++}
++
++/*
++ * TLK checks the LPx vectors even for a CPU-only power-down. The idle
++ * path returns through cpu_resume and does not execute the LPx image.
++ * Register the addresses before psci-cpuidle probes, independently of
++ * the PMC driver, whose probe may be deferred. Keep the shared IRAM
++ * area available to the AVP until actual system suspend.
++ */
++static int __init tegra_tlk_init_idle(void)
++{
++	if (!tegra_tlk_present() || !tegra_tlk_has_cpu_idle())
++		return 0;
++
++#if defined(CONFIG_PM_SLEEP) && defined(CONFIG_ARM_PSCI_FW) && !defined(CONFIG_THUMB2_KERNEL)
++	if (tegra_lp1_iram_layout() && tegra_tlk_prepare_vectors()) {
++		struct arm_smccc_res res;
++
++		arm_smccc_smc(TEGRA_TLK_REGISTER_VECTORS, tlk_mc_stop, tlk_core_stop,
++			      0, 0, 0, 0, 0, &res);
++		return 0;
++	}
++#endif
++
++	/* This idle state loses CPU context. Fall back to the ARM WFI loop. */
++	pr_warn("Tegra: TLK CPU idle unavailable, using WFI\n");
++	disable_cpuidle();
++	return 0;
++}
++arch_initcall(tegra_tlk_init_idle);
++#endif

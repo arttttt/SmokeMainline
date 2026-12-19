@@ -163,3 +163,6 @@ patches/lp1-power-good/0001-tegra124-lp1-wake-pclk.patch
 patches/lp0-power-good/0001-tegra124-wb0-pclk.patch
 
 patches/mocha-cpu-sleep/0001-arm-dts-tegra124-mocha-cpu-sleep.patch
+
+patches/cpu-idle/0001-arm-tegra124-tlk-idle-vectors.patch
+patches/cpu-idle/0002-arm-tegra124-mocha-psci-idle.patch
