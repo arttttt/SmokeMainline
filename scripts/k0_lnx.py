@@ -39,7 +39,8 @@ def attach(package, expected_sha256, public, kernel):
             or struct.unpack_from('<I', template, word)[0] != size
             or not total <= meta['max_payload'] <= 22 * 1024 * 1024 - 128 * 1024):
         raise ValueError('Bad k0 template or kernel size')
-    return template[:word] + struct.pack('<I', total) + template[word + 4:] + kernel
+    payload = template[:word] + struct.pack('<I', total) + template[word + 4:] + kernel
+    return payload, 'logo' in features
 
 
 def compose(image, package, expected_sha256, public):
@@ -48,7 +49,7 @@ def compose(image, package, expected_sha256, public):
         raise ValueError('Unsupported fallback profile')
     dev = cmdline == bootimg.DEBIAN_ARGS
     kernel, initrd, tree = component.kernel_sections(image, cmdline)
-    payload = attach(package, expected_sha256, public, kernel)
+    payload, logo = attach(package, expected_sha256, public, kernel)
     with tempfile.TemporaryDirectory() as tmp:
         dt = Path(tmp) / 'board.dtb'
         dt.write_bytes(tree)
@@ -61,6 +62,9 @@ def compose(image, package, expected_sha256, public):
         put('x', 'k0,signed-plan')
         put('x', 'k0,handoff', '2')
         put('x', 'k0,boot-result', *(['0'] * 32))
+        # A display-only build rejects the logo request before reading APP.
+        if logo:
+            put('x', 'k0,display', '3')
         if dev:
             put('s', 'k0,profile', 'dev')
         tree = dt.read_bytes()

@@ -69,12 +69,25 @@ class Installation(unittest.TestCase):
         # and template bounds while leaving the test DTB unmodified.
         real_run = subprocess.run
 
+        properties = []
+
         def run(args, **kw):
             if args[0] != 'fdtput':
                 return real_run(args, **kw)
+            properties.append(args[5:])
 
         with patch.object(k0_install.component, 'PUBLIC', pem), patch('subprocess.run', run):
             (root / 'expected').write_bytes(k0_lnx.compose(image, loader.read_bytes(), digest, key))
+            self.assertNotIn(['k0,display', '3'], properties)
+            logo = root / 'logo.zip'
+            with zipfile.ZipFile(loader) as src, zipfile.ZipFile(logo, 'w') as dst:
+                meta = json.loads(src.read('k0.json'))
+                meta['features'].extend(['display', 'logo'])
+                dst.writestr('k0.json', json.dumps(meta))
+                dst.writestr('k0.template', template)
+            data = logo.read_bytes()
+            k0_lnx.compose(image, data, sha256(data).hexdigest(), key)
+            self.assertEqual(properties.count(['k0,display', '3']), 1)
             with self.assertRaises(ValueError):
                 k0_install.build(source, loader, digest, f.key, f.key, root / 'invalid')
             k0_install.build(source, loader, digest, f.key, signer, root / 'initial.k0')
