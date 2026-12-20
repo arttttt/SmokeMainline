@@ -497,6 +497,7 @@ static GtkWidget *loader_row() {
     string message = _("loader.unknown");
     if (state == "retry") message = _("loader.resume");
     if (state == "plain") message = _("loader.plain");
+    if (state == "development") message = _("loader.dev");
     if (state == "working") message = version + " · " + _("loader.working");
     if (state == "embedded") message = version + " · " + _("loader.embedded");
     if (state == "interrupted") message = _("loader.interrupted");
@@ -514,7 +515,7 @@ static GtkWidget *loader_row() {
                   state == "retry" ? _("loader.resume_action") : _("loader.install");
     loader_button = gtk_button_new_with_label(action);
     gtk_widget_set_valign(loader_button, GTK_ALIGN_CENTER);
-    gtk_widget_set_visible(loader_button, state != "working");
+    gtk_widget_set_visible(loader_button, state != "working" && state != "development");
     if (recovery)
         g_signal_connect(loader_button, "clicked", G_CALLBACK(confirm_restart),
                          GINT_TO_POINTER(int(Destination::Recovery)));

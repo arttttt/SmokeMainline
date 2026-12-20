@@ -310,3 +310,6 @@ msgstr "Setup stopped before writing APP or LNX. Select the same .k0 file to rep
 
 msgid "loader.resume_action"
 msgstr "Resume setup"
+
+msgid "loader.dev"
+msgstr "Development kernel running from APP"

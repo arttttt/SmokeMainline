@@ -61,6 +61,23 @@ inline string inspect_boot() {
             return "error " + std::to_string(code) + " " + hash;
         return "plain " + hash;
     }
+    // A manually provisioned development tablet has no Manager backup.
+    // Report its verified working boot without enabling migration or trials.
+    if (!fs::exists(backup) && fs::exists(chosen) && fs::exists(config / "working-only") &&
+        read_text(config / "profile") == "dev") {
+        check(read_text(lnx / "ro") == "1", "development LNX protection");
+        app_identity(lnx, media);
+        auto boot = running();
+        auto key = read_file(config / "k0-public.raw", 32);
+        auto pin = read_text(config / "layout");
+        Device inspect(pin, false);
+        auto plan = inspect.tree.plan();
+        check(!validate_plan(plan, key) && boot.dev, "expected development working plan");
+        boot_result(boot.result, plan, boot.release, false, false, true);
+        inspect.tree.verify(Slot(View(plan).substr(128, 192)), key, true);
+        inspect.finish();
+        return "development";
+    }
     if (!fs::exists(backup)) return "unknown";
     if (!fs::exists(config) || !fs::exists(backup / "installer.k0")) return "interrupted";
     First package(read_file(backup / "installer.k0", install_limit), release_key());
@@ -75,7 +92,8 @@ inline void report_status() {
     string state;
     try {
         state = inspect_boot();
-    } catch (const std::exception &) {
+    } catch (const std::exception &error) {
+        std::cerr << "k0 status check failed: " << error.what() << '\n';
         state = "unknown";
     }
     publish(status_file, state + "\n");

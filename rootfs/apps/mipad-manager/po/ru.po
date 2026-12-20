@@ -310,3 +310,6 @@ msgstr "Установка прервалась до записи APP и LNX. В
 
 msgid "loader.resume_action"
 msgstr "Продолжить установку"
+
+msgid "loader.dev"
+msgstr "Тестовое ядро запущено из APP"
