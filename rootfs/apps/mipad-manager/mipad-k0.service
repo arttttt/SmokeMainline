@@ -1,0 +1,10 @@
+[Unit]
+Description=Read the Mi Pad boot partition and k0 boot result
+After=local-fs.target
+Before=display-manager.service
+ConditionPathExists=/run/smoke
+ConditionPathExists=!/run/smoke/k0-trial
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/mipad-update k0-status

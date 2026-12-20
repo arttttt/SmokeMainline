@@ -5,6 +5,7 @@
 #include "k0_model.hpp"
 #include "k0_payload.hpp"
 #include "k0_health.hpp"
+#include "k0_migrate.hpp"
 #include <archive.h>
 #include <archive_entry.h>
 #include <curl/curl.h>
@@ -196,7 +197,9 @@ static Release verify(const string &envelope, const string &id) {
     return r;
 }
 static bool app_update(const Release &r) {
-    return r.id == "kernel" && fs::exists(k0::config);
+    if (r.id != "kernel" || !fs::exists(k0::config)) return false;
+    require(!fs::exists(k0::config / "working-only"), "k0 trials unavailable", UpdateIssue::k0_readonly);
+    return true;
 }
 static string app_key() {
     return k0::read_file(k0::config / "k0-public.raw", 32);
@@ -444,7 +447,7 @@ static void verify_asset(const Release &r, const fs::path &dir) {
 static fs::path boot_partition(const fs::path &image) {
     require(!fs::exists("/proc/device-tree/chosen/k0,boot-result") &&
             !fs::exists("/proc/device-tree/chosen/k0,signed-plan") &&
-            !fs::exists("/etc/smokemainline/k0"), "kernel layout", UpdateIssue::boot_layout);
+            !fs::exists("/etc/smokemainline/k0") && !fs::exists(k0::backup), "kernel layout", UpdateIssue::boot_layout);
     fs::path found;
     for (const auto &dev : fs::directory_iterator("/sys/class/block")) {
         auto name = dev.path().filename().string();
@@ -530,6 +533,40 @@ static void install(const Release &r, const fs::path &dir) {
     }
     require(save(data / (r.id + ".sequence"), std::to_string(r.sequence)), "installed release");
 }
+static void migrate_first(const string &bytes, const fs::path &dir, bool offline) {
+    auto issue = UpdateIssue::integrity;
+    try {
+        k0::migrate(bytes, dir / (offline ? "offline" : "preview"), offline, issue);
+    } catch (const std::exception &e) {
+        throw Failure(issue, e.what());
+    }
+}
+
+static void stage_first() {
+    device_ready();
+    require(!fs::exists(pending), "pending installation", UpdateIssue::pending);
+    string bytes(k0::install_limit + 1, 0);
+    bytes.resize(fread(bytes.data(), 1, bytes.size(), stdin));
+    require(feof(stdin) && !ferror(stdin) && bytes.size() <= k0::install_limit, "k0 file");
+    auto dir = data / "download";
+    fs::remove_all(dir);
+    fs::create_directory(dir);
+    try {
+        migrate_first(bytes, dir, false);
+        fs::remove_all(dir / "preview");
+        k0::publish(dir / "initial.k0", bytes);
+        k0::publish(dir / "component", "k0");
+        fs::rename(dir, pending);
+        k0::flush(data);
+        fs::create_symlink(pending, "/system-update");
+        sync();
+        command({"/usr/bin/systemctl", "--no-block", "reboot"});
+    } catch (...) {
+        fs::remove_all(dir);
+        throw;
+    }
+}
+
 static void stage(const string &id) {
     device_ready();
     char header[8192];
@@ -583,7 +620,17 @@ static void offline() {
     if (!fs::is_symlink("/system-update") || fs::read_symlink("/system-update") != pending) return;
     fs::remove("/system-update");
     sync();
-    try {
+    if (line(pending / "component") == "k0") {
+        try {
+            device_ready();
+            migrate_first(k0::read_file(pending / "initial.k0", k0::install_limit), pending, true);
+            save(data / "result", "k0 installed");
+        } catch (const std::exception &e) {
+            std::cerr << "k0 installation failed: " << e.what() << '\n';
+            auto failure = dynamic_cast<const Failure *>(&e);
+            save(data / "result", "k0 error " + std::to_string(failure ? int(failure->issue) : 1));
+        }
+    } else try {
         string id = line(pending / "component");
         require(id == "kernel" || id == "mesa" || id == "system", "component");
         auto r = verify(line(pending / "latest.json"), id);
@@ -652,7 +699,7 @@ int main(int argc, char **argv) try {
         return result;
     }
     string id = argc > 2 ? argv[2] : "";
-    if (mode != "offline" && mode != "confirm-k0")
+    if (mode != "offline" && mode != "confirm-k0" && mode != "stage-k0" && mode != "k0-status")
         require(std::find(components.begin(), components.end(), id) != components.end(), "component");
     if (mode == "fetch" && argc == 4 && geteuid() != 0) fetch(id, std::stol(argv[3]));
     if (mode == "verify" && argc == 4 && geteuid() != 0) {
@@ -664,6 +711,10 @@ int main(int argc, char **argv) try {
         return 0;
     }
     require(geteuid() == 0, "authorization required");
+    if (mode == "k0-status" && argc == 2) {
+        k0::report_status();
+        return 0;
+    }
     fs::create_directories(data);
     int fd = open((data / "lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     require(fd >= 0 && !flock(fd, LOCK_EX | LOCK_NB), "update in progress", UpdateIssue::busy);
@@ -675,6 +726,7 @@ int main(int argc, char **argv) try {
         sync();
         command({"/usr/bin/systemctl", "--no-block", "reboot"});
     } else if (mode == "offline" && argc == 2) offline();
+    else if (mode == "stage-k0" && argc == 2) stage_first();
     else if (mode == "stage" && argc == 3) stage(id);
     else return 2;
     return 0;

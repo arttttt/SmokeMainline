@@ -232,3 +232,48 @@ msgstr "Не установлено"
 
 msgid "action.install"
 msgstr "Установить"
+
+msgid "loader.title"
+msgstr "Загрузчик k0"
+
+msgid "loader.choose"
+msgstr "Выберите локальный файл .k0"
+
+msgid "loader.install"
+msgstr "Установить k0"
+
+msgid "loader.plain"
+msgstr "Планшет загружает Linux напрямую."
+
+msgid "loader.working"
+msgstr "Загрузка из APP"
+
+msgid "loader.embedded"
+msgstr "Запущено аварийное ядро из LNX. Проверьте APP."
+
+msgid "loader.unknown"
+msgstr "Не удалось проверить загрузочный раздел. Установка недоступна."
+
+msgid "loader.interrupted"
+msgstr "Установка прервалась. Проверьте LNX и резервную копию перед повторной попыткой."
+
+msgid "loader.invalid"
+msgstr "Выберите подписанный файл установки SmokeMainline .k0 для этого ядра."
+
+msgid "loader.confirm"
+msgstr "Планшет перезагрузится для создания резервной копии LNX и установки k0. Текущее ядро сохранится для аварийной загрузки. Не отключайте питание."
+
+msgid "loader.checking"
+msgstr "Проверяем разделы и файлы ядра…"
+
+msgid "loader.app"
+msgstr "APP недоступен, содержит данные или требует подготовки. Проверьте разметку и файловую систему."
+
+msgid "loader.modules"
+msgstr "Установленные модули ядра не соответствуют файлу установки."
+
+msgid "loader.backup"
+msgstr "Не удалось сохранить и проверить резервную копию LNX."
+
+msgid "loader.readonly"
+msgstr "Эта версия k0 загружает только рабочее ядро. Автоматический пробный запуск недоступен."

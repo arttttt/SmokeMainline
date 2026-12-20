@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#pragma once
+#include "k0_store.hpp"
+#include <openssl/pem.h>
+
+namespace k0 {
+constexpr size_t install_limit = 4 << 20;
+inline string release_key() {
+    auto file = fopen("/usr/share/mipad-manager/release.pub", "r");
+    check(file, "release key");
+    auto key = PEM_read_PUBKEY(file, nullptr, nullptr, nullptr);
+    fclose(file);
+    string raw(32, 0);
+    size_t size = raw.size();
+    bool valid = key && EVP_PKEY_id(key) == EVP_PKEY_ED25519 &&
+        EVP_PKEY_get_raw_public_key(key, reinterpret_cast<unsigned char *>(raw.data()), &size) == 1;
+    EVP_PKEY_free(key);
+    check(valid && size == 32, "k0 release key");
+    return raw;
+}
+
+inline size_t aligned(size_t n) { return (n + 2047) & ~size_t(2047); }
+
+inline size_t original_size(View image) {
+    check(image.size() >= 2048, "truncated LNX");
+    size_t total = 2048;
+    for (unsigned pos : {8, 16, 40}) {
+        auto n = le32(image.substr(pos, 4));
+        check(n && n <= (20 << 20) - total, "LNX section size");
+        total += aligned(n);
+    }
+    return total;
+}
+
+// The Manager key authorizes this exact template, fallback, APP key and
+// working-only plan. A loader archive alone is never sufficient.
+struct First {
+    string version, key, plan, kit, proof, header, loader, dtb, source, target;
+    unsigned size, word;
+
+    First(View file, View trusted) {
+        check(file.size() > 3424 + 64 && file.size() <= install_limit &&
+              file.substr(0, 8) == View("K0INIT\1\0", 8) && signed_record(file, trusted),
+              "untrusted k0 installer");
+        version = identifier(file.substr(8, 32));
+        unsigned length = le32(file.substr(40, 4)), tree = le32(file.substr(48, 4));
+        word = le32(file.substr(44, 4));
+        size = le32(file.substr(52, 4));
+        check(length >= 32 && length <= install_limit && !(length % 8) && !(word % 4) &&
+              word <= length - 4 && tree >= 40 && tree <= 2 << 20 &&
+              file.size() == 3424 + length + tree + 64 && size <= 20 << 20, "k0 record bounds");
+        source = file.substr(56, 32);
+        target = file.substr(88, 32);
+        key = file.substr(120, 32);
+        plan = file.substr(152, 576);
+        kit = file.substr(728, 512);
+        proof = file.substr(1240, 136);
+        header = file.substr(1376, 2048);
+        loader = file.substr(3424, length);
+        dtb = file.substr(3424 + length, tree);
+        check(!validate_plan(plan, key) && signed_record(proof, key) &&
+              proof.substr(0, 40) == string("K0MOD\1\0\0", 8) + digest(kit) &&
+              loader.find(key) != string::npos && loader.find(key) == loader.rfind(key) &&
+              le32(View(loader).substr(word, 4)) == le32(View(header).substr(8, 4)) &&
+              le32(View(header).substr(40, 4)) == tree &&
+              dtb.substr(0, 4) == string("\xd0\x0d\xfe\xed", 4), "k0 installer layout");
+        validate_kit(kit, slot(), key, false);
+    }
+    Slot slot() const { return Slot(View(plan).substr(128, 192)); }
+
+    string wrap(const string &lnx, View release, InitialKit &working) const {
+        std::istringstream input(lnx);
+        check(size == original_size(lnx) && size <= lnx.size() &&
+              initial_kit(input, release, hex(source), key, plan, kit, working), "unexpected original LNX");
+        auto &kernel = working.sections[0];
+        auto &ramdisk = working.sections[1];
+        auto expected = lnx.substr(0, 2048);
+        for (auto off : {8, 40, 576}) expected.replace(off, off == 576 ? 32 : 4, header, off, off == 576 ? 32 : 4);
+        check(expected == header && le32(View(header).substr(8, 4)) == loader.size() + kernel.size(),
+              "changed fallback header");
+        string result = header + loader + kernel;
+        result.resize(aligned(result.size()));
+        result += ramdisk;
+        result.resize(aligned(result.size()));
+        result += dtb;
+        result.resize(aligned(result.size()));
+        check(result.size() <= lnx.size() && result.size() == original_size(header) &&
+              matches(result, target), "wrong emergency image");
+        return result;
+    }
+};
+
+inline void empty_app(const path &root) {
+    directory(root);
+    for (const auto &item : fs::directory_iterator(root)) {
+        check(item.path().filename() == "lost+found" && fs::is_directory(item.symlink_status()) &&
+              fs::is_empty(item), "APP in use");
+    }
+}
+
+// Staging and verification share the actual module tree. The first
+// working kernel and the embedded fallback are the same release.
+inline void stage_first(const First &package, const InitialKit &working, const Tree &stage) {
+    auto slot = package.slot();
+    auto dest = stage.kernels / slot.folder;
+    check(fs::create_directories(dest) && fs::create_directory(stage.proofs), "k0 scratch");
+    for (size_t i = 0; i < working.sections.size(); ++i)
+        publish(dest / sections[i], working.sections[i]);
+    publish(dest / "kit.bin", package.kit);
+    publish(stage.proofs / slot.release, package.proof);
+    publish(stage.kernels / "plan.bin", package.plan);
+    stage.verify(slot, package.key, false);
+}
+
+inline void first_app(const First &package, const Tree &stage, const Tree &live) {
+    empty_app(live.kernels.parent_path());
+    copy_tree(stage.kernels, live.kernels);
+    check(live.plan() == package.plan, "k0 plan readback");
+    live.verify(package.slot(), package.key, false);
+}
+} // namespace k0
+
+namespace k0 {
+inline void reserve_lnx(const path &backup, View bytes, View bundle) {
+    check(fs::create_directory(backup), "existing k0 backup");
+    flush(backup.parent_path());
+    publish(backup / "LNX.img", bytes);
+    publish(backup / "LNX.sha256", hex(digest(bytes)) + "  LNX.img\n");
+    publish(backup / "installer.k0", bundle);
+    check(read_file(backup / "LNX.img", bytes.size()) == bytes, "LNX backup verification");
+}
+
+inline string first_status(const First &package, View lnx, View report, View running) {
+    if (lnx.size() < 2048 || !matches(lnx.substr(0, original_size(lnx)), package.target))
+        return "interrupted";
+    if (report.size() != 128 || report.substr(0, 5) != View("K0BR\1", 5) ||
+        report[82] || report[80] || !zero(report.substr(84, 4)) || !zero(report.substr(120)))
+        return "unknown";
+    if (report[5] == 2 && !report[6] && report[7] > 0 && report[7] <= 9 &&
+        report.substr(16, 32) == View(package.kit).substr(344, 32) && running == package.slot().release)
+        return "embedded";
+    boot_result(report, package.plan, running, false, false, false);
+    return "working";
+}
+} // namespace k0

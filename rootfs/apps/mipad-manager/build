@@ -27,7 +27,7 @@ compile() {
         -Wl,-z,relro,-z,now -s "$src.cpp" -o "$usr/$dst" $(pkg-config --cflags --libs "$@")
 }
 python3 check-messages.py "$usr/share/locale"
-compile main bin/mipad-manager libadwaita-1 &
+compile main bin/mipad-manager libadwaita-1 openssl &
 ui=$!
 compile indicator libexec/mipad-indicator gio-2.0 &
 tray=$!
@@ -41,6 +41,16 @@ sed '/<\/svg>/i\  <circle cx="38" cy="10" r="9" stroke="#fff" stroke-width="2.5"
 cp release.pub "$usr/share/mipad-manager/"
 cp -R history "$usr/share/mipad-manager/"
 mkdir -p "$usr/lib/systemd/system/sysinit.target.wants"
+mkdir -p "$usr/lib/systemd/system/multi-user.target.wants"
+cp mipad-k0.service "$usr/lib/systemd/system/"
+ln -s ../mipad-k0.service "$usr/lib/systemd/system/multi-user.target.wants/"
+cat >/pkg/DEBIAN/postinst <<'POSTINST'
+#!/bin/sh
+if [ -d /run/systemd/system ] && [ -d /run/smoke ]; then
+    systemctl daemon-reload && systemctl start mipad-k0.service || true
+fi
+POSTINST
+chmod 0755 /pkg/DEBIAN/postinst
 cp mipad-confirm.service "$usr/lib/systemd/system/"
 ln -s ../mipad-confirm.service "$usr/lib/systemd/system/sysinit.target.wants/"
 cp mipad-offline.service "$usr/lib/systemd/system/"

@@ -232,3 +232,48 @@ msgstr "Not installed"
 
 msgid "action.install"
 msgstr "Install"
+
+msgid "loader.title"
+msgstr "k0 bootloader"
+
+msgid "loader.choose"
+msgstr "Choose a local .k0 file"
+
+msgid "loader.install"
+msgstr "Install k0"
+
+msgid "loader.plain"
+msgstr "The tablet boots Linux directly."
+
+msgid "loader.working"
+msgstr "Running from APP"
+
+msgid "loader.embedded"
+msgstr "Emergency kernel running from LNX. Check APP."
+
+msgid "loader.unknown"
+msgstr "Could not verify the boot partition. Installation is disabled."
+
+msgid "loader.interrupted"
+msgstr "Installation was interrupted. Check LNX and its backup before retrying."
+
+msgid "loader.invalid"
+msgstr "Choose a signed SmokeMainline .k0 installer for this kernel."
+
+msgid "loader.confirm"
+msgstr "The tablet will restart to back up LNX and install k0. Your current kernel will remain available as an emergency fallback. Keep power connected."
+
+msgid "loader.checking"
+msgstr "Checking partitions and kernel files…"
+
+msgid "loader.app"
+msgstr "APP is unavailable, contains data or needs preparation. Check the partition layout and filesystem."
+
+msgid "loader.modules"
+msgstr "Installed kernel modules do not match this installer."
+
+msgid "loader.backup"
+msgstr "Could not save and verify the LNX backup."
+
+msgid "loader.readonly"
+msgstr "This k0 installation supports only the working kernel. Automatic trials are unavailable."

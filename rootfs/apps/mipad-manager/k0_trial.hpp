@@ -78,6 +78,15 @@ inline unsigned validate_kit(View kit, const Slot &slot, View key, bool dev) {
     return seq;
 }
 
+inline uint32_t crc32(View bytes) {
+    uint32_t crc = 0xffffffff;
+    for (unsigned char c : bytes) {
+        crc ^= c;
+        for (int i = 0; i < 8; ++i) crc = (crc >> 1) ^ ((crc & 1) ? 0xedb88320u : 0u);
+    }
+    return ~crc;
+}
+
 // K0TRY v2. Construct the complete sector so that reserved bytes and CRC
 // are checked along with the generation, plan, archive and kit digests.
 inline string sector(View plan, unsigned phase) {
@@ -92,12 +101,8 @@ inline string sector(View plan, unsigned phase) {
     out.append(plan.substr(448, 64));
     out += char(phase);
     out.resize(508);
-    uint32_t crc = 0xffffffff;
-    for (unsigned char c : out) {
-        crc ^= c;
-        for (int i = 0; i < 8; ++i) crc = (crc >> 1) ^ ((crc & 1) ? 0xedb88320u : 0u);
-    }
-    for (int i = 0; i < 4; ++i) out += char(~crc >> (8 * i));
+    uint32_t crc = crc32(out);
+    for (int i = 0; i < 4; ++i) out += char(crc >> (8 * i));
     return out;
 }
 

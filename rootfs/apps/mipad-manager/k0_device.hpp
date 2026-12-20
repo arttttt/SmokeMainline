@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #pragma once
 #include "k0_store.hpp"
+#include "k0_gpt.hpp"
 #include <linux/fs.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
@@ -86,9 +87,27 @@ struct File {
     }
 };
 
-// Installed only by a separate layout migration. Pin both validated GPT
-// regions, the kernel's APP bounds and the filesystem UUID. Never discover
-// a free tail by looking at filesystem free space.
+inline string app_pin(const path &app, const File &media, const Partitions &partitions = {}) {
+    auto disk = app.parent_path();
+    File diskfd(device(disk), O_RDONLY);
+    auto length = diskfd.size();
+    auto start = std::stoull(read_text(app / "start")) * 512;
+    auto size = media.size();
+    check(start >= 34 * 512 && start % 4096 == 0 && start <= length - 33 * 512 &&
+          size <= length - 33 * 512 - start && size < (uint64_t(1) << 44) &&
+          size == std::stoull(read_text(app / "size")) * 512, "APP bounds");
+    auto sb = media.read(1024, 512);
+    auto word = [&](size_t i) { return le32(View(sb).substr(i, 4)); };
+    check(word(56) == 0x0001ef53 && word(24) == 2 && !word(336) &&
+          word(4) == (size - (1 << 20)) / 4096 && !(word(92) & 4) &&
+          (word(96) & 0x42) == 0x42 && !(word(96) & ~0x22c2) && !(word(100) & 0x200),
+          "unclean APP or no dedicated tail");
+    auto head = diskfd.read(0, 34 * 512), tail = diskfd.read(length - 33 * 512, 33 * 512);
+    if (!partitions.empty()) check_gpt(head, tail, length / 512, partitions);
+    return "app-tail-v1 " + std::to_string(start) + " " + std::to_string(size) + " " +
+           hex(View(sb).substr(104, 16)) + " " + hex(digest(head + tail));
+}
+
 class Device {
     static constexpr off_t reserve = 1 << 20;
     path app = partition("APP");
@@ -96,26 +115,11 @@ class Device {
     bool writable;
     bool (*in_time)();
     off_t layout(const File &media) const {
-        auto disk = app.parent_path();
-        File diskfd(device(disk), O_RDONLY);
-        auto length = diskfd.size();
-        auto start = std::stoull(read_text(app / "start")) * 512;
-        auto size = media.size();
-        check(start >= 34 * 512 && start % 4096 == 0 && start <= length - 33 * 512 &&
-              size <= length - 33 * 512 - start && size < (uint64_t(1) << 44) &&
-              size == std::stoull(read_text(app / "size")) * 512, "APP bounds");
-        auto sb = media.read(1024, 512);
-        auto word = [&](size_t i) { return le32(View(sb).substr(i, 4)); };
-        check(word(56) == 0x0001ef53 && word(24) == 2 && !word(336) &&
-              word(4) == (size - reserve) / 4096 && !(word(92) & 4) &&
-              (word(96) & 0x42) == 0x42 && !(word(96) & ~0x22c2) && !(word(100) & 0x200),
-              "unclean APP or no dedicated tail");
-        auto pin = "app-tail-v1 " + std::to_string(start) + " " + std::to_string(size) + " " +
-                   hex(View(sb).substr(104, 16)) + " " +
-                   hex(digest(diskfd.read(0, 34 * 512) + diskfd.read(length - 33 * 512, 33 * 512)));
-        check(read_text(config / "layout") == pin, "unprovisioned or changed k0 layout");
-        return off_t(size - reserve);
+        check((initial.empty() ? read_text(config / "layout") : initial) == app_pin(app, media),
+              "unprovisioned or changed k0 layout");
+        return off_t(media.size() - reserve);
     }
+    string initial;
     void attach() {
         if (mounted) return;
         {
@@ -146,6 +150,14 @@ public:
         directory(mountpoint);
         attach();
     }
+    // During migration the pin is derived from both GPTs, before the
+    // permanent configuration exists. No attempt sectors may be written.
+    Device(const string &pin, bool write) : writable(write), in_time(nullptr), initial(pin) {
+        check(!initial.empty(), "missing initial layout");
+        fs::create_directory(mountpoint);
+        directory(mountpoint);
+        attach();
+    }
     Device(const Device &) = delete;
     ~Device() { if (mounted) umount(mountpoint.c_str()); }
     Pair read_pair() {
@@ -162,7 +174,7 @@ public:
         return state;
     }
     Pair write_sector(unsigned index, View bytes, const Pair *expected = nullptr) {
-        check(index <= unsigned(writable) && bytes.size() == 512, "k0 state sector");
+        check(initial.empty() && index <= unsigned(writable) && bytes.size() == 512, "k0 state sector");
         detach();
         File media(device(app), O_RDWR | O_EXCL);
         auto start = layout(media);

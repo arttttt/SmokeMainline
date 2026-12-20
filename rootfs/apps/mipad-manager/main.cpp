@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "common.hpp"
+#include "k0_first.hpp"
 #include <adwaita.h>
 #include <sys/statvfs.h>
 #include <sys/utsname.h>
@@ -55,6 +56,7 @@ static GtkWidget *progress[component_count];
 static GDataInputStream *transfer;
 static GFileMonitor *checks;
 static long confirming[component_count];
+static GtkWidget *loader_button, *loader_state;
 static bool busy = false;
 static guint timer = 0;
 
@@ -219,6 +221,7 @@ static void display_status() {
     set(headline, available ? _("updates.available") : failed ? _("updates.failed")
         : unknown ? _("tab.updates") : _("status.current"));
     gtk_widget_set_sensitive(check_button, !busy);
+    if (loader_button) gtk_widget_set_sensitive(loader_button, !busy);
     if (restart_menu) gtk_widget_set_sensitive(restart_menu, !busy);
 }
 
@@ -239,6 +242,11 @@ static string install_error(UpdateIssue issue, const Battery &battery) {
     case UpdateIssue::changed: return _("updates.changed");
     case UpdateIssue::package: return _("updates.package");
     case UpdateIssue::incompatible: return _("updates.incompatible");
+    case UpdateIssue::k0_app: return _("loader.app");
+    case UpdateIssue::k0_modules: return _("loader.modules");
+    case UpdateIssue::k0_backup: return _("loader.backup");
+    case UpdateIssue::k0_interrupted: return _("loader.interrupted");
+    case UpdateIssue::k0_readonly: return _("loader.readonly");
     case UpdateIssue::boot_layout: return _("updates.boot_layout");
     case UpdateIssue::busy: return _("updates.busy");
     case UpdateIssue::reboot: return _("reboot.failed");
@@ -354,6 +362,106 @@ static void show_updates() {
         if (status(id).state == "unknown") { run(-1); break; }
 }
 
+static void submit_loader(GBytes *bytes) {
+    if (busy) return;
+    auto task = g_subprocess_new(G_SUBPROCESS_FLAGS_STDIN_PIPE, nullptr,
+                                 "/usr/bin/pkexec", helper, "stage-k0", nullptr);
+    if (!task) { set(note, _("updates.launch_error")); return; }
+    busy = true;
+    gtk_window_set_deletable(window, false);
+    display_status();
+    set(note, _("loader.checking"));
+    g_subprocess_communicate_async(task, bytes, nullptr,
+        +[](GObject *object, GAsyncResult *result, gpointer) {
+            auto process = G_SUBPROCESS(object);
+            bool ok = g_subprocess_communicate_finish(process, result, nullptr, nullptr, nullptr);
+            if (!ok) g_subprocess_wait(process, nullptr, nullptr);
+            int code = g_subprocess_get_if_exited(process) ? g_subprocess_get_exit_status(process) : 1;
+            g_object_unref(process);
+            if (!window) return;
+            busy = false;
+            gtk_window_set_deletable(window, true);
+            display_status();
+            if (ok && !code) set(note, _("updates.restarting"));
+            else if (code == 126) set(note, _("updates.cancelled"));
+            else show_issue(static_cast<UpdateIssue>(code), read_battery());
+        }, nullptr);
+}
+
+static void choose_loader(GtkButton *, gpointer) {
+    if (busy) return;
+    auto dialog = gtk_file_dialog_new();
+    gtk_file_dialog_set_title(dialog, _("loader.choose"));
+    auto filter = gtk_file_filter_new();
+    gtk_file_filter_add_pattern(filter, "*.k0");
+    gtk_file_dialog_set_default_filter(dialog, filter);
+    g_object_unref(filter);
+    gtk_file_dialog_open(dialog, window, nullptr, +[](GObject *obj, GAsyncResult *result, gpointer) {
+        g_autoptr(GFile) file = gtk_file_dialog_open_finish(GTK_FILE_DIALOG(obj), result, nullptr);
+        if (!file || !window || busy) return;
+        g_autofree char *path = g_file_get_path(file);
+        try {
+            k0::check(path, "local file required");
+            auto bytes = k0::read_file(path, k0::install_limit);
+            k0::First package(bytes, k0::release_key());
+            if (line("/run/smoke/k0-status").find(" " + k0::hex(package.source)) == string::npos ||
+                package.slot().release != running_kernel) {
+                show_issue(UpdateIssue::boot_layout, read_battery());
+                return;
+            }
+            auto issue = readiness(read_battery());
+            if (issue != UpdateIssue::none) { show_issue(issue, read_battery()); return; }
+            auto title = string(_("loader.install")) + " " + package.version;
+            auto prompt = ADW_ALERT_DIALOG(adw_alert_dialog_new(title.c_str(), _("loader.confirm")));
+            adw_alert_dialog_add_responses(prompt, "cancel", _("action.cancel"),
+                                           "install", _("action.install"), nullptr);
+            adw_alert_dialog_set_close_response(prompt, "cancel");
+            adw_alert_dialog_set_default_response(prompt, "cancel");
+            g_object_set_data_full(G_OBJECT(prompt), "package", g_bytes_new(bytes.data(), bytes.size()),
+                                   +[](gpointer data) { g_bytes_unref(static_cast<GBytes *>(data)); });
+            g_signal_connect(prompt, "response", G_CALLBACK(+[](AdwAlertDialog *d, const char *id, gpointer) {
+                if (g_str_equal(id, "install"))
+                    submit_loader(static_cast<GBytes *>(g_object_get_data(G_OBJECT(d), "package")));
+            }), nullptr);
+            adw_dialog_present(ADW_DIALOG(prompt), GTK_WIDGET(window));
+        } catch (const std::exception &) {
+            set(note, _("loader.invalid"));
+        }
+    }, nullptr);
+    g_object_unref(dialog);
+}
+
+static GtkWidget *loader_row() {
+    auto row = box(GTK_ORIENTATION_HORIZONTAL, 12);
+    auto text = box(GTK_ORIENTATION_VERTICAL, 4);
+    gtk_widget_set_hexpand(text, true);
+    add(text, caption(_("loader.title"), "heading"));
+    auto status = line("/run/smoke/k0-status");
+    std::istringstream input(status);
+    string state, version;
+    input >> state >> version;
+    string message = _("loader.unknown");
+    if (state == "plain") message = _("loader.plain");
+    if (state == "working") message = version + " · " + _("loader.working");
+    if (state == "embedded") message = version + " · " + _("loader.embedded");
+    if (state == "interrupted") message = _("loader.interrupted");
+    if (state == "error") {
+        int code = 1;
+        std::istringstream(version) >> code;
+        message = install_error(static_cast<UpdateIssue>(code), read_battery());
+    }
+    loader_state = caption(message, "dim-label");
+    gtk_label_set_wrap(GTK_LABEL(loader_state), true);
+    add(text, loader_state);
+    add(row, text);
+    loader_button = gtk_button_new_with_label(_("loader.install"));
+    gtk_widget_set_valign(loader_button, GTK_ALIGN_CENTER);
+    gtk_widget_set_visible(loader_button, state == "plain" || state == "error");
+    g_signal_connect(loader_button, "clicked", G_CALLBACK(choose_loader), nullptr);
+    add(row, loader_button);
+    return row;
+}
+
 static GtkWidget *updates() {
     auto page = box(GTK_ORIENTATION_VERTICAL, 18);
     gtk_widget_set_valign(page, GTK_ALIGN_CENTER);
@@ -405,6 +513,7 @@ static GtkWidget *updates() {
         add(group, card);
     }
     add(page, group);
+    add(page, loader_row());
     check_button = gtk_button_new_with_label(_("action.check"));
     gtk_widget_add_css_class(check_button, "flat");
     gtk_widget_add_css_class(check_button, "accent");
