@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Read the same cached state as the manager and its session indicator."""
 from pathlib import Path
+import gettext
+import io
 import os
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -16,14 +19,21 @@ class ManagerStatusTest(unittest.TestCase):
         app = Path(__file__).resolve().parents[1] / "rootfs/apps/mipad-manager"
         flags = subprocess.check_output(["pkg-config", "--cflags", "--libs", "gio-2.0"], text=True)
         with tempfile.TemporaryDirectory() as tmp:
+            catalog = Path(tmp) / 'messages.inc'
+            subprocess.run([sys.executable, 'check-messages.py', catalog], cwd=app, check=True)
             probe = Path(tmp) / 'status'
             record = Path(tmp) / 'manager.status'
-            subprocess.run(['c++', '-std=c++17', '-I', app, '-x', 'c++', '-', '-o', probe,
+            subprocess.run(['c++', '-std=c++17', '-I', app, '-I', tmp, '-x', 'c++', '-', '-o', probe,
                             *shlex.split(flags)], input=r'''
 #include "common.hpp"
 #include <cassert>
 #include <iostream>
-int main(int, char **args) {
+int main(int argc, char **args) {
+    if (argc > 1 && string(args[1]) == "--messages") {
+        setlocale(LC_ALL, "");
+        for (int i = 2; i < argc; ++i) std::cout << message_text(args[i]) << '\0';
+        return 0;
+    }
     assert(display_version("kernel", "7.3.9-smoke-f4277af8b3ed") == "7.3.9");
     assert(display_version("kernel", "7.4-rc1-smoke-aaa") == "7.4-rc1");
     assert(display_version("mesa", "26.3.2-0smoke2.3", "2026.12.16.12") == "26.3.2-2026.12.16.12");
@@ -45,6 +55,17 @@ int main(int, char **args) {
     std::cout << entry.state << "|" << entry.local << "|" << entry.changes;
 }
 ''', text=True, check=True)
+
+            catalog.unlink()
+            for source, languages in [('en', ['C', 'fr_FR', 'en:ru']), ('ru', ['ru_RU.UTF-8', 'ru:en'])]:
+                compiled = subprocess.check_output(['msgfmt', '-o', '-', app / 'po' / (source + '.po')])
+                messages = gettext.GNUTranslations(io.BytesIO(compiled))._catalog
+                messages.pop('')
+                expected = ''.join(v + '\0' for v in messages.values())
+                for lang in languages:
+                    actual = subprocess.check_output([probe, '--messages', *messages], text=True,
+                                                     env=dict(os.environ, LC_ALL='C', LANGUAGE=lang))
+                    self.assertEqual(actual, expected, lang)
 
             def read(version, lang='en'):
                 return subprocess.check_output([probe, record, version, app / 'history/versions.ini'], text=True,

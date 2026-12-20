@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Validate MiPad Manager text and compile both message catalogs."""
 import gettext
+import json
 from pathlib import Path
 import re
 import subprocess
@@ -23,7 +24,8 @@ adw_view_stack_add_titled_with_icon:4
 """.split()
 
 
-def check(directory):
+def check(output=None):
+    messages = {}
     sources = sorted(str(p) for p in Path('.').rglob('*') if p.suffix in {'.hpp', '.cpp', '.cc', '.h'})
     extract = ['xgettext', '--language=C++', '--from-code=UTF-8', '--keyword']
     direct = subprocess.check_output(extract + ['--keyword=' + key for key in VISIBLE]
@@ -37,26 +39,29 @@ def check(directory):
         for lang in ('en', 'ru'):
             po = Path('po') / (lang + '.po')
             subprocess.run(['msgcmp', '--no-fuzzy-matching', po, pot], check=True)
-            dest = directory / lang / 'LC_MESSAGES' / 'mipad-manager.mo'
-            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest = Path(tmp) / (lang + '.mo')
             subprocess.run(['msgfmt', '--check', '-o', dest, po], check=True)
             with dest.open('rb') as f:
                 catalog = gettext.GNUTranslations(f)._catalog
+            catalog.pop('', None)
+            messages[lang] = catalog
             for key, text in catalog.items():
-                if not key:
-                    continue
                 if not re.fullmatch(r'[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+', key):
                     raise SystemExit(f'{po}: expected a symbolic ID, found {key!r}')
                 if not text.strip() or text == key:
                     raise SystemExit(f'{po}: missing translation for {key}')
                 if text.count('%s') != int(key.startswith('unit.')):
                     raise SystemExit(f'{po}: incorrect placeholder count for {key}')
-    print(f'MiPad Manager: checked {len(catalog) - 1} messages in English and Russian')
+    en, ru = messages['en'], messages['ru']
+    if not en or en.keys() != ru.keys():
+        raise SystemExit('Expected matching English and Russian message IDs.')
+    if output:
+        with output.open('w', encoding='utf-8') as f:
+            for key in sorted(en):
+                values = (json.dumps(v, ensure_ascii=False) for v in (key, en[key], ru[key]))
+                print('    {' + ', '.join(values) + '},', file=f)
+    print(f'MiPad Manager: checked {len(en)} messages in English and Russian')
 
 
 if __name__ == '__main__':
-    if len(sys.argv) > 1:
-        check(Path(sys.argv[1]))
-    else:
-        with tempfile.TemporaryDirectory() as tmp:
-            check(Path(tmp))
+    check(Path(sys.argv[1]) if len(sys.argv) > 1 else None)

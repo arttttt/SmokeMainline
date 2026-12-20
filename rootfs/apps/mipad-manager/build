@@ -22,11 +22,13 @@ compile() {
     shift 2
     # pkg-config emits multiple compiler and linker arguments.
     # shellcheck disable=SC2046
-    g++ -std=c++17 -O1 -Wall -Wextra -Wformat=2 -fstack-protector-strong \
+    g++ -I"$catalog" -std=c++17 -O1 -Wall -Wextra -Wformat=2 -fstack-protector-strong \
         -D_FILE_OFFSET_BITS=64 -D_TIME_BITS=64 "-DMANAGER_VERSION=\"$version\"" \
         -Wl,-z,relro,-z,now -s "$src.cpp" -o "$usr/$dst" $(pkg-config --cflags --libs "$@")
 }
-python3 check-messages.py "$usr/share/locale"
+catalog=$(mktemp -d)
+trap 'rm -r "$catalog"' EXIT
+python3 check-messages.py "$catalog/messages.inc"
 compile main bin/mipad-manager libadwaita-1 openssl &
 ui=$!
 compile indicator libexec/mipad-indicator gio-2.0 &

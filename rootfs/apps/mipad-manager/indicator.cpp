@@ -138,7 +138,7 @@ static void refresh() {
     }
 }
 int main() {
-    language();
+    setlocale(LC_ALL, "");
     bus = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, nullptr);
     if (!bus) return 1;
     auto info = g_dbus_node_info_new_for_xml(xml, nullptr);

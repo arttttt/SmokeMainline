@@ -714,7 +714,7 @@ static void show(GtkApplication *app, bool open_updates) {
 }
 
 int main(int argc, char **argv) {
-    language();
+    setlocale(LC_ALL, "");
     g_set_application_name(_("app.name"));
     auto app = adw_application_new(app_id, G_APPLICATION_HANDLES_COMMAND_LINE);
     g_application_add_main_option(G_APPLICATION(app), "updates", 0, G_OPTION_FLAG_NONE,

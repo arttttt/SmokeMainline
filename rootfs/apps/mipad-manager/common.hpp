@@ -2,7 +2,8 @@
 #pragma once
 #include "power.hpp"
 #include <gio/gio.h>
-#include <libintl.h>
+#include <algorithm>
+#include <string_view>
 #include <clocale>
 #include <filesystem>
 #include <fstream>
@@ -15,7 +16,7 @@
 
 namespace fs = std::filesystem;
 using std::string;
-#define _(s) gettext(s)
+#define _(s) message_text(s)
 constexpr const char *app_id = "com.github.arttttt.MiPadManager";
 constexpr const char *helper = "/usr/libexec/mipad-update";
 constexpr std::array<const char *, 4> components{"kernel", "mesa", "system", "manager"};
@@ -23,25 +24,29 @@ constexpr int component_count = components.size();
 constexpr const char *system_package = "smokemainline-system";
 constexpr const char *absent = "-";
 
-inline void language() {
-    setlocale(LC_ALL, "");
-    // Both translations use message IDs. The C locale disables gettext.
-    const auto *languages = g_get_language_names();
-    bool russian = false;
-    for (auto p = languages; *p; ++p) {
-        if (g_str_has_prefix(*p, "ru")) { russian = true; break; }
-        if (g_str_has_prefix(*p, "en")) break;
+// GLib reads the session preferences even on a minimal C-only rootfs.
+inline bool use_russian() {
+    for (auto p = g_get_language_names(); *p; ++p) {
+        std::string_view locale(*p);
+        auto code = locale.substr(0, locale.find_first_of("_-.@"));
+        if (code == "ru") return true;
+        if (code == "en" || code == "C" || code == "POSIX") break;
     }
-    g_setenv("LANGUAGE", russian ? "ru:en" : "en", true);
-    auto messages = setlocale(LC_MESSAGES, nullptr);
-    if (!messages || messages[0] == 'C' || g_str_equal(messages, "POSIX")) {
-        g_setenv("LC_MESSAGES", "en_US.UTF-8", true);
-        setlocale(LC_MESSAGES, "en_US.UTF-8");
-    }
-    bindtextdomain("mipad-manager", "/usr/share/locale");
-    bind_textdomain_codeset("mipad-manager", "UTF-8");
-    textdomain("mipad-manager");
+    return false;
 }
+
+inline const char *message_text(std::string_view id) {
+    struct Message { std::string_view key; const char *en, *ru; };
+    static constexpr Message catalog[] = {
+#include "messages.inc"
+    };
+    auto end = std::end(catalog);
+    auto item = std::lower_bound(std::begin(catalog), end, id,
+        [](const Message &entry, std::string_view key) { return entry.key < key; });
+    if (item == end || item->key != id) return absent;
+    return use_russian() ? item->ru : item->en;
+}
+
 inline string label(const string &id) {
     if (id == "system") return _("component.system");
     return id == "kernel" ? _("component.kernel") : id == "mesa" ? _("component.mesa") : _("app.name");
@@ -169,7 +174,7 @@ inline Status read_status(const fs::path &path, const string &local) {
         s.state = "unknown";
     if (s.available()) s.actions = get("actions");
     if (s.available() || s.version == s.local) {
-        s.changes = get(g_str_has_prefix(g_get_language_names()[0], "ru") ? "ru" : "en");
+        s.changes = get(use_russian() ? "ru" : "en");
         if (s.changes.empty()) s.changes = get("en");
     }
     return s;
