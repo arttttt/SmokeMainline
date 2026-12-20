@@ -16,6 +16,7 @@ patches/dual-dsi/0002-host1x-tegra124-dsi-pad-calibration.patch
 patches/dsi-read/0001-drm-tegra-dsi-short-response.patch
 
 patches/sharp-panel/0001-drm-panel-sharp-lq079-power-sequence.patch
+patches/sharp-panel/0002-drm-panel-sharp-preserve-active-panel.patch
 
 patches/lp855x-backlight/0001-backlight-lp855x-register-readback.patch
 

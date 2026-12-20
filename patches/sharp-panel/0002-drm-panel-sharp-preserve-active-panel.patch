@@ -1,0 +1,95 @@
+From bf8410b4d1c226c60648dc489fcfab51f99dffaa Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Sun, 20 Dec 2026 20:37:18 +0200
+Subject: [PATCH] drm/panel: sharp-lq079l1sx01: Keep an active panel out of
+ reset
+
+Asserting reset on probe blanks the display before the host can tell
+whether the panel needs initialization. Keep the GPIO untouched and
+require a clean normal, awake, display-on response on each link.
+Repeat a reported I/O error once, since the first read can also report
+errors accumulated before the host took control.
+
+Take balanced regulator references on success. Keep the full power
+sequence for inactive or ambiguous panels and after unprepare.
+
+Assisted-by: LLM
+---
+ .../gpu/drm/panel/panel-sharp-lq079l1sx01.c   | 50 ++++++++++++++++++-
+ 1 file changed, 49 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/panel/panel-sharp-lq079l1sx01.c b/drivers/gpu/drm/panel/panel-sharp-lq079l1sx01.c
+index 2e7e6774ab4bbf0b9a522a59c810418d74b6078b..9f71f15afe7a6d2390b3d9fb21ee548d5b124ed0 100644
+--- a/drivers/gpu/drm/panel/panel-sharp-lq079l1sx01.c
++++ b/drivers/gpu/drm/panel/panel-sharp-lq079l1sx01.c
+@@ -127,6 +127,44 @@ static int sharp_panel_power_on(struct sharp_panel *sharp)
+ 	return 0;
+ }
+ 
++/*
++ * Firmware may have left both halves displaying video. Only query them
++ * with reset deasserted and all supplies on. The hosts must be ready for
++ * command transfers, as for the normal initialization sequence.
++ */
++static bool sharp_panel_active(struct sharp_panel *sharp)
++{
++	const u8 active = MIPI_DSI_DCS_POWER_MODE_DISPLAY |
++			  MIPI_DSI_DCS_POWER_MODE_NORMAL |
++			  MIPI_DSI_DCS_POWER_MODE_SLEEP;
++	const u8 mask = active | MIPI_DSI_DCS_POWER_MODE_PARTIAL |
++			MIPI_DSI_DCS_POWER_MODE_IDLE;
++	unsigned int i;
++
++	if (!sharp->reset_gpio || gpiod_get_direction(sharp->reset_gpio) != 0 ||
++	    gpiod_get_value_cansleep(sharp->reset_gpio) != 0)
++		return false;
++
++	for (i = 0; i < ARRAY_SIZE(sharp_supplies); i++)
++		if (regulator_is_enabled(sharp->supplies[i].consumer) <= 0)
++			return false;
++
++	for (i = 0; i < ARRAY_SIZE(sharp->dsi); i++) {
++		struct mipi_dsi_device *dsi = sharp->dsi[i];
++		u8 mode = 0;
++		int ret;
++
++		/* The first bus turnaround can report earlier link errors. */
++		ret = mipi_dsi_dcs_get_power_mode(dsi, &mode);
++		if (ret == -EIO)
++			ret = mipi_dsi_dcs_get_power_mode(dsi, &mode);
++		if (ret || (mode & mask) != active)
++			return false;
++	}
++
++	return true;
++}
++
+ static int sharp_panel_prepare(struct drm_panel *panel)
+ {
+ 	struct sharp_panel *sharp = to_sharp_panel(panel);
+@@ -136,6 +174,15 @@ static int sharp_panel_prepare(struct drm_panel *panel)
+ 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = NULL };
+ 	int ret;
+ 
++	if (sharp_panel_active(sharp))
++		return regulator_bulk_enable(ARRAY_SIZE(sharp_supplies), sharp->supplies);
++
++	if (sharp->reset_gpio) {
++		ret = gpiod_direction_output(sharp->reset_gpio, 1);
++		if (ret)
++			return ret;
++	}
++
+ 	ret = sharp_panel_power_on(sharp);
+ 	if (ret) {
+ 		dev_err(dev, "error enabling regulators (%d)\n", ret);
+@@ -225,7 +272,8 @@ static int sharp_panel_probe(struct mipi_dsi_device *dsi)
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "failed to get supplies\n");
+ 
+-	sharp->reset_gpio = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_HIGH);
++	/* Preserve the reset level until both DSI links can be queried. */
++	sharp->reset_gpio = devm_gpiod_get_optional(dev, "reset", GPIOD_ASIS);
+ 	if (IS_ERR(sharp->reset_gpio))
+ 		return dev_err_probe(dev, PTR_ERR(sharp->reset_gpio),
+ 				     "failed to get reset GPIO\n");
