@@ -38,6 +38,7 @@ inline string inspect_boot() {
     if (!fs::exists(config) || !fs::exists(backup / "installer.k0")) return "interrupted";
     First package(read_file(backup / "installer.k0", install_limit), release_key());
     if (!fs::exists(chosen)) return "interrupted";
+    check(read_text(lnx / "ro") == "1", "LNX protection missing");
     auto boot = running();
     auto status = first_status(package, image, boot.result, boot.release);
     return status + " " + package.version;
@@ -68,9 +69,27 @@ inline string initial_layout(const path &lnx) {
     }
     File media(device(app), O_RDONLY | O_EXCL);
     check(read_text(app / "ro") == "0", "APP read only");
-    auto pin = app_pin(app, media, bounds);
-    check(zero(media.read(media.size() - (1 << 20), 1 << 20)), "APP tail occupied");
+    auto pin = app_pin(app, media, bounds, true);
+    if (pin.rfind("app-tail-v1 ", 0) == 0)
+        check(zero(media.read(media.size() - (1 << 20), 1 << 20)), "APP tail occupied");
     return pin;
+}
+
+// Keep the guard outside the dpkg-owned Manager files. Even an old
+// mipad-offline.service must wait for LNX write protection.
+inline void install_guard(const path &system, const path &files) {
+    auto unit = system / "smoke-protect-lnx.service";
+    auto link = system / "sysinit.target.wants" / unit.filename();
+    auto dropin = system / "mipad-offline.service.d/10-protect-lnx.conf";
+    for (auto &file : {unit, link, dropin})
+        check(fs::symlink_status(file).type() == fs::file_type::not_found, "existing LNX policy");
+    fs::create_directories(dropin.parent_path());
+    fs::create_directories(link.parent_path());
+    publish(unit, read_file(files / unit.filename(), 4096));
+    publish(dropin, "[Unit]\nRequires=smoke-protect-lnx.service\nAfter=smoke-protect-lnx.service\n");
+    fs::create_symlink("../smoke-protect-lnx.service", link);
+    flush(link.parent_path());
+    flush(system);
 }
 
 inline void write_config(const First &package, const string &pin) {
@@ -84,6 +103,8 @@ inline void write_config(const First &package, const string &pin) {
         publish(next / name, bytes);
         fs::permissions(next / name, fs::perms(0644));
     };
+    path files = "/usr/share/mipad-manager";
+    write("protect-lnx", read_file(files / "protect-lnx", 4096));
     write("layout", pin + "\n");
     write("profile", "public\n");
     write("k0-public.raw", package.key);
@@ -93,6 +114,7 @@ inline void write_config(const First &package, const string &pin) {
     check(!fs::exists(config), "k0 already installed");
     fs::rename(next, config);
     flush(dir);
+    install_guard("/etc/systemd/system", files);
 }
 
 // Run twice under the Manager lock. The offline run cannot reuse a successful

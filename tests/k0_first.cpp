@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include "k0_first.hpp"
+#include "k0_gpt.hpp"
+#include <iostream>
+
+template<class Operation>
+void reject(Operation operation) {
+    try { operation(); }
+    catch (const std::runtime_error &) { return; }
+    throw std::runtime_error("invalid input accepted");
+}
+
+int main(int argc, char **args) try {
+    using namespace k0;
+    if (argc != 2) return 2;
+    path root = args[1];
+    if (fs::exists(root / "head")) {
+        auto head = read_file(root / "head", 34 * 512), tail = read_file(root / "tail", 33 * 512);
+        Partitions layout{{"APP", {2048, 1024}}, {"LNX", {4096, 1024}}, {"UDA", {5120, 1024}}};
+        check_gpt(head, tail, 8192, layout);
+        for (auto off : {512, 528, 1024, 1080}) {
+            head[off] ^= 1;
+            reject([&] { check_gpt(head, tail, 8192, layout); });
+            head[off] ^= 1;
+        }
+        for (auto off : {0, 32 * 512, 32 * 512 + 16}) {
+            tail[off] ^= 1;
+            reject([&] { check_gpt(head, tail, 8192, layout); });
+            tail[off] ^= 1;
+        }
+        layout["APP"].first++;
+        reject([&] { check_gpt(head, tail, 8192, layout); });
+    }
+    auto key = read_file(root / "sign.pub", 32);
+    auto bytes = read_file(root / "initial.k0", install_limit);
+    for (auto off : {0, 40, 56, 120, 152, 728, 1240, 1376, 3424}) {
+        bytes[off] ^= 1;
+        reject([&] { First wrong(bytes, key); });
+        bytes[off] ^= 1;
+    }
+    First first(bytes, key);
+    auto release = first.slot().release;
+    auto old = read_file(root / "old", 20 << 20);
+    InitialKit working;
+    reject([&] { first.wrap(old, "unknown", working); });
+    old[2048] ^= 1;
+    reject([&] { first.wrap(old, release, working); });
+    old[2048] ^= 1;
+    auto image = first.wrap(old, release, working);
+    check(image == read_file(root / "expected", 20 << 20), "fallback differs from host");
+    Tree stage{root / "stage/kernels", root / "current/UDA/usr/lib/modules", root / "stage/proofs"};
+    stage_first(first, working, stage);
+    auto backup = root / "backup";
+    reserve_lnx(backup, old, bytes);
+    reject([&] { reserve_lnx(backup, old, bytes); });
+    check(read_file(backup / "LNX.img", old.size()) == old, "backup mismatch");
+    Tree live{root / "media/APP/kernels", stage.modules, root / "proofs"};
+    fs::create_directories(root / "media/APP");
+    copy_tree(stage.proofs, live.proofs);
+    publish(root / "media/APP/keep", "preserve");
+    reject([&] { first_app(first, stage, live); });
+    check(read_file(root / "media/APP/keep", 8) == "preserve", "occupied APP changed");
+    fs::rename(root / "media/APP/keep", root / "keep");
+    first_app(first, stage, live);
+    reject([&] { first_app(first, stage, live); });
+    check(first_status(first, old, "", release) == "interrupted", "missing interruption");
+    auto installed = image + old.substr(image.size());
+    reject([&] { first.wrap(installed, release, working); });
+    check(first_status(first, installed, "", release) == "unknown", "RAM mistaken for APP");
+    string report("K0BR\1\1\1\0", 8);
+    string gen = first.plan.substr(8, 8);
+    std::reverse(gen.begin(), gen.end());
+    report += gen + digest(first.kit) + digest(first.plan);
+    report.resize(83);
+    report += '\1';
+    report.resize(88);
+    report += digest(first.kit);
+    report.resize(128);
+    check(first_status(first, installed, report, release) == "working", "working boot");
+    report[48] ^= 1;
+    reject([&] { first_status(first, installed, report, release); });
+    report.replace(5, 3, "\2\0\2", 3);
+    report.replace(16, 32, digest(working.sections[0]));
+    check(first_status(first, installed, report, release) == "embedded", "emergency boot");
+    std::cout << "verified " << first.version << " / " << release << " / " << image.size() << "\n";
+    return 0;
+} catch (const std::exception &e) {
+    std::cerr << e.what() << '\n';
+    return 1;
+}

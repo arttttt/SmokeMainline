@@ -1,0 +1,10 @@
+[Unit]
+Description=Protect the k0 boot partition before Debian updates
+DefaultDependencies=no
+After=local-fs.target
+Before=sysinit.target mipad-offline.service mipad-k0.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh /etc/smokemainline/k0/protect-lnx
+RemainAfterExit=yes

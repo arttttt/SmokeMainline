@@ -1,0 +1,87 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Cross-check a signed first installation, without disks or root."""
+from hashlib import sha256
+import json
+from pathlib import Path
+import shlex
+import shutil
+import struct
+import subprocess
+import unittest
+from unittest.mock import patch
+import zipfile
+import zlib
+
+import test_k0
+import k0_install
+import k0_lnx
+
+
+def gpt(root):
+    entries = bytearray(16384)
+    for i, (name, start) in enumerate((('APP', 2048), ('LNX', 4096), ('UDA', 5120))):
+        struct.pack_into('<16s16sQQ8x72s', entries, i * 128, b'Linux', name.encode(),
+                         start, start + 1023, name.encode('utf-16le'))
+
+    def header(here, other, table):
+        data = bytearray(512)
+        struct.pack_into('<8sII8xQQQQ16sQIII', data, 0, b'EFI PART', 0x10000, 92,
+                         here, other, 34, 8158, b'test', table, 128, 128, zlib.crc32(entries))
+        struct.pack_into('<I', data, 16, zlib.crc32(data[:92]))
+        return data
+
+    (root / 'head').write_bytes(bytes(512) + header(1, 8191, 2) + entries)
+    (root / 'tail').write_bytes(entries + header(8191, 1, 8159))
+
+
+class Installation(unittest.TestCase):
+    def test_from_plain_kernel(self):
+        if not shutil.which('pkg-config') or subprocess.call(['pkg-config', '--exists', 'openssl']):
+            self.skipTest('Requires OpenSSL development headers')
+        f = test_k0.Staging()
+        f.setUp()
+        self.addCleanup(f.doCleanups)
+        root = f.root
+        source = f.source(1)
+        signer = root / 'sign'
+        subprocess.run(['openssl', 'genpkey', '-algorithm', 'Ed25519', '-out', signer], check=True)
+
+        def public(key, form='DER'):
+            return subprocess.check_output(['openssl', 'pkey', '-in', key, '-pubout', '-outform', form])
+
+        key = public(f.key)[-32:]
+        (root / 'sign.pub').write_bytes(public(signer)[-32:])
+        pem = root / 'public.pem'
+        pem.write_bytes(public(signer, 'PEM'))
+        template = struct.pack('<I28x', 64) + key
+        loader = root / 'loader.zip'
+        with zipfile.ZipFile(loader, 'w') as archive:
+            archive.writestr('k0.template', template)
+            archive.writestr('k0.json', json.dumps(dict(
+                board='mocha', target='armv7a-none-eabi', version='2026.12.20',
+                features=['firmware', 'mocha', 'handoff', 'split', 'verify', 'ext4'],
+                size=64, size_word=0, sha256=sha256(template).hexdigest(), max_payload=1024)))
+        digest = sha256(loader.read_bytes()).hexdigest()
+        image = zipfile.ZipFile(source / 'kernel.zip').read('boot.img')
+        (root / 'old').write_bytes(image + bytes(8192))
+        test_k0.k0.stage(root / 'current', f.key, 1, source)
+        # The synthetic DTB is only a header. Exercise the real composer
+        # and template bounds while leaving the test DTB unmodified.
+        real_run = subprocess.run
+
+        def run(args, **kw):
+            if args[0] != 'fdtput':
+                return real_run(args, **kw)
+
+        with patch.object(k0_install.component, 'PUBLIC', pem), patch('subprocess.run', run):
+            (root / 'expected').write_bytes(k0_lnx.compose(image, loader.read_bytes(), digest, key))
+            with self.assertRaises(ValueError):
+                k0_install.build(source, loader, digest, f.key, f.key, root / 'invalid')
+            k0_install.build(source, loader, digest, f.key, signer, root / 'initial.k0')
+        gpt(root)
+        tests = Path(__file__).parent.resolve()
+        flags = subprocess.check_output(['pkg-config', '--cflags', '--libs', 'openssl'], text=True)
+        subprocess.run(['c++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-I',
+                        tests.parent / 'rootfs/apps/mipad-manager', tests / 'k0_first.cpp',
+                        '-o', root / 'verify', *shlex.split(flags)], check=True)
+        subprocess.run([root / 'verify', root], check=True)

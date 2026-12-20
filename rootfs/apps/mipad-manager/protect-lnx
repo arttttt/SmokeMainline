@@ -1,0 +1,16 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Installed with the first k0 layout. It must survive Manager downgrades.
+set -eu
+lnx=
+for part in /sys/class/block/mmcblk*p*; do
+    [ -f "$part/partition" ] || continue
+    read -r type < "$part/../device/type" || continue
+    [ "$type" = MMC ] || continue
+    grep -qx 'PARTNAME=LNX' "$part/uevent" || continue
+    [ -z "$lnx" ] || exit 1
+    lnx=/dev/$(basename "$part")
+done
+[ -b "$lnx" ]
+/usr/sbin/blockdev --setro "$lnx"
+[ "$(/usr/sbin/blockdev --getro "$lnx")" = 1 ]

@@ -87,7 +87,7 @@ struct File {
     }
 };
 
-inline string app_pin(const path &app, const File &media, const Partitions &partitions = {}) {
+inline string app_pin(const path &app, const File &media, const Partitions &partitions = {}, bool first = false) {
     auto disk = app.parent_path();
     File diskfd(device(disk), O_RDONLY);
     auto length = diskfd.size();
@@ -98,13 +98,14 @@ inline string app_pin(const path &app, const File &media, const Partitions &part
           size == std::stoull(read_text(app / "size")) * 512, "APP bounds");
     auto sb = media.read(1024, 512);
     auto word = [&](size_t i) { return le32(View(sb).substr(i, 4)); };
+    bool full = first && word(4) == size / 4096;
     check(word(56) == 0x0001ef53 && word(24) == 2 && !word(336) &&
-          word(4) == (size - (1 << 20)) / 4096 && !(word(92) & 4) &&
+          (full || word(4) == (size - (1 << 20)) / 4096) && !(word(92) & 4) &&
           (word(96) & 0x42) == 0x42 && !(word(96) & ~0x22c2) && !(word(100) & 0x200),
           "unclean APP or no dedicated tail");
     auto head = diskfd.read(0, 34 * 512), tail = diskfd.read(length - 33 * 512, 33 * 512);
     if (!partitions.empty()) check_gpt(head, tail, length / 512, partitions);
-    return "app-tail-v1 " + std::to_string(start) + " " + std::to_string(size) + " " +
+    return (full ? "app-working-v1 " : "app-tail-v1 ") + std::to_string(start) + " " + std::to_string(size) + " " +
            hex(View(sb).substr(104, 16)) + " " + hex(digest(head + tail));
 }
 
@@ -115,7 +116,7 @@ class Device {
     bool writable;
     bool (*in_time)();
     off_t layout(const File &media) const {
-        check((initial.empty() ? read_text(config / "layout") : initial) == app_pin(app, media),
+        check((initial.empty() ? read_text(config / "layout") : initial) == app_pin(app, media, {}, !initial.empty()),
               "unprovisioned or changed k0 layout");
         return off_t(media.size() - reserve);
     }
