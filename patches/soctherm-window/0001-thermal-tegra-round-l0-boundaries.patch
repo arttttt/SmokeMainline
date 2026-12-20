@@ -1,0 +1,94 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] thermal: tegra: Account for the Tegra124 level zero comparator
+
+Thermal core passes inclusive bounds to set_trips(). For instance a
+passive trip at 85 C with 2 C hysteresis gives a lower bound of 82999
+mC. Truncating this to 82 causes Tegra124 to miss the first eligible
+sample at 82.5 C. In the other direction, a 43900 mC upper bound
+triggers early at 43.5 C and can consume the rising interrupt while
+the core keeps the same window.
+
+On Tegra124 the level zero window includes both programmed endpoints.
+Select the closest whole-degree boundaries that cannot trigger on an
+in-window sample. For an upper bound of 43.9 C this means 44 C, so an
+exact 44 C reading still needs polling. A half-degree mismatch cannot
+always be avoided with whole-degree hardware fields.
+
+Opt in through SoC data. Leave the throttle and shutdown levels alone.
+
+Assisted-by: LLM
+---
+diff --git a/drivers/thermal/tegra/soctherm.c b/drivers/thermal/tegra/soctherm.c
+index 4f4937d..0b82250 100644
+--- a/drivers/thermal/tegra/soctherm.c
++++ b/drivers/thermal/tegra/soctherm.c
+@@ -644,6 +644,33 @@ static void thermal_irq_set_bits(struct tegra_soctherm *ts, u32 reg, u32 mask)
+ 	mutex_unlock(&ts->thermctl_lock);
+ }
+ 
++/*
++ * The core requests an IRQ at T <= low or T >= high. A strict comparator
++ * fires one sensor step beyond the programmed boundary. Round outwards
++ * after allowing for that step so an early IRQ cannot consume a direction
++ * while the core still sees the old window.
++ */
++static int soctherm_l0_threshold(struct tegra_thermctl_zone *zone, int temp,
++				bool upper)
++{
++	const struct tegra_soctherm_soc *soc = zone->ts->soc;
++	int grain = soc->thresh_grain;
++	int step = soc->l0_strict_step;
++
++	temp = enforce_temp_range(zone->dev, temp);
++	if (!step)
++		return temp / grain;
++
++	/* Signed division truncates towards zero. */
++	if (upper) {
++		temp -= step;
++		return temp / grain + (temp % grain > 0);
++	}
++
++	temp += step;
++	return temp / grain - (temp % grain < 0);
++}
++
+ static int tegra_thermctl_set_trips(struct thermal_zone_device *tz, int lo, int hi)
+ {
+ 	struct tegra_thermctl_zone *zone = thermal_zone_device_priv(tz);
+@@ -656,8 +683,8 @@ static int tegra_thermctl_set_trips(struct thermal_zone_device *tz, int lo, int
+ 	r = REG_SET_MASK(r, THERMCTL_LVL0_CPU0_EN_MASK, 0);
+ 	writel(r, zone->ts->regs + zone->sg->thermctl_lvl0_offset);
+ 
+-	lo = enforce_temp_range(zone->dev, lo) / zone->ts->soc->thresh_grain;
+-	hi = enforce_temp_range(zone->dev, hi) / zone->ts->soc->thresh_grain;
++	lo = soctherm_l0_threshold(zone, lo, false);
++	hi = soctherm_l0_threshold(zone, hi, true);
+ 	dev_dbg(zone->dev, "%s hi:%d, lo:%d\n", __func__, hi, lo);
+ 
+ 	r = REG_SET_MASK(r, zone->sg->thermctl_lvl0_up_thresh_mask, hi);
+diff --git a/drivers/thermal/tegra/soctherm.h b/drivers/thermal/tegra/soctherm.h
+index aa4af92..aaba167 100644
+--- a/drivers/thermal/tegra/soctherm.h
++++ b/drivers/thermal/tegra/soctherm.h
+@@ -131,6 +131,8 @@ struct tegra_soctherm_soc {
+ 	const unsigned int num_ttgs;
+ 	const struct tegra_soctherm_fuse *tfuse;
+ 	const int thresh_grain;
++	/* Sensor step in mC for strict level zero comparisons, zero if unknown. */
++	const int l0_strict_step;
+ 	const unsigned int bptt;
+ 	const bool use_ccroc;
+ 	struct tsensor_group_thermtrips *thermtrips;
+diff --git a/drivers/thermal/tegra/tegra124-soctherm.c b/drivers/thermal/tegra/tegra124-soctherm.c
+index d86acff..303bc4c 100644
+--- a/drivers/thermal/tegra/tegra124-soctherm.c
++++ b/drivers/thermal/tegra/tegra124-soctherm.c
+@@ -218,6 +218,7 @@ const struct tegra_soctherm_soc tegra124_soctherm = {
+ 	.num_ttgs = ARRAY_SIZE(tegra124_tsensor_groups),
+ 	.tfuse = &tegra124_soctherm_fuse,
+ 	.thresh_grain = TEGRA124_THRESH_GRAIN,
++	.l0_strict_step = 500,
+ 	.bptt = TEGRA124_BPTT,
+ 	.use_ccroc = false,
+ };

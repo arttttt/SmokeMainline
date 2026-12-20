@@ -48,6 +48,8 @@ patches/soctherm-trip/0001-thermal-tegra-use-hot-trip.patch
 patches/soctherm-irq/0001-thermal-tegra-keep-level-zero-irqs.patch
 patches/soctherm-irq/0002-thermal-tegra-mask-the-selected-pair.patch
 
+patches/soctherm-window/0001-thermal-tegra-round-l0-boundaries.patch
+
 patches/gpu-cooling/0001-drm-nouveau-gk20a-devfreq-cooling.patch
 patches/gpu-cooling/0002-arm-dts-tegra124-mocha-passive-cooling.patch
 
