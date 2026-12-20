@@ -10,7 +10,7 @@ int main() try {
     check(mocha_layout(layout, 30777344), "expected Mocha");
     ++layout["APP"].first;
     check(!mocha_layout(layout, 30777344), "foreign GPT");
-    publish("old", "Android");
+    publish("./old", "Android");
     File source("old", O_RDONLY);
     prepare_image("fresh", source, Assessment{"", "", "", "erase"});
     check(source.read(0,7) == "Android", "modified input");
