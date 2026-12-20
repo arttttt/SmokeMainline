@@ -521,7 +521,7 @@ static void choose_loader(GtkButton *, gpointer) {
             auto body = update ? _("loader.update_confirm") : _("loader.confirm");
             auto prompt = ADW_ALERT_DIALOG(adw_alert_dialog_new(title.c_str(), body));
             adw_alert_dialog_add_responses(prompt, "cancel", _("action.cancel"),
-                                           "install", update ? _("loader.update") : _("action.install"), nullptr);
+                                           "install", update ? _("action.update") : _("action.install"), nullptr);
             adw_alert_dialog_set_close_response(prompt, "cancel");
             adw_alert_dialog_set_default_response(prompt, "cancel");
             g_object_set_data_full(G_OBJECT(prompt), "package", g_bytes_new(bytes.data(), bytes.size()),
@@ -566,7 +566,7 @@ static GtkWidget *loader_row() {
     loader_button = nullptr;
     if (!status.initial() && !status.installed()) return row;
 
-    auto action = status.installed() ? _("loader.update") :
+    auto action = status.installed() ? _("action.update") :
                   state == "retry" ? _("loader.resume_action") : _("loader.install");
     loader_button = gtk_button_new_with_label(action);
     gtk_widget_set_valign(loader_button, GTK_ALIGN_CENTER);

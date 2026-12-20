@@ -320,9 +320,6 @@ msgstr "Development build"
 msgid "status.restricted"
 msgstr "Kernel updates disabled by k0 configuration"
 
-msgid "loader.update"
-msgstr "Update k0"
-
 msgid "loader.incompatible"
 msgstr "Choose a .k0 file for the installed loader, APP profile and emergency kernel. First installation and update files are different."
 
