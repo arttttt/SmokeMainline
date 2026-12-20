@@ -43,13 +43,14 @@ index f324a7e491d85ea526d769e8f2354b0dee293a21..0e596584b80626b229f6b88ba3853242
  #include <soc/tegra/fuse.h>
  #include <soc/tegra/pmc.h>
  
-@@ -63,6 +64,9 @@ u32 tegra_uart_config[3] = {
+@@ -63,7 +64,10 @@ u32 tegra_uart_config[3] = {
  
  static void __init tegra_init_early(void)
  {
 +	if (IS_BUILTIN(CONFIG_TEGRA_WATCHDOG))
 +		tegra_wdt_boot_test(IO_ADDRESS(TEGRA_TMR1_BASE), TEGRA_TMR1_BASE);
 +
+ 	tegra_wb0_check_range();
  	of_register_trusted_foundations();
  	tegra_cpu_reset_handler_init();
  	call_firmware_op(l2x0_init);
