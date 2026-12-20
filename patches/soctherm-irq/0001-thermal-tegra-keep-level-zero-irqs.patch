@@ -1,0 +1,89 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] thermal: tegra: Keep level zero interrupts armed
+
+An interrupt can arrive without a change to the thermal core's trip
+window. For example, Tegra124 rounds an upper trip of 43900 mC down
+to 43 C. At 43500 mC the IRQ thread reports the same temperature as
+before, so the core skips set_trips(). The primary handler has already
+masked the rising interrupt and nothing enables it again until the
+window changes.
+
+Use the default primary handler on the dedicated level-triggered IRQ.
+IRQF_ONESHOT already masks the line while the thread acknowledges
+status and updates the zones. Keep masking asserted sources that the
+thread intentionally ignores. Leave the separate EDP IRQ alone.
+
+Fixes: d7180be0d580 ("thermal: tegra: add support for thermal IRQ")
+
+Assisted-by: LLM
+---
+diff --git a/drivers/thermal/tegra/soctherm.c b/drivers/thermal/tegra/soctherm.c
+index 9032155..cb1a039 100644
+--- a/drivers/thermal/tegra/soctherm.c
++++ b/drivers/thermal/tegra/soctherm.c
+@@ -799,26 +799,6 @@ static int tegra_soctherm_set_hwtrips(struct device *dev,
+ 	return 0;
+ }
+ 
+-static irqreturn_t soctherm_thermal_isr(int irq, void *dev_id)
+-{
+-	struct tegra_soctherm *ts = dev_id;
+-	u32 r;
+-
+-	/* Case for no lock:
+-	 * Although interrupts are enabled in set_trips, there is still no need
+-	 * to lock here because the interrupts are disabled before programming
+-	 * new trip points. Hence there cant be a interrupt on the same sensor.
+-	 * An interrupt can however occur on a sensor while trips are being
+-	 * programmed on a different one. This beign a LEVEL interrupt won't
+-	 * cause a new interrupt but this is taken care of by the re-reading of
+-	 * the STATUS register in the thread function.
+-	 */
+-	r = readl(ts->regs + THERMCTL_INTR_STATUS);
+-	writel(r, ts->regs + THERMCTL_INTR_DISABLE);
+-
+-	return IRQ_WAKE_THREAD;
+-}
+-
+ /**
+  * soctherm_thermal_isr_thread() - Handles a thermal interrupt request
+  * @irq:       The interrupt number being requested; not used
+@@ -831,8 +811,6 @@ static irqreturn_t soctherm_thermal_isr(int irq, void *dev_id)
+  *
+  * An error is logged if any unexpected interrupt bits are set.
+  *
+- * Disabled interrupts are re-enabled.
+- *
+  * Return: %IRQ_HANDLED. Interrupt was handled and no further processing
+  * is needed.
+  */
+@@ -844,6 +822,13 @@ static irqreturn_t soctherm_thermal_isr_thread(int irq, void *dev_id)
+ 
+ 	st = readl(ts->regs + THERMCTL_INTR_STATUS);
+ 
++	/* Keep unhandled levels masked without silencing level 0. */
++	if (st & TH_INTR_IGNORE_MASK) {
++		mutex_lock(&ts->thermctl_lock);
++		writel(st & TH_INTR_IGNORE_MASK, ts->regs + THERMCTL_INTR_DISABLE);
++		mutex_unlock(&ts->thermctl_lock);
++	}
++
+ 	/* deliberately clear expected interrupts handled in SW */
+ 	cp |= st & TH_INTR_CD0_MASK;
+ 	cp |= st & TH_INTR_CU0_MASK;
+@@ -2002,9 +1987,14 @@ static int soctherm_interrupts_init(struct platform_device *pdev,
+ 		return 0;
+ 	}
+ 
++	/*
++	 * IRQF_ONESHOT masks the level IRQ until the thread clears status.
++	 * The core can skip set_trips() if the window did not change, so
++	 * do not mask individual threshold sources on interrupt entry.
++	 */
+ 	ret = devm_request_threaded_irq(&pdev->dev,
+ 					tegra->thermal_irq,
+-					soctherm_thermal_isr,
++					NULL,
+ 					soctherm_thermal_isr_thread,
+ 					IRQF_ONESHOT,
+ 					dev_name(&pdev->dev),
