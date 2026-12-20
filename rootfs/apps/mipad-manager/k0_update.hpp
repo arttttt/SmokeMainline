@@ -1,0 +1,71 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#pragma once
+#include "k0_first.hpp"
+
+namespace k0 {
+// A release-signed transition between exact Android boot images. The
+// signature binds both prefix boundaries, including for manual dev installs.
+struct Replacement {
+    string from, to, key, fallback, source, target, image_id, loader;
+    unsigned previous, old_word, word;
+    bool dev;
+
+    static bool accepts(View bytes) { return bytes.substr(0, 8) == View("K0SWAP\1\0", 8); }
+
+    Replacement(View bytes, View trusted) {
+        check(accepts(bytes) && bytes.size() >= 252 + 32 + 64 && bytes.size() <= install_limit &&
+              signed_record(bytes, trusted), "untrusted loader update");
+        from = identifier(bytes.substr(8, 32));
+        to = identifier(bytes.substr(40, 32));
+        unsigned profile = le32(bytes.substr(72, 4));
+        dev = profile == 1;
+        previous = le32(bytes.substr(76, 4));
+        old_word = le32(bytes.substr(80, 4));
+        unsigned length = le32(bytes.substr(84, 4));
+        word = le32(bytes.substr(88, 4));
+        key = bytes.substr(92, 32);
+        fallback = bytes.substr(124, 32);
+        source = bytes.substr(156, 32);
+        target = bytes.substr(188, 32);
+        image_id = bytes.substr(220, 32);
+        auto valid = [](unsigned size, unsigned off) {
+            return size >= 32 && size <= install_limit && !(size % 8) && !(off % 4) && off <= size - 4;
+        };
+        check(profile <= 1 && valid(previous, old_word) && valid(length, word) &&
+              bytes.size() == 252 + length + 64 && from != to && source != target &&
+              !zero(key) && !zero(fallback), "loader update bounds");
+        loader = bytes.substr(252, length);
+        check(loader.find(key) != string::npos && loader.find(key) == loader.rfind(key),
+              "unexpected loader key");
+    }
+
+    string replace(View lnx, View expected_key, bool development) const {
+        auto size = original_size(lnx);
+        check(key == expected_key && dev == development && size <= lnx.size() &&
+              matches(lnx.substr(0, size), source), "wrong installed loader");
+        auto payload = le32(lnx.substr(8, 4));
+        check(lnx.substr(0, 8) == "ANDROID!" && le32(lnx.substr(36, 4)) == 2048 &&
+              !le32(lnx.substr(24, 4)) && payload >= previous + 48 &&
+              le32(lnx.substr(2048 + old_word, 4)) == payload, "wrong loader boundary");
+        auto old = lnx.substr(2048, previous);
+        auto kernel = lnx.substr(2048 + previous, payload - previous);
+        check(old.find(key) != View::npos && old.find(key) == old.rfind(key) &&
+              le32(kernel.substr(36, 4)) == 0x016f2818 &&
+              le32(kernel.substr(44, 4)) >= le32(kernel.substr(40, 4)) &&
+              le32(kernel.substr(44, 4)) - le32(kernel.substr(40, 4)) == kernel.size(),
+              "invalid embedded kernel");
+        check(le32(View(loader).substr(word, 4)) == loader.size() + kernel.size(), "wrong new boundary");
+        string result(lnx.substr(0, 2048));
+        result.replace(8, 4, loader, word, 4);
+        result.replace(576, 32, image_id);
+        result += loader;
+        result += kernel;
+        result.resize(aligned(result.size()));
+        auto tail = 2048 + aligned(payload);
+        result += lnx.substr(tail, size - tail);
+        check(result.size() <= lnx.size() && original_size(result) == result.size() &&
+              matches(result, target), "wrong replacement image");
+        return result;
+    }
+};
+} // namespace k0
