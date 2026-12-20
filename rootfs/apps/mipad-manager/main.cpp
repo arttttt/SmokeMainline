@@ -512,16 +512,13 @@ static GtkWidget *loader_row() {
     gtk_label_set_wrap(GTK_LABEL(loader_state), true);
     add(text, loader_state);
     add(row, text);
-    bool recovery = state != "plain" && state != "error" && state != "retry";
-    auto action = recovery ? _("reboot.recovery") :
-                  state == "retry" ? _("loader.resume_action") : _("loader.install");
+    loader_button = nullptr;
+    if (state != "plain" && state != "error" && state != "retry") return row;
+
+    auto action = state == "retry" ? _("loader.resume_action") : _("loader.install");
     loader_button = gtk_button_new_with_label(action);
     gtk_widget_set_valign(loader_button, GTK_ALIGN_CENTER);
-    gtk_widget_set_visible(loader_button, state != "working" && state != "development");
-    if (recovery)
-        g_signal_connect(loader_button, "clicked", G_CALLBACK(confirm_restart),
-                         GINT_TO_POINTER(int(Destination::Recovery)));
-    else g_signal_connect(loader_button, "clicked", G_CALLBACK(choose_loader), nullptr);
+    g_signal_connect(loader_button, "clicked", G_CALLBACK(choose_loader), nullptr);
     add(row, loader_button);
     return row;
 }

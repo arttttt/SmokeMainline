@@ -207,7 +207,7 @@ msgid "reboot.system"
 msgstr "Перезагрузить Debian"
 
 msgid "reboot.recovery"
-msgstr "Перейти в OrangeFox"
+msgstr "Перейти в Recovery"
 
 msgid "reboot.fastboot"
 msgstr "Перейти в fastboot"
@@ -255,7 +255,7 @@ msgid "loader.unknown"
 msgstr "Не удалось проверить загрузочный раздел. Установка недоступна."
 
 msgid "loader.interrupted"
-msgstr "Проверьте APP и LNX в OrangeFox. Если в Debian есть копия в /var/lib/mipad-manager/k0-original, сверьте LNX.img с LNX.sha256 перед восстановлением."
+msgstr "Проверьте APP и LNX в режиме восстановления. Если в Debian есть копия в /var/lib/mipad-manager/k0-original, сверьте LNX.img с LNX.sha256 перед восстановлением."
 
 msgid "loader.invalid"
 msgstr "Выберите подписанный файл установки SmokeMainline .k0 для этого ядра."
@@ -282,7 +282,7 @@ msgid "loader.kernel"
 msgstr "Файл k0 не подходит к запущенному ядру или образу в LNX. Выберите установщик для текущей сборки ядра."
 
 msgid "loader.layout"
-msgstr "Разметка eMMC отличается от проверенной. Повторите проверку или откройте OrangeFox для диагностики. Разделы не изменены."
+msgstr "Разметка eMMC отличается от проверенной. Повторите проверку или перейдите в режим восстановления для диагностики. Разделы не изменены."
 
 msgid "loader.erase"
 msgstr "В APP на встроенной eMMC (1276 МиБ, начало на 256 МиБ) есть файлы или формат раздела не подходит. Продолжение безвозвратно удалит всё содержимое APP, включая прежнюю систему Android. Данные Debian на UDA сохранятся. Планшет перезагрузится, подготовит APP и установит k0 в LNX. Отмена сохранит APP без изменений."
