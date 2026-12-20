@@ -91,6 +91,10 @@ if [ "$trial" = 1 ]; then
     "$bb" ln -s /dev/null "$systemd/system/sleep.target" || stop_boot "trial sleep guard"
     [ -x /debian/usr/libexec/mipad-update ] && [ -f /debian/usr/lib/systemd/system/mipad-confirm.service ] ||
         stop_boot "missing confirmation service"
+    for idle in /sys/devices/system/cpu/cpu*/cpuidle/state[1-9]*/disable; do
+        [ -f "$idle" ] || continue
+        echo 1 > "$idle" || stop_boot "cannot limit trial idle"
+    done
     : > "$run/k0-trial"
 fi
 report "starting Debian init"

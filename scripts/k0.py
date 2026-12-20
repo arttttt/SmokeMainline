@@ -238,7 +238,12 @@ def stage(output, key, generation, working, trial=None, dev=False):
             # This checkpoint keeps the current kernel bootable while replacing
             # both state sectors. It never grants a trial attempt.
             checkpoint = header[:16] + bytes(8) + header[24:] + slots[0] + bytes(192)
-            (proofs / 'working.bin').write_bytes(sign(checkpoint, key, work))
+            signed = sign(checkpoint, key, work)
+            (proofs / 'working.bin').write_bytes(signed)
+            if not dev:
+                name = 'k0-' + slots[0][160:].hex() + '.bin'
+                (result / name).write_bytes(signed + (app / 'plan.bin').read_bytes() +
+                                            kit + (proofs / version).read_bytes())
         result.rename(output)
 
 

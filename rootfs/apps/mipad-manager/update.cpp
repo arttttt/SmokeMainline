@@ -3,6 +3,8 @@
 // a signed manifest followed by the asset on stdin, never a user path.
 #include "system.hpp"
 #include "k0_model.hpp"
+#include "k0_payload.hpp"
+#include "k0_health.hpp"
 #include <archive.h>
 #include <archive_entry.h>
 #include <curl/curl.h>
@@ -193,6 +195,21 @@ static Release verify(const string &envelope, const string &id) {
     }
     return r;
 }
+static bool app_update(const Release &r) {
+    return r.id == "kernel" && fs::exists(k0::config);
+}
+static string app_key() {
+    return k0::read_file(k0::config / "k0-public.raw", 32);
+}
+static void validate_transition(const Release &r, const string &payload) {
+    require(r.peer == "*", "paired k0 release", UpdateIssue::incompatible);
+    k0::check_payload(payload, app_key(), k0::running(), r.version, r.sequence, r.checksum);
+}
+static string read_transition(FILE *file) {
+    string bytes(k0::transition_size, 0);
+    require(fread(bytes.data(), 1, bytes.size(), file) == bytes.size(), "incomplete k0 transition");
+    return bytes;
+}
 static bool later_version(const string &candidate, const string &current) {
     const char *args[] = {"/usr/bin/dpkg", "--compare-versions", candidate.c_str(),
                           "gt", current.c_str(), nullptr};
@@ -343,10 +360,17 @@ static void fetch(const string &id, long expected) {
         require(request(r.url(part.filename), file, part.size, 300, r.total(), remaining) == 200,
                 "missing release", UpdateIssue::download);
     }
+    if (app_update(r)) {
+        auto boot = k0::running();
+        auto name = "k0-" + k0::hex(k0::View(boot.result).substr(16, 32)) + ".bin";
+        require(request(r.url(name), file, k0::transition_size, 30) == 200,
+                "no k0 transition for this kernel", UpdateIssue::incompatible);
+    }
     // End the progress stream before pkexec or dpkg can write to it.
     require(dup2(STDERR_FILENO, STDOUT_FILENO) >= 0, "progress pipe");
     require(!fseek(file, offset, SEEK_SET), "seek");
     for (const auto &part : r.files) validate_file(file, part);
+    if (app_update(r)) validate_transition(r, read_transition(file));
     require(fgetc(file) == EOF && !ferror(file), "unexpected payload");
     check_ready();
     rewind(file);
@@ -445,6 +469,18 @@ static fs::path boot_partition(const fs::path &image) {
 }
 static void install(const Release &r, const fs::path &dir) {
     auto debs = inspect(r, dir);
+    if (app_update(r)) {
+        auto payload = k0::read_file(dir / "transition.bin", k0::transition_size);
+        validate_transition(r, payload);
+        auto key = app_key();
+        auto incoming = k0::prepare(dir / "trial", payload, key, [](auto deb, auto dest) {
+            command({"/usr/bin/dpkg-deb", "--extract", deb, dest});
+        });
+        k0::Device store(true);
+        k0::install_trial(store, incoming, key, k0::running());
+        store.finish();
+        return;
+    }
     fs::path boot = dir / "boot.img", target;
     if (r.id == "kernel") target = boot_partition(boot);
     auto apply = [](const char *op, const std::vector<string> &items, bool simulate) {
@@ -515,6 +551,11 @@ static void stage(const string &id) {
             out.close();
             require(!out.fail(), "payload");
         }
+        if (app_update(r)) {
+            auto payload = read_transition(stdin);
+            validate_transition(r, payload);
+            k0::publish(dir / "transition.bin", payload);
+        }
         require(fgetc(stdin) == EOF && !ferror(stdin), "unexpected payload");
         verify_asset(r, dir);
         if (id == "manager") {
@@ -524,7 +565,7 @@ static void stage(const string &id) {
         }
         if (id != "system") unpack(r, dir);
         inspect(r, dir);
-        if (id == "kernel") boot_partition(dir / "boot.img");
+        if (id == "kernel" && !app_update(r)) boot_partition(dir / "boot.img");
         require(save(dir / "latest.json", header) && save(dir / "component", id), "pending metadata");
         fs::remove_all(pending);
         fs::rename(dir, pending);
@@ -555,7 +596,7 @@ static void offline() {
             unpack(r, pending);
         }
         install(r, pending);
-        save(data / "result", id + " OK");
+        save(data / "result", app_update(r) ? "kernel pending" : id + " OK");
     } catch (const std::exception &e) {
         std::cerr << "Installation failed: " << e.what() << '\n';
         save(data / "result", string("error ") + e.what());
@@ -610,7 +651,7 @@ int main(int argc, char **argv) try {
         return result;
     }
     string id = argc > 2 ? argv[2] : "";
-    if (mode != "offline")
+    if (mode != "offline" && mode != "confirm-k0")
         require(std::find(components.begin(), components.end(), id) != components.end(), "component");
     if (mode == "fetch" && argc == 4 && geteuid() != 0) fetch(id, std::stol(argv[3]));
     if (mode == "verify" && argc == 4 && geteuid() != 0) {
@@ -625,7 +666,14 @@ int main(int argc, char **argv) try {
     fs::create_directories(data);
     int fd = open((data / "lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     require(fd >= 0 && !flock(fd, LOCK_EX | LOCK_NB), "update in progress", UpdateIssue::busy);
-    if (mode == "offline" && argc == 2) offline();
+    if (mode == "confirm-k0") {
+        require(argc == 2 && fs::is_regular_file("/run/smoke/k0-trial"), "no pending k0 trial");
+        auto seq = k0::accept(app_key());
+        save(data / "kernel.sequence", std::to_string(seq));
+        save(data / "result", "kernel OK");
+        sync();
+        command({"/usr/bin/systemctl", "--no-block", "reboot"});
+    } else if (mode == "offline" && argc == 2) offline();
     else if (mode == "stage" && argc == 3) stage(id);
     else return 2;
     return 0;

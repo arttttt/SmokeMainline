@@ -61,9 +61,11 @@ inline void copy_tree(const path &source, const path &dest) {
         else {
             check(fs::is_regular_file(entry.symlink_status()), "unexpected k0 entry");
             fs::copy_file(entry, target);
+            fs::permissions(target, fs::perms(0644));
             flush(target);
         }
     }
+    fs::permissions(temp, fs::perms(0755));
     flush(temp);
     fs::rename(temp, dest);
     flush(dest.parent_path());

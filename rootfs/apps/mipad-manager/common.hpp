@@ -101,6 +101,8 @@ inline const PackageStates &package_states() {
     return versions;
 }
 inline string installed(const string &id) {
+    if (id == "kernel" && fs::exists("/etc/smokemainline/k0"))
+        return line("/proc/sys/kernel/osrelease");
     auto &all = package_states();
     auto found = all.find(package(id));
     if (found != all.end() && found->second.state == "installed") return found->second.version;

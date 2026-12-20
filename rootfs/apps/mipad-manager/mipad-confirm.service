@@ -1,0 +1,12 @@
+[Unit]
+Description=Confirm a pending k0 kernel after Debian startup
+DefaultDependencies=no
+After=local-fs.target
+ConditionPathExists=/run/smoke/k0-trial
+FailureAction=reboot-force
+
+[Service]
+Type=simple
+ExecStart=/usr/libexec/mipad-update confirm-k0
+RuntimeMaxSec=100s
+TimeoutStopSec=3s

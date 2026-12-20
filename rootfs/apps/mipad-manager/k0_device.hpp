@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#pragma once
+#include "k0_store.hpp"
+#include <linux/fs.h>
+#include <sys/ioctl.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/utsname.h>
+
+namespace k0 {
+inline const path config = "/etc/smokemainline/k0";
+inline const path chosen = "/sys/firmware/devicetree/base/chosen/k0,boot-result";
+inline const path proofs = "/var/lib/mipad-manager/k0-modules";
+inline const path mountpoint = "/run/smoke/k0-app";
+
+inline string read_text(const path &file) {
+    std::ifstream input(file);
+    string text;
+    check(bool(std::getline(input, text)), "missing k0 property");
+    return text;
+}
+
+inline Running running() {
+    struct utsname name{};
+    auto profile = read_text(config / "profile");
+    check(!uname(&name) && (profile == "public" || profile == "dev"), "k0 profile");
+    return {read_file(chosen, 128), name.release, profile == "dev"};
+}
+
+inline path partition(const string &name) {
+    path found;
+    for (const auto &node : fs::directory_iterator("/sys/class/block")) {
+        if (node.path().filename().string().find("mmcblk") != 0 ||
+            !fs::exists(node.path() / "partition") || read_text(node.path() / "../device/type") != "MMC")
+            continue;
+        std::ifstream in(node.path() / "uevent");
+        string property;
+        while (std::getline(in, property)) {
+            if (property != "PARTNAME=" + name) continue;
+            check(found.empty(), "ambiguous eMMC partition");
+            found = fs::canonical(node.path());
+        }
+    }
+    check(!found.empty(), "missing eMMC partition");
+    return found;
+}
+
+inline path device(const path &node) { return path("/dev") / node.filename(); }
+
+inline void root_check(const path &uda) {
+    struct stat root{}, block{};
+    struct statvfs stats{};
+    check(!stat("/", &root) && !stat(device(uda).c_str(), &block) && S_ISBLK(block.st_mode) &&
+          root.st_dev == block.st_rdev && !statvfs("/", &stats) && !(stats.f_flag & ST_RDONLY) &&
+          read_text("/etc/smokemainline-release") == "smokemainline-armhf-v1", "expected writable UDA");
+}
+
+struct File {
+    int fd;
+    File(const path &name, int mode) : fd(open(name.c_str(), mode | O_CLOEXEC | O_NOFOLLOW)) {
+        check(fd >= 0, "k0 open device");
+    }
+    File(const File &) = delete;
+    ~File() { close(fd); }
+    string read(off_t offset, size_t length) const {
+        string data(length, '\0');
+        check(pread(fd, data.data(), length, offset) == ssize_t(length), "k0 media read");
+        return data;
+    }
+    uint64_t size() const {
+        uint64_t bytes;
+        int sector;
+        check(!ioctl(fd, BLKGETSIZE64, &bytes) && !ioctl(fd, BLKSSZGET, &sector) &&
+              sector == 512 && bytes >= (16 << 20) && !(bytes % 4096), "k0 media geometry");
+        return bytes;
+    }
+};
+
+// Installed only by a separate layout migration. Pin both validated GPT
+// regions, the kernel's APP bounds and the filesystem UUID. Never discover
+// a free tail by looking at filesystem free space.
+class Device {
+    static constexpr off_t reserve = 1 << 20;
+    path app = partition("APP");
+    bool mounted = false;
+    bool writable;
+    off_t layout(const File &media) const {
+        auto disk = app.parent_path();
+        File diskfd(device(disk), O_RDONLY);
+        auto length = diskfd.size();
+        auto start = std::stoull(read_text(app / "start")) * 512;
+        auto size = media.size();
+        check(start >= 34 * 512 && start % 4096 == 0 && start <= length - 33 * 512 &&
+              size <= length - 33 * 512 - start && size < (uint64_t(1) << 44) &&
+              size == std::stoull(read_text(app / "size")) * 512, "APP bounds");
+        auto sb = media.read(1024, 512);
+        auto word = [&](size_t i) { return le32(View(sb).substr(i, 4)); };
+        check(word(56) == 0x0001ef53 && word(24) == 2 && !word(336) &&
+              word(4) == (size - reserve) / 4096 && !(word(92) & 4) &&
+              (word(96) & 0x42) == 0x42 && !(word(96) & ~0x22c2) && !(word(100) & 0x200),
+              "unclean APP or no dedicated tail");
+        auto pin = "app-tail-v1 " + std::to_string(start) + " " + std::to_string(size) + " " +
+                   hex(View(sb).substr(104, 16)) + " " +
+                   hex(digest(diskfd.read(0, 34 * 512) + diskfd.read(length - 33 * 512, 33 * 512)));
+        check(read_text(config / "layout") == pin, "unprovisioned or changed k0 layout");
+        return off_t(size - reserve);
+    }
+    void attach() {
+        if (mounted) return;
+        {
+            File media(device(app), O_RDONLY | O_EXCL);
+            layout(media);
+        }
+        auto flags = MS_NOSUID | MS_NODEV | MS_NOEXEC | (writable ? 0 : MS_RDONLY);
+        check(!mount(device(app).c_str(), mountpoint.c_str(), "ext4", flags | MS_NOATIME, nullptr),
+              "mount APP");
+        mounted = true;
+    }
+    void detach() {
+        if (!mounted) return;
+        check(!umount(mountpoint.c_str()), "unmount APP");
+        mounted = false;
+    }
+public:
+    Tree tree{mountpoint / "kernels", "/usr/lib/modules", proofs};
+    explicit Device(bool install) : writable(install) {
+        auto uda = partition("UDA"), lnx = partition("LNX");
+        root_check(uda);
+        check(app.parent_path() == uda.parent_path() && lnx.parent_path() == uda.parent_path() &&
+              read_text(lnx / "ro") == "1", "LNX protection");
+        fs::create_directory(mountpoint);
+        directory(mountpoint);
+        attach();
+    }
+    Device(const Device &) = delete;
+    ~Device() { if (mounted) umount(mountpoint.c_str()); }
+    Pair read_pair() {
+        // ext4 changes its clean flag while mounted for writing. Always
+        // close the filesystem before inspecting its on-disk geometry.
+        detach();
+        Pair state;
+        {
+            File media(device(app), O_RDONLY | O_EXCL);
+            auto start = layout(media);
+            state = {media.read(start, 512), media.read(start + reserve / 2, 512)};
+        }
+        attach();
+        return state;
+    }
+    void write_sector(unsigned index, View bytes) {
+        check(index <= unsigned(writable) && bytes.size() == 512, "k0 state sector");
+        detach();
+        File media(device(app), O_RDWR | O_EXCL);
+        auto offset = layout(media) + index * (reserve / 2);
+        check(pwrite(media.fd, bytes.data(), 512, offset) == 512 && !fsync(media.fd) &&
+              media.read(offset, 512) == bytes, "k0 durable sector");
+    }
+    void plan(View bytes) {
+        check(writable && mounted, "k0 publication");
+        publish(tree.kernels / "plan.bin", bytes);
+        detach();
+        attach();
+        check(tree.plan() == bytes, "k0 durable plan");
+    }
+    void finish() { detach(); }
+};
+} // namespace k0
