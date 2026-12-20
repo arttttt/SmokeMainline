@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #pragma once
 #include "k0_trial.hpp"
+#include <cerrno>
 #include <filesystem>
 #include <fstream>
 #include <fcntl.h>
@@ -31,13 +32,19 @@ inline void flush(const path &file) {
     check(close(fd) == 0 && !rc, "k0 sync");
 }
 
-inline void publish(const path &dest, View bytes) {
+inline void publish(const path &dest, View bytes, bool retry = false) {
     auto tmp = dest;
     tmp += ".new";
     int fd = open(tmp.c_str(), O_WRONLY | O_CLOEXEC | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
-    check(fd >= 0, "k0 create");
-    bool ok = write(fd, bytes.data(), bytes.size()) == ssize_t(bytes.size()) && !fsync(fd);
-    check(close(fd) == 0 && ok && read_file(tmp, bytes.size()) == bytes, "k0 write");
+    if (fd < 0 && retry && errno == EEXIST) {
+        check(read_file(tmp, bytes.size()) == bytes && fs::hard_link_count(tmp) == 1,
+              "conflicting k0 temporary file");
+        flush(tmp);
+    } else {
+        check(fd >= 0, "k0 create");
+        bool ok = write(fd, bytes.data(), bytes.size()) == ssize_t(bytes.size()) && !fsync(fd);
+        check(close(fd) == 0 && ok && read_file(tmp, bytes.size()) == bytes, "k0 write");
+    }
     fs::rename(tmp, dest);
     flush(dest.parent_path());
 }
@@ -46,27 +53,44 @@ inline void directory(const path &dir) {
     check(fs::is_directory(fs::symlink_status(dir)), "expected k0 directory");
 }
 
-inline void copy_tree(const path &source, const path &dest) {
-    directory(source);
-    if (fs::exists(fs::symlink_status(dest))) {
-        directory(dest); // Must pass full validation again before activation.
-        return;
+// The top-level directory stays private until all files and directories
+// are durable. Resume only an exact subset of the verified incoming tree.
+inline void fill_stage(const path &source, const path &temp) {
+    if (!fs::create_directory(temp)) directory(temp);
+    for (const auto &entry : fs::directory_iterator(temp)) {
+        auto expected = source / entry.path().filename();
+        auto type = entry.symlink_status().type();
+        check((type == fs::file_type::regular || type == fs::file_type::directory) &&
+              fs::symlink_status(expected).type() == type, "foreign staging entry");
     }
-    path temp = dest;
-    temp += ".new";
-    check(fs::create_directory(temp), "k0 staging directory");
     for (const auto &entry : fs::directory_iterator(source)) {
         auto target = temp / entry.path().filename();
-        if (fs::is_directory(entry.symlink_status())) copy_tree(entry, target);
+        if (fs::is_directory(entry.symlink_status())) fill_stage(entry, target);
         else {
             check(fs::is_regular_file(entry.symlink_status()), "unexpected k0 entry");
-            fs::copy_file(entry, target);
+            if (fs::exists(fs::symlink_status(target))) {
+                auto size = fs::file_size(entry);
+                check(fs::hard_link_count(target) == 1 && fs::file_size(target) == size &&
+                      read_file(target, size) == read_file(entry, size), "conflicting staged file");
+            } else fs::copy_file(entry, target);
             fs::permissions(target, fs::perms(0644));
             flush(target);
         }
     }
     fs::permissions(temp, fs::perms(0755));
     flush(temp);
+}
+
+inline void copy_tree(const path &source, const path &dest) {
+    directory(source);
+    if (fs::exists(fs::symlink_status(dest))) {
+        directory(dest); // Must pass full validation again before activation.
+        flush(dest.parent_path()); // A previous rename may have preceded a failed sync.
+        return;
+    }
+    // A signed release or folder identifier cannot begin with a dot.
+    auto temp = dest.parent_path() / (".k0-" + dest.filename().string() + ".new");
+    fill_stage(source, temp);
     fs::rename(temp, dest);
     flush(dest.parent_path());
 }
@@ -201,8 +225,10 @@ void install_trial(Storage &store, const Tree &incoming, View key, const Running
     if (!boot.dev) {
         auto proof = read_file(incoming.proofs / trial.release, 136);
         auto target = live.proofs / trial.release;
-        if (fs::exists(fs::symlink_status(target))) check(read_file(target, 136) == proof, "proof conflict");
-        else publish(target, proof);
+        if (fs::exists(fs::symlink_status(target))) {
+            check(read_file(target, 136) == proof, "proof conflict");
+            flush(live.proofs);
+        } else publish(target, proof, true);
     }
     copy_tree(incoming.kernels / trial.folder, live.kernels / trial.folder);
     live.verify(trial, key, boot.dev);
@@ -210,7 +236,7 @@ void install_trial(Storage &store, const Tree &incoming, View key, const Running
     // A cut here leaves either the old plan or a signed working-only plan.
     // Once the checkpoint is visible no existing state can grant an attempt.
     if (!resume) {
-        publish(journal, intent + old + before.a + before.b);
+        publish(journal, intent + old + before.a + before.b, true);
         store.plan(checkpoint);
     }
     check(live.plan() == checkpoint && store.read_pair() == before, "checkpoint changed");

@@ -185,7 +185,7 @@ public:
     }
     void plan(View bytes) {
         check(writable && mounted, "k0 publication");
-        publish(tree.kernels / "plan.bin", bytes);
+        publish(tree.kernels / "plan.bin", bytes, true);
         detach();
         attach();
         check(tree.plan() == bytes, "k0 durable plan");

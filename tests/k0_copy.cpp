@@ -1,4 +1,22 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Fault injection only in the file-backed test process. Stop before or
+// after each real sync, including directory and attempt-sector writes.
+#include <unistd.h>
+#include <cerrno>
+namespace k0 {
+static int stop, point;
+static bool full;
+static int fsync(int fd) {
+    if (++point == stop) {
+        if (!full) _exit(80);
+        errno = ENOSPC;
+        return -1;
+    }
+    int rc = ::fsync(fd);
+    if (++point == stop) _exit(80);
+    return rc;
+}
+}
 #include "k0_model.hpp"
 #include "k0_payload.hpp"
 #include <iostream>
@@ -22,6 +40,11 @@ int main(int argc, char **args) try {
     Copy store(args[1]);
     auto key = k0::read_file(args[2], 32);
     k0::Running boot{k0::read_file(args[3], 128), args[4], k0::View(args[5]) == "dev"};
+    if (auto stop = std::getenv("SMOKE_TEST_SYNC")) {
+        k0::stop = std::stoi(stop);
+        k0::full = k0::stop < 0;
+        if (k0::full) k0::stop = -k0::stop;
+    }
     if (k0::View(args[6]) == "confirm") {
         int calls = 0;
         auto seq = k0::confirm(store, key, boot, [&] {

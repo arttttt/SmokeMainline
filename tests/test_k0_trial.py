@@ -2,6 +2,7 @@
 """Run the Manager transaction against host-signed working and trial trees."""
 from hashlib import sha256
 from pathlib import Path
+import os
 import shlex
 import shutil
 import struct
@@ -195,6 +196,57 @@ class Trial(unittest.TestCase):
             self.assertEqual(self.plan.read_bytes(), final)
             self.assertFalse(journal.exists())
             self.run_copy(ok=False)
+
+    def test_sync_boundaries(self):
+        old = self.plan.read_bytes()
+        final = (self.next / 'APP/kernels/plan.bin').read_bytes()
+        pristine = self.f.root / 'pristine'
+        shutil.copytree(self.live, pristine)
+        for full in (False, True):
+            for point in range(1, 150, 2 if full else 1):
+                shutil.rmtree(self.live)
+                shutil.copytree(pristine, self.live)
+                self.result.write_bytes(report(old))
+                proc = subprocess.run([self.exe, self.live, self.key, self.result, self.release,
+                                       'public', self.next, '0'], capture_output=True,
+                                      env=dict(os.environ, SMOKE_TEST_SYNC=str(-point if full else point)))
+                if not proc.returncode:
+                    self.assertGreater(point, 20)
+                    break
+                self.assertEqual(proc.returncode, 1 if full else 80, (point, proc.stderr))
+                current = self.plan.read_bytes()
+                self.assertEqual(current[128:320], old[128:320])
+                self.result.write_bytes(report(current))
+                self.run_copy(ok=current != final)
+                self.assertEqual(self.plan.read_bytes(), final)
+                tail = self.tail.read_bytes()
+                self.assertEqual(tail[:512], record(final, 0))
+                self.assertEqual(tail[524288:524800], record(final, 0))
+            else:
+                self.fail('missing end of sync sequence')
+
+    def test_foreign_staging(self):
+        old = self.plan.read_bytes()
+        temp = self.plan.parent / '.k0-kernel-2026.12.16.2.new'
+        temp.mkdir()
+        foreign = temp / 'other'
+        foreign.write_bytes(b'preserve')
+        self.run_copy(ok=False)
+        self.assertEqual(foreign.read_bytes(), b'preserve')
+        foreign.unlink()
+        (temp / 'zImage').symlink_to(self.plan)
+        self.run_copy(ok=False)
+        (temp / 'zImage').unlink()
+        (temp / 'zImage').write_bytes(b'truncated')
+        self.run_copy(ok=False)
+        self.assertEqual((temp / 'zImage').read_bytes(), b'truncated')
+        shutil.rmtree(temp)
+        conflict = self.plan.with_name('plan.bin.new')
+        conflict.write_bytes(b'unrelated')
+        self.run_copy(ok=False)
+        self.assertEqual(conflict.read_bytes(), b'unrelated')
+        self.assertEqual(self.plan.read_bytes(), old)
+        self.assertEqual(self.tail.read_bytes(), bytes(1 << 20))
 
     def test_dirty_initial_sectors(self):
         old = self.plan.read_bytes()
