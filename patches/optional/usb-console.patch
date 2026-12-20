@@ -4,16 +4,15 @@ Date: Mon, 14 Dec 2026 21:45:23 +0200
 Subject: [PATCH] ARM: configs: Enable USB diagnostics on Xiaomi Mi Pad
 
 Keep bootloader arguments, route messages to the panel, CDC ACM
-and UARTD and expose watchdog health via sysfs for the test init.
+and UARTD.
 The serial gadget claims the controller before configfs can bind.
 
 Assisted-by: LLM
 ---
- arch/arm/configs/mocha_defconfig | 5 +++++
- 1 file changed, 5 insertions(+)
+ arch/arm/configs/mocha_defconfig | 4 ++++
+ 1 file changed, 4 insertions(+)
 
 diff --git a/arch/arm/configs/mocha_defconfig b/arch/arm/configs/mocha_defconfig
-index ecf288aeef67cdb81aa32c95a1b807b44e347461..69b1a279d2d35e7591e191f65876cd1bccb8c3f3 100644
 --- a/arch/arm/configs/mocha_defconfig
 +++ b/arch/arm/configs/mocha_defconfig
 @@ -21,6 +21,8 @@ CONFIG_ARM_PSCI=y
@@ -25,15 +24,7 @@ index ecf288aeef67cdb81aa32c95a1b807b44e347461..69b1a279d2d35e7591e191f65876cd1b
  CONFIG_CPU_FREQ=y
  CONFIG_CPU_FREQ_DEFAULT_GOV_ONDEMAND=y
  CONFIG_CPU_FREQ_GOV_USERSPACE=y
-@@ -111,6 +113,7 @@ CONFIG_CPU_THERMAL=y
- CONFIG_DEVFREQ_THERMAL=y
- CONFIG_TEGRA_SOCTHERM=y
- CONFIG_WATCHDOG=y
-+CONFIG_WATCHDOG_SYSFS=y
- CONFIG_TEGRA_WATCHDOG=y
- CONFIG_MFD_PALMAS=y
- CONFIG_REGULATOR=y
-@@ -160,6 +163,8 @@ CONFIG_USB_CHIPIDEA_HOST=y
+@@ -162,6 +164,8 @@ CONFIG_USB_CHIPIDEA_HOST=y
  # CONFIG_USB_CHIPIDEA_GENERIC is not set
  CONFIG_USB_GADGET=y
  CONFIG_USB_GADGET_VBUS_DRAW=500

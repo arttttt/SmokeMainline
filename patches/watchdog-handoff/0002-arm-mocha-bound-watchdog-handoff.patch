@@ -1,0 +1,20 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] ARM: configs: Bound the Mocha firmware watchdog handoff
+
+Allow early boot to service a running hardware watchdog for a bounded
+time. Expose its state for the Debian boot check in both profiles.
+
+Assisted-by: LLM
+---
+diff --git a/arch/arm/configs/mocha_defconfig b/arch/arm/configs/mocha_defconfig
+--- a/arch/arm/configs/mocha_defconfig
++++ b/arch/arm/configs/mocha_defconfig
+@@ -111,6 +111,8 @@
+ CONFIG_DEVFREQ_THERMAL=y
+ CONFIG_TEGRA_SOCTHERM=y
+ CONFIG_WATCHDOG=y
++CONFIG_WATCHDOG_OPEN_TIMEOUT=60
++CONFIG_WATCHDOG_SYSFS=y
+ CONFIG_TEGRA_WATCHDOG=y
+ CONFIG_MFD_PALMAS=y
+ CONFIG_REGULATOR=y

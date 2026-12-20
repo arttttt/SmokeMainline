@@ -1,0 +1,88 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] watchdog: tegra: Hand an already running WDT0 to the core
+
+Preserve a firmware watchdog using the same timer, tick and full reset
+route as the driver. Advertise the actual timeout before registration
+so the core can ping it until userspace takes over. Avoid stopping an
+active watchdog when userspace requests the same timeout.
+
+Assisted-by: LLM
+---
+diff --git a/drivers/watchdog/tegra_wdt.c b/drivers/watchdog/tegra_wdt.c
+--- a/drivers/watchdog/tegra_wdt.c
++++ b/drivers/watchdog/tegra_wdt.c
+@@ -41,6 +41,7 @@
+ #define WDT_CFG_INT_EN			(1 << 12)
+ #define WDT_CFG_PMC2CAR_RST_EN		(1 << 15)
+ #define WDT_STS				0x4
++#define WDT_STS_ENABLED			BIT(0)
+ #define WDT_STS_COUNT_SHIFT		4
+ #define WDT_STS_COUNT_MASK		0xff
+ #define WDT_STS_EXP_SHIFT		12
+@@ -55,6 +56,7 @@
+ #define TIMER_PTV			0x0
+ #define TIMER_EN			(1 << 31)
+ #define TIMER_PERIODIC			(1 << 30)
++#define TIMER_WDT_PTV			(TIMER_EN | TIMER_PERIODIC | (1000000 / 4))
+ 
+ struct tegra_wdt {
+ 	struct watchdog_device	wdd;
+@@ -86,9 +88,7 @@
+ 	 * reset actually occurs on the 4th expiration of this counter,
+ 	 * so we set the period to 1/4 of this amount.
+ 	 */
+-	val = 1000000ul / 4;
+-	val |= (TIMER_EN | TIMER_PERIODIC);
+-	writel(val, wdt->tmr_regs + TIMER_PTV);
++	writel(TIMER_WDT_PTV, wdt->tmr_regs + TIMER_PTV);
+ 
+ 	/*
+ 	 * Set number of periods and start counter.
+@@ -130,6 +130,10 @@
+ static int tegra_wdt_set_timeout(struct watchdog_device *wdd,
+ 				 unsigned int timeout)
+ {
++	/* A userspace takeover at the current period needs no stop/start. */
++	if (timeout == wdd->timeout)
++		return 0;
++
+ 	wdd->timeout = timeout;
+ 
+ 	if (watchdog_active(wdd)) {
+@@ -178,6 +182,28 @@
+ 	.set_timeout = tegra_wdt_set_timeout,
+ 	.get_timeleft = tegra_wdt_get_timeleft,
+ };
++
++/* Only adopt a counter configured exactly as tegra_wdt_start() would. */
++static void tegra_wdt_handoff(struct tegra_wdt *wdt)
++{
++	struct watchdog_device *wdd = &wdt->wdd;
++	u32 cfg, period;
++
++	if (!(readl(wdt->wdt_regs + WDT_STS) & WDT_STS_ENABLED))
++		return;
++
++	cfg = readl(wdt->wdt_regs + WDT_CFG);
++	period = (cfg >> WDT_CFG_PERIOD_SHIFT) & WDT_CFG_PERIOD_MASK;
++	if (!period || cfg != (WDT_TIMER_ID | WDT_CFG_PMC2CAR_RST_EN |
++			       (period << WDT_CFG_PERIOD_SHIFT)) ||
++	    readl(wdt->tmr_regs + TIMER_PTV) != TIMER_WDT_PTV)
++		return;
++
++	/* Registration schedules the first ping. Only open() sets ACTIVE. */
++	wdd->timeout = period;
++	set_bit(WDOG_HW_RUNNING, &wdd->status);
++	dev_info(wdd->parent, "adopting running watchdog (%u seconds)\n", period);
++}
+ 
+ static int tegra_wdt_probe(struct platform_device *pdev)
+ {
+@@ -219,6 +245,7 @@
+ 
+ 	watchdog_set_nowayout(wdd, nowayout);
+ 
++	tegra_wdt_handoff(wdt);
+ 	watchdog_stop_on_unregister(wdd);
+ 	ret = devm_watchdog_register_device(dev, wdd);
+ 	if (ret)
