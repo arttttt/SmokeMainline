@@ -2,7 +2,7 @@
 // Only the desktop user contacts GitHub. The privileged helper receives
 // a signed manifest followed by the asset on stdin, never a user path.
 #include "system.hpp"
-#include "k0.hpp"
+#include "k0_model.hpp"
 #include <archive.h>
 #include <archive_entry.h>
 #include <curl/curl.h>
@@ -586,6 +586,14 @@ static void inspect_initial_kit(char **args) {
 int main(int argc, char **argv) try {
     umask(0077);
     string mode = argc > 1 ? argv[1] : "";
+    if (mode == "install-k0-copy" && argc == 8 && geteuid() != 0) {
+        k0::Copy store(argv[2]);
+        string profile = argv[7];
+        require(profile == "public" || profile == "dev", "k0 profile");
+        k0::Running boot{k0::read_file(argv[4], 128), argv[5], profile == "dev"};
+        k0::install_trial(store, k0::staged(argv[3]), k0::read_file(argv[6], 32), boot);
+        return 0;
+    }
     if (mode == "verify-k0-initial" && argc == 8 && geteuid() != 0) {
         inspect_initial_kit(argv);
         return 0;

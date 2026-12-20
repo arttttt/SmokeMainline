@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#pragma once
+#include "k0_trial.hpp"
+#include <filesystem>
+#include <fstream>
+#include <fcntl.h>
+#include <unistd.h>
+#include <set>
+#include <sstream>
+#include <vector>
+
+namespace k0 {
+namespace fs = std::filesystem;
+using fs::path;
+constexpr const char *sections[] = {"zImage", "initramfs.cpio.gz", "board.dtb"};
+
+inline string read_file(const path &file, uintmax_t limit) {
+    check(fs::is_regular_file(fs::symlink_status(file)), "expected regular file");
+    auto size = fs::file_size(file);
+    check(size <= limit, "k0 file too large");
+    std::ifstream input(file, std::ios::binary);
+    string bytes(size, '\0');
+    check(input.read(bytes.data(), size) && input.peek() == EOF && !input.bad(), "k0 read");
+    return bytes;
+}
+
+inline void flush(const path &file) {
+    int fd = open(file.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    check(fd >= 0, "k0 open for sync");
+    int rc = fsync(fd);
+    check(close(fd) == 0 && !rc, "k0 sync");
+}
+
+inline void publish(const path &dest, View bytes) {
+    auto tmp = dest;
+    tmp += ".new";
+    int fd = open(tmp.c_str(), O_WRONLY | O_CLOEXEC | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
+    check(fd >= 0, "k0 create");
+    bool ok = write(fd, bytes.data(), bytes.size()) == ssize_t(bytes.size()) && !fsync(fd);
+    check(close(fd) == 0 && ok && read_file(tmp, bytes.size()) == bytes, "k0 write");
+    fs::rename(tmp, dest);
+    flush(dest.parent_path());
+}
+
+inline void directory(const path &dir) {
+    check(fs::is_directory(fs::symlink_status(dir)), "expected k0 directory");
+}
+
+inline void copy_tree(const path &source, const path &dest) {
+    directory(source);
+    if (fs::exists(fs::symlink_status(dest))) {
+        directory(dest); // Must pass full validation again before activation.
+        return;
+    }
+    path temp = dest;
+    temp += ".new";
+    check(fs::create_directory(temp), "k0 staging directory");
+    for (const auto &entry : fs::directory_iterator(source)) {
+        auto target = temp / entry.path().filename();
+        if (fs::is_directory(entry.symlink_status())) copy_tree(entry, target);
+        else {
+            check(fs::is_regular_file(entry.symlink_status()), "unexpected k0 entry");
+            fs::copy_file(entry, target);
+            flush(target);
+        }
+    }
+    flush(temp);
+    fs::rename(temp, dest);
+    flush(dest.parent_path());
+}
+
+struct Tree {
+    path kernels, modules, proofs;
+
+    string plan() const { return read_file(kernels / "plan.bin", 576); }
+
+    unsigned verify(const Slot &slot, View key, bool dev) const {
+        path dir = kernels / slot.folder;
+        directory(dir);
+        auto kit = read_file(dir / "kit.bin", 512);
+        auto seq = validate_kit(kit, slot, key, dev);
+        size_t remaining = 20 << 20;
+        for (int i = 0; i < 3; ++i) {
+            auto desc = View(kit).substr(340 + 36 * i, 36);
+            auto bytes = read_file(dir / sections[i], i == 2 ? std::min<size_t>(2 << 20, remaining) : remaining);
+            check(!bytes.empty() && bytes.size() == le32(desc) &&
+                  matches(bytes, desc.substr(4)), "k0 section");
+            remaining -= bytes.size();
+        }
+
+        path root = modules / slot.release;
+        directory(root);
+        std::set<string> names, objects;
+        for (const auto &entry : fs::recursive_directory_iterator(root)) {
+            if (fs::is_directory(entry.symlink_status())) continue;
+            auto name = entry.path().lexically_relative(root).generic_string();
+            check(fs::is_regular_file(entry.symlink_status()) && names.size() < 4096 &&
+                  name.find_first_of("\r\n") == string::npos, "module path");
+            names.insert(name);
+            if (entry.path().extension() == ".ko") objects.insert(name);
+        }
+        check(!objects.empty(), "missing modules");
+        string index;
+        remaining = 128 << 20;
+        for (auto &name : names) {
+            auto bytes = read_file(root / name, remaining);
+            remaining -= bytes.size();
+            index += hex(digest(bytes)) + "  lib/modules/" + slot.release + "/" + name + "\n";
+        }
+        if (dev) {
+            check(matches(index, View(kit).substr(308, 32)), "development modules");
+        } else {
+            auto proof = read_file(proofs / slot.release, 136);
+            check(proof.size() == 136 && signed_record(proof, key) &&
+                  proof.substr(0, 72) == string("K0MOD\1\0\0", 8) + slot.hash + digest(index),
+                  "module signature");
+        }
+        std::ifstream deps(root / "modules.dep");
+        string line;
+        while (std::getline(deps, line)) {
+            auto colon = line.find(':');
+            check(colon != string::npos && objects.erase(line.substr(0, colon)), "module list");
+            std::istringstream paths(line.substr(colon + 1));
+            string item;
+            while (paths >> item) check(names.count(item), "missing dependency");
+        }
+        check(deps.eof() && objects.empty(), "missing modules.dep entries");
+        return seq;
+    }
+};
+
+struct Pair {
+    string a, b;
+    bool operator==(const Pair &other) const { return a == other.a && b == other.b; }
+};
+
+struct Running {
+    string result, release;
+    bool dev;
+};
+
+// Storage owns the update lock across all steps. Publishing a plan includes
+// syncing the containing directory and closing the filesystem for raw I/O.
+template<class Storage>
+void install_trial(Storage &store, const Tree &incoming, View key, const Running &boot) {
+    const Tree &live = store.tree;
+    auto old = live.plan();
+    bool promoted = validate_plan(old, key);
+    auto before = store.read_pair();
+    if (promoted)
+        check(before == Pair{sector(old, 2), sector(old, 1)}, "previous attempt not confirmed");
+    boot_result(boot.result, old, boot.release, promoted, false, boot.dev);
+    auto next = incoming.plan();
+    auto checkpoint = read_file(incoming.proofs / "working.bin", 576);
+    check(validate_plan(next, key) && !validate_plan(checkpoint, key) &&
+          generation(next) > generation(old) && generation(next) == generation(checkpoint) &&
+          checkpoint.substr(128, 192) == next.substr(128, 192) &&
+          old.substr(promoted ? 320 : 128, 192) == next.substr(128, 192), "wrong k0 transition");
+    Slot working(View(next).substr(128, 192)), trial(View(next).substr(320, 192));
+    auto previous = live.verify(working, key, boot.dev);
+    auto sequence = incoming.verify(trial, key, boot.dev);
+    check(boot.dev || sequence > previous, "kernel downgrade");
+
+    copy_tree(incoming.modules / trial.release, live.modules / trial.release);
+    if (!boot.dev) {
+        auto proof = read_file(incoming.proofs / trial.release, 136);
+        auto target = live.proofs / trial.release;
+        if (fs::exists(fs::symlink_status(target))) check(read_file(target, 136) == proof, "proof conflict");
+        else publish(target, proof);
+    }
+    copy_tree(incoming.kernels / trial.folder, live.kernels / trial.folder);
+    live.verify(trial, key, boot.dev);
+    check(live.plan() == old && store.read_pair() == before, "k0 plan changed");
+    // A cut here leaves either the old plan or a signed working-only plan.
+    // Once the checkpoint is visible no existing state can grant an attempt.
+    store.plan(checkpoint);
+    auto fresh = sector(next, 0);
+    store.write_sector(0, fresh);
+    store.write_sector(1, fresh);
+    check(store.read_pair() == Pair{fresh, fresh} && live.plan() == checkpoint, "k0 prepare");
+    store.plan(next);
+    check(live.plan() == next, "k0 plan readback");
+}
+
+template<class Storage, class Healthy>
+unsigned confirm(Storage &store, View key, const Running &boot, Healthy healthy) {
+    auto plan = store.tree.plan();
+    check(validate_plan(plan, key), "no k0 trial");
+    boot_result(boot.result, plan, boot.release, true, true, boot.dev);
+    Pair spent{sector(plan, 0), sector(plan, 1)};
+    check(store.read_pair() == spent && healthy(), "not a healthy pending boot");
+    auto seq = store.tree.verify(Slot(View(plan).substr(320, 192)), key, boot.dev);
+    auto accepted = sector(plan, 2);
+    check(store.tree.plan() == plan && store.read_pair() == spent && healthy(), "expired or changed trial");
+    store.write_sector(0, accepted);
+    check(store.read_pair() == Pair{accepted, spent.b}, "confirmation readback");
+    return seq;
+}
+} // namespace k0

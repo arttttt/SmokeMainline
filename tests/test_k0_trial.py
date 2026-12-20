@@ -1,0 +1,144 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Run the Manager transaction against host-signed working and trial trees."""
+from hashlib import sha256
+from pathlib import Path
+import shlex
+import shutil
+import struct
+import subprocess
+import tempfile
+import unittest
+
+import test_k0
+from k0_app import record
+
+
+def report(plan, trial=False, pending=False):
+    role = 2 if trial else 1
+    kit = plan[480:512] if trial else plan[288:320]
+    return struct.pack('>5sBBB8s32s32sBBBBI32s8x', b'K0BR\1', 1, role, 0,
+                       plan[8:16][::-1], kit, sha256(plan).digest(), pending, plan[17],
+                       0, role, 30000 if pending else 0, kit)
+
+
+class Trial(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if not shutil.which('pkg-config') or subprocess.call(['pkg-config', '--exists', 'openssl']):
+            raise unittest.SkipTest('OpenSSL development headers required')
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.exe = Path(tmp.name) / 'copy'
+        tests = Path(__file__).resolve().parent
+        flags = subprocess.check_output(['pkg-config', '--cflags', '--libs', 'openssl'], text=True)
+        subprocess.run(['c++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-I',
+                        tests.parent / 'rootfs/apps/mipad-manager', tests / 'k0_copy.cpp',
+                        '-o', cls.exe, *shlex.split(flags)], check=True)
+
+    def setUp(self):
+        f = test_k0.Staging()
+        f.setUp()
+        self.addCleanup(f.doCleanups)
+        self.live, self.next = f.root / 'live', f.root / 'next'
+        self.tail = self.live / 'tail.bin'
+        self.result = f.root / 'result'
+        self.plan = self.live / 'APP/kernels/plan.bin'
+        self.key = self.live / 'k0-public.raw'
+        self.f = f
+        self.one, self.two = f.source(1), f.source(2)
+        test_k0.k0.stage(self.live, f.key, 1, self.one)
+        test_k0.k0.stage(self.next, f.key, 2, self.one, self.two)
+        self.result.write_bytes(report(self.plan.read_bytes()))
+        self.tail.write_bytes(b'\xa5' * (1 << 20))
+        self.release = '7.3.9-smoke-1'
+
+    def run_copy(self, operation=None, value=0, ok=True):
+        proc = subprocess.run([self.exe, self.live, self.key, self.result, self.release,
+                               'public', operation or self.next, str(value)], capture_output=True)
+        self.assertEqual(proc.returncode, 0 if ok else 1, proc.stderr)
+        return proc.stdout
+
+    def pending(self):
+        self.run_copy()
+        plan = self.plan.read_bytes()
+        tail = bytearray(self.tail.read_bytes())
+        self.assertEqual(tail[:512], record(plan, 0))
+        self.assertEqual(tail[524288:524800], record(plan, 0))
+        tail[524288:524800] = record(plan, 1)
+        self.tail.write_bytes(tail)
+        self.result.write_bytes(report(plan, True, True))
+        self.release = '7.3.9-smoke-2'
+        return plan
+
+    def test_promote_and_update_again(self):
+        plan = self.pending()
+        self.assertEqual(self.run_copy('confirm', 2), b'2\n')
+        expected = bytearray(b'\xa5' * (1 << 20))
+        expected[:512] = record(plan, 2)
+        expected[524288:524800] = record(plan, 1)
+        self.assertEqual(self.tail.read_bytes(), expected)
+        self.run_copy('confirm', 2, False)
+        self.result.write_bytes(report(plan, True))
+        self.run_copy(ok=False)
+        new = self.f.root / 'third'
+        test_k0.k0.stage(new, self.f.key, 3, self.two, self.f.source(3))
+        self.run_copy(new)
+        self.assertEqual(self.plan.read_bytes()[128:320], plan[320:512])
+        for version in (1, 2, 3):
+            self.assertTrue((self.live / f'UDA/usr/lib/modules/7.3.9-smoke-{version}/test.ko').exists())
+
+    def test_reject_confirmation(self):
+        plan = self.pending()
+        original = self.tail.read_bytes()
+        self.run_copy('confirm', 0, False)
+        self.run_copy('confirm', 1, False)
+        self.release += '-other'
+        self.run_copy('confirm', 2, False)
+        self.release = '7.3.9-smoke-2'
+        for file, offsets in [(self.result, (5, 6, 7, 15, 16, 48, 80, 81, 82, 83, 87, 88, 127)),
+                              (self.tail, (0, 511, 524288, 524799)),
+                              (self.plan, (575,)), (self.key, (0,)),
+                              (self.live / 'manager' / self.release, (135,)),
+                              (self.live / 'UDA/usr/lib/modules' / self.release / 'test.ko', (0,)),
+                              (self.live / 'APP/kernels/kernel-2026.12.16.2/board.dtb', (0,))]:
+            saved = file.read_bytes()
+            for offset in offsets:
+                with self.subTest(file=file, offset=offset):
+                    changed = bytearray(saved)
+                    changed[offset] ^= 1
+                    file.write_bytes(changed)
+                    before = self.tail.read_bytes()
+                    self.run_copy('confirm', 2, False)
+                    self.assertEqual(self.tail.read_bytes(), before)
+                    file.write_bytes(saved)
+        self.assertEqual(self.tail.read_bytes(), original)
+        self.result.write_bytes(report(plan))
+        self.run_copy('confirm', 2, False)
+        self.run_copy(ok=False)
+
+    def test_interruptions(self):
+        old = self.plan.read_bytes()
+        for step in (1, 2, 3, 4):
+            self.plan.write_bytes(old)
+            self.tail.write_bytes(b'\xa5' * (1 << 20))
+            self.run_copy(value=step, ok=False)
+            plan = self.plan.read_bytes()
+            self.assertEqual(plan[128:320], old[128:320])
+            self.assertEqual(plan[16], 0 if step < 4 else 2)
+            if step == 4:
+                self.assertEqual(self.tail.read_bytes()[:512], record(plan, 0))
+                self.assertEqual(self.tail.read_bytes()[524288:524800], record(plan, 0))
+            self.run_copy(ok=False)
+
+    def test_corrupt_candidate(self):
+        old = self.plan.read_bytes()
+        for item in ('manager/working.bin', 'APP/kernels/plan.bin',
+                     'APP/kernels/kernel-2026.12.16.2/kit.bin',
+                     'UDA/usr/lib/modules/7.3.9-smoke-2/test.ko'):
+            path = self.next / item
+            data = path.read_bytes()
+            path.write_bytes(data[:-1])
+            self.run_copy(ok=False)
+            self.assertEqual(old, self.plan.read_bytes())
+            self.assertEqual(self.tail.read_bytes(), b'\xa5' * (1 << 20))
+            path.write_bytes(data)

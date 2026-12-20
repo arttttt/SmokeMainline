@@ -189,6 +189,8 @@ def stage(output, key, generation, working, trial=None, dev=False):
         modules = result / 'UDA/usr/lib/modules'
         app.mkdir(parents=True)
         (result / 'k0-public.raw').write_bytes(public[12:])
+        proofs = result / "manager"
+        proofs.mkdir()
         slots = []
         previous = 0
         args = bootimg.DEBIAN_ARGS if dev else bootimg.PUBLIC_ARGS
@@ -218,11 +220,25 @@ def stage(output, key, generation, working, trial=None, dev=False):
             check_tree(folder / 'board.dtb', dev)
             kit = sign(body, key, work)
             (folder / 'kit.bin').write_bytes(kit)
+            inventory = sha256()
+            for item in sorted(f for f in root.rglob('*') if f.is_file()):
+                relative = item.relative_to(root).as_posix()
+                if not relative.isascii() or any(ord(c) < 32 for c in relative):
+                    raise ValueError('Invalid module inventory path')
+                digest = sha256(item.read_bytes()).hexdigest()
+                inventory.update(f'{digest}  lib/modules/{version}/{relative}\n'.encode())
+            proof = b'K0MOD\1\0\0' + sha256(kit).digest() + inventory.digest()
+            (proofs / version).write_bytes(sign(proof, key, work))
             slots.append(struct.pack('<64s64s32s32s', directory.encode(), identifier(version),
                                      origin, sha256(kit).digest()))
         header = struct.pack('<8sQBB6x64s40s', b'K0PLAN\1\0', generation, 2 if trial else 0,
                              int(trial is not None), PROFILE, b'APP')
         (app / 'plan.bin').write_bytes(sign(header + b''.join(slots), key, work))
+        if trial:
+            # This checkpoint keeps the current kernel bootable while replacing
+            # both state sectors. It never grants a trial attempt.
+            checkpoint = header[:16] + bytes(8) + header[24:] + slots[0] + bytes(192)
+            (proofs / 'working.bin').write_bytes(sign(checkpoint, key, work))
         result.rename(output)
 
 
