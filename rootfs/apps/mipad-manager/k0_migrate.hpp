@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #pragma once
 #include "k0_device.hpp"
-#include "k0_first.hpp"
+#include "k0_update.hpp"
 #include "k0_prepare.hpp"
 #include <iostream>
 
 namespace k0 {
 inline const path backup = "/var/lib/mipad-manager/k0-original";
+inline const path saved_loader = backup.parent_path() / "k0-previous";
 inline const path status_file = "/run/smoke/k0-status";
 
 inline string read_lnx(const File &lnx) {
@@ -16,12 +17,12 @@ inline string read_lnx(const File &lnx) {
 }
 
 inline bool unmanaged() {
-    return !fs::exists(config) && !fs::exists(backup) && !fs::exists(chosen) &&
+    return !fs::exists(config) && !fs::exists(saved_loader) && !fs::exists(backup) && !fs::exists(chosen) &&
            !fs::exists(chosen.parent_path() / "k0,signed-plan");
 }
 
 inline bool untouched() {
-    for (const auto &file : {config, config.parent_path() / "k0.new", backup, chosen, proofs,
+    for (const auto &file : {config, config.parent_path() / "k0.new", backup, saved_loader, chosen, proofs,
                              chosen.parent_path() / "k0,signed-plan",
                              path("/etc/systemd/system/smoke-protect-lnx.service"),
                              path("/etc/systemd/system/sysinit.target.wants/smoke-protect-lnx.service"),
@@ -37,6 +38,82 @@ inline void restartable(const path &dir, const string &bytes, const path &lnx, c
     First package(bytes, release_key());
     check_pending(dir, package, bytes, original, app_identity(lnx, media), check_uda_path);
     check(matches(View(original).substr(0, original_size(original)), package.source), "wrong pending kernel");
+}
+
+struct Installed {
+    string state, version, image_hash, key, plan, identity, pin, fallback;
+    bool dev = false;
+
+    string status() const {
+        if (state != "working" && state != "development")
+            return state == "embedded" ? state + " " + version : state;
+        return state + " " + version + " " + image_hash + " " + hex(digest(key));
+    }
+};
+
+// The signed installer remains the source of the original public APP
+// composition. Only the LNX fingerprint and loader version can advance.
+inline Installed installed_loader(const path &lnx, const File &media, const string &image) {
+    Installed result;
+    result.state = "interrupted";
+    if (!fs::exists(config) || !fs::exists(config / "working-only") || !fs::exists(chosen)) {
+        result.state = fs::exists(backup) ? "interrupted" : "unknown";
+        return result;
+    }
+    check(read_text(lnx / "ro") == "1", "LNX protection missing");
+    result.identity = app_identity(lnx, media);
+    auto boot = running();
+    result.dev = boot.dev;
+    result.pin = read_text(config / "layout");
+    result.key = read_file(config / "k0-public.raw", 32);
+    result.version = "-";
+    if (fs::exists(saved_loader)) {
+        directory(saved_loader);
+        check_uda_path(saved_loader);
+        Replacement record(read_file(saved_loader / "update.k0", install_limit), release_key());
+        auto saved = read_file(saved_loader / "LNX.img", image.size());
+        check(saved.size() == image.size() &&
+              read_file(saved_loader / "LNX.sha256", 128) == hex(digest(saved)) + "  LNX.img\n" &&
+              read_file(saved_loader / "identity", 512) == result.identity + "\n" + result.pin,
+              "unverified previous LNX");
+        result.version = recorded_version(record, saved, image, result.key, result.dev);
+        if (result.version.empty()) return result;
+        result.fallback = record.fallback;
+    }
+    auto size = original_size(image);
+    check(size <= image.size(), "truncated installed boot image");
+    auto actual = digest(View(image).substr(0, size));
+    result.image_hash = hex(actual);
+    if (boot.dev) {
+        check(!fs::exists(backup), "unexpected public installer on development tablet");
+    } else {
+        if (!fs::exists(backup / "installer.k0")) return result;
+        First first(read_file(backup / "installer.k0", install_limit), release_key());
+        check(first.key == result.key, "original APP key");
+        if (result.fallback.empty()) {
+            result.version = first.version;
+            result.fallback = first.source;
+        } else {
+            check(result.fallback == first.source, "different emergency kernel");
+            first.target = actual; // already matched the signed transition and full partition
+        }
+        auto state = first_status(first, image, boot.result, boot.release);
+        if (state != "working") {
+            result.state = state;
+            return result;
+        }
+        result.plan = first.plan;
+    }
+    Device inspect(result.pin, false);
+    auto plan = inspect.tree.plan();
+    check(!validate_plan(plan, result.key) && (boot.dev || plan == result.plan),
+          "unexpected working plan");
+    boot_result(boot.result, plan, boot.release, false, false, boot.dev);
+    inspect.tree.verify(Slot(View(plan).substr(128, 192)), result.key, boot.dev);
+    inspect.finish();
+    result.plan = plan;
+    result.state = boot.dev ? "development" : "working";
+    return result;
 }
 
 inline string inspect_boot() {
@@ -61,31 +138,18 @@ inline string inspect_boot() {
             return "error " + std::to_string(code) + " " + hash;
         return "plain " + hash;
     }
-    // A manually provisioned development tablet has no Manager backup.
-    // Report its verified working boot without enabling migration or trials.
-    if (!fs::exists(backup) && fs::exists(chosen) && fs::exists(config / "working-only") &&
-        read_text(config / "profile") == "dev") {
-        check(read_text(lnx / "ro") == "1", "development LNX protection");
-        app_identity(lnx, media);
-        auto boot = running();
-        auto key = read_file(config / "k0-public.raw", 32);
-        auto pin = read_text(config / "layout");
-        Device inspect(pin, false);
-        auto plan = inspect.tree.plan();
-        check(!validate_plan(plan, key) && boot.dev, "expected development working plan");
-        boot_result(boot.result, plan, boot.release, false, false, true);
-        inspect.tree.verify(Slot(View(plan).substr(128, 192)), key, true);
-        inspect.finish();
-        return "development";
+    auto result = installed_loader(lnx, media, image);
+    if (result.state == "interrupted" && fs::exists(saved_loader)) return "update-interrupted";
+    auto status = result.status();
+    std::ifstream saved(backup.parent_path() / "result");
+    string component, state, value;
+    if (saved >> component >> state >> value && component == "k0-update") {
+        if (state == "written" && value == result.image_hash)
+            status += " updated";
+        else if (state == "error")
+            status += " failed " + value;
     }
-    if (!fs::exists(backup)) return "unknown";
-    if (!fs::exists(config) || !fs::exists(backup / "installer.k0")) return "interrupted";
-    First package(read_file(backup / "installer.k0", install_limit), release_key());
-    if (!fs::exists(chosen)) return "interrupted";
-    check(read_text(lnx / "ro") == "1", "LNX protection missing");
-    auto boot = running();
-    auto status = first_status(package, image, boot.result, boot.release);
-    return status + " " + package.version;
+    return status;
 }
 
 inline void report_status() {

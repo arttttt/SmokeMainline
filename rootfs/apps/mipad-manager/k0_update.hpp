@@ -68,4 +68,20 @@ struct Replacement {
         return result;
     }
 };
+// Keep the full previous partition, including unused bytes. Replace only
+// the image prefix. An interrupted write cannot be classified by version.
+inline string replaced_partition(View old, View image) {
+    check(image.size() <= old.size(), "short LNX");
+    string result(image);
+    result += old.substr(image.size());
+    return result;
+}
+
+inline string recorded_version(const Replacement &update, View previous, View actual,
+                               View key, bool dev) {
+    auto image = update.replace(previous, key, dev);
+    if (actual == previous) return update.from;
+    if (actual == replaced_partition(previous, image)) return update.to;
+    return {};
+}
 } // namespace k0

@@ -258,7 +258,7 @@ msgid "loader.interrupted"
 msgstr "Проверьте APP и LNX в режиме восстановления. Если в Debian есть копия в /var/lib/mipad-manager/k0-original, сверьте LNX.img с LNX.sha256 перед восстановлением."
 
 msgid "loader.invalid"
-msgstr "Выберите подписанный файл установки SmokeMainline .k0 для этого ядра."
+msgstr "Выберите корректный файл .k0 с подписью SmokeMainline."
 
 msgid "loader.confirm"
 msgstr "Планшет перезагрузится для создания резервной копии LNX и установки k0. Текущее ядро сохранится для аварийной загрузки. Не отключайте питание."
@@ -319,3 +319,18 @@ msgstr "Сборка для разработки"
 
 msgid "status.restricted"
 msgstr "В текущей конфигурации k0 обновление ядра отключено"
+
+msgid "loader.update"
+msgstr "Обновить k0"
+
+msgid "loader.incompatible"
+msgstr "Выберите файл .k0 для установленного загрузчика, профиля APP и аварийного ядра. Для первой установки и обновления нужны разные файлы."
+
+msgid "loader.write"
+msgstr "Не удалось проверить LNX. Перед восстановлением в режиме Recovery сверьте LNX.img с LNX.sha256 в каталоге /var/lib/mipad-manager/k0-previous на разделе Debian."
+
+msgid "loader.update_confirm"
+msgstr "Файл соответствует образу k0 и ключу APP. Планшет перезагрузится, проверит резервную копию и обновит k0. Оба ядра и APP останутся без изменений. Не отключайте питание."
+
+msgid "loader.updated"
+msgstr "Обновление проверено"

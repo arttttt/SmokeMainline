@@ -258,7 +258,7 @@ msgid "loader.interrupted"
 msgstr "Check APP and LNX in recovery mode. If present, verify LNX.img against LNX.sha256 in /var/lib/mipad-manager/k0-original on Debian before restoring."
 
 msgid "loader.invalid"
-msgstr "Choose a signed SmokeMainline .k0 installer for this kernel."
+msgstr "Choose a valid .k0 file signed for SmokeMainline."
 
 msgid "loader.confirm"
 msgstr "The tablet will restart to back up LNX and install k0. Your current kernel will remain available as an emergency fallback. Keep power connected."
@@ -319,3 +319,18 @@ msgstr "Development build"
 
 msgid "status.restricted"
 msgstr "Kernel updates disabled by k0 configuration"
+
+msgid "loader.update"
+msgstr "Update k0"
+
+msgid "loader.incompatible"
+msgstr "Choose a .k0 file for the installed loader, APP profile and emergency kernel. First installation and update files are different."
+
+msgid "loader.write"
+msgstr "Could not verify LNX. In recovery mode, check LNX.img against LNX.sha256 in /var/lib/mipad-manager/k0-previous on Debian before restoring."
+
+msgid "loader.update_confirm"
+msgstr "This file matches the installed k0 image and APP key. The tablet will restart, verify the backup and update k0. Both kernels and APP will stay unchanged. Keep power connected."
+
+msgid "loader.updated"
+msgstr "Update verified"

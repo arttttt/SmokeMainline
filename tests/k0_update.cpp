@@ -37,6 +37,14 @@ int main(int argc, char **argv) try {
     }
     auto result = change.replace(old, key, dev);
     check(result == expected, "different output from reference image");
+    auto after = replaced_partition(old, result);
+    check(recorded_version(change, old, old, key, dev) == change.from, "backup before write");
+    check(recorded_version(change, old, after, key, dev) == change.to, "committed replacement");
+    after.back() ^= 1;
+    check(recorded_version(change, old, after, key, dev).empty(), "damaged partition tail");
+    after = old;
+    after.replace(0, 2048, result, 0, 2048);
+    check(recorded_version(change, old, after, key, dev).empty(), "partial write");
     reject([&] { change.replace(result, key, dev); });
     std::cout << change.from << " -> " << change.to << " " << result.size() << " bytes\n";
 } catch (const std::exception &error) {

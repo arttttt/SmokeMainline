@@ -5,7 +5,7 @@
 #include "k0_model.hpp"
 #include "k0_payload.hpp"
 #include "k0_health.hpp"
-#include "k0_migrate.hpp"
+#include "k0_replace.hpp"
 #include <archive.h>
 #include <archive_entry.h>
 #include <curl/curl.h>
@@ -548,12 +548,24 @@ static void migrate_first(const string &bytes, const fs::path &dir, bool offline
     }
 }
 
-static void stage_first(const string &consent) {
+static string replace_loader_checked(const string &bytes, const fs::path &dir, bool offline) {
+    auto issue = UpdateIssue::integrity;
+    try {
+        return k0::replace_loader(bytes, dir, offline, issue);
+    } catch (const std::exception &e) {
+        throw Failure(issue, e.what());
+    }
+}
+
+static void stage_loader(const string &consent) {
     device_ready();
     string bytes(k0::install_limit + 1, 0);
     bytes.resize(fread(bytes.data(), 1, bytes.size(), stdin));
     require(feof(stdin) && !ferror(stdin) && bytes.size() <= k0::install_limit, "k0 file");
     bool retry = fs::exists(fs::symlink_status(pending));
+    bool update = k0::Replacement::accepts(bytes);
+    if (update)
+        require(!retry && consent.empty(), "pending installation", UpdateIssue::pending);
     if (retry) {
         try {
             auto lnx = k0::partition("LNX");
@@ -567,10 +579,16 @@ static void stage_first(const string &consent) {
     fs::remove_all(dir);
     fs::create_directory(dir);
     try {
-        migrate_first(bytes, dir, false, consent);
-        fs::remove_all(dir / "preview");
-        k0::publish(dir / "initial.k0", bytes);
-        k0::publish(dir / "component", "k0");
+        if (update) {
+            replace_loader_checked(bytes, dir, false);
+            k0::publish(dir / "update.k0", bytes);
+            k0::publish(dir / "component", "k0-update");
+        } else {
+            migrate_first(bytes, dir, false, consent);
+            fs::remove_all(dir / "preview");
+            k0::publish(dir / "initial.k0", bytes);
+            k0::publish(dir / "component", "k0");
+        }
         if (retry) {
             require(!renameat2(AT_FDCWD, dir.c_str(), AT_FDCWD, pending.c_str(), RENAME_EXCHANGE),
                     "pending replacement", UpdateIssue::k0_interrupted);
@@ -640,7 +658,27 @@ static void offline() {
     if (!fs::is_symlink("/system-update") || fs::read_symlink("/system-update") != pending) return;
     fs::remove("/system-update");
     sync();
-    if (line(pending / "component") == "k0") {
+    auto component = line(pending / "component");
+    if (component == "k0-update") {
+        try {
+            device_ready();
+            auto file = k0::read_file(pending / "update.k0", k0::install_limit);
+            auto target = replace_loader_checked(file, pending, true);
+            save(data / "result", "k0-update written " + target);
+        } catch (const std::exception &e) {
+            std::cerr << "k0 update failed: " << e.what() << '\n';
+            auto failure = dynamic_cast<const Failure *>(&e);
+            save(data / "result", "k0-update error " + std::to_string(failure ? int(failure->issue) : 1));
+            if (failure && failure->issue == UpdateIssue::k0_write) {
+                // A short write may have left no bootable LNX. Recovery is
+                // independent of LNX and can read the verified UDA backup.
+                fs::remove_all(pending);
+                sync();
+                command({"/usr/bin/systemctl", "--no-block", "--reboot-argument=recovery", "reboot"});
+                return;
+            }
+        }
+    } else if (component == "k0") {
         try {
             device_ready();
             migrate_first(k0::read_file(pending / "initial.k0", k0::install_limit), pending, true);
@@ -746,7 +784,7 @@ int main(int argc, char **argv) try {
         sync();
         command({"/usr/bin/systemctl", "--no-block", "reboot"});
     } else if (mode == "offline" && argc == 2) offline();
-    else if (mode == "stage-k0" && (argc == 2 || argc == 3)) stage_first(id);
+    else if (mode == "stage-k0" && (argc == 2 || argc == 3)) stage_loader(id);
     else if (mode == "stage" && argc == 3) stage(id);
     else return 2;
     return 0;
