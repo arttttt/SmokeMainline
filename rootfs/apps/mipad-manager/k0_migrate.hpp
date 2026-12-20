@@ -23,6 +23,7 @@ inline string inspect_boot() {
     auto lnx = partition("LNX");
     File media(device(lnx), O_RDONLY | O_EXCL);
     auto image = read_lnx(media);
+    if (fs::exists(backup.parent_path() / "pending/initial.k0")) return "interrupted";
     if (unmanaged()) {
         std::istringstream input(image);
         check(standalone_boot(input) && read_text(lnx / "ro") == "0", "ambiguous boot");
@@ -87,6 +88,8 @@ inline void install_guard(const path &system, const path &files) {
     fs::create_directories(link.parent_path());
     publish(unit, read_file(files / unit.filename(), 4096));
     publish(dropin, "[Unit]\nRequires=smoke-protect-lnx.service\nAfter=smoke-protect-lnx.service\n");
+    fs::permissions(unit, fs::perms(0644));
+    fs::permissions(dropin, fs::perms(0644));
     fs::create_symlink("../smoke-protect-lnx.service", link);
     flush(link.parent_path());
     flush(system);
@@ -127,6 +130,7 @@ inline void migrate(const string &bundle, const path &work, bool offline, Update
     auto lnx = partition("LNX");
     check(read_text(lnx / "ro") == "0", "LNX is protected");
     File media(device(lnx), O_EXCL | (offline ? O_RDWR : O_RDONLY));
+    issue = UpdateIssue::k0_kernel;
     auto original = read_lnx(media);
     struct utsname name{};
     check(!uname(&name) && read_text("/usr/share/smokemainline/kernel-release") == name.release,
@@ -174,7 +178,14 @@ inline void migrate(const string &bundle, const path &work, bool offline, Update
     sync();
     check(read_battery().readiness() == UpdateIssue::none, "power changed");
     // All persistent metadata is durable. LNX is the final write.
-    check(pwrite(media.fd, image.data(), image.size(), 0) == ssize_t(image.size()) &&
-          fsync(media.fd) == 0 && media.read(0, image.size()) == image, "LNX installation");
+    auto written = pwrite(media.fd, image.data(), image.size(), 0);
+    int synced = fsync(media.fd);
+    // The persistent guard first runs on the next boot. Protect this
+    // session as well, even after a short write or a failed flush.
+    int ro = 1, actual = 0;
+    check(!ioctl(media.fd, BLKROSET, &ro) && !ioctl(media.fd, BLKROGET, &actual) &&
+          actual == 1 && read_text(lnx / "ro") == "1", "LNX protection");
+    check(written == ssize_t(image.size()) && !synced &&
+          media.read(0, image.size()) == image, "LNX installation");
 }
 } // namespace k0

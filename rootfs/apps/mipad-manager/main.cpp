@@ -242,6 +242,7 @@ static string install_error(UpdateIssue issue, const Battery &battery) {
     case UpdateIssue::changed: return _("updates.changed");
     case UpdateIssue::package: return _("updates.package");
     case UpdateIssue::incompatible: return _("updates.incompatible");
+    case UpdateIssue::k0_kernel: return _("loader.kernel");
     case UpdateIssue::k0_app: return _("loader.app");
     case UpdateIssue::k0_modules: return _("loader.modules");
     case UpdateIssue::k0_backup: return _("loader.backup");
@@ -406,7 +407,7 @@ static void choose_loader(GtkButton *, gpointer) {
             k0::First package(bytes, k0::release_key());
             if (line("/run/smoke/k0-status").find(" " + k0::hex(package.source)) == string::npos ||
                 package.slot().release != running_kernel) {
-                show_issue(UpdateIssue::boot_layout, read_battery());
+                show_issue(UpdateIssue::k0_kernel, read_battery());
                 return;
             }
             auto issue = readiness(read_battery());

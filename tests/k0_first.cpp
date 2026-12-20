@@ -79,9 +79,17 @@ int main(int argc, char **args) try {
     check(first_status(first, installed, report, release) == "working", "working boot");
     report[48] ^= 1;
     reject([&] { first_status(first, installed, report, release); });
-    report.replace(5, 3, "\2\0\2", 3);
+    report.replace(5, 3, "\2\0\5", 3);
     report.replace(16, 32, digest(working.sections[0]));
-    check(first_status(first, installed, report, release) == "embedded", "emergency boot");
+    check(first_status(first, installed, report, release) == "unknown", "wrong fallback plan");
+    report[48] ^= 1;
+    check(first_status(first, installed, report, release) == "embedded", "missing working kit");
+    report[7] = 2;
+    report.replace(8, 8, 8, '\0');
+    report.replace(48, 80, 80, '\0');
+    check(first_status(first, installed, report, release) == "embedded", "invalid APP plan");
+    report[7] = 7;
+    check(first_status(first, installed, report, release) == "unknown", "unexpected trial");
     std::cout << "verified " << first.version << " / " << release << " / " << image.size() << "\n";
     return 0;
 } catch (const std::exception &e) {

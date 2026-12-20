@@ -277,3 +277,6 @@ msgstr "Could not save and verify the LNX backup."
 
 msgid "loader.readonly"
 msgstr "This k0 installation supports only the working kernel. Automatic trials are unavailable."
+
+msgid "loader.kernel"
+msgstr "This k0 file does not match the running kernel or the image in LNX. Choose an installer for the current kernel build."

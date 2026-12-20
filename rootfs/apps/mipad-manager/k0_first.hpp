@@ -118,9 +118,7 @@ inline void first_app(const First &package, const Tree &stage, const Tree &live)
     check(live.plan() == package.plan, "k0 plan readback");
     live.verify(package.slot(), package.key, false);
 }
-} // namespace k0
 
-namespace k0 {
 inline void reserve_lnx(const path &backup, View bytes, View bundle) {
     check(fs::create_directory(backup), "existing k0 backup");
     flush(backup.parent_path());
@@ -136,9 +134,21 @@ inline string first_status(const First &package, View lnx, View report, View run
     if (report.size() != 128 || report.substr(0, 5) != View("K0BR\1", 5) ||
         report[82] || report[80] || !zero(report.substr(84, 4)) || !zero(report.substr(120)))
         return "unknown";
-    if (report[5] == 2 && !report[6] && report[7] > 0 && report[7] <= 9 &&
-        report.substr(16, 32) == View(package.kit).substr(344, 32) && running == package.slot().release)
+    if (report[5] == 2) {
+        // A media failure can precede or follow a trusted working selection.
+        bool selected = report[83] == 1;
+        string gen(package.plan.substr(8, 8));
+        std::reverse(gen.begin(), gen.end());
+        bool context = selected ?
+            report.substr(8, 8) == gen && matches(package.plan, report.substr(48, 32)) &&
+            matches(package.kit, report.substr(88, 32)) :
+            zero(report.substr(8, 8)) && zero(report.substr(48));
+        if (!context || report[6] || report[81] ||
+            (report[7] != 3 && report[7] != (selected ? 5 : 2)) ||
+            report.substr(16, 32) != View(package.kit).substr(344, 32) ||
+            running != package.slot().release) return "unknown";
         return "embedded";
+    }
     boot_result(report, package.plan, running, false, false, false);
     return "working";
 }
