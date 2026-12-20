@@ -48,22 +48,29 @@ def asset_url(kind, tag, name):
     return f'https://github.com/{repository(kind)}/releases/download/{tag}/{name}'
 
 
-def package_version(path, name):
-    """Read the control record from our xz-compressed armhf .deb on macOS."""
+def deb_member(path, member, limit):
+    """Read one bounded ar member from our armhf packages on macOS."""
     with path.open('rb') as deb:
         if deb.read(8) != b'!<arch>\n':
-            raise ValueError(f'Invalid Debian package: {name}')
-        for _ in range(2):
+            raise ValueError(f'Invalid Debian package: {path.name}')
+        for expected in (b'debian-binary', b'control.tar.xz', b'data.tar.xz'):
             header = deb.read(60)
+            if header[58:] != b'`\n' or header[:16].strip().rstrip(b'/') != expected:
+                raise ValueError(f'Expected {expected!r}')
             size = int(header[48:58])
-            if not 0 < size < 1024 * 1024:
-                raise ValueError('Invalid control member size')
-            data = deb.read(size)
-            if header[:16].strip().rstrip(b'/') == b'control.tar.xz':
-                break
-            deb.read(size % 2)
-        else:
-            raise ValueError('Expected control.tar.xz')
+            if not 0 < size <= limit:
+                raise ValueError('Unexpected package member size')
+            if expected == member:
+                data = deb.read(size)
+                if len(data) != size:
+                    raise ValueError('Truncated package member')
+                return data
+            deb.seek(size + size % 2, 1)
+    raise ValueError(f'Missing {member!r}')
+
+
+def package_version(path, name):
+    data = deb_member(path, b'control.tar.xz', 1024 * 1024)
     with tarfile.open(fileobj=io.BytesIO(data), mode='r:xz') as ar:
         record = ar.extractfile('./control').read().decode()
     fields = dict(line.split(': ', 1) for line in record.splitlines()
@@ -186,6 +193,11 @@ def checked(directory, name):
 def kernel_image(directory):
     """Validate the three independently loadable sections before signing."""
     image = checked(directory, 'boot.img').read_bytes()
+    kernel_sections(image)
+    return image
+
+
+def kernel_sections(image, command_line=bootimg.PUBLIC_ARGS):
     if not bootimg.PAGE <= len(image) <= bootimg.MAX_SIZE:
         raise ValueError('Unexpected kernel image size')
     kernel, _, ramdisk, _, second, _, _, page, tree = struct.unpack_from('<9I', image, 8)
@@ -196,9 +208,9 @@ def kernel_image(directory):
     for size in (kernel, ramdisk, tree):
         parts.append(image[offset:offset + size])
         offset += (size + page - 1) // page * page
-    bootimg.verify(image, *parts, bootimg.PUBLIC_ARGS)
+    bootimg.verify(image, *parts, command_line)
     bootimg.validate_payloads(parts[0], parts[2])
-    return image
+    return parts
 
 
 def pack(args, directory):
