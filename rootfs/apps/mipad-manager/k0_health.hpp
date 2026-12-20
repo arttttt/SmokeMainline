@@ -47,7 +47,7 @@ inline unsigned accept(View key) {
         sleep(2);
     }
     guard.ping();
-    Device store(false);
+    Device store(in_time);
     auto sequence = confirm(store, key, boot, [&] {
         root_check(partition("UDA"));
         if (!services(boot.dev)) return false;

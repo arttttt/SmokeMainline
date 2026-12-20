@@ -102,17 +102,20 @@ inline string sector(View plan, unsigned phase) {
 }
 
 // K0BR v1 uses big endian even though both signed and durable records are LE.
-inline void boot_result(View result, View plan, View release, bool trial, bool pending, bool dev) {
+inline void boot_result(View result, View plan, View release, bool trial, bool pending, bool dev,
+                        bool exhausted = false) {
     auto slot = plan.substr(trial ? 320 : 128, 192);
+    auto requested = exhausted ? plan.substr(480, 32) : slot.substr(160);
     string gen(plan.substr(8, 8));
     std::reverse(gen.begin(), gen.end());
     check(result.size() == 128 && result.substr(0, 6) == View("K0BR\1\1", 6) &&
-          result[6] == (trial ? 2 : 1) && !result[7] && result.substr(8, 8) == gen &&
+          result[6] == (trial ? 2 : 1) && result[7] == (exhausted ? 7 : 0) &&
+          result.substr(8, 8) == gen &&
           result.substr(16, 32) == slot.substr(160) && matches(plan, result.substr(48, 32)) &&
           result[80] == pending && result[81] == plan[17] && result[82] == dev &&
-          result[83] == result[6] && result.substr(84, 4) ==
+          result[83] == (exhausted ? 2 : result[6]) && result.substr(84, 4) ==
               (pending ? View("\0\0\x75\x30", 4) : View("\0\0\0\0", 4)) &&
-          result.substr(88, 32) == slot.substr(160) && zero(result.substr(120)) &&
+          result.substr(88, 32) == requested && zero(result.substr(120)) &&
           field(slot.substr(64, 64), release), "stale or unexpected k0 boot result");
 }
 } // namespace k0

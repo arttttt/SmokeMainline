@@ -435,7 +435,8 @@ static void verify_asset(const Release &r, const fs::path &dir) {
     for (auto &part : r.files) {
         auto path = dir / part.filename;
         require(fs::file_size(path) == static_cast<uintmax_t>(part.size), "asset size");
-        std::unique_ptr<FILE, decltype(&fclose)> file(fopen(path.c_str(), "rb"), fclose);
+        auto close_file = [](FILE *f) { fclose(f); };
+        std::unique_ptr<FILE, decltype(close_file)> file(fopen(path.c_str(), "rb"), close_file);
         require(bool(file), "open asset");
         validate_file(file.get(), part);
     }
@@ -476,7 +477,7 @@ static void install(const Release &r, const fs::path &dir) {
         auto incoming = k0::prepare(dir / "trial", payload, key, [](auto deb, auto dest) {
             command({"/usr/bin/dpkg-deb", "--extract", deb, dest});
         });
-        k0::Device store(true);
+        k0::Device store;
         k0::install_trial(store, incoming, key, k0::running());
         store.finish();
         return;

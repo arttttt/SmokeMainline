@@ -85,6 +85,7 @@ class Device {
     path app = partition("APP");
     bool mounted = false;
     bool writable;
+    bool (*in_time)();
     off_t layout(const File &media) const {
         auto disk = app.parent_path();
         File diskfd(device(disk), O_RDONLY);
@@ -112,7 +113,8 @@ class Device {
             File media(device(app), O_RDONLY | O_EXCL);
             layout(media);
         }
-        auto flags = MS_NOSUID | MS_NODEV | MS_NOEXEC | (writable ? 0 : MS_RDONLY);
+        unsigned long flags = MS_NOSUID | MS_NODEV | MS_NOEXEC;
+        if (!writable) flags |= MS_RDONLY;
         check(!mount(device(app).c_str(), mountpoint.c_str(), "ext4", flags | MS_NOATIME, nullptr),
               "mount APP");
         mounted = true;
@@ -124,7 +126,7 @@ class Device {
     }
 public:
     Tree tree{mountpoint / "kernels", "/usr/lib/modules", proofs};
-    explicit Device(bool install) : writable(install) {
+    explicit Device(bool (*deadline)() = nullptr) : writable(!deadline), in_time(deadline) {
         auto uda = partition("UDA"), lnx = partition("LNX");
         root_check(uda);
         check(app.parent_path() == uda.parent_path() && lnx.parent_path() == uda.parent_path() &&
@@ -153,6 +155,7 @@ public:
         detach();
         File media(device(app), O_RDWR | O_EXCL);
         auto offset = layout(media) + index * (reserve / 2);
+        check(writable || in_time(), "expired trial");
         check(pwrite(media.fd, bytes.data(), 512, offset) == 512 && !fsync(media.fd) &&
               media.read(offset, 512) == bytes, "k0 durable sector");
     }

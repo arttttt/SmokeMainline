@@ -147,11 +147,12 @@ template<class Storage>
 void install_trial(Storage &store, const Tree &incoming, View key, const Running &boot) {
     const Tree &live = store.tree;
     auto old = live.plan();
-    bool promoted = validate_plan(old, key);
+    bool pair = validate_plan(old, key);
     auto before = store.read_pair();
-    if (promoted)
-        check(before == Pair{sector(old, 2), sector(old, 1)}, "previous attempt not confirmed");
-    boot_result(boot.result, old, boot.release, promoted, false, boot.dev);
+    bool promoted = pair && before == Pair{sector(old, 2), sector(old, 1)};
+    bool exhausted = pair && before == Pair{sector(old, 0), sector(old, 1)};
+    check(!pair || promoted || exhausted, "unknown or unspent attempt");
+    boot_result(boot.result, old, boot.release, promoted, false, boot.dev, exhausted);
     auto next = incoming.plan();
     auto checkpoint = read_file(incoming.proofs / "working.bin", 576);
     check(validate_plan(next, key) && !validate_plan(checkpoint, key) &&
@@ -159,6 +160,9 @@ void install_trial(Storage &store, const Tree &incoming, View key, const Running
           checkpoint.substr(128, 192) == next.substr(128, 192) &&
           old.substr(promoted ? 320 : 128, 192) == next.substr(128, 192), "wrong k0 transition");
     Slot working(View(next).substr(128, 192)), trial(View(next).substr(320, 192));
+    if (exhausted)
+        check(trial.hash != old.substr(480, 32) && trial.release != Slot(View(old).substr(320, 192)).release,
+              "cannot rearm the failed kernel");
     auto previous = live.verify(working, key, boot.dev);
     auto sequence = incoming.verify(trial, key, boot.dev);
     check(boot.dev || sequence > previous, "kernel downgrade");

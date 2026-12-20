@@ -8,6 +8,7 @@ import struct
 import subprocess
 import tempfile
 import unittest
+import zipfile
 
 import test_k0
 from k0_app import record
@@ -70,6 +71,27 @@ class Trial(unittest.TestCase):
         self.release = '7.3.9-smoke-2'
         return plan
 
+    def test_release_payload(self):
+        plan = (self.next / 'APP/kernels/plan.bin').read_bytes()
+        sidecar = self.next / ('k0-' + plan[288:320].hex() + '.bin')
+        target = self.next / 'transition.bin'
+        data = sidecar.read_bytes()
+        self.assertEqual(len(data), 1800)
+        shutil.copyfile(self.two / 'kernel.zip', self.next / 'kernel.zip')
+        with zipfile.ZipFile(self.next / 'kernel.zip') as archive:
+            for name in ('boot.img', 'smokemainline-kernel.deb'):
+                (self.next / name).write_bytes(archive.read(name))
+        for offset in (0, 575, 576, 1151, 1152, 1663, 1664, 1799):
+            edited = bytearray(data)
+            edited[offset] ^= 1
+            target.write_bytes(edited)
+            self.run_copy('payload', self.next, False)
+            self.assertFalse((self.next / 'trial').exists())
+        target.write_bytes(data)
+        self.run_copy('payload', self.next)
+        self.assertEqual(self.plan.read_bytes(), plan)
+        self.assertEqual(self.tail.read_bytes()[:512], record(plan, 0))
+
     def test_promote_and_update_again(self):
         plan = self.pending()
         self.assertEqual(self.run_copy('confirm', 2), b'2\n')
@@ -115,6 +137,22 @@ class Trial(unittest.TestCase):
         self.result.write_bytes(report(plan))
         self.run_copy('confirm', 2, False)
         self.run_copy(ok=False)
+
+    def test_next_release_after_rollback(self):
+        plan = self.pending()
+        self.release = '7.3.9-smoke-1'
+        result = bytearray(report(plan, True))
+        result[6:8] = bytes([1, 7])
+        result[16:48] = plan[288:320]
+        self.result.write_bytes(result)
+        self.run_copy(ok=False)
+        same = self.f.root / 'replay'
+        test_k0.k0.stage(same, self.f.key, 3, self.one, self.two)
+        self.run_copy(same, ok=False)
+        new = self.f.root / 'replacement'
+        test_k0.k0.stage(new, self.f.key, 4, self.one, self.f.source(3))
+        self.run_copy(new)
+        self.assertEqual(self.plan.read_bytes()[128:320], plan[128:320])
 
     def test_interruptions(self):
         old = self.plan.read_bytes()
