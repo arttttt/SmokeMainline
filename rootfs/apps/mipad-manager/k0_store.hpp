@@ -159,14 +159,40 @@ void install_trial(Storage &store, const Tree &incoming, View key, const Running
     boot_result(boot.result, old, boot.release, promoted, false, boot.dev, exhausted);
     auto next = incoming.plan();
     auto checkpoint = read_file(incoming.proofs / "working.bin", 576);
+    bool resume = old == checkpoint;
     check(validate_plan(next, key) && !validate_plan(checkpoint, key) &&
-          generation(next) > generation(old) && generation(next) == generation(checkpoint) &&
+          (resume || generation(next) > generation(old)) && generation(next) == generation(checkpoint) &&
           checkpoint.substr(128, 192) == next.substr(128, 192) &&
           old.substr(promoted ? 320 : 128, 192) == next.substr(128, 192), "wrong k0 transition");
     Slot working(View(next).substr(128, 192)), trial(View(next).substr(320, 192));
     if (exhausted)
         check(trial.hash != old.substr(480, 32) && trial.release != Slot(View(old).substr(320, 192)).release,
               "cannot rearm the failed kernel");
+    // Only the exact signed transition that wrote the checkpoint may
+    // finish it. A checkpoint alone has no record of the intended trial.
+    auto journal = live.proofs / "transition.pending";
+    auto fresh = sector(next, 0);
+    auto intent = digest(checkpoint) + digest(next);
+    if (resume) {
+        auto saved = read_file(journal, 1664);
+        check(saved.size() == 1664 && saved.substr(0, 64) == intent, "different pending transition");
+        View prior = View(saved).substr(64, 576);
+        Pair start{saved.substr(640, 512), saved.substr(1152)};
+        bool two = validate_plan(prior, key);
+        bool accepted = two && start == Pair{sector(prior, 2), sector(prior, 1)};
+        bool failed = two && start == Pair{sector(prior, 0), sector(prior, 1)};
+        check(generation(prior) < generation(next) &&
+              prior.substr(accepted ? 320 : 128, 192) == View(next).substr(128, 192) &&
+              (accepted || failed || (!two && start == Pair{string(512, 0), string(512, 0)})),
+              "invalid previous attempt state");
+        if (failed)
+            check(trial.hash != prior.substr(480, 32) &&
+                  trial.release != Slot(prior.substr(320, 192)).release, "spent attempt");
+        check(before == start || before == Pair{fresh, start.b} || before == Pair{fresh, fresh},
+              "unexpected sector during resume");
+    } else if (!pair) {
+        check(before == Pair{string(512, 0), string(512, 0)}, "unrecognized attempt sectors");
+    }
     auto previous = live.verify(working, key, boot.dev);
     auto sequence = incoming.verify(trial, key, boot.dev);
     check(boot.dev || sequence > previous, "kernel downgrade");
@@ -183,13 +209,22 @@ void install_trial(Storage &store, const Tree &incoming, View key, const Running
     check(live.plan() == old && store.read_pair() == before, "k0 plan changed");
     // A cut here leaves either the old plan or a signed working-only plan.
     // Once the checkpoint is visible no existing state can grant an attempt.
-    store.plan(checkpoint);
-    auto fresh = sector(next, 0);
-    store.write_sector(0, fresh);
-    store.write_sector(1, fresh);
+    if (!resume) {
+        publish(journal, intent + old + before.a + before.b);
+        store.plan(checkpoint);
+    }
+    check(live.plan() == checkpoint && store.read_pair() == before, "checkpoint changed");
+    if (before.a != fresh) {
+        auto after = store.write_sector(0, fresh, &before);
+        check(after == Pair{fresh, before.b}, "unexpected second attempt sector");
+        before = after;
+    }
+    if (before.b != fresh) store.write_sector(1, fresh, &before);
     check(store.read_pair() == Pair{fresh, fresh} && live.plan() == checkpoint, "k0 prepare");
     store.plan(next);
     check(live.plan() == next, "k0 plan readback");
+    fs::remove(journal);
+    flush(live.proofs);
 }
 
 template<class Storage, class Healthy>

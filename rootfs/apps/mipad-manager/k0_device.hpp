@@ -177,7 +177,7 @@ public:
         auto start = layout(media);
         auto offset = start + index * (reserve / 2);
         auto pair = [&] { return Pair{media.read(start, 512), media.read(start + reserve / 2, 512)}; };
-        check(writable || (expected && pair() == *expected), "changed k0 attempt");
+        check(expected && pair() == *expected, "changed k0 attempt");
         check(writable || in_time(), "expired trial");
         check(pwrite(media.fd, bytes.data(), 512, offset) == 512 && !fsync(media.fd) &&
               media.read(offset, 512) == bytes, "k0 durable sector");

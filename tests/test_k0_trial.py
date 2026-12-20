@@ -50,7 +50,7 @@ class Trial(unittest.TestCase):
         test_k0.k0.stage(self.live, f.key, 1, self.one)
         test_k0.k0.stage(self.next, f.key, 2, self.one, self.two)
         self.result.write_bytes(report(self.plan.read_bytes()))
-        self.tail.write_bytes(b'\xa5' * (1 << 20))
+        self.tail.write_bytes(bytes(1 << 20))
         self.release = '7.3.9-smoke-1'
 
     def run_copy(self, operation=None, value=0, ok=True):
@@ -95,7 +95,7 @@ class Trial(unittest.TestCase):
     def test_promote_and_update_again(self):
         plan = self.pending()
         self.assertEqual(self.run_copy('confirm', 2), b'2\n')
-        expected = bytearray(b'\xa5' * (1 << 20))
+        expected = bytearray(bytes(1 << 20))
         expected[:512] = record(plan, 2)
         expected[524288:524800] = record(plan, 1)
         self.assertEqual(self.tail.read_bytes(), expected)
@@ -158,7 +158,7 @@ class Trial(unittest.TestCase):
         old = self.plan.read_bytes()
         for step in (1, 2, 3, 4):
             self.plan.write_bytes(old)
-            self.tail.write_bytes(b'\xa5' * (1 << 20))
+            self.tail.write_bytes(bytes(1 << 20))
             self.run_copy(value=step, ok=False)
             plan = self.plan.read_bytes()
             self.assertEqual(plan[128:320], old[128:320])
@@ -167,6 +167,43 @@ class Trial(unittest.TestCase):
                 self.assertEqual(self.tail.read_bytes()[:512], record(plan, 0))
                 self.assertEqual(self.tail.read_bytes()[524288:524800], record(plan, 0))
             self.run_copy(ok=False)
+
+    def test_continue_checkpoint_after_reboot(self):
+        old = self.plan.read_bytes()
+        final = (self.next / 'APP/kernels/plan.bin').read_bytes()
+        for step in (1, 2, 3):
+            self.plan.write_bytes(old)
+            self.result.write_bytes(report(old))
+            self.tail.write_bytes(bytes(1 << 20))
+            self.run_copy(value=step, ok=False)
+            checkpoint = self.plan.read_bytes()
+            self.result.write_bytes(report(checkpoint))
+            saved = self.tail.read_bytes()
+            bad = bytearray(saved)
+            bad[524288:524800] = record(final, 1)
+            self.tail.write_bytes(bad)
+            self.run_copy(ok=False)
+            self.assertEqual(self.tail.read_bytes(), bad)
+            self.tail.write_bytes(saved)
+            journal = self.live / 'manager/transition.pending'
+            data = journal.read_bytes()
+            journal.write_bytes(data[1:])
+            self.run_copy(ok=False)
+            self.assertEqual(self.plan.read_bytes(), checkpoint)
+            journal.write_bytes(data)
+            self.run_copy()
+            self.assertEqual(self.plan.read_bytes(), final)
+            self.assertFalse(journal.exists())
+            self.run_copy(ok=False)
+
+    def test_dirty_initial_sectors(self):
+        old = self.plan.read_bytes()
+        data = bytearray(1 << 20)
+        data[524289] = 1
+        self.tail.write_bytes(data)
+        self.run_copy(ok=False)
+        self.assertEqual(self.plan.read_bytes(), old)
+        self.assertEqual(self.tail.read_bytes(), data)
 
     def test_corrupt_candidate(self):
         old = self.plan.read_bytes()
@@ -178,5 +215,5 @@ class Trial(unittest.TestCase):
             path.write_bytes(data[:-1])
             self.run_copy(ok=False)
             self.assertEqual(old, self.plan.read_bytes())
-            self.assertEqual(self.tail.read_bytes(), b'\xa5' * (1 << 20))
+            self.assertEqual(self.tail.read_bytes(), bytes(1 << 20))
             path.write_bytes(data)
