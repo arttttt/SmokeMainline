@@ -19,7 +19,7 @@ RUN --mount=type=bind,from=tools,source=/usr/bin/qemu-arm-static,target=/usr/bin
     export DEBIAN_FRONTEND=noninteractive; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
-        ca-certificates dbus iproute2 kmod openssh-server procps seatd udev \
+        ca-certificates dbus e2fsprogs iproute2 kmod openssh-server procps seatd udev \
         weston wayland-utils libinput-tools libdrm-tests fonts-dejavu-core \
         libegl1 libgles2 libgl1 "$@"; \
     for pkg in libegl-mesa0 libgbm1 libgl1-mesa-dri libglx-mesa0 mesa-libgallium; do \
@@ -41,7 +41,7 @@ RUN --mount=type=bind,from=tools,source=/usr/bin/qemu-arm-static,target=/usr/bin
     mkdir -p /offline/partial; \
     apt-get update; \
     apt-get -o Dir::Cache::archives=/offline --download-only install -y --no-install-recommends \
-        gnome-shell gnome-session-bin gnome-settings-daemon gsettings-desktop-schemas \
+        gnome-shell gnome-session-bin gnome-session-common gnome-settings-daemon gsettings-desktop-schemas \
         dbus-x11 xwayland xterm xdotool mesa-utils libgl1-mesa-dri \
         python3-gi gir1.2-gtk-3.0 gir1.2-atspi-2.0 at-spi2-core \
         mutter x11-utils x11-xserver-utils adwaita-icon-theme fonts-cantarell; \

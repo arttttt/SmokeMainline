@@ -1,0 +1,3 @@
+[GNOME Session]
+Name=SmokeMainline
+RequiredComponents=org.gnome.Shell;

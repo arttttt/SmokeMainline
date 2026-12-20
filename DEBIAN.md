@@ -167,13 +167,15 @@ set -eu
 apt-get -o Dir::Etc::sourcelist=/dev/null -o Dir::Etc::sourceparts=- \
     --no-install-recommends --no-remove install "$packages"/*.deb
 id smoke >/dev/null 2>&1 || useradd -m -s /bin/bash -G render smoke
+install -Dm 0644 "$desktop/smoke.session" /usr/local/share/gnome-session/sessions/smoke.session
+install -Dm 0644 "$desktop/smoke-session.conf" /etc/systemd/user/gnome-session@smoke.target.d/shell.conf
 install -m 0755 "$desktop/smoke-gnome" /usr/local/sbin/
 install -m 0644 "$desktop/smoke-gnome.service" /etc/systemd/system/
 systemctl daemon-reload
 systemctl start smoke-gnome
 ```
 
-The account has no password login. The GNOME Shell session uses the local
+The account has no password login. GNOME Session manages the restart dialog and launches Shell on Wayland. The session uses the local
 seat, scale 2, touch input and the on-screen keyboard. It runs without a
 display manager. The two compositors share tty1. Save work before switching.
 
