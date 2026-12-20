@@ -2,7 +2,7 @@
 // Only the desktop user contacts GitHub. The privileged helper receives
 // a signed manifest followed by the asset on stdin, never a user path.
 #include "system.hpp"
-#include "boot.hpp"
+#include "k0.hpp"
 #include <archive.h>
 #include <archive_entry.h>
 #include <curl/curl.h>
@@ -565,9 +565,31 @@ static void offline() {
     command({"/usr/bin/systemctl", "--no-block", "reboot"});
 }
 
+// Offline inspection of ordinary files only. No caller-supplied key or path
+// is accepted by the privileged update process.
+static void inspect_initial_kit(char **args) {
+    auto read = [](const fs::path &path, size_t size) {
+        require(fs::is_regular_file(path) && fs::file_size(path) == size, "k0 record size");
+        string bytes(size, 0);
+        std::ifstream input(path, std::ios::binary);
+        require(bool(input.read(bytes.data(), size)), "k0 record");
+        return bytes;
+    };
+    require(fs::is_regular_file(args[2]), "expected an LNX image copy");
+    std::ifstream image(args[2], std::ios::binary);
+    k0::InitialKit kit;
+    require(k0::initial_kit(image, args[3], args[4], read(args[5], 32), read(args[6], 576),
+                            read(args[7], 512), kit), "initial k0 working kit", UpdateIssue::boot_layout);
+    std::cout << kit.directory << '\n';
+}
+
 int main(int argc, char **argv) try {
     umask(0077);
     string mode = argc > 1 ? argv[1] : "";
+    if (mode == "verify-k0-initial" && argc == 8 && geteuid() != 0) {
+        inspect_initial_kit(argv);
+        return 0;
+    }
     if (mode == "check" && geteuid() != 0) {
         int fd = open((cache() / "lock").c_str(), O_RDWR | O_CREAT, 0600);
         require(fd >= 0 && !flock(fd, LOCK_EX), "check lock");
