@@ -4,6 +4,11 @@
 bb=/bin/busybox
 report() { printf '<5>SmokeMainline: %s\n' "$1" > /dev/kmsg; }
 stop_boot() {
+    if [ "$trial" = 1 ]; then
+        report "$1, abandoning k0 attempt"
+        "$bb" reboot -f
+        while :; do "$bb" sleep 10; done
+    fi
     report "$1, returning to fastboot"
     "$bb" sleep 3
     /bin/bootloader
@@ -12,6 +17,13 @@ stop_boot() {
 "$bb" mount -t devtmpfs devtmpfs /dev || stop_boot "no devtmpfs"
 "$bb" mount -t proc proc /proc || stop_boot "no proc"
 "$bb" mount -t sysfs sysfs /sys || stop_boot "no sysfs"
+# Only a pending K0BR attempt changes watchdog ownership. The Manager
+# validates the full binary result before accepting the kernel.
+trial=0
+result=/sys/firmware/devicetree/base/chosen/k0,boot-result
+if [ -f "$result" ] && [ "$("$bb" dd if="$result" bs=1 skip=80 count=1 2>/dev/null)" = "$(printf '\001')" ]; then
+    trial=1
+fi
 report "looking for the Debian installation"
 n=0
 part=
@@ -69,6 +81,18 @@ if [ -f /host.pub ]; then
 fi
 # The firmware directory will be visible at this path after switch_root.
 echo /run/smoke/firmware > /sys/module/firmware_class/parameters/path || stop_boot "cannot set firmware path"
+if [ "$trial" = 1 ]; then
+    # Keep PID 1 from extending a failed trial indefinitely. Both overrides
+    # disappear on reboot, whether k0 selects the old or the new kernel.
+    systemd=/debian/run/systemd
+    "$bb" mkdir -p "$systemd/system.conf.d" "$systemd/system" || stop_boot "trial setup"
+    printf '%s\n' '[Manager]' RuntimeWatchdogSec=off RebootWatchdogSec=off KExecWatchdogSec=off \
+        > "$systemd/system.conf.d/zz-k0.conf" || stop_boot "watchdog override"
+    "$bb" ln -s /dev/null "$systemd/system/sleep.target" || stop_boot "trial sleep guard"
+    [ -x /debian/usr/libexec/mipad-update ] && [ -f /debian/usr/lib/systemd/system/mipad-confirm.service ] ||
+        stop_boot "missing confirmation service"
+    : > "$run/k0-trial"
+fi
 report "starting Debian init"
 for dir in sys proc dev; do
     "$bb" mount -o move "/$dir" "/debian/$dir" || stop_boot "cannot move $dir"

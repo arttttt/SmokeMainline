@@ -19,7 +19,7 @@ diff --git a/drivers/watchdog/tegra_wdt.c b/drivers/watchdog/tegra_wdt.c
  #define WDT_STS_COUNT_SHIFT		4
  #define WDT_STS_COUNT_MASK		0xff
  #define WDT_STS_EXP_SHIFT		12
-@@ -55,6 +56,7 @@
+@@ -55,11 +56,13 @@
  #define TIMER_PTV			0x0
  #define TIMER_EN			(1 << 31)
  #define TIMER_PERIODIC			(1 << 30)
@@ -27,7 +27,13 @@ diff --git a/drivers/watchdog/tegra_wdt.c b/drivers/watchdog/tegra_wdt.c
  
  struct tegra_wdt {
  	struct watchdog_device	wdd;
-@@ -86,9 +88,7 @@
+ 	void __iomem		*wdt_regs;
+ 	void __iomem		*tmr_regs;
++	unsigned int		firmware_timeout;
+ };
+ 
+ #define WDT_HEARTBEAT 120
+@@ -86,9 +89,7 @@
  	 * reset actually occurs on the 4th expiration of this counter,
  	 * so we set the period to 1/4 of this amount.
  	 */
@@ -38,7 +44,7 @@ diff --git a/drivers/watchdog/tegra_wdt.c b/drivers/watchdog/tegra_wdt.c
  
  	/*
  	 * Set number of periods and start counter.
-@@ -130,6 +130,10 @@
+@@ -130,6 +131,10 @@
  static int tegra_wdt_set_timeout(struct watchdog_device *wdd,
  				 unsigned int timeout)
  {
@@ -49,10 +55,27 @@ diff --git a/drivers/watchdog/tegra_wdt.c b/drivers/watchdog/tegra_wdt.c
  	wdd->timeout = timeout;
  
  	if (watchdog_active(wdd)) {
-@@ -178,6 +182,28 @@
+@@ -178,6 +183,46 @@
  	.set_timeout = tegra_wdt_set_timeout,
  	.get_timeleft = tegra_wdt_get_timeleft,
  };
++
++/* The current timeout alone cannot distinguish takeover from a new start. */
++static ssize_t firmware_timeout_show(struct device *dev,
++				     struct device_attribute *attr, char *buf)
++{
++	struct watchdog_device *wdd = dev_get_drvdata(dev);
++	struct tegra_wdt *wdt = watchdog_get_drvdata(wdd);
++
++	return sysfs_emit(buf, "%u\n", wdt->firmware_timeout);
++}
++static DEVICE_ATTR_RO(firmware_timeout);
++
++static struct attribute *tegra_wdt_attrs[] = {
++	&dev_attr_firmware_timeout.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(tegra_wdt);
 +
 +/* Only adopt a counter configured exactly as tegra_wdt_start() would. */
 +static void tegra_wdt_handoff(struct tegra_wdt *wdt)
@@ -71,6 +94,7 @@ diff --git a/drivers/watchdog/tegra_wdt.c b/drivers/watchdog/tegra_wdt.c
 +		return;
 +
 +	/* Registration schedules the first ping. Only open() sets ACTIVE. */
++	wdt->firmware_timeout = period;
 +	wdd->timeout = period;
 +	set_bit(WDOG_HW_RUNNING, &wdd->status);
 +	dev_info(wdd->parent, "adopting running watchdog (%u seconds)\n", period);
@@ -78,10 +102,11 @@ diff --git a/drivers/watchdog/tegra_wdt.c b/drivers/watchdog/tegra_wdt.c
  
  static int tegra_wdt_probe(struct platform_device *pdev)
  {
-@@ -219,6 +245,7 @@
+@@ -219,6 +264,8 @@
  
  	watchdog_set_nowayout(wdd, nowayout);
  
++	wdd->groups = tegra_wdt_groups;
 +	tegra_wdt_handoff(wdt);
  	watchdog_stop_on_unregister(wdd);
  	ret = devm_watchdog_register_device(dev, wdd);
