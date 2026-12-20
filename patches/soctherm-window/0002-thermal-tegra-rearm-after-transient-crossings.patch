@@ -1,0 +1,241 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] thermal: tegra: Rearm Tegra124 level zero after a short excursion
+
+Tegra124 can signal a falling threshold and return inside the window
+before the thermal thread samples the group. The core then keeps the
+same trips. Acknowledging the interrupt alone does not reset the
+comparator. Further excursions in the same direction may only be
+noticed by polling.
+
+Rewrite the enabled level once if the sample and level status are
+back inside the same window and no new event is pending. A write
+outside the window can itself cause an interrupt. Consume the retry
+for both directions before writing, even if the temperature moves
+between the final check and the write. Only a new hardware window
+or a fresh enable replenishes it.
+
+Serialize the whole level update with the IRQ snapshot and retry.
+Discard the in-flight request on any set_trips call or controller
+reset. Acknowledge stale bits for this group only while the previous
+monitor is disabled. Never hold the driver lock across thermal core
+callbacks.
+
+Assisted-by: LLM
+---
+diff --git a/drivers/thermal/tegra/soctherm.c b/drivers/thermal/tegra/soctherm.c
+index 0b82250..34de434 100644
+--- a/drivers/thermal/tegra/soctherm.c
++++ b/drivers/thermal/tegra/soctherm.c
+@@ -85,6 +85,7 @@
+ #define THERMCTL_LVL0_CPU0_GPU_THROT_HEAVY	0x2
+ #define THERMCTL_LVL0_CPU0_MEM_THROT_MASK	BIT(2)
+ #define THERMCTL_LVL0_CPU0_STATUS_MASK		0x3
++#define THERMCTL_LVL0_STATUS_IN			0x1
+ 
+ #define THERMCTL_LVL0_UP_STATS			0x10
+ #define THERMCTL_LVL0_DN_STATS			0x14
+@@ -347,6 +348,9 @@ struct tegra_soctherm {
+ 	struct dentry *debugfs_dir;
+ 
+ 	struct mutex thermctl_lock;
++	/* Level zero IRQ bits, protected by thermctl_lock. */
++	u32 l0_retry;
++	u32 l0_pending;
+ };
+ 
+ struct soctherm_oc_irq_chip_data {
+@@ -638,10 +642,9 @@ static void thermal_irq_set_bits(struct tegra_soctherm *ts, u32 reg, u32 mask)
+ {
+ 	u32 val;
+ 
+-	mutex_lock(&ts->thermctl_lock);
++	lockdep_assert_held(&ts->thermctl_lock);
+ 	val = readl(ts->regs + reg);
+ 	writel(val | mask, ts->regs + reg);
+-	mutex_unlock(&ts->thermctl_lock);
+ }
+ 
+ /*
+@@ -674,26 +677,39 @@ static int soctherm_l0_threshold(struct tegra_thermctl_zone *zone, int temp,
+ static int tegra_thermctl_set_trips(struct thermal_zone_device *tz, int lo, int hi)
+ {
+ 	struct tegra_thermctl_zone *zone = thermal_zone_device_priv(tz);
+-	u32 r;
+-
+-	thermal_irq_set_bits(zone->ts, THERMCTL_INTR_DISABLE,
+-			     zone->sg->thermctl_isr_mask);
+-
+-	r = readl(zone->ts->regs + zone->sg->thermctl_lvl0_offset);
+-	r = REG_SET_MASK(r, THERMCTL_LVL0_CPU0_EN_MASK, 0);
+-	writel(r, zone->ts->regs + zone->sg->thermctl_lvl0_offset);
++	const struct tegra_tsensor_group *sg = zone->sg;
++	struct tegra_soctherm *ts = zone->ts;
++	void __iomem *ctrl = ts->regs + sg->thermctl_lvl0_offset;
++	u32 old, r;
+ 
+ 	lo = soctherm_l0_threshold(zone, lo, false);
+ 	hi = soctherm_l0_threshold(zone, hi, true);
+ 	dev_dbg(zone->dev, "%s hi:%d, lo:%d\n", __func__, hi, lo);
+ 
+-	r = REG_SET_MASK(r, zone->sg->thermctl_lvl0_up_thresh_mask, hi);
+-	r = REG_SET_MASK(r, zone->sg->thermctl_lvl0_dn_thresh_mask, lo);
+-	r = REG_SET_MASK(r, THERMCTL_LVL0_CPU0_EN_MASK, 1);
+-	writel(r, zone->ts->regs + zone->sg->thermctl_lvl0_offset);
++	guard(mutex)(&ts->thermctl_lock);
++	ts->l0_pending &= ~sg->thermctl_isr_mask;
++	thermal_irq_set_bits(ts, THERMCTL_INTR_DISABLE, sg->thermctl_isr_mask);
++
++	old = readl(ctrl);
++	writel(old & ~THERMCTL_LVL0_CPU0_EN_MASK, ctrl);
++	if (ts->soc->rearm_l0) {
++		/* Do not charge a stale event against the new window. */
++		u32 stale = readl(ts->regs + THERMCTL_INTR_STATUS) & sg->thermctl_isr_mask;
++
++		if (stale)
++			writel(stale, ts->regs + THERMCTL_INTR_STATUS);
++	}
++
++	r = REG_SET_MASK(old, sg->thermctl_lvl0_up_thresh_mask, hi);
++	r = REG_SET_MASK(r, sg->thermctl_lvl0_dn_thresh_mask, lo);
++	r |= THERMCTL_LVL0_CPU0_EN_MASK;
++	writel(r, ctrl);
++
++	/* Different software trips can encode the same hardware window. */
++	if (ts->soc->rearm_l0 && old != r)
++		ts->l0_retry |= sg->thermctl_isr_mask;
+ 
+-	thermal_irq_set_bits(zone->ts, THERMCTL_INTR_ENABLE,
+-			     zone->sg->thermctl_isr_mask);
++	thermal_irq_set_bits(ts, THERMCTL_INTR_ENABLE, sg->thermctl_isr_mask);
+ 
+ 	return 0;
+ }
+@@ -814,6 +830,52 @@ static int tegra_soctherm_set_hwtrips(struct device *dev,
+ 	return 0;
+ }
+ 
++/*
++ * Tegra124 can miss the next excursion in the same direction if the
++ * temperature returned inside the window before the core sampled it.
++ * Only retry a group that was acknowledged and has not been reprogrammed.
++ */
++static void soctherm_rearm_l0(struct tegra_soctherm *ts,
++			       const struct tegra_tsensor_group *sg)
++{
++	void __iomem *ctrl = ts->regs + sg->thermctl_lvl0_offset;
++	u32 mask = sg->thermctl_isr_mask;
++	int sign = ts->soc->bptt - 1;
++	int grain = ts->soc->thresh_grain;
++	int temp, lo, hi;
++	u32 raw, r;
++
++	lockdep_assert_held(&ts->thermctl_lock);
++	if (!(ts->l0_pending & mask))
++		return;
++
++	if ((readl(ts->regs + THERMCTL_INTR_ENABLE) & mask) != mask)
++		return;
++
++	r = readl(ctrl);
++	if (!(r & THERMCTL_LVL0_CPU0_EN_MASK))
++		return;
++
++	lo = sign_extend32(REG_GET_MASK(r, sg->thermctl_lvl0_dn_thresh_mask), sign);
++	hi = sign_extend32(REG_GET_MASK(r, sg->thermctl_lvl0_up_thresh_mask), sign);
++	raw = readl(ts->regs + sg->sensor_temp_offset);
++	temp = translate_temp(REG_GET_MASK(raw, sg->sensor_temp_mask));
++	if (temp < lo * grain || temp > hi * grain)
++		return;
++
++	if (readl(ts->regs + THERMCTL_INTR_STATUS) & mask)
++		return;
++
++	r = readl(ctrl);
++	if ((r & THERMCTL_LVL0_CPU0_STATUS_MASK) != THERMCTL_LVL0_STATUS_IN)
++		return;
++
++	/* A racing crossing can trigger another IRQ. Never retry that write. */
++	ts->l0_pending &= ~mask;
++	ts->l0_retry &= ~mask;
++	writel(r, ctrl);
++}
++
+ /**
+  * soctherm_thermal_isr_thread() - Handles a thermal interrupt request
+  * @irq:       The interrupt number being requested; not used
+@@ -835,6 +897,7 @@ static irqreturn_t soctherm_thermal_isr_thread(int irq, void *dev_id)
+ 	struct thermal_zone_device *tz;
+ 	u32 st, ex = 0, cp = 0, gp = 0, pl = 0, me = 0;
+ 
++	mutex_lock(&ts->thermctl_lock);
+ 	st = readl(ts->regs + THERMCTL_INTR_STATUS);
+ 
+ 	/* Keep unhandled levels masked without silencing level 0. */
+@@ -856,8 +919,12 @@ static irqreturn_t soctherm_thermal_isr_thread(int irq, void *dev_id)
+ 	me |= st & TH_INTR_MU0_MASK;
+ 
+ 	ex |= cp | gp | pl | me;
+-	if (ex) {
++	ts->l0_pending = ex & ts->l0_retry;
++	if (ex)
+ 		writel(ex, ts->regs + THERMCTL_INTR_STATUS);
++	mutex_unlock(&ts->thermctl_lock);
++
++	if (ex) {
+ 		st &= ~ex;
+ 
+ 		if (cp) {
+@@ -883,6 +950,15 @@ static irqreturn_t soctherm_thermal_isr_thread(int irq, void *dev_id)
+ 			thermal_zone_device_update(tz,
+ 						   THERMAL_EVENT_UNSPECIFIED);
+ 		}
++
++		if (ts->soc->rearm_l0) {
++			unsigned int i;
++
++			guard(mutex)(&ts->thermctl_lock);
++			for (i = 0; i < ts->soc->num_ttgs; i++)
++				soctherm_rearm_l0(ts, ts->soc->ttgs[i]);
++			ts->l0_pending = 0;
++		}
+ 	}
+ 
+ 	/* deliberately ignore expected interrupts NOT handled in SW */
+@@ -1474,6 +1550,12 @@ static int soctherm_clk_enable(struct platform_device *pdev, bool enable)
+ 	if (!tegra->clock_soctherm || !tegra->clock_tsensor)
+ 		return -EINVAL;
+ 
++	/* No acknowledged event or retry can survive a controller reset. */
++	scoped_guard(mutex, &tegra->thermctl_lock) {
++		tegra->l0_pending = 0;
++		tegra->l0_retry = 0;
++	}
++
+ 	reset_control_assert(tegra->reset);
+ 
+ 	if (enable) {
+diff --git a/drivers/thermal/tegra/soctherm.h b/drivers/thermal/tegra/soctherm.h
+index aaba167..6f28968 100644
+--- a/drivers/thermal/tegra/soctherm.h
++++ b/drivers/thermal/tegra/soctherm.h
+@@ -133,6 +133,8 @@ struct tegra_soctherm_soc {
+ 	const int thresh_grain;
+ 	/* Sensor step in mC for strict level zero comparisons, zero if unknown. */
+ 	const int l0_strict_step;
++	/* Rewriting an enabled level zero resets the comparator. */
++	bool rearm_l0;
+ 	const unsigned int bptt;
+ 	const bool use_ccroc;
+ 	struct tsensor_group_thermtrips *thermtrips;
+diff --git a/drivers/thermal/tegra/tegra124-soctherm.c b/drivers/thermal/tegra/tegra124-soctherm.c
+index 303bc4c..0e7dd0d 100644
+--- a/drivers/thermal/tegra/tegra124-soctherm.c
++++ b/drivers/thermal/tegra/tegra124-soctherm.c
+@@ -219,6 +219,7 @@ const struct tegra_soctherm_soc tegra124_soctherm = {
+ 	.tfuse = &tegra124_soctherm_fuse,
+ 	.thresh_grain = TEGRA124_THRESH_GRAIN,
+ 	.l0_strict_step = 500,
++	.rearm_l0 = true,
+ 	.bptt = TEGRA124_BPTT,
+ 	.use_ccroc = false,
+ };
