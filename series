@@ -13,6 +13,8 @@ patches/usb-vbus/0003-arm-tegra-mocha-pmu-vbus.patch
 patches/dual-dsi/0001-drm-tegra-ganged-panel-probe.patch
 patches/dual-dsi/0002-host1x-tegra124-dsi-pad-calibration.patch
 
+patches/dsi-read/0001-drm-tegra-dsi-short-response.patch
+
 patches/sharp-panel/0001-drm-panel-sharp-lq079-power-sequence.patch
 
 patches/lp855x-backlight/0001-backlight-lp855x-register-readback.patch
