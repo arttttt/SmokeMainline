@@ -239,6 +239,7 @@ static string install_error(UpdateIssue issue, const Battery &battery) {
     case UpdateIssue::changed: return _("updates.changed");
     case UpdateIssue::package: return _("updates.package");
     case UpdateIssue::incompatible: return _("updates.incompatible");
+    case UpdateIssue::boot_layout: return _("updates.boot_layout");
     case UpdateIssue::busy: return _("updates.busy");
     case UpdateIssue::reboot: return _("reboot.failed");
     case UpdateIssue::denied: return _("updates.denied");

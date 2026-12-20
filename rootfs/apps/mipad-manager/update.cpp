@@ -2,6 +2,7 @@
 // Only the desktop user contacts GitHub. The privileged helper receives
 // a signed manifest followed by the asset on stdin, never a user path.
 #include "system.hpp"
+#include "boot.hpp"
 #include <archive.h>
 #include <archive_entry.h>
 #include <curl/curl.h>
@@ -416,6 +417,9 @@ static void verify_asset(const Release &r, const fs::path &dir) {
     }
 }
 static fs::path boot_partition(const fs::path &image) {
+    require(!fs::exists("/proc/device-tree/chosen/k0,boot-result") &&
+            !fs::exists("/proc/device-tree/chosen/k0,signed-plan") &&
+            !fs::exists("/etc/smokemainline/k0"), "kernel layout", UpdateIssue::boot_layout);
     fs::path found;
     for (const auto &dev : fs::directory_iterator("/sys/class/block")) {
         auto name = dev.path().filename().string();
@@ -429,10 +433,14 @@ static fs::path boot_partition(const fs::path &image) {
             found = fs::path("/dev") / name;
             require(fs::is_block_file(found) && line(dev.path() / "ro") == "0" &&
                     std::stoull(line(dev.path() / "size")) * 512 >= fs::file_size(image),
-                    "boot partition");
+                    "boot partition", UpdateIssue::boot_layout);
         }
     }
     require(!found.empty(), "no LNX");
+    std::ifstream current(found, std::ios::binary);
+    std::ifstream incoming(image, std::ios::binary);
+    require(standalone_boot(current) && standalone_boot(incoming),
+            "expected standalone kernels", UpdateIssue::boot_layout);
     return found;
 }
 static void install(const Release &r, const fs::path &dir) {
@@ -516,6 +524,7 @@ static void stage(const string &id) {
         }
         if (id != "system") unpack(r, dir);
         inspect(r, dir);
+        if (id == "kernel") boot_partition(dir / "boot.img");
         require(save(dir / "latest.json", header) && save(dir / "component", id), "pending metadata");
         fs::remove_all(pending);
         fs::rename(dir, pending);

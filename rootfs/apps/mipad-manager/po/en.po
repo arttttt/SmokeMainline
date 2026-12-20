@@ -146,6 +146,9 @@ msgstr "The selected version is no longer available for installation. Check for 
 msgid "updates.package"
 msgstr "Debian could not process the update package. Check for unfinished package installations."
 
+msgid "updates.boot_layout"
+msgstr "This kernel package requires a standalone Linux image in LNX. The current boot layout cannot be updated with this package."
+
 msgid "updates.incompatible"
 msgstr "This update requires a different kernel or Mesa version. Check the other updates first."
 
