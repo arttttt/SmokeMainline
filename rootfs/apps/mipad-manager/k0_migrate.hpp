@@ -184,6 +184,23 @@ inline void migrate(const string &bundle, const path &work, bool offline, Update
             consent.clear();
         } else check(saved == snapshot, "changed before migration");
     }
+    auto app = partition("APP");
+    auto scratch = work / "prepared.img";
+    if (before.action == "repair") {
+        // A dirty superblock says nothing about occupancy. Inspect the
+        // repaired copy before offering a repair, including lost+found.
+        if (consent == approval("erase", before.identity, before.state, source)) {
+            before.action = "erase";
+        } else if (offline || consent.empty()) {
+            issue = UpdateIssue::space;
+            check(fs::space(dir).available >= app_bytes + (128 << 20), "APP repair space");
+            issue = UpdateIssue::k0_app;
+            File src(device(app), O_RDONLY | O_EXCL);
+            check_node(app, src);
+            prepare_image(scratch, src, before);
+            if (!empty_image(scratch, issue)) before.action = "erase";
+        }
+    }
     if (!before.action.empty()) {
         auto proof = before.token(source);
         if (!offline && consent.empty()) {
@@ -194,10 +211,6 @@ inline void migrate(const string &bundle, const path &work, bool offline, Update
         }
         issue = UpdateIssue::changed;
         check(consent == proof, "APP confirmation expired");
-        if (before.action == "repair") {
-            issue = UpdateIssue::space;
-            check(fs::space(dir).available >= app_bytes + (128 << 20), "APP repair space");
-        }
     } else {
         issue = UpdateIssue::changed;
         check(consent.empty(), "unexpected APP confirmation");
@@ -208,13 +221,12 @@ inline void migrate(const string &bundle, const path &work, bool offline, Update
         return;
     }
     auto pin = before.pin;
-    auto app = partition("APP");
-    auto scratch = work / "prepared.img";
-    if (!before.action.empty()) {
+    if (before.action == "erase") {
         issue = UpdateIssue::k0_app;
         File src(device(app), O_RDONLY | O_EXCL);
         check_node(app, src);
         prepare_image(scratch, src, before);
+        check(empty_image(scratch, issue), "unexpected files after format");
     }
     issue = UpdateIssue::k0_backup;
     check_uda_path(backup.parent_path());

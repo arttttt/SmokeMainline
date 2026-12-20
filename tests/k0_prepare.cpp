@@ -10,6 +10,17 @@ int main() try {
     check(mocha_layout(layout, 30777344), "expected Mocha");
     ++layout["APP"].first;
     check(!mocha_layout(layout, 30777344), "foreign GPT");
+    UpdateIssue issue = UpdateIssue::k0_app;
+    fs::create_directories("inspect/lost+found");
+    check(empty_for_install("inspect", issue), "empty lost+found");
+    publish("inspect/lost+found/recovered", "recovered");
+    check(!empty_for_install("inspect", issue), "recovered data mistaken for empty");
+    fs::create_directory("inspect/kernels");
+    publish("inspect/kernels/plan.bin", "unknown");
+    bool blocked = false;
+    try { empty_for_install("inspect", issue); }
+    catch (const std::runtime_error &) { blocked = issue == UpdateIssue::k0_interrupted; }
+    check(blocked, "unknown plan mistaken for Android");
     publish("./old", "Android");
     File source("old", O_RDONLY);
     prepare_image("fresh", source, Assessment{"", "", "", "erase"});

@@ -3,6 +3,7 @@
 #include "k0_device.hpp"
 #include "k0_first.hpp"
 #include "power.hpp"
+#include <linux/loop.h>
 #include <sys/sysmacros.h>
 #include <sys/wait.h>
 
@@ -79,6 +80,56 @@ struct Assessment {
     string token(View source) const { return approval(action, identity, state, source); }
 };
 
+inline bool empty_for_install(const path &root, UpdateIssue &issue) {
+    // Refuse to traverse an untrusted kernels symlink or replace a plan.
+    if (fs::exists(fs::symlink_status(root / "kernels"))) {
+        issue = UpdateIssue::k0_interrupted;
+        check(fs::is_directory(fs::symlink_status(root / "kernels")) &&
+              !fs::exists(fs::symlink_status(root / "kernels/plan.bin")) &&
+              !fs::exists(fs::symlink_status(root / "kernels/plan.bin.new")), "existing k0 plan");
+        issue = UpdateIssue::k0_app;
+    }
+    for (auto &entry : fs::directory_iterator(root)) {
+        if (entry.path().filename() != "lost+found" ||
+            !fs::is_directory(entry.symlink_status()) || !fs::is_empty(entry)) return false;
+    }
+    return true;
+}
+
+// Only the private, checked file is attached. The backing file and loop
+// device are read-only and the kernel releases the mapping on final close.
+inline bool empty_image(const path &image, UpdateIssue &issue) {
+    File src(image, O_RDONLY), control("/dev/loop-control", O_RDWR);
+    int index = ioctl(control.fd, LOOP_CTL_GET_FREE);
+    check(index >= 0, "no free loop device");
+    path node = "/dev/loop" + std::to_string(index);
+    File loop(node, O_RDONLY);
+    struct loop_config cfg{};
+    cfg.fd = src.fd;
+    cfg.info.lo_flags = LO_FLAGS_READ_ONLY | LO_FLAGS_AUTOCLEAR;
+    check(!ioctl(loop.fd, LOOP_CONFIGURE, &cfg), "cannot attach APP copy");
+    auto root = image.parent_path() / "inspect";
+    check(fs::create_directory(root), "APP inspection directory");
+    bool empty;
+    try {
+        check(!mount(node.c_str(), root.c_str(), "ext4",
+                     MS_RDONLY | MS_NODEV | MS_NOSUID | MS_NOEXEC | MS_NOATIME, "noload"),
+              "cannot inspect APP copy");
+        try {
+            empty = empty_for_install(root, issue);
+        } catch (...) {
+            umount2(root.c_str(), MNT_DETACH);
+            throw;
+        }
+        check(!umount(root.c_str()), "APP copy busy");
+    } catch (...) {
+        rmdir(root.c_str());
+        throw;
+    }
+    check(fs::remove(root), "APP inspection cleanup");
+    return empty;
+}
+
 inline Assessment assess(const path &lnx, const File &boot, UpdateIssue &issue) {
     issue = UpdateIssue::k0_layout;
     Assessment result;
@@ -112,13 +163,7 @@ inline Assessment assess(const path &lnx, const File &boot, UpdateIssue &issue) 
     }
     if (!result.pin.empty()) {
         Device inspect(result.pin, false);
-        check(!fs::exists(fs::symlink_status(mountpoint / "kernels/plan.bin")),
-              "existing k0 plan");
-        try {
-            empty_app(mountpoint);
-        } catch (const std::runtime_error &) {
-            result.action = "erase";
-        }
+        if (!empty_for_install(mountpoint, issue)) result.action = "erase";
         if (result.action.empty()) check(fs::space(mountpoint).available >= 21 << 20, "APP space");
         inspect.finish();
     }

@@ -135,7 +135,7 @@ inline void check_pending(const path &dir, const First &package, View bytes, Vie
                           View identity, void (*check_mount)(const path &) = nullptr) {
     directory(dir);
     auto slot = package.slot();
-    std::set<path> dirs{"offline", "offline/kernels", "offline/proofs",
+    std::set<path> dirs{"offline", "offline/inspect", "offline/kernels", "offline/proofs",
                         path("offline/kernels") / slot.folder};
     std::set<path> files{"component", "consent", "snapshot", "initial.k0", "offline/prepared.img"};
     for (auto file : {"zImage", "initramfs.cpio.gz", "board.dtb", "kit.bin"})
