@@ -6,9 +6,10 @@
 struct Copy : k0::Copy {
     using k0::Copy::Copy;
     unsigned step = 0, cut = 0;
-    void write_sector(unsigned i, k0::View bytes) {
-        k0::Copy::write_sector(i, bytes);
+    k0::Pair write_sector(unsigned i, k0::View bytes, const k0::Pair *expected = nullptr) {
+        auto state = k0::Copy::write_sector(i, bytes, expected);
         if (++step == cut) throw std::runtime_error("power loss");
+        return state;
     }
     void plan(k0::View bytes) {
         k0::Copy::plan(bytes);

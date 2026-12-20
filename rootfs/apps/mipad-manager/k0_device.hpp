@@ -56,6 +56,15 @@ inline void root_check(const path &uda) {
           read_text("/etc/smokemainline-release") == "smokemainline-armhf-v1", "expected writable UDA");
 }
 
+// An overmount can hide the modules that the next boot would see.
+inline void check_uda_path(const path &name) {
+    struct statx root{}, entry{};
+    check(!statx(AT_FDCWD, "/", 0, STATX_MNT_ID, &root) &&
+          !statx(AT_FDCWD, name.c_str(), AT_SYMLINK_NOFOLLOW, STATX_MNT_ID | STATX_TYPE, &entry) &&
+          (root.stx_mask & entry.stx_mask & STATX_MNT_ID) && root.stx_mnt_id == entry.stx_mnt_id &&
+          !S_ISLNK(entry.stx_mode), "unexpected UDA mount or link");
+}
+
 struct File {
     int fd;
     File(const path &name, int mode) : fd(open(name.c_str(), mode | O_CLOEXEC | O_NOFOLLOW)) {
@@ -125,12 +134,14 @@ class Device {
         mounted = false;
     }
 public:
-    Tree tree{mountpoint / "kernels", "/usr/lib/modules", proofs};
+    Tree tree{mountpoint / "kernels", "/usr/lib/modules", proofs, check_uda_path};
     explicit Device(bool (*deadline)() = nullptr) : writable(!deadline), in_time(deadline) {
         auto uda = partition("UDA"), lnx = partition("LNX");
         root_check(uda);
         check(app.parent_path() == uda.parent_path() && lnx.parent_path() == uda.parent_path() &&
               read_text(lnx / "ro") == "1", "LNX protection");
+        check_uda_path(tree.modules);
+        check_uda_path(tree.proofs);
         fs::create_directory(mountpoint);
         directory(mountpoint);
         attach();
@@ -150,14 +161,18 @@ public:
         attach();
         return state;
     }
-    void write_sector(unsigned index, View bytes) {
+    Pair write_sector(unsigned index, View bytes, const Pair *expected = nullptr) {
         check(index <= unsigned(writable) && bytes.size() == 512, "k0 state sector");
         detach();
         File media(device(app), O_RDWR | O_EXCL);
-        auto offset = layout(media) + index * (reserve / 2);
+        auto start = layout(media);
+        auto offset = start + index * (reserve / 2);
+        auto pair = [&] { return Pair{media.read(start, 512), media.read(start + reserve / 2, 512)}; };
+        check(writable || (expected && pair() == *expected), "changed k0 attempt");
         check(writable || in_time(), "expired trial");
         check(pwrite(media.fd, bytes.data(), 512, offset) == 512 && !fsync(media.fd) &&
               media.read(offset, 512) == bytes, "k0 durable sector");
+        return pair();
     }
     void plan(View bytes) {
         check(writable && mounted, "k0 publication");

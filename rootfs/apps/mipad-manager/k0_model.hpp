@@ -34,9 +34,11 @@ public:
               pread(fd, state.b.data(), 512, 524288) == 512, "k0 state");
         return state;
     }
-    void write_sector(unsigned index, View bytes) {
+    Pair write_sector(unsigned index, View bytes, const Pair *expected = nullptr) {
+        check(!expected || *expected == read_pair(), "changed k0 attempt");
         check(index <= 1 && bytes.size() == 512 &&
               pwrite(fd, bytes.data(), 512, index * 524288) == 512 && !fsync(fd), "k0 sector");
+        return read_pair();
     }
     void plan(View bytes) { publish(tree.kernels / "plan.bin", bytes); }
 };

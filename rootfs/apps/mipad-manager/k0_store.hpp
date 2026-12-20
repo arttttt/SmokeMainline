@@ -73,6 +73,7 @@ inline void copy_tree(const path &source, const path &dest) {
 
 struct Tree {
     path kernels, modules, proofs;
+    void (*check_mount)(const path &) = nullptr;
 
     string plan() const { return read_file(kernels / "plan.bin", 576); }
 
@@ -92,8 +93,10 @@ struct Tree {
 
         path root = modules / slot.release;
         directory(root);
+        if (check_mount) check_mount(root);
         std::set<string> names, objects;
         for (const auto &entry : fs::recursive_directory_iterator(root)) {
+            if (check_mount) check_mount(entry.path());
             if (fs::is_directory(entry.symlink_status())) continue;
             auto name = entry.path().lexically_relative(root).generic_string();
             check(fs::is_regular_file(entry.symlink_status()) && names.size() < 4096 &&
@@ -112,6 +115,7 @@ struct Tree {
         if (dev) {
             check(matches(index, View(kit).substr(308, 32)), "development modules");
         } else {
+            if (check_mount) check_mount(proofs / slot.release);
             auto proof = read_file(proofs / slot.release, 136);
             check(proof.size() == 136 && signed_record(proof, key) &&
                   proof.substr(0, 72) == string("K0MOD\1\0\0", 8) + slot.hash + digest(index),
@@ -198,8 +202,8 @@ unsigned confirm(Storage &store, View key, const Running &boot, Healthy healthy)
     auto seq = store.tree.verify(Slot(View(plan).substr(320, 192)), key, boot.dev);
     auto accepted = sector(plan, 2);
     check(store.tree.plan() == plan && store.read_pair() == spent && healthy(), "expired or changed trial");
-    store.write_sector(0, accepted);
-    check(store.read_pair() == Pair{accepted, spent.b}, "confirmation readback");
+    auto result = store.write_sector(0, accepted, &spent);
+    check(result == Pair{accepted, spent.b}, "confirmation readback");
     return seq;
 }
 } // namespace k0
