@@ -34,6 +34,28 @@ int main(int argc, char **args) {
         for (int i = 2; i < argc; ++i) std::cout << message_text(args[i]) << '\0';
         return 0;
     }
+    if (argc == 3 && string(args[1]) == "--kernel") {
+        auto file = fs::path(args[2]);
+        auto dir = file.parent_path() / "k0";
+        auto read = [&] { return read_status(file, "dev-build", kernel_restriction("kernel", dir)); };
+        assert(read().available());
+        fs::create_directory(dir);
+        assert(read().state == "restricted");
+        std::ofstream(dir / "profile") << "dev";
+        auto cached = read();
+        assert(cached.state == "development" && !cached.available() && cached.local == "dev-build");
+        assert(cached.version.empty() && cached.changes.empty() && !cached.sequence);
+        for (auto id : {"system", "mesa", "manager"}) assert(!kernel_restriction(id, dir));
+        std::ofstream(dir / "working-only") << "1";
+        assert(read().state == "development");
+        std::ofstream(dir / "profile") << "public";
+        assert(read().state == "restricted");
+        fs::remove(dir / "working-only");
+        assert(read().available());
+        std::ofstream(file) << "[release]\ninstalled=dev-build\nstate=restricted\n";
+        assert(read().state == "unknown");
+        return 0;
+    }
     assert(display_version("kernel", "7.3.9-smoke-f4277af8b3ed") == "7.3.9");
     assert(display_version("kernel", "7.4-rc1-smoke-aaa") == "7.4-rc1");
     assert(display_version("mesa", "26.3.2-0smoke2.3", "2026.12.16.12") == "26.3.2-2026.12.16.12");
@@ -57,6 +79,9 @@ int main(int argc, char **args) {
 ''', text=True, check=True)
 
             catalog.unlink()
+            record.write_text('[release]\ninstalled=dev-build\nstate=available\nsequence=1\n'
+                              'version=public-build\nen=Older release\n')
+            subprocess.run([probe, '--kernel', record], check=True)
             for source, languages in [('en', ['C', 'fr_FR', 'en:ru']), ('ru', ['ru_RU.UTF-8', 'ru:en'])]:
                 compiled = subprocess.check_output(['msgfmt', '-o', '-', app / 'po' / (source + '.po')])
                 messages = gettext.GNUTranslations(io.BytesIO(compiled))._catalog

@@ -192,6 +192,8 @@ static void display_status() {
         unknown |= s.state == "unknown";
         const char *description = s.available() ? _("status.available") :
             s.state == "current" ? _("status.current") :
+            s.state == "development" ? _("status.development") :
+            s.state == "restricted" ? _("status.restricted") :
             s.state == "error" ? _("status.failed") : _("status.unknown");
         auto version = s.local.empty() ? string(_("common.unavailable")) : s.display(components[i], s.local);
         if (i == 0 || i == 1) {

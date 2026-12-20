@@ -103,7 +103,7 @@ static void refresh() {
             releases += string(id) + "-" + std::to_string(s.sequence) + " ";
             if (!names.empty()) names += ", ";
             names += label(id) + " " + s.target(id);
-        } else if (s.state != "current") complete = false;
+        } else if (s.state == "unknown" || s.state == "error") complete = false;
     }
     string next = string(app_id) + (names.empty() ? "" : "-update");
     if (icon_name != next) {

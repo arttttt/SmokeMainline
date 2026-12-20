@@ -313,3 +313,9 @@ msgstr "Resume setup"
 
 msgid "loader.dev"
 msgstr "Development kernel running from APP"
+
+msgid "status.development"
+msgstr "Development build"
+
+msgid "status.restricted"
+msgstr "Kernel updates disabled by k0 configuration"

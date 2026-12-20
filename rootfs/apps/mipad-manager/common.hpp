@@ -105,6 +105,17 @@ inline const PackageStates &package_states() {
     }
     return versions;
 }
+// Public releases cannot replace a development kit or a working-only
+// installation. Check the live policy even when showing cached results.
+inline const char *kernel_restriction(const string &id,
+                                      const fs::path &dir = "/etc/smokemainline/k0") {
+    if (id != "kernel" || !fs::exists(dir)) return nullptr;
+    auto profile = line(dir / "profile");
+    if (profile == "dev") return "development";
+    if (profile != "public" || fs::exists(dir / "working-only")) return "restricted";
+    return nullptr;
+}
+
 inline string installed(const string &id) {
     if (id == "kernel" && fs::exists("/etc/smokemainline/k0"))
         return line("/proc/sys/kernel/osrelease");
@@ -149,9 +160,10 @@ struct Status {
     }
 };
 
-inline Status read_status(const fs::path &path, const string &local) {
+inline Status read_status(const fs::path &path, const string &local, const char *restriction = nullptr) {
     Status s;
     s.local = local;
+    if (restriction) s.state = restriction;
     g_autoptr(GKeyFile) key = g_key_file_new();
     if (s.local.empty() || !g_key_file_load_from_file(key, path.c_str(), G_KEY_FILE_NONE, nullptr))
         return s;
@@ -166,7 +178,11 @@ inline Status read_status(const fs::path &path, const string &local) {
     if (candidate == local) s.local_date = date;
     if (get("installed") != s.local) return s;
     if (s.local_date.empty()) s.local_date = get("installed_date");
-    s.state = get("state");
+    if (restriction) return s;
+    auto state = get("state");
+    // Removing a restriction requires a new check, even on the same kernel.
+    if (state == "development" || state == "restricted") return s;
+    s.state = state;
     s.version = candidate;
     s.date = date;
     s.sequence = g_key_file_get_int64(key, "release", "sequence", nullptr);
@@ -181,7 +197,7 @@ inline Status read_status(const fs::path &path, const string &local) {
 }
 
 inline Status status(const string &id) {
-    return read_status(cache() / (id + ".status"), installed(id));
+    return read_status(cache() / (id + ".status"), installed(id), kernel_restriction(id));
 }
 
 template<void (*callback)()> inline GFileMonitor *watch_checks() {

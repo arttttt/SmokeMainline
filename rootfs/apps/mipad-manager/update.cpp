@@ -198,7 +198,7 @@ static Release verify(const string &envelope, const string &id) {
 }
 static bool app_update(const Release &r) {
     if (r.id != "kernel" || !fs::exists(k0::config)) return false;
-    require(!fs::exists(k0::config / "working-only"), "k0 trials unavailable", UpdateIssue::k0_readonly);
+    require(!kernel_restriction(r.id), "k0 trials unavailable", UpdateIssue::k0_readonly);
     return true;
 }
 static string app_key() {
@@ -224,6 +224,7 @@ static bool later_version(const string &candidate, const string &current) {
     return WEXITSTATUS(rc) == 0;
 }
 static bool newer(const Release &r) {
+    require(!kernel_restriction(r.id), "k0 trials unavailable", UpdateIssue::k0_readonly);
     auto previous = line(data / (r.id + ".sequence"));
     if (!previous.empty() && r.sequence <= std::stol(previous)) return false;
     auto current = installed(r.id);
@@ -310,6 +311,10 @@ static bool save_status(const string &id, const char *state, const Release *rele
 static int check(const string &id) {
     auto catalog = cache() / (id + ".json");
     try {
+        if (auto restriction = kernel_restriction(id)) {
+            require(save_status(id, restriction), "status");
+            return 0;
+        }
         auto close_file = [](FILE *f) { fclose(f); };
         std::unique_ptr<FILE, decltype(close_file)> file(tmpfile(), close_file);
         require(bool(file), "cache");
@@ -349,6 +354,7 @@ static void validate_file(FILE *file, const Asset &r) {
             "asset size or checksum");
 }
 static void fetch(const string &id, long expected) {
+    require(!kernel_restriction(id), "k0 trials unavailable", UpdateIssue::k0_readonly);
     check_ready();
     auto text = line(cache() / (id + ".json"));
     require(!text.empty(), "missing cached manifest", UpdateIssue::changed);
