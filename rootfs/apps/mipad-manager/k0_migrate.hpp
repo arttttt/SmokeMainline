@@ -2,7 +2,8 @@
 #pragma once
 #include "k0_device.hpp"
 #include "k0_first.hpp"
-#include "power.hpp"
+#include "k0_prepare.hpp"
+#include <iostream>
 
 namespace k0 {
 inline const path backup = "/var/lib/mipad-manager/k0-original";
@@ -56,26 +57,6 @@ inline void report_status() {
     fs::permissions(status_file, fs::perms(0644));
 }
 
-inline string initial_layout(const path &lnx) {
-    auto app = partition("APP"), uda = partition("UDA");
-    root_check(uda);
-    check(app.parent_path() == uda.parent_path() && lnx.parent_path() == uda.parent_path(),
-          "partitions on different disks");
-    Partitions bounds;
-    for (auto &[name, node] : std::map<string, path>{{"APP", app}, {"UDA", uda}, {"LNX", lnx}}) {
-        auto start = std::stoull(read_text(node / "start"));
-        auto count = std::stoull(read_text(node / "size"));
-        check(start <= UINT32_MAX && count <= UINT32_MAX, "partition range");
-        bounds.emplace(name, Bounds{start, count});
-    }
-    File media(device(app), O_RDONLY | O_EXCL);
-    check(read_text(app / "ro") == "0", "APP read only");
-    auto pin = app_pin(app, media, bounds, true);
-    if (pin.rfind("app-tail-v1 ", 0) == 0)
-        check(zero(media.read(media.size() - (1 << 20), 1 << 20)), "APP tail occupied");
-    return pin;
-}
-
 // Keep the guard outside the dpkg-owned Manager files. Even an old
 // mipad-offline.service must wait for LNX write protection.
 inline void install_guard(const path &system, const path &files) {
@@ -122,7 +103,7 @@ inline void write_config(const First &package, const string &pin) {
 
 // Run twice under the Manager lock. The offline run cannot reuse a successful
 // check from the desktop session. Only it can open LNX for writing.
-inline void migrate(const string &bundle, const path &work, bool offline, UpdateIssue &issue) {
+inline void migrate(const string &bundle, const path &work, bool offline, UpdateIssue &issue, string consent) {
     issue = UpdateIssue::integrity;
     First package(bundle, release_key());
     issue = UpdateIssue::boot_layout;
@@ -137,30 +118,84 @@ inline void migrate(const string &bundle, const path &work, bool offline, Update
           "unknown kernel release");
     InitialKit working;
     auto image = package.wrap(original, name.release, working);
-    issue = UpdateIssue::k0_app;
-    auto pin = initial_layout(lnx);
-    {
-        Device inspect(pin, false);
-        empty_app(mountpoint);
-        check(fs::space(mountpoint).available >= image.size() + (1 << 20), "insufficient APP space");
-        inspect.finish();
-    }
     issue = UpdateIssue::k0_modules;
     Tree staged{work / "kernels", "/usr/lib/modules", work / "proofs", check_uda_path};
     check_uda_path(staged.modules);
     stage_first(package, working, staged);
-    auto snapshot = hex(digest(original)) + "\n" + pin + "\n" + hex(digest(bundle));
+    auto before = assess(lnx, media, issue);
+    auto source = hex(digest(original)) + hex(digest(bundle));
+    auto snapshot = source + before.identity + before.state;
+    auto dir = work.parent_path();
+    if (offline) {
+        issue = UpdateIssue::changed;
+        consent = read_file(dir / "consent", 128);
+        auto saved = read_file(dir / "snapshot", 1024);
+        if (consent == approval("retry", before.identity, "", source)) {
+            // The desktop could not inspect a mounted APP. This authorizes
+            // only a second inspection and a normal install on an empty APP.
+            check(saved == source + before.identity, "changed before retry");
+            if (!before.action.empty()) {
+                issue = UpdateIssue::k0_retry;
+                check(false, "APP needs explicit preparation");
+            }
+            consent.clear();
+        } else check(saved == snapshot, "changed before migration");
+    }
+    if (!before.action.empty()) {
+        auto proof = before.token(source);
+        if (!offline && consent.empty()) {
+            issue = before.action == "repair" ? UpdateIssue::k0_repair :
+                    before.action == "erase" ? UpdateIssue::k0_erase : UpdateIssue::k0_retry;
+            std::cout << proof << std::flush;
+            check(false, "APP needs confirmation");
+        }
+        issue = UpdateIssue::changed;
+        check(consent == proof, "APP confirmation expired");
+        if (before.action == "repair") {
+            issue = UpdateIssue::space;
+            check(fs::space(dir).available >= app_bytes + (128 << 20), "APP repair space");
+        }
+    } else {
+        issue = UpdateIssue::changed;
+        check(consent.empty(), "unexpected APP confirmation");
+    }
     if (!offline) {
-        publish(work.parent_path() / "snapshot", snapshot);
+        publish(dir / "snapshot", snapshot);
+        publish(dir / "consent", consent);
         return;
     }
-    issue = UpdateIssue::changed;
-    check(read_file(work.parent_path() / "snapshot", 1024) == snapshot, "changed before migration");
+    auto pin = before.pin;
+    auto app = partition("APP");
+    auto scratch = work / "prepared.img";
+    if (!before.action.empty()) {
+        issue = UpdateIssue::k0_app;
+        File src(device(app), O_RDONLY | O_EXCL);
+        check_node(app, src);
+        prepare_image(scratch, src, before);
+    }
     issue = UpdateIssue::k0_backup;
     check_uda_path(backup.parent_path());
     reserve_lnx(backup, original, bundle);
-    // From here, an interrupted operation has an explicit recovery record.
     issue = UpdateIssue::k0_interrupted;
+    if (!before.action.empty()) {
+        File target(device(app), O_RDWR | O_EXCL);
+        check_node(app, target);
+        File prepared(scratch, O_RDONLY);
+        auto expected = app_hash(prepared);
+        check(app_hash(target) == before.state && app_identity(lnx, media) == before.identity &&
+              read_lnx(media) == original, "APP or LNX changed");
+        check(read_battery().readiness() == UpdateIssue::none, "power changed");
+        publish(backup / "preparing", consent + "\n" + before.identity + "\n" + expected);
+        check(app_hash(prepared, target.fd) == expected && app_hash(target) == expected,
+              "APP readback");
+        pin = app_pin(app, target);
+        publish(backup / "prepared", pin);
+    }
+    {
+        Device inspect(pin, false);
+        empty_app(mountpoint);
+        inspect.finish();
+    }
     copy_tree(staged.proofs, proofs);
     {
         Device target(pin, true);
@@ -173,7 +208,13 @@ inline void migrate(const string &bundle, const path &work, bool offline, Update
         verify.tree.verify(package.slot(), package.key, false);
         verify.finish();
     }
-    check(initial_layout(lnx) == pin && read_lnx(media) == original, "layout changed");
+    {
+        File verified(device(app), O_RDONLY | O_EXCL);
+        check_node(app, verified);
+        check(app_identity(lnx, media) == before.identity && app_pin(app, verified) == pin &&
+              zero(verified.read(app_bytes - app_reserve, app_reserve)) &&
+              read_lnx(media) == original, "layout changed");
+    }
     write_config(package, pin);
     sync();
     check(read_battery().readiness() == UpdateIssue::none, "power changed");

@@ -533,16 +533,16 @@ static void install(const Release &r, const fs::path &dir) {
     }
     require(save(data / (r.id + ".sequence"), std::to_string(r.sequence)), "installed release");
 }
-static void migrate_first(const string &bytes, const fs::path &dir, bool offline) {
+static void migrate_first(const string &bytes, const fs::path &dir, bool offline, const string &consent = {}) {
     auto issue = UpdateIssue::integrity;
     try {
-        k0::migrate(bytes, dir / (offline ? "offline" : "preview"), offline, issue);
+        k0::migrate(bytes, dir / (offline ? "offline" : "preview"), offline, issue, consent);
     } catch (const std::exception &e) {
         throw Failure(issue, e.what());
     }
 }
 
-static void stage_first() {
+static void stage_first(const string &consent) {
     device_ready();
     require(!fs::exists(pending), "pending installation", UpdateIssue::pending);
     string bytes(k0::install_limit + 1, 0);
@@ -552,7 +552,7 @@ static void stage_first() {
     fs::remove_all(dir);
     fs::create_directory(dir);
     try {
-        migrate_first(bytes, dir, false);
+        migrate_first(bytes, dir, false, consent);
         fs::remove_all(dir / "preview");
         k0::publish(dir / "initial.k0", bytes);
         k0::publish(dir / "component", "k0");
@@ -569,6 +569,7 @@ static void stage_first() {
 
 static void stage(const string &id) {
     device_ready();
+    require(!fs::exists(pending), "pending installation", UpdateIssue::pending);
     char header[8192];
     require(fgets(header, sizeof(header), stdin) && strchr(header, '\n'), "manifest");
     auto r = verify(header, id);
@@ -605,7 +606,6 @@ static void stage(const string &id) {
         inspect(r, dir);
         if (id == "kernel" && !app_update(r)) boot_partition(dir / "boot.img");
         require(save(dir / "latest.json", header) && save(dir / "component", id), "pending metadata");
-        fs::remove_all(pending);
         fs::rename(dir, pending);
         sync();
         fs::create_symlink(pending, "/system-update");
@@ -726,7 +726,7 @@ int main(int argc, char **argv) try {
         sync();
         command({"/usr/bin/systemctl", "--no-block", "reboot"});
     } else if (mode == "offline" && argc == 2) offline();
-    else if (mode == "stage-k0" && argc == 2) stage_first();
+    else if (mode == "stage-k0" && (argc == 2 || argc == 3)) stage_first(id);
     else if (mode == "stage" && argc == 3) stage(id);
     else return 2;
     return 0;

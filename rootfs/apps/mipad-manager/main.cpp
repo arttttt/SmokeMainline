@@ -243,6 +243,10 @@ static string install_error(UpdateIssue issue, const Battery &battery) {
     case UpdateIssue::package: return _("updates.package");
     case UpdateIssue::incompatible: return _("updates.incompatible");
     case UpdateIssue::k0_kernel: return _("loader.kernel");
+    case UpdateIssue::k0_layout: return _("loader.layout");
+    case UpdateIssue::k0_erase: return _("loader.erase");
+    case UpdateIssue::k0_repair: return _("loader.repair");
+    case UpdateIssue::k0_retry: return _("loader.retry");
     case UpdateIssue::k0_app: return _("loader.app");
     case UpdateIssue::k0_modules: return _("loader.modules");
     case UpdateIssue::k0_backup: return _("loader.backup");
@@ -363,19 +367,63 @@ static void show_updates() {
         if (status(id).state == "unknown") { run(-1); break; }
 }
 
-static void submit_loader(GBytes *bytes) {
+enum class Destination { System, Recovery, Fastboot };
+static void confirm_restart(GtkButton *, gpointer);
+static void submit_loader(GBytes *bytes, const char *approval = nullptr);
+
+static void loader_action(UpdateIssue issue, GBytes *bytes, GBytes *out) {
+    auto message = install_error(issue, read_battery());
+    set(note, message);
+    auto prompt = ADW_ALERT_DIALOG(adw_alert_dialog_new(_("loader.title"), message.c_str()));
+    adw_alert_dialog_add_response(prompt, "cancel", _("action.cancel"));
+    adw_alert_dialog_set_default_response(prompt, "cancel");
+    adw_alert_dialog_set_close_response(prompt, "cancel");
+    if (issue == UpdateIssue::k0_layout || issue == UpdateIssue::k0_interrupted ||
+        issue == UpdateIssue::k0_app) {
+        adw_alert_dialog_add_response(prompt, "recovery", _("reboot.recovery"));
+        adw_alert_dialog_add_response(prompt, "retry", _("loader.recheck"));
+    } else {
+        const char *prefix = issue == UpdateIssue::k0_erase ? "erase-" :
+                             issue == UpdateIssue::k0_repair ? "repair-" : "retry-";
+        gsize length = 0;
+        auto raw = out ? static_cast<const char *>(g_bytes_get_data(out, &length)) : nullptr;
+        if (raw && length == strlen(prefix) + 64 && !memcmp(raw, prefix, strlen(prefix)) &&
+            std::all_of(raw + strlen(prefix), raw + length, [](char c) { return g_ascii_isxdigit(c); })) {
+            g_object_set_data_full(G_OBJECT(prompt), "approval", g_strndup(raw, length), g_free);
+            auto action = issue == UpdateIssue::k0_erase ? _("loader.erase_action") :
+                          issue == UpdateIssue::k0_repair ? _("loader.repair_action") : _("loader.retry_action");
+            adw_alert_dialog_add_response(prompt, "prepare", action);
+            if (issue != UpdateIssue::k0_retry)
+                adw_alert_dialog_set_response_appearance(prompt, "prepare", ADW_RESPONSE_DESTRUCTIVE);
+        }
+    }
+    g_object_set_data_full(G_OBJECT(prompt), "package", g_bytes_ref(bytes),
+                           +[](gpointer data) { g_bytes_unref(static_cast<GBytes *>(data)); });
+    g_signal_connect(prompt, "response", G_CALLBACK(+[](AdwAlertDialog *d, const char *id, gpointer) {
+        auto file = static_cast<GBytes *>(g_object_get_data(G_OBJECT(d), "package"));
+        if (g_str_equal(id, "prepare"))
+            submit_loader(file, static_cast<const char *>(g_object_get_data(G_OBJECT(d), "approval")));
+        if (g_str_equal(id, "retry")) submit_loader(file);
+        if (g_str_equal(id, "recovery")) confirm_restart(nullptr, GINT_TO_POINTER(int(Destination::Recovery)));
+    }), nullptr);
+    adw_dialog_present(ADW_DIALOG(prompt), GTK_WIDGET(window));
+}
+
+static void submit_loader(GBytes *bytes, const char *approval) {
     if (busy) return;
-    auto task = g_subprocess_new(G_SUBPROCESS_FLAGS_STDIN_PIPE, nullptr,
-                                 "/usr/bin/pkexec", helper, "stage-k0", nullptr);
+    auto flags = GSubprocessFlags(G_SUBPROCESS_FLAGS_STDIN_PIPE | G_SUBPROCESS_FLAGS_STDOUT_PIPE);
+    auto task = g_subprocess_new(flags, nullptr, "/usr/bin/pkexec", helper, "stage-k0", approval, nullptr);
     if (!task) { set(note, _("updates.launch_error")); return; }
     busy = true;
     gtk_window_set_deletable(window, false);
     display_status();
     set(note, _("loader.checking"));
     g_subprocess_communicate_async(task, bytes, nullptr,
-        +[](GObject *object, GAsyncResult *result, gpointer) {
+        +[](GObject *object, GAsyncResult *result, gpointer data) {
+            g_autoptr(GBytes) file = static_cast<GBytes *>(data);
+            g_autoptr(GBytes) out = nullptr;
             auto process = G_SUBPROCESS(object);
-            bool ok = g_subprocess_communicate_finish(process, result, nullptr, nullptr, nullptr);
+            bool ok = g_subprocess_communicate_finish(process, result, &out, nullptr, nullptr);
             if (!ok) g_subprocess_wait(process, nullptr, nullptr);
             int code = g_subprocess_get_if_exited(process) ? g_subprocess_get_exit_status(process) : 1;
             g_object_unref(process);
@@ -383,10 +431,15 @@ static void submit_loader(GBytes *bytes) {
             busy = false;
             gtk_window_set_deletable(window, true);
             display_status();
+            auto issue = static_cast<UpdateIssue>(code);
             if (ok && !code) set(note, _("updates.restarting"));
             else if (code == 126) set(note, _("updates.cancelled"));
-            else show_issue(static_cast<UpdateIssue>(code), read_battery());
-        }, nullptr);
+            else if (issue == UpdateIssue::k0_layout || issue == UpdateIssue::k0_interrupted ||
+                     issue == UpdateIssue::k0_app || issue == UpdateIssue::k0_erase ||
+                     issue == UpdateIssue::k0_repair || issue == UpdateIssue::k0_retry)
+                loader_action(issue, file, out);
+            else show_issue(issue, read_battery());
+        }, g_bytes_ref(bytes));
 }
 
 static void choose_loader(GtkButton *, gpointer) {
@@ -528,7 +581,6 @@ static GtkWidget *updates() {
     display_status();
     return page;
 }
-enum class Destination { System, Recovery, Fastboot };
 static void restart_error() {
     auto dialog = ADW_ALERT_DIALOG(adw_alert_dialog_new(_("reboot.failed"), nullptr));
     adw_alert_dialog_add_response(dialog, "close", _("action.close"));

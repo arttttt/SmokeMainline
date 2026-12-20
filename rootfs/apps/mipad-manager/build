@@ -64,7 +64,7 @@ Package: mipad-manager
 Version: $version
 Architecture: armhf
 Maintainer: SmokeMainline <noreply@users.noreply.github.com>
-Depends: libadwaita-1-0 (>= 1.5), libgtk-4-1 (>= 4.12), libstdc++6, libcurl4t64, libssl3t64, libarchive13t64, libjson-glib-1.0-0, libglib2.0-0t64, pkexec, gnome-shell-extension-appindicator
+Depends: e2fsprogs, libadwaita-1-0 (>= 1.5), libgtk-4-1 (>= 4.12), libstdc++6, libcurl4t64, libssl3t64, libarchive13t64, libjson-glib-1.0-0, libglib2.0-0t64, pkexec, gnome-shell-extension-appindicator
 Description: Mi Pad hardware overview and independent SmokeMainline updates
 EOF
 dpkg-deb --root-owner-group -Zxz -z3 --build /pkg /mipad-manager.deb

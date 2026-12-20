@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #pragma once
 #include "k0_store.hpp"
-#include "k0_gpt.hpp"
+#include "k0_layout.hpp"
 #include <linux/fs.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
@@ -97,12 +97,8 @@ inline string app_pin(const path &app, const File &media, const Partitions &part
           size <= length - 33 * 512 - start && size < (uint64_t(1) << 44) &&
           size == std::stoull(read_text(app / "size")) * 512, "APP bounds");
     auto sb = media.read(1024, 512);
-    auto word = [&](size_t i) { return le32(View(sb).substr(i, 4)); };
-    bool full = first && word(4) == size / 4096;
-    check(word(56) == 0x0001ef53 && word(24) == 2 && !word(336) &&
-          (full || word(4) == (size - (1 << 20)) / 4096) && !(word(92) & 4) &&
-          (word(96) & 0x42) == 0x42 && !(word(96) & ~0x22c2) && !(word(100) & 0x200),
-          "unclean APP or no dedicated tail");
+    check(usable_superblock(sb, size, first), "unclean APP or no dedicated tail");
+    bool full = le32(View(sb).substr(4, 4)) == size / 4096;
     auto head = diskfd.read(0, 34 * 512), tail = diskfd.read(length - 33 * 512, 33 * 512);
     if (!partitions.empty()) check_gpt(head, tail, length / 512, partitions);
     return (full ? "app-working-v1 " : "app-tail-v1 ") + std::to_string(start) + " " + std::to_string(size) + " " +
@@ -129,7 +125,7 @@ class Device {
         }
         unsigned long flags = MS_NOSUID | MS_NODEV | MS_NOEXEC;
         if (!writable) flags |= MS_RDONLY;
-        check(!mount(device(app).c_str(), mountpoint.c_str(), "ext4", flags | MS_NOATIME, nullptr),
+        check(!mount(device(app).c_str(), mountpoint.c_str(), "ext4", flags | MS_NOATIME, writable ? nullptr : "noload"),
               "mount APP");
         mounted = true;
     }
