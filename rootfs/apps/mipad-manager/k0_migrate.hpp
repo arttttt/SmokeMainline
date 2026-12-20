@@ -20,15 +20,40 @@ inline bool unmanaged() {
            !fs::exists(chosen.parent_path() / "k0,signed-plan");
 }
 
+inline bool untouched() {
+    for (const auto &file : {config, config.parent_path() / "k0.new", backup, chosen, proofs,
+                             chosen.parent_path() / "k0,signed-plan",
+                             path("/etc/systemd/system/smoke-protect-lnx.service"),
+                             path("/etc/systemd/system/sysinit.target.wants/smoke-protect-lnx.service"),
+                             path("/etc/systemd/system/mipad-offline.service.d/10-protect-lnx.conf")})
+        if (fs::symlink_status(file).type() != fs::file_type::not_found) return false;
+    return true;
+}
+
+inline void restartable(const path &dir, const string &bytes, const path &lnx, const File &media,
+                        const string &original) {
+    check(untouched() && read_text(lnx / "ro") == "0", "first install already started");
+    check_uda_path(dir);
+    First package(bytes, release_key());
+    check_pending(dir, package, bytes, original, app_identity(lnx, media), check_uda_path);
+    check(matches(View(original).substr(0, original_size(original)), package.source), "wrong pending kernel");
+}
+
 inline string inspect_boot() {
     auto lnx = partition("LNX");
     File media(device(lnx), O_RDONLY | O_EXCL);
     auto image = read_lnx(media);
-    if (fs::exists(backup.parent_path() / "pending/initial.k0")) return "interrupted";
+    auto pending = backup.parent_path() / "pending";
     if (unmanaged()) {
         std::istringstream input(image);
         check(standalone_boot(input) && read_text(lnx / "ro") == "0", "ambiguous boot");
         auto hash = hex(digest(View(image).substr(0, original_size(image))));
+        if (fs::exists(pending / "initial.k0")) {
+            try {
+                restartable(pending, read_file(pending / "initial.k0", install_limit), lnx, media, image);
+                return "retry " + hash;
+            } catch (const std::exception &) { return "interrupted"; }
+        }
         std::ifstream result("/var/lib/mipad-manager/result");
         string component, state;
         int code;
@@ -107,7 +132,7 @@ inline void migrate(const string &bundle, const path &work, bool offline, Update
     issue = UpdateIssue::integrity;
     First package(bundle, release_key());
     issue = UpdateIssue::boot_layout;
-    check(unmanaged() && !fs::exists(proofs), "k0 already present or incomplete");
+    check(untouched(), "k0 already present or incomplete");
     auto lnx = partition("LNX");
     check(read_text(lnx / "ro") == "0", "LNX is protected");
     File media(device(lnx), O_EXCL | (offline ? O_RDWR : O_RDONLY));

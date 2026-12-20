@@ -544,10 +544,19 @@ static void migrate_first(const string &bytes, const fs::path &dir, bool offline
 
 static void stage_first(const string &consent) {
     device_ready();
-    require(!fs::exists(pending), "pending installation", UpdateIssue::pending);
     string bytes(k0::install_limit + 1, 0);
     bytes.resize(fread(bytes.data(), 1, bytes.size(), stdin));
     require(feof(stdin) && !ferror(stdin) && bytes.size() <= k0::install_limit, "k0 file");
+    bool retry = fs::exists(fs::symlink_status(pending));
+    if (retry) {
+        try {
+            auto lnx = k0::partition("LNX");
+            k0::File media(k0::device(lnx), O_RDONLY | O_EXCL);
+            k0::restartable(pending, bytes, lnx, media, k0::read_lnx(media));
+        } catch (const std::exception &e) {
+            throw Failure(UpdateIssue::k0_interrupted, e.what());
+        }
+    }
     auto dir = data / "download";
     fs::remove_all(dir);
     fs::create_directory(dir);
@@ -556,7 +565,12 @@ static void stage_first(const string &consent) {
         fs::remove_all(dir / "preview");
         k0::publish(dir / "initial.k0", bytes);
         k0::publish(dir / "component", "k0");
-        fs::rename(dir, pending);
+        if (retry) {
+            require(!renameat2(AT_FDCWD, dir.c_str(), AT_FDCWD, pending.c_str(), RENAME_EXCHANGE),
+                    "pending replacement", UpdateIssue::k0_interrupted);
+            k0::flush(data);
+            fs::remove_all(dir);
+        } else fs::rename(dir, pending);
         k0::flush(data);
         fs::create_symlink(pending, "/system-update");
         sync();

@@ -495,6 +495,7 @@ static GtkWidget *loader_row() {
     string state, version;
     input >> state >> version;
     string message = _("loader.unknown");
+    if (state == "retry") message = _("loader.resume");
     if (state == "plain") message = _("loader.plain");
     if (state == "working") message = version + " · " + _("loader.working");
     if (state == "embedded") message = version + " · " + _("loader.embedded");
@@ -508,10 +509,16 @@ static GtkWidget *loader_row() {
     gtk_label_set_wrap(GTK_LABEL(loader_state), true);
     add(text, loader_state);
     add(row, text);
-    loader_button = gtk_button_new_with_label(_("loader.install"));
+    bool recovery = state != "plain" && state != "error" && state != "retry";
+    auto action = recovery ? _("reboot.recovery") :
+                  state == "retry" ? _("loader.resume_action") : _("loader.install");
+    loader_button = gtk_button_new_with_label(action);
     gtk_widget_set_valign(loader_button, GTK_ALIGN_CENTER);
-    gtk_widget_set_visible(loader_button, state == "plain" || state == "error");
-    g_signal_connect(loader_button, "clicked", G_CALLBACK(choose_loader), nullptr);
+    gtk_widget_set_visible(loader_button, state != "working");
+    if (recovery)
+        g_signal_connect(loader_button, "clicked", G_CALLBACK(confirm_restart),
+                         GINT_TO_POINTER(int(Destination::Recovery)));
+    else g_signal_connect(loader_button, "clicked", G_CALLBACK(choose_loader), nullptr);
     add(row, loader_button);
     return row;
 }

@@ -255,7 +255,7 @@ msgid "loader.unknown"
 msgstr "Could not verify the boot partition. Installation is disabled."
 
 msgid "loader.interrupted"
-msgstr "Installation was interrupted. Check LNX and its backup before retrying."
+msgstr "Check APP and LNX in OrangeFox. If present, verify LNX.img against LNX.sha256 in /var/lib/mipad-manager/k0-original on Debian before restoring."
 
 msgid "loader.invalid"
 msgstr "Choose a signed SmokeMainline .k0 installer for this kernel."
@@ -304,3 +304,9 @@ msgstr "Check APP on restart"
 
 msgid "loader.recheck"
 msgstr "Check again"
+
+msgid "loader.resume"
+msgstr "Setup stopped before writing APP or LNX. Select the same .k0 file to repeat all checks and confirm any changes again."
+
+msgid "loader.resume_action"
+msgstr "Resume setup"

@@ -255,7 +255,7 @@ msgid "loader.unknown"
 msgstr "Не удалось проверить загрузочный раздел. Установка недоступна."
 
 msgid "loader.interrupted"
-msgstr "Установка прервалась. Проверьте LNX и резервную копию перед повторной попыткой."
+msgstr "Проверьте APP и LNX в OrangeFox. Если в Debian есть копия в /var/lib/mipad-manager/k0-original, сверьте LNX.img с LNX.sha256 перед восстановлением."
 
 msgid "loader.invalid"
 msgstr "Выберите подписанный файл установки SmokeMainline .k0 для этого ядра."
@@ -304,3 +304,9 @@ msgstr "Проверить APP при перезагрузке"
 
 msgid "loader.recheck"
 msgstr "Проверить ещё раз"
+
+msgid "loader.resume"
+msgstr "Установка прервалась до записи APP и LNX. Выберите тот же файл .k0, чтобы повторить проверки и заново подтвердить изменения."
+
+msgid "loader.resume_action"
+msgstr "Продолжить установку"

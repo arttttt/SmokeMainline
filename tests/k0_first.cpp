@@ -50,6 +50,27 @@ int main(int argc, char **args) try {
     check(image == read_file(root / "expected", 20 << 20), "fallback differs from host");
     Tree stage{root / "stage/kernels", root / "current/UDA/usr/lib/modules", root / "stage/proofs"};
     stage_first(first, working, stage);
+    auto pending = root / "pending";
+    fs::create_directory(pending);
+    auto retry = [&] { check_pending(pending, first, bytes, old, "device"); };
+    auto snapshot = hex(digest(old)) + hex(digest(bytes)) + "device";
+    for (auto &item : std::map<string,string>{{"component","k0"}, {"snapshot",snapshot},
+                                              {"consent",""}, {"initial.k0",bytes}}) {
+        reject(retry);
+        publish(pending / item.first, item.second);
+    }
+    retry();
+    reject([&] { check_pending(pending, first, bytes, old, "other"); });
+    reject([&] { check_pending(pending, first, bytes, old + "changed", "device"); });
+    fs::create_directories(pending / "offline/kernels" / first.slot().folder);
+    publish(pending / "offline/kernels" / first.slot().folder / "zImage.new", "cut");
+    retry();
+    publish(pending / "unrelated", "do not replace");
+    reject(retry);
+    fs::remove(pending / "unrelated");
+    fs::create_symlink(root / "old", pending / "offline/prepared.img");
+    reject(retry);
+    check(read_file(root / "old", old.size()) == old, "foreign pending target");
     auto backup = root / "backup";
     reserve_lnx(backup, old, bytes);
     reject([&] { reserve_lnx(backup, old, bytes); });

@@ -128,6 +128,38 @@ inline void reserve_lnx(const path &backup, View bytes, View bundle) {
     check(read_file(backup / "LNX.img", bytes.size()) == bytes, "LNX backup verification");
 }
 
+// A pending directory may belong to another component. Accept only the
+// exact bundle and files produced by this version, including interrupted
+// offline staging. The caller also checks that no persistent work began.
+inline void check_pending(const path &dir, const First &package, View bytes, View original,
+                          View identity, void (*check_mount)(const path &) = nullptr) {
+    directory(dir);
+    auto slot = package.slot();
+    std::set<path> dirs{"offline", "offline/kernels", "offline/proofs",
+                        path("offline/kernels") / slot.folder};
+    std::set<path> files{"component", "consent", "snapshot", "initial.k0", "offline/prepared.img"};
+    for (auto file : {"zImage", "initramfs.cpio.gz", "board.dtb", "kit.bin"})
+        files.insert(path("offline/kernels") / slot.folder / file);
+    files.insert("offline/kernels/plan.bin");
+    files.insert(path("offline/proofs") / slot.release);
+    for (auto &entry : fs::recursive_directory_iterator(dir)) {
+        auto name = entry.path().lexically_relative(dir);
+        if (check_mount) check_mount(entry.path());
+        if (fs::is_directory(entry.symlink_status())) check(dirs.count(name), "foreign pending directory");
+        else {
+            check(fs::is_regular_file(entry.symlink_status()) && fs::hard_link_count(entry.path()) == 1,
+                  "foreign pending link");
+            if (name.extension() == ".new" && *name.begin() == "offline") name.replace_extension();
+            check(files.count(name), "foreign pending file");
+        }
+    }
+    auto snapshot = read_file(dir / "snapshot", 1024);
+    check(read_file(dir / "component", 2) == "k0" &&
+          read_file(dir / "initial.k0", install_limit) == bytes &&
+          snapshot.rfind(hex(digest(original)) + hex(digest(bytes)) + string(identity), 0) == 0 &&
+          read_file(dir / "consent", 128).size() <= 128, "unrelated pending operation");
+}
+
 inline string first_status(const First &package, View lnx, View report, View running) {
     if (lnx.size() < 2048 || !matches(lnx.substr(0, original_size(lnx)), package.target))
         return "interrupted";
