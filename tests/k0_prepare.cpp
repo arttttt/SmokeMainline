@@ -51,6 +51,24 @@ int main() try {
     File repaired("repair", O_RDONLY);
     check(app_hash(image) == changed && usable_superblock(repaired.read(1024,512), app_bytes),
           "repair touched source");
+    fs::create_directories("pending/offline");
+    reserve_lnx("pending/offline/reserve", "original", "package");
+    fs::rename("repair", "pending/offline/reserve/APP.img");
+    auto commit = [&](Battery (*battery)()) {
+        commit_reserve("pending/offline", "./backup", issue, battery);
+    };
+    try { commit([] { return Battery{12, false, false}; }); }
+    catch (const std::runtime_error &) {}
+    check(issue == UpdateIssue::low && !fs::exists("backup"), "low battery blocked retry");
+    fs::create_directory("backup");
+    auto ready = [] { return Battery{60, false, false}; };
+    try { commit(ready); } catch (const std::runtime_error &) {}
+    check(issue == UpdateIssue::k0_backup && fs::is_empty("backup"), "overwrote prior backup");
+    fs::remove("backup");
+    commit(ready);
+    fs::remove_all("pending");
+    check(issue == UpdateIssue::k0_interrupted && read_file("backup/LNX.img", 8) == "original" &&
+          app_hash(File("backup/APP.img", O_RDONLY)) == app_hash(repaired), "lost recovery files");
     auto written = app_hash(repaired, image.fd);
     check(written == app_hash(image),
           "readback");

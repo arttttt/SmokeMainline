@@ -175,6 +175,24 @@ inline Assessment assess(const path &lnx, const File &boot, UpdateIssue &issue) 
     return result;
 }
 
+// Only this rename makes a first installation non-restartable. A failure
+// before it leaves disposable files under pending. After it, even a failed
+// raw write leaves a complete, verified source outside offline cleanup.
+inline void commit_reserve(const path &work, const path &backup, UpdateIssue &issue,
+                           Battery (*battery)()) {
+    auto reserve = work / "reserve";
+    flush(reserve);
+    flush(work);
+    issue = battery().readiness();
+    check(issue == UpdateIssue::none, "power changed");
+    issue = UpdateIssue::k0_backup;
+    check(!renameat2(AT_FDCWD, reserve.c_str(), AT_FDCWD, backup.c_str(), RENAME_NOREPLACE),
+          "cannot publish original LNX");
+    issue = UpdateIssue::k0_interrupted;
+    flush(backup.parent_path());
+    flush(work);
+}
+
 // Never run a formatter on a live partition. Build or repair a private file
 // on UDA, verify it, then use the already checked exclusive APP descriptor.
 inline void prepare_image(const path &image, const File &src, const Assessment &before) {

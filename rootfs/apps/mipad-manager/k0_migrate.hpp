@@ -230,17 +230,28 @@ inline void migrate(const string &bundle, const path &work, bool offline, Update
     }
     issue = UpdateIssue::k0_backup;
     check_uda_path(backup.parent_path());
-    reserve_lnx(backup, original, bundle);
-    issue = UpdateIssue::k0_interrupted;
+    auto reserve = work / "reserve";
+    reserve_lnx(reserve, original, bundle);
+    auto commit = [&] {
+        issue = UpdateIssue::changed;
+        check(app_identity(lnx, media) == before.identity && read_lnx(media) == original &&
+              untouched(), "layout or LNX changed");
+        issue = UpdateIssue::k0_backup;
+        commit_reserve(work, backup, issue, [] { return read_battery(); });
+    };
+    issue = UpdateIssue::k0_app;
     if (!before.action.empty()) {
         File target(device(app), O_RDWR | O_EXCL);
         check_node(app, target);
         File prepared(scratch, O_RDONLY);
         auto expected = app_hash(prepared);
-        check(app_hash(target) == before.state && app_identity(lnx, media) == before.identity &&
-              read_lnx(media) == original, "APP or LNX changed");
-        check(read_battery().readiness() == UpdateIssue::none, "power changed");
-        publish(backup / "preparing", consent + "\n" + before.identity + "\n" + expected);
+        issue = UpdateIssue::changed;
+        check(app_hash(target) == before.state, "APP changed");
+        issue = UpdateIssue::k0_backup;
+        flush(scratch);
+        fs::rename(scratch, reserve / "APP.img");
+        publish(reserve / "preparing", consent + "\n" + before.identity + "\n" + expected);
+        commit();
         check(app_hash(prepared, target.fd) == expected && app_hash(target) == expected,
               "APP readback");
         pin = app_pin(app, target);
@@ -250,6 +261,14 @@ inline void migrate(const string &bundle, const path &work, bool offline, Update
         Device inspect(pin, false);
         empty_app(mountpoint);
         inspect.finish();
+    }
+    if (before.action.empty()) {
+        File target(device(app), O_RDWR | O_EXCL);
+        check_node(app, target);
+        issue = UpdateIssue::changed;
+        check(app_pin(app, target) == pin && zero(target.read(app_bytes - app_reserve, app_reserve)),
+              "APP layout or attempt records changed");
+        commit();
     }
     copy_tree(staged.proofs, proofs);
     {
@@ -283,5 +302,9 @@ inline void migrate(const string &bundle, const path &work, bool offline, Update
           actual == 1 && read_text(lnx / "ro") == "1", "LNX protection");
     check(written == ssize_t(image.size()) && !synced &&
           media.read(0, image.size()) == image, "LNX installation");
+    if (!before.action.empty()) {
+        fs::remove(backup / "APP.img");
+        flush(backup);
+    }
 }
 } // namespace k0

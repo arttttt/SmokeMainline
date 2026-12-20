@@ -65,6 +65,15 @@ int main(int argc, char **args) try {
     fs::create_directories(pending / "offline/kernels" / first.slot().folder);
     publish(pending / "offline/kernels" / first.slot().folder / "zImage.new", "cut");
     retry();
+    auto reserve = pending / "offline/reserve";
+    fs::create_directory(reserve);
+    for (auto name : {"LNX.img.new", "LNX.sha256", "installer.k0", "APP.img", "preparing.new"}) {
+        publish(reserve / name, "cut");
+        retry();
+    }
+    publish(reserve / "unrelated", "do not replace");
+    reject(retry);
+    fs::remove(reserve / "unrelated");
     publish(pending / "unrelated", "do not replace");
     reject(retry);
     fs::remove(pending / "unrelated");
