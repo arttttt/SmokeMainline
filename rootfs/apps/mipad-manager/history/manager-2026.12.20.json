@@ -1,0 +1,12 @@
+{
+  "en": [
+    "Open Updates to check the boot status and install k0 from a signed local .k0 file that matches your kernel. Updating MiPad Manager alone leaves your bootloader and kernel unchanged.",
+    "The first installation requires a prepared, empty APP partition. If APP contains files, the installer stops without erasing them.",
+    "After installation, Manager shows whether the tablet started from APP or used the emergency kernel in LNX."
+  ],
+  "ru": [
+    "В разделе «Обновления» можно проверить состояние загрузки и установить k0 из подписанного локального файла .k0 для вашей сборки ядра. Само обновление MiPad Manager не меняет загрузчик и ядро.",
+    "Для первой установки нужен подготовленный пустой раздел APP. Если в нём есть файлы, установщик остановится и сохранит их.",
+    "После установки Manager показывает, загрузилось ли ядро из APP или планшет запустил аварийное ядро из LNX."
+  ]
+}
