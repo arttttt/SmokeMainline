@@ -1,0 +1,357 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] thermal: tegra124: Verify SoCTHERM configuration before CPU handoff
+
+A valid temperature and the global enable bit do not establish that
+the hardware trips and throttle vectors survived a restore. Check
+the programmed sensor settings, calibration, shutdown thresholds
+and bound HOT levels before switching the CPU back to SoCTHERM.
+
+Derive the expected fields from the active configuration. Account for
+the shared GPU and memory threshold and allow a higher priority
+ceiling. Remember which groups had hardware cooling at probe so a
+lost binding cannot pass as an intentionally unmapped HOT trip.
+
+On mismatch leave the CPU skipper under software control and the
+CPUFreq fallback in place. Only verify when a handoff is pending.
+
+Assisted-by: LLM
+---
+diff --git a/drivers/thermal/tegra/soctherm.c b/drivers/thermal/tegra/soctherm.c
+index 530b5d4..8b8aa2a 100644
+--- a/drivers/thermal/tegra/soctherm.c
++++ b/drivers/thermal/tegra/soctherm.c
+@@ -40,8 +40,9 @@
+ #include "soctherm.h"
+ 
+ #define SENSOR_CONFIG0				0
+ #define SENSOR_CONFIG0_STOP			BIT(0)
++#define SENSOR_CONFIG0_RO_SEL			BIT(1)
+ #define SENSOR_CONFIG0_CPTR_OVER		BIT(2)
+ #define SENSOR_CONFIG0_OVER			BIT(3)
+ #define SENSOR_CONFIG0_TCALC_OVER		BIT(4)
+ #define SENSOR_CONFIG0_TALL_MASK		(0xfffff << 8)
+@@ -346,8 +347,10 @@ struct tegra_soctherm {
+ 	bool clocks_enabled;
+ 	bool tsensors_pending;
+ 	u32 missing_samples;
+ 	bool throttle_held;
++	/* Groups with a hardware cooling device at initial setup. */
++	u32 bound_hot;
+ 
+ 	u32 *calib;
+ 	struct thermal_zone_device **thermctl_tzs;
+ 	struct tegra_soctherm_soc *soc;
+@@ -401,8 +404,20 @@ static inline u32 ccroc_readl(struct tegra_soctherm *ts, u32 reg)
+ {
+ 	return readl(ts->ccroc_regs + reg);
+ }
+ 
++static u32 soctherm_config1(const struct tegra_tsensor *sensor)
++{
++	u32 val;
++
++	val  = (sensor->config->tsample - 1) << SENSOR_CONFIG1_TSAMPLE_SHIFT;
++	val |= sensor->config->tiddq_en << SENSOR_CONFIG1_TIDDQ_EN_SHIFT;
++	val |= sensor->config->ten_count << SENSOR_CONFIG1_TEN_COUNT_SHIFT;
++	val |= SENSOR_CONFIG1_TEMP_ENABLE;
++
++	return val;
++}
++
+ static void enable_tsensor(struct tegra_soctherm *tegra, unsigned int i)
+ {
+ 	const struct tegra_tsensor *sensor = &tegra->soc->tsensors[i];
+ 	void __iomem *base = tegra->regs + sensor->base;
+@@ -413,13 +428,9 @@ static void enable_tsensor(struct tegra_soctherm *tegra, unsigned int i)
+ 
+ 	val = sensor->config->tall << SENSOR_CONFIG0_TALL_SHIFT;
+ 	writel(val, base + SENSOR_CONFIG0);
+ 
+-	val  = (sensor->config->tsample - 1) << SENSOR_CONFIG1_TSAMPLE_SHIFT;
+-	val |= sensor->config->tiddq_en << SENSOR_CONFIG1_TIDDQ_EN_SHIFT;
+-	val |= sensor->config->ten_count << SENSOR_CONFIG1_TEN_COUNT_SHIFT;
+-	val |= SENSOR_CONFIG1_TEMP_ENABLE;
+-	writel(val, base + SENSOR_CONFIG1);
++	writel(soctherm_config1(sensor), base + SENSOR_CONFIG1);
+ 
+ 	if (!tegra->soc->defer_tsensors)
+ 		writel(tegra->calib[i], base + SENSOR_CONFIG2);
+ }
+@@ -803,8 +814,38 @@ static const struct thermal_trip *get_hot_trip(struct thermal_zone_device *tz)
+ 
+ 	return trip;
+ }
+ 
++static int soctherm_trip_temp(struct tegra_soctherm *ts,
++			      const struct tegra_tsensor_group *sg,
++			      struct thermal_zone_device *tz)
++{
++	int temp = tsensor_group_thermtrip_get(ts, sg->id);
++
++	if (temp == min_low_temp && thermal_zone_get_crit_temp(tz, &temp))
++		return max_high_temp;
++
++	return temp;
++}
++
++static struct soctherm_throt_cfg *
++soctherm_bound_throttle(struct tegra_soctherm *ts, struct thermal_zone_device *tz,
++			const struct thermal_trip *trip)
++{
++	int i;
++
++	/* Only LIGHT and HEAVY have cooling devices. */
++	for (i = 0; i < THROTTLE_OC1; i++) {
++		struct soctherm_throt_cfg *cfg = &ts->throt_cfgs[i];
++
++		if (cfg->init && cfg->cdev &&
++		    thermal_trip_is_bound_to_cdev(tz, trip, cfg->cdev))
++			return cfg;
++	}
++
++	return NULL;
++}
++
+ /**
+  * tegra_soctherm_set_hwtrips() - set HW trip point from DT data
+  * @dev: struct device * of the SOC_THERM instance
+  * @sg: pointer to the sensor group to set the thermtrip temperature for
+@@ -834,16 +875,11 @@ static int tegra_soctherm_set_hwtrips(struct device *dev,
+ {
+ 	struct tegra_soctherm *ts = dev_get_drvdata(dev);
+ 	const struct thermal_trip *hot_trip;
+ 	struct soctherm_throt_cfg *stc;
+-	int i, temperature, ret;
+-
+-	/* Get thermtrips. If missing, try to get critical trips. */
+-	temperature = tsensor_group_thermtrip_get(ts, sg->id);
+-	if (min_low_temp == temperature)
+-		if (thermal_zone_get_crit_temp(tz, &temperature))
+-			temperature = max_high_temp;
++	int temperature, ret;
+ 
++	temperature = soctherm_trip_temp(ts, sg, tz);
+ 	ret = thermtrip_program(dev, sg, temperature);
+ 	if (ret) {
+ 		dev_err(dev, "thermtrip: %s: error during enable\n", sg->name);
+ 		return ret;
+@@ -858,38 +894,26 @@ static int tegra_soctherm_set_hwtrips(struct device *dev,
+ 			 sg->name);
+ 		return 0;
+ 	}
+ 
+-	temperature = hot_trip->temperature;
+-
+-	for (i = 0; i < THROTTLE_OC1; i++) {
+-		struct thermal_cooling_device *cdev;
+-
+-		if (!ts->throt_cfgs[i].init)
+-			continue;
+-
+-		cdev = ts->throt_cfgs[i].cdev;
+-		if (thermal_trip_is_bound_to_cdev(tz, hot_trip, cdev))
+-			stc = find_throttle_cfg_by_name(ts, cdev->type);
+-		else
+-			continue;
+-
+-		ret = throttrip_program(dev, sg, stc, temperature);
+-		if (ret) {
+-			dev_err(dev, "throttrip: %s: error during enable\n",
+-				sg->name);
+-			return ret;
+-		}
++	stc = soctherm_bound_throttle(ts, tz, hot_trip);
++	if (!stc) {
++		dev_dbg(dev, "throttrip: %s: no bound throttle cdev\n", sg->name);
++		return 0;
++	}
+ 
+-		dev_info(dev,
+-			 "throttrip: will throttle when %s reaches %d mC\n",
+-			 sg->name, temperature);
+-		break;
++	temperature = hot_trip->temperature;
++	ret = throttrip_program(dev, sg, stc, temperature);
++	if (ret) {
++		dev_err(dev, "throttrip: %s: error during enable\n", sg->name);
++		return ret;
+ 	}
+ 
+-	if (i == THROTTLE_SIZE)
+-		dev_info(dev, "throttrip: %s: missing throttle cdev\n",
+-			 sg->name);
++	if (!ts->irqs_suspended)
++		ts->bound_hot |= BIT(sg->id);
++
++	dev_info(dev, "throttrip: will throttle when %s reaches %d mC\n",
++		 sg->name, temperature);
+ 
+ 	return 0;
+ }
+ 
+@@ -2547,8 +2571,153 @@ static int soctherm_hold_throttle(struct tegra_soctherm *ts)
+ 
+ 	return soctherm_throttling(ts) ? -EBUSY : 0;
+ }
+ 
++/* Only compare fields owned by the driver, never live status or reserved bits. */
++static bool soctherm_matches(struct device *dev, u32 offset, u32 mask, u32 expected)
++{
++	struct tegra_soctherm *ts = dev_get_drvdata(dev);
++	u32 actual = readl(ts->regs + offset);
++
++	if (!((actual ^ expected) & mask))
++		return true;
++
++	dev_err(dev, "restore mismatch at %#x: expected %#x, got %#x (mask %#x)\n",
++		offset, expected & mask, actual & mask, mask);
++	return false;
++}
++
++static bool soctherm_verify_throttle(struct device *dev, struct soctherm_throt_cfg *cfg)
++{
++	struct tegra_soctherm *ts = dev_get_drvdata(dev);
++	u8 dividend = THROT_DEPTH_DIVIDEND(cfg->cpu_throt_depth);
++	u32 mask, val, id = cfg->id;
++
++	mask = THROT_PSKIP_CTRL_ENABLE_MASK | THROT_PSKIP_CTRL_DIVIDEND_MASK |
++	       THROT_PSKIP_CTRL_DIVISOR_MASK;
++	val = REG_SET_MASK(THROT_PSKIP_CTRL_ENABLE_MASK, THROT_PSKIP_CTRL_DIVIDEND_MASK,
++			   dividend) | THROT_PSKIP_CTRL_DIVISOR_MASK;
++	if (!soctherm_matches(dev, THROT_PSKIP_CTRL(id, THROTTLE_DEV_CPU), mask, val))
++		return false;
++
++	mask = THROT_PSKIP_RAMP_DURATION_MASK | THROT_PSKIP_RAMP_STEP_MASK;
++	val = REG_SET_MASK(0, THROT_PSKIP_RAMP_DURATION_MASK, 0xff);
++	val = REG_SET_MASK(val, THROT_PSKIP_RAMP_STEP_MASK, 0xf);
++	if (!soctherm_matches(dev, THROT_PSKIP_RAMP(id, THROTTLE_DEV_CPU), mask, val))
++		return false;
++
++	mask = THROT_PSKIP_CTRL_ENABLE_MASK | THROT_PSKIP_CTRL_VECT_GPU_MASK;
++	val = REG_SET_MASK(THROT_PSKIP_CTRL_ENABLE_MASK, THROT_PSKIP_CTRL_VECT_GPU_MASK,
++			   THROT_LEVEL_TO_DEPTH(cfg->gpu_throt_level));
++	if (!soctherm_matches(dev, THROT_PSKIP_CTRL(id, THROTTLE_DEV_GPU), mask, val) ||
++	    !soctherm_matches(dev, THROT_PRIORITY_CTRL(id), THROT_PRIORITY_LITE_PRIO_MASK,
++			      cfg->priority) ||
++	    !soctherm_matches(dev, THROT_DELAY_CTRL(id), U32_MAX, 0))
++		return false;
++
++	/* The priority ceiling is shared with the other vectors. */
++	val = readl(ts->regs + THROT_PRIORITY_LOCK) & THROT_PRIORITY_LOCK_PRIORITY_MASK;
++	if (val < cfg->priority) {
++		dev_err(dev, "%s priority %u exceeds ceiling %u\n", cfg->name, cfg->priority, val);
++		return false;
++	}
++
++	return true;
++}
++
++static bool soctherm_verify_hot(struct device *dev, const struct tegra_tsensor_group *sg,
++				struct thermal_zone_device *tz, u32 *checked)
++{
++	struct tegra_soctherm *ts = dev_get_drvdata(dev);
++	const struct thermal_trip *trip = get_hot_trip(tz);
++	struct soctherm_throt_cfg *cfg = NULL;
++	u32 mask, val, offset;
++	int temp, level;
++
++	if (trip)
++		cfg = soctherm_bound_throttle(ts, tz, trip);
++	if (!cfg) {
++		/* A HOT trip can legitimately have no hardware cooling map. */
++		if (!(ts->bound_hot & BIT(sg->id)))
++			return true;
++
++		dev_err(dev, "%s lost its hardware throttle binding\n", sg->name);
++		return false;
++	}
++
++	if (!(*checked & BIT(cfg->id))) {
++		if (!soctherm_verify_throttle(dev, cfg))
++			return false;
++		*checked |= BIT(cfg->id);
++	}
++
++	temp = enforce_temp_range(dev, trip->temperature) / ts->soc->thresh_grain;
++	level = cfg->id + 1;
++	offset = THERMCTL_LVL_REG(sg->thermctl_lvl0_offset, level);
++	mask = sg->thermctl_lvl0_up_thresh_mask | sg->thermctl_lvl0_dn_thresh_mask |
++	       THERMCTL_LVL0_CPU0_CPU_THROT_MASK | THERMCTL_LVL0_CPU0_GPU_THROT_MASK |
++	       THERMCTL_LVL0_CPU0_EN_MASK;
++	val = REG_SET_MASK(0, sg->thermctl_lvl0_up_thresh_mask, temp);
++	val = REG_SET_MASK(val, sg->thermctl_lvl0_dn_thresh_mask, temp);
++	val = REG_SET_MASK(val, THERMCTL_LVL0_CPU0_CPU_THROT_MASK, level);
++	val = REG_SET_MASK(val, THERMCTL_LVL0_CPU0_GPU_THROT_MASK, level);
++
++	return soctherm_matches(dev, offset, mask, val | THERMCTL_LVL0_CPU0_EN_MASK);
++}
++
++static bool soctherm_verify_restore(struct device *dev)
++{
++	struct tegra_soctherm *ts = dev_get_drvdata(dev);
++	const struct tegra_soctherm_soc *soc = ts->soc;
++	u32 mask = 0, trip = 0, checked = 0;
++	unsigned int i;
++
++	for (i = 0; i < soc->num_tsensors; i++) {
++		const struct tegra_tsensor *sensor = &soc->tsensors[i];
++		u32 base = sensor->base;
++		u32 tall = sensor->config->tall << SENSOR_CONFIG0_TALL_SHIFT;
++
++		if (!soctherm_matches(dev, base + SENSOR_CONFIG0,
++				      SENSOR_CONFIG0_TALL_MASK | SENSOR_CONFIG0_RO_SEL |
++				      SENSOR_CONFIG0_STOP, tall) ||
++		    !soctherm_matches(dev, base + SENSOR_CONFIG1,
++				      SENSOR_CONFIG1_TSAMPLE_MASK | SENSOR_CONFIG1_TIDDQ_EN_MASK |
++				      SENSOR_CONFIG1_TEN_COUNT_MASK | SENSOR_CONFIG1_TEMP_ENABLE,
++				      soctherm_config1(sensor)) ||
++		    !soctherm_matches(dev, base + SENSOR_CONFIG2, U32_MAX, ts->calib[i]))
++			return false;
++	}
++
++	for (i = 0; i < soc->num_ttgs; i++) {
++		const struct tegra_tsensor_group *sg = soc->ttgs[i];
++		struct thermal_zone_device *tz = ts->thermctl_tzs[sg->id];
++		u32 val;
++		int temp;
++
++		val = REG_SET_MASK(0, sg->pdiv_mask, sg->pdiv);
++		if (!soctherm_matches(dev, SENSOR_PDIV, sg->pdiv_mask, val))
++			return false;
++		if (sg->pllx_hotspot_mask) {
++			val = REG_SET_MASK(0, sg->pllx_hotspot_mask, sg->pllx_hotspot_diff);
++			if (!soctherm_matches(dev, SENSOR_HOTSPOT_OFF, sg->pllx_hotspot_mask, val))
++				return false;
++		}
++
++		/* Replay the programming order: GPU and MEM share one threshold. */
++		temp = soctherm_trip_temp(ts, sg, tz);
++		temp = enforce_temp_range(dev, temp) / soc->thresh_grain;
++		mask |= sg->thermtrip_threshold_mask | sg->thermtrip_enable_mask |
++			sg->thermtrip_any_en_mask;
++		trip = REG_SET_MASK(trip, sg->thermtrip_threshold_mask, temp);
++		trip |= sg->thermtrip_enable_mask;
++
++		if (!soctherm_verify_hot(dev, sg, tz, &checked))
++			return false;
++	}
++
++	return soctherm_matches(dev, THERMCTL_THERMTRIP_CTL, mask, trip);
++}
++
+ static int soctherm_restore(struct device *dev)
+ {
+ 	struct platform_device *pdev = to_platform_device(dev);
+ 	struct tegra_soctherm *tegra = platform_get_drvdata(pdev);
+@@ -2589,8 +2758,11 @@ static int soctherm_restore(struct device *dev)
+ 			return err;
+ 		}
+ 	}
+ 
++	if (tegra->throttle_held && !soctherm_verify_restore(dev))
++		return -EIO;
++
+ 	return soctherm_release_throttle(tegra);
+ }
+ 
+ static bool soctherm_keep_running(struct tegra_soctherm *ts)
