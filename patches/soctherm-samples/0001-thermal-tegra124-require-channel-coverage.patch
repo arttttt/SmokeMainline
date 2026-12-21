@@ -1,0 +1,129 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] thermal: tegra124: Check every sensor before CPU handoff
+
+The first valid sensor in a group can let the CPU return to DFLL
+while another member, possibly the hottest one, has no usable
+temperature. A valid PLLX reading alone also says nothing about
+the power state of the GPU.
+
+While the CPU skipper is held, wait for both raw and translated
+samples on every channel within the existing startup timeout.
+Reject overflow and software override. Check the samples again
+after verifying the restored registers and before releasing the
+CPU. Fail through the existing PLLP fallback if coverage is lost.
+
+Keep the probe policy and the retained suspend-to-idle path intact.
+Valid flags alone cannot establish the age of a retained sample.
+
+Assisted-by: LLM
+---
+diff --git a/drivers/thermal/tegra/soctherm.c b/drivers/thermal/tegra/soctherm.c
+index 8b8aa2a..6c84cfa 100644
+--- a/drivers/thermal/tegra/soctherm.c
++++ b/drivers/thermal/tegra/soctherm.c
+@@ -60,10 +60,13 @@
+ /*
+  * SENSOR_CONFIG2 is defined in soctherm.h
+  * because, it will be used by tegra_soctherm_fuse.c
+  */
+ 
++#define SENSOR_TEMP_SW_OVERRIDE			0x1d8
++#define SENSOR_TEMP_SW_OVERRIDE_EN		BIT(0)
++
+ #define SENSOR_STATUS0				0xc
+ #define SENSOR_STATUS0_VALID_MASK		BIT(31)
+ #define SENSOR_STATUS0_CAPTURE_MASK		0xffff
+ 
+ #define SENSOR_STATUS1				0x10
+@@ -454,16 +457,44 @@ static int translate_temp(u16 val)
+ 		t *= -1;
+ 
+ 	return t;
+ }
+ 
++/*
++ * A readable group temperature is not enough to release the CPU skipper.
++ * Any member of a group can be the hottest. A valid PLLX sample alone
++ * cannot establish that the GPU rail is off or its sensor is covered.
++ */
++static u32 soctherm_unready_groups(struct tegra_soctherm *ts)
++{
++	u32 missing = 0;
++	unsigned int i;
++
++	for (i = 0; i < ts->soc->num_tsensors; i++) {
++		const struct tegra_tsensor *sensor = &ts->soc->tsensors[i];
++		void __iomem *base = ts->regs + sensor->base;
++
++		if (!(readl(base + SENSOR_STATUS0) & SENSOR_STATUS0_VALID_MASK) ||
++		    !(readl(base + SENSOR_STATUS1) & SENSOR_STATUS1_TEMP_VALID_MASK) ||
++		    (readl(base + SENSOR_CONFIG0) & (SENSOR_CONFIG0_CPTR_OVER |
++						    SENSOR_CONFIG0_OVER |
++						    SENSOR_CONFIG0_TCALC_OVER)))
++			missing |= BIT(sensor->group->id);
++	}
++
++	return missing;
++}
++
+ static u32 soctherm_missing_samples(struct tegra_soctherm *ts)
+ {
+-	/* A gated GPU can use the PLLX hotspot estimate. */
+ 	u32 missing = GENMASK(TEGRA124_SOCTHERM_SENSOR_NUM - 1, 0);
+ 	unsigned int i;
+ 
++	if (ts->throttle_held)
++		return soctherm_unready_groups(ts);
++
++	/* At probe allow a gated GPU to use the PLLX hotspot estimate. */
+ 	for (i = 0; i < ts->soc->num_tsensors; i++) {
+ 		const struct tegra_tsensor *sensor = &ts->soc->tsensors[i];
+ 
+ 		if (readl(ts->regs + sensor->base + SENSOR_STATUS1) &
+ 		    SENSOR_STATUS1_TEMP_VALID_MASK)
+@@ -2712,11 +2743,12 @@ static bool soctherm_verify_restore(struct device *dev)
+ 
+ 		if (!soctherm_verify_hot(dev, sg, tz, &checked))
+ 			return false;
+ 	}
+ 
+-	return soctherm_matches(dev, THERMCTL_THERMTRIP_CTL, mask, trip);
++	return soctherm_matches(dev, THERMCTL_THERMTRIP_CTL, mask, trip) &&
++	       soctherm_matches(dev, SENSOR_TEMP_SW_OVERRIDE, SENSOR_TEMP_SW_OVERRIDE_EN, 0);
+ }
+ 
+ static int soctherm_restore(struct device *dev)
+ {
+ 	struct platform_device *pdev = to_platform_device(dev);
+@@ -2752,17 +2784,28 @@ static int soctherm_restore(struct device *dev)
+ 	}
+ 
+ 	if (soc->defer_tsensors) {
+ 		err = soctherm_start_tsensors(tegra);
+ 		if (err) {
+-			dev_err(dev, "Resume failed: TSENSOR startup failed\n");
++			dev_err(dev, "TSENSOR not ready, group mask %#x\n",
++				tegra->missing_samples);
+ 			return err;
+ 		}
+ 	}
+ 
+-	if (tegra->throttle_held && !soctherm_verify_restore(dev))
+-		return -EIO;
++	if (tegra->throttle_held) {
++		u32 missing;
++
++		if (!soctherm_verify_restore(dev))
++			return -EIO;
++
++		missing = soctherm_unready_groups(tegra);
++		if (missing) {
++			dev_err(dev, "TSENSOR lost samples, group mask %#x\n", missing);
++			return -EIO;
++		}
++	}
+ 
+ 	return soctherm_release_throttle(tegra);
+ }
+ 
+ static bool soctherm_keep_running(struct tegra_soctherm *ts)
