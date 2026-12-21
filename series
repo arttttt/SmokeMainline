@@ -194,5 +194,7 @@ patches/soctherm-handoff/0001-thermal-tegra124-release-cpu-skipper.patch
 
 patches/soctherm-start/0001-thermal-tegra124-set-trips-before-capture.patch
 
+patches/soctherm-hot-lock/0001-thermal-tegra-reuse-zone-lock.patch
+
 patches/watchdog-handoff/0001-watchdog-tegra-adopt-running-counter.patch
 patches/watchdog-handoff/0002-arm-mocha-bound-watchdog-handoff.patch
