@@ -1,0 +1,84 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] clk: tegra124: Roll back an unconfirmed CPU skipper handoff
+
+A failed readback after clearing the CCLKG thermal selector cannot
+distinguish a lost write from an incorrect read. The late
+suspend callback then fails before SoCTHERM takes responsibility
+for restoring the selector. CPUFreq can resume on DFLL even though
+software still owns the pulse skipper.
+
+Set the CPUFreq interlock after the preconditions pass and before
+the first write. On a mismatch, restore the original divider once
+while SoCTHERM is still running with GLOBAL unchanged. Release the
+interlock only after confirming the selector and the other documented
+divider fields. Abort suspend even if the rollback succeeds.
+
+Keep the existing single write on the normal resume path.
+
+Assisted-by: LLM
+---
+diff --git a/drivers/clk/tegra/clk-tegra124.c b/drivers/clk/tegra/clk-tegra124.c
+index ec7a5e5..596d96c 100644
+--- a/drivers/clk/tegra/clk-tegra124.c
++++ b/drivers/clk/tegra/clk-tegra124.c
+@@ -1336,8 +1336,10 @@ int tegra124_emc_clk_snapshot(struct tegra124_emc_clk_state *state)
+ #define T124_CDIV_THERM			BIT(30)
+ #define T124_CDIV_ENABLE		BIT(31)
+ #define T124_CDIV_M			GENMASK(15, 8)
+ #define T124_CDIV_N			GENMASK(7, 0)
++/* TRM 5.7.115 defines all divider controls except bit 29. */
++#define T124_CDIV_CONTROL_MASK		(GENMASK(31, 30) | GENMASK(28, 0))
+ #define T124_PLLX_HW_CTRL_CFG		0x548
+ #define T124_PLLX_HW_CTRL_STATUS	0x550
+ #define T124_PLLX_SWCTL			BIT(0)
+ #define T124_PLLX_SEQ_STATUS		GENMASK(3, 2)
+@@ -1352,8 +1354,14 @@ bool tegra124_cpu_therm_control_pending(void)
+ 	return READ_ONCE(cpu_therm_pending);
+ }
+ EXPORT_SYMBOL_GPL(tegra124_cpu_therm_control_pending);
+ 
++static bool tegra124_write_cclkg_divider(u32 div)
++{
++	writel(div, clk_base + T124_CCLKG_DIVIDER);
++	return !((readl(clk_base + T124_CCLKG_DIVIDER) ^ div) & T124_CDIV_CONTROL_MASK);
++}
++
+ /*
+  * Tegra K1 TRM 37.3.2-3. CPUFreq owns the RUN parent. The thermal
+  * controller owns neither PLLX nor the software M/N values.
+  */
+@@ -1386,18 +1394,28 @@ int tegra124_cpu_set_therm_control(bool enable)
+ 		if ((div & T124_CDIV_ENABLE) &&
+ 		    FIELD_GET(T124_CDIV_M, div) != FIELD_GET(T124_CDIV_N, div))
+ 			return -EBUSY;
+ 
+-		div &= ~T124_CDIV_THERM;
+-	} else {
+-		div |= T124_CDIV_THERM;
++		/*
++		 * A failed readback cannot tell us whether the write landed.
++		 * Block DFLL before the write. On failure suspend will abort
++		 * before SoCTHERM changes GLOBAL, so we can restore the old
++		 * selector here. Keep the interlock if that write is uncertain.
++		 */
++		WRITE_ONCE(cpu_therm_pending, true);
++		if (tegra124_write_cclkg_divider(div & ~T124_CDIV_THERM))
++			return 0;
++
++		if (tegra124_write_cclkg_divider(div))
++			WRITE_ONCE(cpu_therm_pending, false);
++
++		return -EIO;
+ 	}
+ 
+-	writel(div, clk_base + T124_CCLKG_DIVIDER);
+-	if (!!(readl(clk_base + T124_CCLKG_DIVIDER) & T124_CDIV_THERM) != enable)
++	if (!tegra124_write_cclkg_divider(div | T124_CDIV_THERM))
+ 		return -EIO;
+ 
+-	WRITE_ONCE(cpu_therm_pending, !enable);
++	WRITE_ONCE(cpu_therm_pending, false);
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(tegra124_cpu_set_therm_control);
+ #endif

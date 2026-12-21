@@ -191,6 +191,7 @@ patches/cpu-cluster-idle/0002-arm-tegra124-tlk-c0nc.patch
 patches/gic-cluster-switch/0001-irqchip-gic-preserve-spi-targets.patch
 
 patches/soctherm-handoff/0001-thermal-tegra124-release-cpu-skipper.patch
+patches/soctherm-handoff/0002-clk-tegra124-rollback-cpu-skipper.patch
 
 patches/soctherm-start/0001-thermal-tegra124-set-trips-before-capture.patch
 
