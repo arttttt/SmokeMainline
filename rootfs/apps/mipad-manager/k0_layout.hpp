@@ -4,15 +4,19 @@
 
 namespace k0 {
 constexpr uint64_t app_reserve = 1 << 20;
-constexpr uint64_t app_bytes = 2613248ULL * 512;
+constexpr uint64_t app_free = 21 << 20;
 
-// Match the independently observed Mocha system partition, not a Linux
-// partition number. The end of userdata varies with eMMC capacity.
+// The boot area is fixed. System size, optional AP1, cache and the final
+// alignment gap vary. Never derive APP length by subtracting UDA and APP.
 inline bool mocha_layout(const Partitions &bounds, uint64_t sectors) {
-    return bounds.at("APP") == Bounds{524288, app_bytes / 512} &&
-           bounds.at("LNX") == Bounds{393216, 40960} &&
-           bounds.at("UDA").first == 3923968 &&
-           uint64_t(bounds.at("UDA").second) + 3923968 + 4096 == sectors;
+    auto [start, count] = bounds.at("APP");
+    auto [root, length] = bounds.at("UDA");
+    constexpr uint32_t mib = 2048; // 512-byte sectors
+    auto end = uint64_t(root) + length;
+    return bounds.at("LNX") == Bounds{393216, 40960} &&
+           start == 256 * mib && uint64_t(count) * 512 >= app_free + app_reserve && !(count % 8) &&
+           uint64_t(start) + count < root && !(root % 8) && length &&
+           end + 33 <= sectors && sectors - end <= 2 * mib;
 }
 
 inline bool usable_superblock(View sb, uint64_t bytes, bool allow_full = false) {

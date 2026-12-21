@@ -3,11 +3,14 @@
 #include "k0_device.hpp"
 #include "k0_first.hpp"
 #include "power.hpp"
+#include <algorithm>
 #include <linux/loop.h>
 #include <sys/sysmacros.h>
 #include <sys/wait.h>
 
 namespace k0 {
+static_assert(sizeof(off_t) >= 8, "APP needs large file offsets");
+
 inline void check_node(const path &node, const File &file) {
     struct stat st{};
     check(!fstat(file.fd, &st) && S_ISBLK(st.st_mode) &&
@@ -18,7 +21,12 @@ inline void check_node(const path &node, const File &file) {
 
 // Check topology independently of ext4. An invalid filesystem must never
 // turn a failed device or partition lookup into an offer to erase it.
-inline string app_identity(const path &lnx, const File &boot) {
+struct AppLayout {
+    string identity;
+    uint64_t bytes;
+};
+
+inline AppLayout app_layout(const path &lnx, const File &boot) {
     auto app = partition("APP"), uda = partition("UDA"), disk = app.parent_path();
     root_check(uda);
     check_node(lnx, boot);
@@ -37,24 +45,37 @@ inline string app_identity(const path &lnx, const File &boot) {
     auto head = media.read(0, 34 * 512), tail = media.read(size - 33 * 512, 33 * 512);
     check_gpt(head, tail, size / 512, bounds);
     check(mocha_layout(bounds, size / 512), "unknown Mocha partition layout");
-    return hex(digest(read_text(disk / "device/cid") + std::to_string(size) + head + tail));
+    return {hex(digest(read_text(disk / "device/cid") + std::to_string(size) + head + tail)),
+            uint64_t(bounds.at("APP").second) * 512};
 }
 
-// Use a fixed-size stream even on the 32-bit target. Never interpret a short
-// read as an empty partition. Recheck the whole source before committing.
-inline string app_hash(const File &src, int copy = -1) {
+inline string app_identity(const path &lnx, const File &boot) {
+    return app_layout(lnx, boot).identity;
+}
+
+inline void check_app_size(const File &file, uint64_t size) {
+    struct stat st{};
+    check(!fstat(file.fd, &st) && size > app_reserve && !(size % 4096) &&
+          (S_ISBLK(st.st_mode) ? file.size() == size :
+           S_ISREG(st.st_mode) && st.st_size >= 0 && uint64_t(st.st_size) == size), "APP size");
+}
+
+// Check both extents before the first write. Only chunk lengths use size_t.
+inline string app_hash(const File &src, uint64_t size, const File *copy = nullptr) {
+    check_app_size(src, size);
+    if (copy) check_app_size(*copy, size);
     std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> hash(EVP_MD_CTX_new(), EVP_MD_CTX_free);
     check(hash && EVP_DigestInit_ex(hash.get(), EVP_sha256(), nullptr), "APP digest");
-    for (off_t pos = 0; pos < off_t(app_bytes); pos += 1 << 20) {
-        auto bytes = src.read(pos, 1 << 20);
+    for (uint64_t pos = 0; pos < size; pos += 1 << 20) {
+        auto bytes = src.read(pos, std::min<uint64_t>(1 << 20, size - pos));
         check(EVP_DigestUpdate(hash.get(), bytes.data(), bytes.size()), "APP hash");
-        if (copy >= 0)
-            check(pwrite(copy, bytes.data(), bytes.size(), pos) == ssize_t(bytes.size()), "APP write");
+        if (copy)
+            check(pwrite(copy->fd, bytes.data(), bytes.size(), pos) == ssize_t(bytes.size()), "APP write");
     }
     string out(32, 0);
     check(EVP_DigestFinal_ex(hash.get(), reinterpret_cast<unsigned char *>(out.data()), nullptr),
           "APP digest result");
-    if (copy >= 0) check(!fsync(copy), "APP sync");
+    if (copy) check(!fsync(copy->fd), "APP sync");
     return hex(out);
 }
 
@@ -77,6 +98,7 @@ inline int fs_tool(std::vector<string> args) {
 
 struct Assessment {
     string identity, state, pin, action;
+    uint64_t bytes = 0;
     string token(View source) const { return approval(action, identity, state, source); }
 };
 
@@ -117,6 +139,7 @@ inline bool empty_image(const path &image, UpdateIssue &issue) {
               "cannot inspect APP copy");
         try {
             empty = empty_for_install(root, issue);
+            if (empty) check(fs::space(root).available >= app_free, "APP space");
         } catch (...) {
             umount2(root.c_str(), MNT_DETACH);
             throw;
@@ -133,13 +156,15 @@ inline bool empty_image(const path &image, UpdateIssue &issue) {
 inline Assessment assess(const path &lnx, const File &boot, UpdateIssue &issue) {
     issue = UpdateIssue::k0_layout;
     Assessment result;
-    result.identity = app_identity(lnx, boot);
+    auto layout = app_layout(lnx, boot);
+    result.identity = layout.identity;
+    result.bytes = layout.bytes;
     auto app = partition("APP");
     auto node = device(app);
     {
         File media(node, O_RDONLY);
         check_node(app, media);
-        check(media.size() == app_bytes, "APP size");
+        check_app_size(media, result.bytes);
     }
     int probe = open(node.c_str(), O_RDONLY | O_EXCL | O_CLOEXEC | O_NOFOLLOW);
     if (probe < 0 && errno == EBUSY) {
@@ -152,8 +177,9 @@ inline Assessment assess(const path &lnx, const File &boot, UpdateIssue &issue) 
     {
         File media(node, O_RDONLY | O_EXCL);
         check_node(app, media);
+        check_app_size(media, result.bytes);
         auto kind = classify_app(media.read(1024, 512),
-                                 media.read(app_bytes - app_reserve, app_reserve), app_bytes);
+                                 media.read(result.bytes - app_reserve, app_reserve), result.bytes);
         if (kind == Preparation::Recovery) {
             issue = UpdateIssue::k0_interrupted;
             check(false, "existing k0 attempts");
@@ -164,13 +190,13 @@ inline Assessment assess(const path &lnx, const File &boot, UpdateIssue &issue) 
     if (!result.pin.empty()) {
         Device inspect(result.pin, false);
         if (!empty_for_install(mountpoint, issue)) result.action = "erase";
-        if (result.action.empty()) check(fs::space(mountpoint).available >= 21 << 20, "APP space");
+        if (result.action.empty()) check(fs::space(mountpoint).available >= app_free, "APP space");
         inspect.finish();
     }
     if (!result.action.empty()) {
         File media(node, O_RDONLY | O_EXCL);
         check_node(app, media);
-        result.state = app_hash(media);
+        result.state = app_hash(media, result.bytes);
     } else result.state = result.pin;
     return result;
 }
@@ -198,13 +224,15 @@ inline void commit_reserve(const path &work, const path &backup, UpdateIssue &is
 inline void prepare_image(const path &image, const File &src, const Assessment &before) {
     check(before.action == "repair" || before.action == "erase", "APP consent");
     bool repair = before.action == "repair";
+    const auto app_bytes = before.bytes;
+    check_app_size(src, app_bytes);
     int fd = open(image.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
     check(fd >= 0, "APP scratch");
     int rc = ftruncate(fd, app_bytes);
     check(!close(fd) && !rc, "APP scratch size");
     if (repair) {
         File out(image, O_RDWR);
-        check(app_hash(src, out.fd) == before.state, "changed APP");
+        check(app_hash(src, app_bytes, &out) == before.state, "changed APP");
         int result = fs_tool({"/usr/sbin/e2fsck", "-pf", image});
         check(result == 0 || result == 1, "manual repair required");
     } else {

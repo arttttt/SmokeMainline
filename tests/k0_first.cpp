@@ -12,18 +12,23 @@ void reject(Operation operation) {
 
 int main(int argc, char **args) try {
     using namespace k0;
-    if (argc != 2) return 2;
+    if (argc != 2 && argc != 3) return 2;
     path root = args[1];
     if (fs::exists(root / "head")) {
         auto head = read_file(root / "head", 34 * 512), tail = read_file(root / "tail", 33 * 512);
         Partitions layout{{"APP", {2048, 1024}}, {"LNX", {4096, 1024}}, {"UDA", {5120, 1024}}};
+        if (argc == 3 && string(args[2]) == "invalid") {
+            reject([&] { check_gpt(head, tail, 8192, layout); });
+            return 0;
+        }
         check_gpt(head, tail, 8192, layout);
         for (auto off : {512, 528, 1024, 1080}) {
             head[off] ^= 1;
             reject([&] { check_gpt(head, tail, 8192, layout); });
             head[off] ^= 1;
         }
-        for (auto off : {0, 32 * 512, 32 * 512 + 16}) {
+        int offset = (lba(tail, 32 * 512 + 72) - 8159) * 512;
+        for (auto off : {offset, 32 * 512, 32 * 512 + 16}) {
             tail[off] ^= 1;
             reject([&] { check_gpt(head, tail, 8192, layout); });
             tail[off] ^= 1;
@@ -31,6 +36,7 @@ int main(int argc, char **args) try {
         layout["APP"].first++;
         reject([&] { check_gpt(head, tail, 8192, layout); });
     }
+    if (argc == 3) return 0;
     auto key = read_file(root / "sign.pub", 32);
     auto bytes = read_file(root / "initial.k0", install_limit);
     for (auto off : {0, 40, 56, 120, 152, 728, 1240, 1376, 3424}) {

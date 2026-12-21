@@ -18,8 +18,8 @@ import k0_lnx
 import k0_loader
 
 
-def gpt(root):
-    entries = bytearray(16384)
+def gpt(root, count=128, mirror=8159):
+    entries = bytearray(count * 128)
     for i, (name, start) in enumerate((('APP', 2048), ('LNX', 4096), ('UDA', 5120))):
         struct.pack_into('<16s16sQQ8x72s', entries, i * 128, b'Linux', name.encode(),
                          start, start + 1023, name.encode('utf-16le'))
@@ -27,12 +27,15 @@ def gpt(root):
     def header(here, other, table):
         data = bytearray(512)
         struct.pack_into('<8sII8xQQQQ16sQIII', data, 0, b'EFI PART', 0x10000, 92,
-                         here, other, 34, 8158, b'test', table, 128, 128, zlib.crc32(entries))
+                         here, other, 34, 8158, b'test', table, count, 128, zlib.crc32(entries))
         struct.pack_into('<I', data, 16, zlib.crc32(data[:92]))
         return data
 
-    (root / 'head').write_bytes(bytes(512) + header(1, 8191, 2) + entries)
-    (root / 'tail').write_bytes(entries + header(8191, 1, 8159))
+    (root / 'head').write_bytes((bytes(512) + header(1, 8191, 2) + entries).ljust(34 * 512, b'\0'))
+    # Unused padding in the last sector is not part of the array CRC.
+    offset = (mirror - 8159) * 512 if 8159 <= mirror <= 8191 else 0
+    data = (bytes(offset) + entries)[:16384].ljust(16384, b'\xff')
+    (root / 'tail').write_bytes(data + header(8191, 1, mirror))
 
 
 class Installation(unittest.TestCase):
@@ -107,10 +110,15 @@ class Installation(unittest.TestCase):
                 k0_loader.build(package, checksum, pub, signer, root / f'loader{n}.k0')
                 expected = k0_lnx.compose(image, data, checksum, key)
                 (root / f'expected{n}').write_bytes(expected)
-        gpt(root)
         tests = Path(__file__).parent.resolve()
         flags = subprocess.check_output(['pkg-config', '--cflags', '--libs', 'openssl'], text=True)
         subprocess.run(['c++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-I',
                         tests.parent / 'rootfs/apps/mipad-manager', tests / 'k0_first.cpp',
                         '-o', root / 'verify', *shlex.split(flags), *test_k0.k0.fdt_flags()], check=True)
+        for count, mirror, valid in ((29, 8183, True), (29, 8159, True),
+                                     (29, 8158, False), (29, 8184, False), (29, 0xffffffff, False)):
+            with self.subTest(count=count, mirror=mirror):
+                gpt(root, count, mirror)
+                subprocess.run([root / 'verify', root, 'valid' if valid else 'invalid'], check=True)
+        gpt(root)
         subprocess.run([root / 'verify', root], check=True)

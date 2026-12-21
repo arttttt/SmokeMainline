@@ -382,6 +382,7 @@ inline void migrate(const string &bundle, const path &work, bool offline, Update
     check_uda_path(staged.modules);
     stage_first(package, working, staged);
     auto before = assess(lnx, media, issue);
+    const auto app_bytes = before.bytes;
     auto source = hex(digest(original)) + hex(digest(bundle));
     auto snapshot = source + before.identity + before.state;
     auto dir = work.parent_path();
@@ -402,14 +403,16 @@ inline void migrate(const string &bundle, const path &work, bool offline, Update
     }
     auto app = partition("APP");
     auto scratch = work / "prepared.img";
+    if (before.action == "repair" || before.action == "erase") {
+        issue = UpdateIssue::space;
+        check(fs::space(dir).available >= app_bytes + (128 << 20), "APP preparation space");
+    }
     if (before.action == "repair") {
         // A dirty superblock says nothing about occupancy. Inspect the
         // repaired copy before offering a repair, including lost+found.
         if (consent == approval("erase", before.identity, before.state, source)) {
             before.action = "erase";
         } else if (offline || consent.empty()) {
-            issue = UpdateIssue::space;
-            check(fs::space(dir).available >= app_bytes + (128 << 20), "APP repair space");
             issue = UpdateIssue::k0_app;
             File src(device(app), O_RDONLY | O_EXCL);
             check_node(app, src);
@@ -460,15 +463,15 @@ inline void migrate(const string &bundle, const path &work, bool offline, Update
         File target(device(app), O_RDWR | O_EXCL);
         check_node(app, target);
         File prepared(scratch, O_RDONLY);
-        auto expected = app_hash(prepared);
+        auto expected = app_hash(prepared, app_bytes);
         issue = UpdateIssue::changed;
-        check(app_hash(target) == before.state, "APP changed");
+        check(app_hash(target, app_bytes) == before.state, "APP changed");
         issue = UpdateIssue::k0_backup;
         flush(scratch);
         fs::rename(scratch, reserve / "APP.img");
         publish(reserve / "preparing", consent + "\n" + before.identity + "\n" + expected);
         commit();
-        check(app_hash(prepared, target.fd) == expected && app_hash(target) == expected,
+        check(app_hash(prepared, app_bytes, &target) == expected && app_hash(target, app_bytes) == expected,
               "APP readback");
         pin = app_pin(app, target);
         publish(backup / "prepared", pin);

@@ -288,7 +288,7 @@ msgid "loader.layout"
 msgstr "The eMMC layout does not match the verified partition map. Recheck it or use recovery mode for diagnosis. No partition was changed."
 
 msgid "loader.erase"
-msgstr "APP on internal eMMC (1276 MiB, starting at 256 MiB) contains files or has an incompatible format. Continuing permanently erases everything in APP, including any old Android system. Debian user data on UDA stays intact. The tablet will restart, prepare APP and install k0 in LNX. Cancel to keep APP unchanged."
+msgstr "APP on internal eMMC contains files or has an incompatible format. Continuing permanently erases everything in APP, including any old Android system. Debian user data on UDA stays intact. The tablet will restart, prepare APP and install k0 in LNX. Cancel to keep APP unchanged."
 
 msgid "loader.erase_action"
 msgstr "Erase APP and continue"
