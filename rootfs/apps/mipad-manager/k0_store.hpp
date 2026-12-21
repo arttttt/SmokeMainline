@@ -55,7 +55,7 @@ inline void directory(const path &dir) {
 
 // The top-level directory stays private until all files and directories
 // are durable. Resume only an exact subset of the verified incoming tree.
-inline void fill_stage(const path &source, const path &temp) {
+inline void fill_stage(const path &source, const path &temp, bool resume_prefix) {
     if (!fs::create_directory(temp)) directory(temp);
     for (const auto &entry : fs::directory_iterator(temp)) {
         auto expected = source / entry.path().filename();
@@ -65,13 +65,22 @@ inline void fill_stage(const path &source, const path &temp) {
     }
     for (const auto &entry : fs::directory_iterator(source)) {
         auto target = temp / entry.path().filename();
-        if (fs::is_directory(entry.symlink_status())) fill_stage(entry, target);
+        if (fs::is_directory(entry.symlink_status())) fill_stage(entry, target, resume_prefix);
         else {
             check(fs::is_regular_file(entry.symlink_status()), "unexpected k0 entry");
             if (fs::exists(fs::symlink_status(target))) {
                 auto size = fs::file_size(entry);
-                check(fs::hard_link_count(target) == 1 && fs::file_size(target) == size &&
-                      read_file(target, size) == read_file(entry, size), "conflicting staged file");
+                auto prefix = read_file(target, size);
+                auto expected = read_file(entry, size);
+                check(fs::hard_link_count(target) == 1 &&
+                      expected.compare(0, prefix.size(), prefix) == 0, "conflicting staged file");
+                if (prefix.size() < size) {
+                    check(resume_prefix, "short staged file");
+                    std::ofstream out(target, std::ios::binary | std::ios::app);
+                    out.write(expected.data() + prefix.size(), size - prefix.size());
+                    out.close();
+                    check(out && read_file(target, size) == expected, "incomplete staged file");
+                }
             } else fs::copy_file(entry, target);
             fs::permissions(target, fs::perms(0644));
             flush(target);
@@ -81,7 +90,7 @@ inline void fill_stage(const path &source, const path &temp) {
     flush(temp);
 }
 
-inline void copy_tree(const path &source, const path &dest) {
+inline void copy_tree(const path &source, const path &dest, bool resume_prefix = false) {
     directory(source);
     if (fs::exists(fs::symlink_status(dest))) {
         directory(dest); // Must pass full validation again before activation.
@@ -90,7 +99,7 @@ inline void copy_tree(const path &source, const path &dest) {
     }
     // A signed release or folder identifier cannot begin with a dot.
     auto temp = dest.parent_path() / (".k0-" + dest.filename().string() + ".new");
-    fill_stage(source, temp);
+    fill_stage(source, temp, resume_prefix);
     fs::rename(temp, dest);
     flush(dest.parent_path());
 }
@@ -170,7 +179,7 @@ struct Running {
 };
 
 inline void copy_kit(const Tree &live, const Tree &incoming, const Slot &slot, View key, bool dev) {
-    copy_tree(incoming.modules / slot.release, live.modules / slot.release);
+    copy_tree(incoming.modules / slot.release, live.modules / slot.release, dev);
     if (!dev) {
         auto proof = read_file(incoming.proofs / slot.release, 136);
         auto target = live.proofs / slot.release;
@@ -179,7 +188,7 @@ inline void copy_kit(const Tree &live, const Tree &incoming, const Slot &slot, V
             flush(live.proofs);
         } else publish(target, proof, true);
     }
-    copy_tree(incoming.kernels / slot.folder, live.kernels / slot.folder);
+    copy_tree(incoming.kernels / slot.folder, live.kernels / slot.folder, dev);
     live.verify(slot, key, dev);
 }
 

@@ -71,6 +71,25 @@ class Deploy(test_k0_trial.CopyTests):
         self.assertEqual(self.plan.read_bytes(), (self.next / 'APP/kernels/plan.bin').read_bytes())
         self.assertEqual((self.plan.parent / 'previous.bin').read_bytes(), self.old)
 
+    def test_short_writes(self):
+        current = self.live / 'UDA/usr/lib/modules' / self.release / 'test.ko'
+        original = current.read_bytes()
+        for folder, name in [('APP/kernels/dev-' + 'b' * 12, 'zImage'),
+                             ('UDA/usr/lib/modules/' + self.target, 'test.ko')]:
+            dest = self.live / folder
+            temp = dest.with_name('.k0-' + dest.name + '.new')
+            temp.mkdir()
+            payload = (self.next / folder / name).read_bytes()
+            (temp / name).write_bytes(payload[:len(payload)//2])
+        (temp / name).write_bytes(b'wrong')
+        self.attempt(False)
+        self.assertEqual((temp / name).read_bytes(), b'wrong')
+        (temp / name).write_bytes(payload[:8])
+        self.attempt(True)
+        self.assertEqual(current.read_bytes(), original)
+        self.assertEqual((dest / name).read_bytes(), payload)
+        self.assertEqual((self.plan.parent / 'previous.bin').read_bytes(), self.old)
+
     def test_incomplete_delivery(self):
         module = self.next / 'UDA/usr/lib/modules' / self.target / 'test.ko'
         original = module.read_bytes()
