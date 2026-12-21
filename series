@@ -213,5 +213,7 @@ patches/soctherm-activity/0001-thermal-tegra124-recheck-throttle-before-reset.pa
 
 patches/soctherm-policy/0001-thermal-tegra124-check-global-skipper-policy.patch
 
+patches/soctherm-return/0001-thermal-tegra124-confirm-skipper-return.patch
+
 patches/watchdog-handoff/0001-watchdog-tegra-adopt-running-counter.patch
 patches/watchdog-handoff/0002-arm-mocha-bound-watchdog-handoff.patch
