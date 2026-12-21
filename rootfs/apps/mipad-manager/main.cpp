@@ -300,8 +300,8 @@ static void finished(GObject *source, GAsyncResult *result, gpointer data) {
     bool ok = g_subprocess_wait_check_finish(task, result, nullptr);
     int code = g_subprocess_get_if_exited(task) ? g_subprocess_get_exit_status(task) : 1;
     g_clear_object(&transfer);
-    std::unique_ptr<FILE, decltype(&fclose)> download(
-        static_cast<FILE *>(g_object_steal_data(source, "loader")), fclose);
+    FileStream download(
+        static_cast<FILE *>(g_object_steal_data(source, "loader")));
     g_object_unref(task);
     if (!window) return;
     busy = false;
@@ -354,7 +354,7 @@ static void run(int index) {
             return;
         }
         g_autoptr(GSubprocessLauncher) launcher = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE);
-        std::unique_ptr<FILE, decltype(&fclose)> download(nullptr, fclose);
+        FileStream download;
         if (string(components[index]) == "k0") {
             download.reset(tmpfile());
             int fd = download ? dup(fileno(download.get())) : -1;
@@ -491,7 +491,7 @@ static void submit_loader(GBytes *bytes, const char *approval) {
             auto issue = static_cast<UpdateIssue>(code);
             if (ok && !code) set(note, _("updates.restarting"));
             else if (code == 126) set(note, _("updates.cancelled"));
-            else if (k0::Replacement::accepts(k0::View(
+            else if (k0::is_update(k0::View(
                          static_cast<const char *>(g_bytes_get_data(file, nullptr)), g_bytes_get_size(file))))
                 show_issue(issue, read_battery());
             else if (issue == UpdateIssue::k0_layout || issue == UpdateIssue::k0_interrupted ||
@@ -504,7 +504,7 @@ static void submit_loader(GBytes *bytes, const char *approval) {
 
 static void offer_loader(const string &bytes, const string &expected) {
     LoaderStatus status;
-    bool update = k0::Replacement::accepts(bytes) || k0::Loader::accepts(bytes);
+    bool update = k0::is_update(bytes);
     string title;
     if (update != status.installed() || (!expected.empty() && !status.eligible())) {
         show_issue(UpdateIssue::k0_incompatible, read_battery());

@@ -50,6 +50,7 @@ go to stderr. A nonzero exit means the operation needs attention.
 | `debian` | SmokeMainline | `debian-2026.12.16` | `SmokeMainline-mocha.zip`, installation guide and checksums |
 | `kernel` | SmokeMainline | `kernel-2026.12.16` | `kernel.zip` with public boot image and matching module package |
 | `system` | SmokeMainline | `system-2026.12.16` | Inventory and individual armhf device packages |
+| `k0` | SmokeMainline | `k0-2026.12.21.1` | `loader.k0`, `k0.json` and optional first-install files |
 | `manager` | SmokeMainline | `manager-2026.12.16` | `mipad-manager.deb` |
 | `mesa` | SmokeMesa | `2026.12.16` | `mesa.zip` with the five armhf packages |
 
@@ -62,6 +63,46 @@ calendar revision, for example `7.3.9-2026.12.16.1` or `26.3.2-2026.12.16`.
 It shows only the upstream version for a build without a matching release.
 Only the full installer requests GitHub's Latest badge
 in SmokeMainline. OrangeFox is installed separately.
+
+## k0 releases
+
+Use a verified Mocha integration ZIP with the public APP key and a calendar
+version. The publisher uses that version verbatim, including its revision.
+It does not build k0 or Linux. The Mac needs C++17, pkg-config, OpenSSL and
+libfdt. Check the archive digest independently before signing.
+
+```sh
+export RELEASE_KEY="$HOME/.config/smokemainline/release-ed25519.pem"
+mkdir "$K0_DIR"
+python3 scripts/k0_loader.py "$K0_PACKAGE" "$K0_PUBLIC_RAW" "$K0_DIR/loader.k0" \
+    --checksum "$K0_SHA256" --signer "$RELEASE_KEY"
+```
+
+One signed template updates every compatible public installation. To offer
+first installation as well, run the following for each supported standalone
+kernel release, using a distinct output name in the same directory.
+
+```sh
+python3 scripts/k0_install.py "$RELEASE" "$K0_PACKAGE" "$K0_SHA256" \
+    "$K0_DIR/$(basename "$RELEASE").k0" --app-key "$K0_KEY" --signer "$RELEASE_KEY"
+```
+
+`K0_PUBLIC_RAW` is the 32-byte public APP key. Only the first installation
+needs `K0_KEY`, the matching private APP key. Keep keys outside the input
+directory. All files must share the same template, size word, key and version.
+The publisher verifies the signed records, names installation files by
+standalone image digest and includes their sizes and hashes in `k0.json`.
+
+```sh
+./publish.sh prepare k0 --k0-dir "$K0_DIR" --notes "$NOTES"
+# Review the draft, then use the exact ID returned by prepare.
+./publish.sh publish k0-2026.12.21.1
+```
+
+The signed manifest binds the index to the versioned release. Publication
+verifies the downloads before switching `k0-channel/latest.json`. Include
+all supported first-install files in each release. The Manager only checks
+the latest index. See [installation and updates](Documentation/k0.md#installing-k0-on-an-existing-debian-system).
 
 ## System packages
 
@@ -114,7 +155,7 @@ Never include a root filesystem, a kernel, Mesa or the manager in this group.
 ## First release and updates
 
 Each component has one mutable GitHub prerelease for its signed
-`latest.json`. SmokeMainline hosts `kernel-channel`, `system-channel` and `manager-channel`.
+`latest.json`. SmokeMainline hosts `kernel-channel`, `system-channel`, `k0-channel` and `manager-channel`.
 SmokeMesa hosts `mesa-channel`. The publisher checks the repository
 setting before creating a missing channel. That one-time check requires
 [administrative read access](https://docs.github.com/en/rest/repos/repos#check-if-immutable-releases-are-enabled-for-a-repository).

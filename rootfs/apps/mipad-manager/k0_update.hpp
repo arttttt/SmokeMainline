@@ -68,6 +68,10 @@ struct Replacement {
         return result;
     }
 };
+inline bool is_update(View bytes) {
+    return Replacement::accepts(bytes) || Loader::accepts(bytes);
+}
+
 // Only write the image prefix. Include untouched bytes in the readback check.
 inline string replaced_partition(View old, View image) {
     check(image.size() <= old.size(), "short LNX");

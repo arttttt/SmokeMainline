@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <set>
 #include <vector>
 #include <stdexcept>
@@ -302,7 +303,7 @@ static bool select_loader(Release &release) {
     LoaderStatus boot;
     if (!boot.eligible()) return false;
     require(release.size <= 65536 && release.checksum.size() == 64, "loader index size");
-    std::unique_ptr<FILE, decltype(&fclose)> file(tmpfile(), fclose);
+    FileStream file(tmpfile());
     require(file && request(release.url("k0.json"), file.get(), release.size, 15) == 200,
             "loader index unavailable", UpdateIssue::download);
     rewind(file.get());
@@ -354,8 +355,7 @@ static int check(const string &id) {
             require(save_status(id, restriction), "status");
             return 0;
         }
-        auto close_file = [](FILE *f) { fclose(f); };
-        std::unique_ptr<FILE, decltype(close_file)> file(tmpfile(), close_file);
+        FileStream file(tmpfile());
         require(bool(file), "cache");
         if (request(downloads(id) + id + "-channel/latest.json", file.get(), 8191, 15) == 404) {
             // An unpublished channel has no release. Do not lose a known one.
@@ -368,15 +368,19 @@ static int check(const string &id) {
             if (!text.empty() && text.back() == '\n') text.pop_back();
             auto r = verify(text, id);
             if (id == "k0" && fs::exists(catalog)) {
-                auto prior = verify(line(catalog), id);
-                require(r.sequence > prior.sequence || (r.sequence == prior.sequence &&
-                        r.tag == prior.tag && r.checksum == prior.checksum), "older loader catalog");
+                // A damaged user cache cannot establish a release order.
+                // The new catalog has already passed signature verification.
+                std::optional<Release> prior;
+                try { prior = verify(line(catalog), id); }
+                catch (const std::exception &) { prior.reset(); }
+                require(!prior || r.sequence > prior->sequence || (r.sequence == prior->sequence &&
+                        r.tag == prior->tag && r.checksum == prior->checksum), "older loader catalog");
             }
             auto state = newer(r) ? "available" : "current";
             if (id == "k0" && string(state) == "available" && !select_loader(r))
                 state = "no-loader";
             if (working_kernel(id) && string(state) == "available") {
-                std::unique_ptr<FILE, decltype(close_file)> sidecar(tmpfile(), close_file);
+                FileStream sidecar(tmpfile());
                 require(bool(sidecar), "temporary file");
                 if (r.peer != "*" || request(r.url("k0-working.bin"), sidecar.get(),
                                              k0::working_size, 15) == 404) {
@@ -422,7 +426,7 @@ static void fetch(const string &id, long expected) {
         const auto &part = r.files.front();
         // The unprivileged UI supplies an anonymous file. Return the original
         // signed bytes to its normal k0 confirmation and APP repair flow.
-        std::unique_ptr<FILE, decltype(&fclose)> output(fdopen(3, "r+b"), fclose);
+        FileStream output(fdopen(3, "r+b"));
         require(output && request(r.url(part.filename), output.get(), part.size, 300, part.size) == 200,
                 "loader download", UpdateIssue::download);
         rewind(output.get());
@@ -514,8 +518,7 @@ static void verify_asset(const Release &r, const fs::path &dir) {
     for (auto &part : r.files) {
         auto path = dir / part.filename;
         require(fs::file_size(path) == static_cast<uintmax_t>(part.size), "asset size");
-        auto close_file = [](FILE *f) { fclose(f); };
-        std::unique_ptr<FILE, decltype(close_file)> file(fopen(path.c_str(), "rb"), close_file);
+        FileStream file(fopen(path.c_str(), "rb"));
         require(bool(file), "open asset");
         validate_file(file.get(), part);
     }
@@ -639,7 +642,7 @@ static void stage_loader(const string &consent) {
     bytes.resize(fread(bytes.data(), 1, bytes.size(), stdin));
     require(feof(stdin) && !ferror(stdin) && bytes.size() <= k0::install_limit, "k0 file");
     bool retry = fs::exists(fs::symlink_status(pending));
-    bool update = k0::Replacement::accepts(bytes) || k0::Loader::accepts(bytes);
+    bool update = k0::is_update(bytes);
     if (update)
         require(!retry && consent.empty(), "pending installation", UpdateIssue::pending);
     if (retry) {

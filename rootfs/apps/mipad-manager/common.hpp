@@ -12,10 +12,16 @@
 #include <array>
 #include <map>
 #include <cstdlib>
+#include <cstdio>
+#include <memory>
 #include <unistd.h>
 
 namespace fs = std::filesystem;
 using std::string;
+struct CloseFile {
+    void operator()(FILE *file) const { fclose(file); }
+};
+using FileStream = std::unique_ptr<FILE, CloseFile>;
 #define _(s) message_text(s)
 constexpr const char *app_id = "com.github.arttttt.MiPadManager";
 constexpr const char *helper = "/usr/libexec/mipad-update";
