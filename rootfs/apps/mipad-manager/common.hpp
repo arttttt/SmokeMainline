@@ -105,14 +105,20 @@ inline const PackageStates &package_states() {
     }
     return versions;
 }
-// Public releases cannot replace a development kit or a working-only
-// installation. Check the live policy even when showing cached results.
+inline bool working_kernel(const string &id) {
+    return id == "kernel" && fs::exists("/etc/smokemainline/k0/working-only");
+}
+
+// Only a verified public boot may accept a permanent working release.
+// Check the live policy even when showing cached results.
 inline const char *kernel_restriction(const string &id,
-                                      const fs::path &dir = "/etc/smokemainline/k0") {
+                                      const fs::path &dir = "/etc/smokemainline/k0",
+                                      const fs::path &ready = "/run/smoke/k0-working") {
     if (id != "kernel" || !fs::exists(dir)) return nullptr;
     auto profile = line(dir / "profile");
     if (profile == "dev") return "development";
-    if (profile != "public" || fs::exists(dir / "working-only")) return "restricted";
+    if (profile != "public" || (fs::exists(dir / "working-only") && !fs::exists(ready)))
+        return "restricted";
     return nullptr;
 }
 
@@ -160,7 +166,8 @@ struct Status {
     }
 };
 
-inline Status read_status(const fs::path &path, const string &local, const char *restriction = nullptr) {
+inline Status read_status(const fs::path &path, const string &local, const char *restriction = nullptr,
+                          const string &working = {}) {
     Status s;
     s.local = local;
     if (restriction) s.state = restriction;
@@ -176,7 +183,7 @@ inline Status read_status(const fs::path &path, const string &local, const char 
     auto candidate = get("version");
     auto date = get("date");
     if (candidate == local) s.local_date = date;
-    if (get("installed") != s.local) return s;
+    if (get("installed") != s.local || get("working") != working) return s;
     if (s.local_date.empty()) s.local_date = get("installed_date");
     if (restriction) return s;
     auto state = get("state");
@@ -197,7 +204,8 @@ inline Status read_status(const fs::path &path, const string &local, const char 
 }
 
 inline Status status(const string &id) {
-    return read_status(cache() / (id + ".status"), installed(id), kernel_restriction(id));
+    return read_status(cache() / (id + ".status"), installed(id), kernel_restriction(id),
+                       working_kernel(id) ? line("/run/smoke/k0-working") : "");
 }
 
 template<void (*callback)()> inline GFileMonitor *watch_checks() {

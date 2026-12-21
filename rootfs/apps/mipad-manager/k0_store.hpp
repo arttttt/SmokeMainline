@@ -169,6 +169,20 @@ struct Running {
     bool dev;
 };
 
+inline void copy_kit(const Tree &live, const Tree &incoming, const Slot &slot, View key, bool dev) {
+    copy_tree(incoming.modules / slot.release, live.modules / slot.release);
+    if (!dev) {
+        auto proof = read_file(incoming.proofs / slot.release, 136);
+        auto target = live.proofs / slot.release;
+        if (fs::exists(fs::symlink_status(target))) {
+            check(read_file(target, 136) == proof, "proof conflict");
+            flush(live.proofs);
+        } else publish(target, proof, true);
+    }
+    copy_tree(incoming.kernels / slot.folder, live.kernels / slot.folder);
+    live.verify(slot, key, dev);
+}
+
 // Storage owns the update lock across all steps. Publishing a plan includes
 // syncing the containing directory and closing the filesystem for raw I/O.
 template<class Storage>
@@ -221,17 +235,7 @@ void install_trial(Storage &store, const Tree &incoming, View key, const Running
     auto sequence = incoming.verify(trial, key, boot.dev);
     check(boot.dev || sequence > previous, "kernel downgrade");
 
-    copy_tree(incoming.modules / trial.release, live.modules / trial.release);
-    if (!boot.dev) {
-        auto proof = read_file(incoming.proofs / trial.release, 136);
-        auto target = live.proofs / trial.release;
-        if (fs::exists(fs::symlink_status(target))) {
-            check(read_file(target, 136) == proof, "proof conflict");
-            flush(live.proofs);
-        } else publish(target, proof, true);
-    }
-    copy_tree(incoming.kernels / trial.folder, live.kernels / trial.folder);
-    live.verify(trial, key, boot.dev);
+    copy_kit(live, incoming, trial, key, boot.dev);
     check(live.plan() == old && store.read_pair() == before, "k0 plan changed");
     // A cut here leaves either the old plan or a signed working-only plan.
     // Once the checkpoint is visible no existing state can grant an attempt.

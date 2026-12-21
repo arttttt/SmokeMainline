@@ -50,6 +50,7 @@ inline void restartable(const path &dir, const string &bytes, const path &lnx, c
 struct Installed {
     string state, version, image_hash, key, plan, identity, pin, fallback;
     string emergency;
+    unsigned initial_sequence = 0;
     bool dev = false;
 
     string status() const {
@@ -111,6 +112,7 @@ inline Installed installed_loader(const path &lnx, const File &media, const stri
             first.target = actual; // already matched the signed transition and full partition
         }
         result.emergency = first.kit.substr(344, 32);
+        result.initial_sequence = le32(View(first.kit).substr(8, 4));
         if (actual != first.target || (boot.result.size() == 128 && boot.result[5] == 2)) {
             result.state = first_status(first, image, boot.result, boot.release);
             return result;
@@ -135,6 +137,7 @@ inline Installed installed_loader(const path &lnx, const File &media, const stri
 }
 
 inline const path list_file = "/run/smoke/k0-kernels";
+inline const path working_file = "/run/smoke/k0-working";
 
 inline void write_inventory(const Inventory &list) {
     publish(list_file, list.describe());
@@ -155,7 +158,8 @@ inline bool manual_layout(Device &store, const string &pin) {
     return zero(state.a) && zero(state.b);
 }
 
-inline void kernel_action(View expected, View target, bool remove) {
+template<class Action>
+void change_working(Action action) {
     check(!kernels_busy(), "another update is pending");
     auto lnx = partition("LNX");
     File media(device(lnx), O_RDONLY | O_EXCL);
@@ -168,9 +172,27 @@ inline void kernel_action(View expected, View target, bool remove) {
     inspect.finish();
     Device store(installed.pin, true);
     check(!kernels_busy() && store.tree.plan() == installed.plan, "changed k0 layout");
-    auto list = manage_kernel(store, installed.key, boot, installed.emergency, expected, target, remove);
+    check_uda_path(store.tree.modules);
+    if (!boot.dev) check_uda_path(store.tree.proofs);
+    action(store, installed, boot);
     store.finish();
+}
+
+inline void kernel_action(View expected, View target, bool remove) {
+    Inventory list;
+    change_working([&](Device &store, const Installed &installed, const Running &boot) {
+        list = manage_kernel(store, installed.key, boot, installed.emergency, expected, target, remove);
+    });
+    if (!remove) fs::remove(working_file);
     write_inventory(list);
+}
+
+inline void update_working(const Tree &incoming) {
+    change_working([&](Device &store, const Installed &installed, const Running &boot) {
+        check(installed.state == "working" && !boot.dev, "public k0 required");
+        install_working(store, incoming, installed.key, boot, installed.emergency);
+    });
+    fs::remove(working_file);
 }
 
 inline string inspect_boot() {
@@ -206,6 +228,24 @@ inline string inspect_boot() {
             if (restricted)
                 for (auto &item : list.items) item.selectable = item.removable = false;
             write_inventory(list);
+            if (!restricted && !result.dev && !list.invalid &&
+                std::any_of(list.items.begin(), list.items.end(), [](const Kernel &k) { return k.embedded; })) {
+                // Record only a running, verified version. A manual rollback
+                // must not reopen an older offer from the release channel.
+                auto sequence = backup.parent_path() / "kernel.sequence";
+                auto highest = std::max(list.running_sequence, result.initial_sequence);
+                unsigned prior = 0;
+                if (fs::exists(sequence)) {
+                    auto text = read_text(sequence);
+                    auto value = std::stoul(text);
+                    check(value && value <= INT32_MAX && std::to_string(value) == text, "invalid kernel sequence");
+                    prior = unsigned(value);
+                    highest = std::max(highest, prior);
+                }
+                if (highest > prior) publish(sequence, std::to_string(highest), true);
+                publish(working_file, std::to_string(highest));
+                fs::permissions(working_file, fs::perms(0644));
+            }
         } catch (const std::exception &error) {
             std::cerr << "kernel inventory: " << error.what() << '\n';
         }
@@ -227,6 +267,7 @@ inline void report_status() {
     string state;
     try {
         fs::remove(list_file);
+        fs::remove(working_file);
         state = inspect_boot();
     } catch (const std::exception &error) {
         std::cerr << "k0 status check failed: " << error.what() << '\n';

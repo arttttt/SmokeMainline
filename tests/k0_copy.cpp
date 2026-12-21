@@ -19,6 +19,7 @@ static int fsync(int fd) {
 }
 #include "k0_model.hpp"
 #include "k0_payload.hpp"
+#include "k0_inventory.hpp"
 #include <iostream>
 
 struct Copy : k0::Copy {
@@ -51,16 +52,27 @@ int main(int argc, char **args) try {
             return ++calls <= std::stoi(args[7]);
         });
         std::cout << seq << '\n';
-    } else if (k0::View(args[6]) == "payload") {
+    } else if (k0::View(args[6]) == "working") {
+        auto tree = k0::staged(args[7]);
+        auto embedded = k0::read_file(std::filesystem::path(args[1]) / "embedded.sha256", 32);
+        k0::install_working(store, tree, key, boot, embedded);
+    } else if (k0::View(args[6]) == "payload" || k0::View(args[6]) == "working-payload") {
         namespace fs = std::filesystem;
         fs::path source = args[7];
         auto payload = k0::read_file(source / "transition.bin", k0::transition_size);
         auto zip = k0::read_file(source / "kernel.zip", 1 << 20);
-        k0::check_payload(payload, key, boot, "7.3.9-smoke-2", 2, k0::hex(k0::digest(zip)));
+        bool working = k0::View(args[6]) == "working-payload";
+        if (working)
+            k0::check_working_payload(payload, key, "kernel-2026.12.16.2", "7.3.9-smoke-2",
+                                      2, k0::hex(k0::digest(zip)));
+        else k0::check_payload(payload, key, boot, "7.3.9-smoke-2", 2, k0::hex(k0::digest(zip)));
         auto incoming = k0::prepare(source / "trial", payload, key, [&](auto, auto dest) {
             fs::copy(source / "UDA", dest, fs::copy_options::recursive);
         });
-        k0::install_trial(store, incoming, key, boot);
+        if (working) {
+            auto embedded = k0::read_file(fs::path(args[1]) / "embedded.sha256", 32);
+            k0::install_working(store, incoming, key, boot, embedded);
+        } else k0::install_trial(store, incoming, key, boot);
     } else {
         store.cut = std::stoi(args[7]);
         k0::install_trial(store, k0::staged(args[6]), key, boot);

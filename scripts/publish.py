@@ -97,6 +97,14 @@ def files(directory):
             for p in sorted(directory.iterdir()) if p.is_file() and p.name != 'plan.json'}
 
 
+def include_working_kernel(directory, key, sequence):
+    import k0
+    with tempfile.TemporaryDirectory(dir=directory.parent) as temp:
+        stage = Path(temp) / 'stage'
+        k0.stage(stage, key, sequence, directory)
+        (stage / 'k0-working.bin').rename(directory / 'k0-working.bin')
+
+
 def save(directory, plan):
     tmp = directory.parent / (plan['tag'] + '.tmp')
     tmp.write_text(json.dumps(plan, sort_keys=True) + '\n')
@@ -296,6 +304,9 @@ def prepare(kind, api, peer='*', notes_file=None, interactive=False):
         directory = Path(tmp) / tag
         directory.mkdir()
         versions = package(directory, kind, tag, commits, current, peer, manager, changes)
+        if kind == 'kernel' and peer == '*' and os.environ.get('K0_KEY'):
+            doc = pkg.verify_catalog((directory / 'latest.json').read_bytes(), kind)
+            include_working_kernel(directory, Path(os.environ['K0_KEY']), doc['sequence'])
         metadata = files(directory)
         require(all(0 < f['size'] < 2**31 for f in metadata.values()), 'Invalid GitHub asset size')
         notes = release_text(changes) + '\n'.join(

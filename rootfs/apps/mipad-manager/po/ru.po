@@ -176,6 +176,9 @@ msgstr "Проверка…"
 msgid "updates.confirm_manager"
 msgstr "MiPad Manager перезапустится. Планшет останется включённым."
 
+msgid "updates.confirm_kernel"
+msgstr "Планшет перезагрузится с новым ядром. Предыдущее останется в разделе «Ядра». Автоматического отката нет. Если Debian не запустится, может потребоваться восстановление."
+
 msgid "updates.confirm_system"
 msgstr "Сохраните изменения. Для установки планшет перезагрузится. Оставьте питание подключённым."
 
@@ -316,6 +319,9 @@ msgstr "Тестовое ядро запущено из APP"
 
 msgid "status.development"
 msgstr "Сборка для разработки"
+
+msgid "status.no_working_kit"
+msgstr "В этом выпуске нет совместимого пакета ядра для k0."
 
 msgid "status.restricted"
 msgstr "В текущей конфигурации k0 обновление ядра отключено"

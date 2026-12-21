@@ -243,6 +243,11 @@ def stage(output, key, generation, working, trial=None, dev=False):
             # Keep the authorization with its kit when another plan takes
             # over. Never turn an unconfirmed trial into a standalone choice.
             (folder / 'select.bin').write_bytes(signed_plan)
+            if not dev and generation == seq:
+                # Only an independently signed working release can authorize
+                # a permanent choice. Never derive one from a trial pair.
+                (result / 'k0-working.bin').write_bytes(
+                    signed_plan + kit + (proofs / version).read_bytes())
         if trial:
             # This checkpoint keeps the current kernel bootable while replacing
             # both state sectors. It never grants a trial attempt.

@@ -50,8 +50,15 @@ int main(int argc, char **args) {
         assert(read().state == "development");
         std::ofstream(dir / "profile") << "public";
         assert(read().state == "restricted");
+        auto ready = dir / "verified";
+        std::ofstream(ready) << "3";
+        assert(!kernel_restriction("kernel", dir, ready));
+        assert(!read_status(file, "dev-build", nullptr, "3").available());
+        std::ofstream(file, std::ios::app) << "working=3\n";
+        assert(read_status(file, "dev-build", nullptr, "3").available());
+        assert(!read_status(file, "dev-build", nullptr, "4").available());
         fs::remove(dir / "working-only");
-        assert(read().available());
+        assert(read().state == "unknown");
         std::ofstream(file) << "[release]\ninstalled=dev-build\nstate=restricted\n";
         assert(read().state == "unknown");
         return 0;

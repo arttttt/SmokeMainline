@@ -176,6 +176,9 @@ msgstr "Checking…"
 msgid "updates.confirm_manager"
 msgstr "MiPad Manager will restart. Your tablet will stay on."
 
+msgid "updates.confirm_kernel"
+msgstr "The tablet will restart with the new kernel. The previous kernel will stay in Kernels. Automatic rollback is unavailable. If Debian fails to start, recovery may be required."
+
 msgid "updates.confirm_system"
 msgstr "Save your work. The tablet will restart to install this update. Keep power connected."
 
@@ -316,6 +319,9 @@ msgstr "Development kernel running from APP"
 
 msgid "status.development"
 msgstr "Development build"
+
+msgid "status.no_working_kit"
+msgstr "This release has no compatible k0 kernel package."
 
 msgid "status.restricted"
 msgstr "Kernel updates disabled by k0 configuration"

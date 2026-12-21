@@ -4,6 +4,20 @@
 
 namespace k0 {
 constexpr size_t transition_size = 1800;
+constexpr size_t working_size = 576 + 512 + 136;
+
+inline void check_working_payload(View payload, View key, View tag, View version,
+                                  unsigned sequence, View checksum) {
+    check(payload.size() == working_size, "working update size");
+    auto plan = payload.substr(0, 576);
+    check(!validate_plan(plan, key) && generation(plan) == sequence, "working update plan");
+    Slot slot(plan.substr(128, 192));
+    auto proof = payload.substr(1088);
+    check(slot.folder == tag && slot.release == version && hex(slot.archive) == checksum &&
+          validate_kit(payload.substr(576, 512), slot, key, false) == sequence &&
+          signed_record(proof, key) && proof.substr(0, 40) == string("K0MOD\1\0\0", 8) + slot.hash,
+          "working update mismatch");
+}
 
 inline void check_payload(View payload, View key, const Running &boot, View version,
                           unsigned sequence, View checksum) {
@@ -28,9 +42,12 @@ inline void check_payload(View payload, View key, const Running &boot, View vers
 template<class Extract>
 Tree prepare(const path &root, View payload, View key, Extract extract) {
     Tree tree{root / "kernels", root / "pkg/usr/lib/modules", root / "proofs"};
-    auto plan = payload.substr(576, 576);
-    Slot slot(plan.substr(320, 192));
-    auto kit = payload.substr(1152, 512);
+    bool working = payload.size() == working_size;
+    check(working || payload.size() == transition_size, "k0 payload size");
+    auto plan = payload.substr(working ? 0 : 576, 576);
+    check(validate_plan(plan, key) == !working, "k0 update mode");
+    Slot slot(plan.substr(working ? 128 : 320, 192));
+    auto kit = payload.substr(payload.size() - 648, 512);
     auto dest = tree.kernels / slot.folder;
     check(fs::create_directories(dest) && fs::create_directory(tree.proofs), "k0 staging");
     auto deb = root.parent_path() / "smokemainline-kernel.deb";
@@ -51,8 +68,9 @@ Tree prepare(const path &root, View payload, View key, Extract extract) {
         cursor += (size + 2047) & ~size_t(2047);
     }
     publish(dest / "kit.bin", kit);
-    publish(tree.proofs / slot.release, payload.substr(1664));
-    publish(tree.proofs / "working.bin", payload.substr(0, 576));
+    publish(tree.proofs / slot.release, payload.substr(payload.size() - 136));
+    if (working) publish(dest / "select.bin", plan);
+    else publish(tree.proofs / "working.bin", payload.substr(0, 576));
     publish(tree.kernels / "plan.bin", plan);
     tree.verify(slot, key, false);
     return tree;

@@ -194,6 +194,7 @@ static void display_status() {
             s.state == "current" ? _("status.current") :
             s.state == "development" ? _("status.development") :
             s.state == "restricted" ? _("status.restricted") :
+            s.state == "no-working-kit" ? _("status.no_working_kit") :
             s.state == "error" ? _("status.failed") : _("status.unknown");
         auto version = s.local.empty() ? string(_("common.unavailable")) : s.display(components[i], s.local);
         if (i == 0 || i == 1) {
@@ -354,6 +355,7 @@ static void confirm(GtkButton *, gpointer data) {
     confirming[i] = s.sequence;
     auto title = label(components[i]) + " · " + s.target(components[i]);
     string msg = string(components[i]) == "manager" ? _("updates.confirm_manager") : _("updates.confirm_system");
+    if (working_kernel(components[i])) msg = _("updates.confirm_kernel");
     if (!s.actions.empty()) msg = s.actions + "\n\n" + msg;
     auto d = ADW_ALERT_DIALOG(adw_alert_dialog_new(title.c_str(), msg.c_str()));
     auto action = s.local == absent ? _("action.install") : _("action.update");

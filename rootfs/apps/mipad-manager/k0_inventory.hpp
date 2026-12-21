@@ -15,6 +15,7 @@ struct Inventory {
     string plan;
     std::vector<Kernel> items;
     unsigned invalid = 0;
+    unsigned running_sequence = 0;
 
     string describe() const {
         std::ostringstream out;
@@ -59,11 +60,20 @@ inline Inventory inventory(const Tree &tree, View key, const Running &boot, View
     for (const auto &entry : fs::directory_iterator(tree.kernels)) {
         const auto dir = entry.path();
         if (dir.filename() == "plan.bin" || dir.filename() == "previous.bin") continue;
+        // A staged copy is outside the signed slot namespace. Only
+        // fill_stage may resume it, after checking every existing file.
+        auto name = dir.filename().string();
+        if (name.rfind(".k0-kernel-", 0) == 0 && name.compare(name.size() - 4, 4, ".new") == 0)
+            continue;
         try {
+            if (dir.filename() == "plan.bin.new" || dir.filename() == "previous.bin.new") {
+                check(!validate_plan(read_file(dir, 576), key), "unfinished trial");
+                continue;
+            }
             directory(dir);
             auto kit = read_file(dir / "kit.bin", 512);
             auto slot = inventory_slot(dir.filename().string(), kit);
-            tree.verify(slot, key, boot.dev);
+            auto sequence = tree.verify(slot, key, boot.dev);
             check(releases.insert(slot.release).second && hashes.insert(slot.hash).second,
                   "ambiguous kernel identity");
             Kernel k{slot.folder, slot.release, slot.hash, {}};
@@ -81,6 +91,7 @@ inline Inventory inventory(const Tree &tree, View key, const Running &boot, View
             if (k.selected) k.choice = result.plan;
             emergency |= k.embedded;
             current |= k.selected;
+            if (k.running) result.running_sequence = sequence;
             result.items.push_back(std::move(k));
         } catch (const std::exception &) {
             ++result.invalid;
@@ -110,6 +121,43 @@ inline Inventory inventory(const Tree &tree, View key, const Running &boot, View
     return result;
 }
 
+template<class Storage>
+void select_working(Storage &store, const Inventory &list, View choice) {
+    const auto &root = store.tree.kernels;
+    publish(root / list.items.front().folder / "select.bin", list.plan, true);
+    publish(root / "previous.bin", list.plan, true);
+    check(store.tree.plan() == list.plan, "changed working plan");
+    store.plan(choice);
+    check(store.tree.plan() == choice, "selection readback");
+}
+
+// A public working release is an explicit permanent selection. Never
+// promote a trial or change its attempt sectors on a read-only loader.
+template<class Storage>
+void install_working(Storage &store, const Tree &incoming, View key, const Running &boot,
+                     View embedded_hash) {
+    auto old = store.tree.plan();
+    auto next = incoming.plan();
+    check(!boot.dev && !validate_plan(old, key) && !validate_plan(next, key),
+          "expected public working plans");
+    boot_result(boot.result, old, boot.release, false, false, false);
+    Slot active(View(old).substr(128, 192)), target(View(next).substr(128, 192));
+    auto sequence = incoming.verify(target, key, false);
+    check(sequence == generation(next) && sequence > store.tree.verify(active, key, false) &&
+          target.folder != active.folder && target.release != active.release &&
+          target.archive != active.archive && target.hash != active.hash &&
+          read_file(incoming.kernels / target.folder / "select.bin", 576) == next,
+          "conflicting working update");
+    copy_kit(store.tree, incoming, target, key, false);
+    auto list = inventory(store.tree, key, boot, embedded_hash);
+    check(!list.invalid && list.plan == old &&
+          std::any_of(list.items.begin(), list.items.end(), [](const Kernel &k) { return k.embedded; }) &&
+          std::any_of(list.items.begin(), list.items.end(), [&](const Kernel &k) {
+              return k.selectable && k.hash == target.hash && k.choice == next;
+          }), "incomplete working update");
+    select_working(store, list, next);
+}
+
 // The privileged caller holds the updater lock and has revalidated the
 // installed loader, boot report, mounts and absence of an offline transition.
 template<class Storage>
@@ -124,11 +172,7 @@ Inventory manage_kernel(Storage &store, View key, const Running &boot, View embe
           "kernel is protected or unavailable");
     check(store.tree.plan() == list.plan, "plan changed");
     if (!remove) {
-        auto old = root / list.items.front().folder / "select.bin";
-        publish(old, list.plan, true);
-        publish(root / "previous.bin", list.plan, true);
-        store.plan(found->choice);
-        check(store.tree.plan() == found->choice, "selection readback");
+        select_working(store, list, found->choice);
         list.plan = found->choice;
         for (auto &item : list.items) {
             item.selected = item.hash == found->hash;

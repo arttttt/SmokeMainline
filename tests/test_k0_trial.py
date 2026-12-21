@@ -60,6 +60,95 @@ class Trial(unittest.TestCase):
         self.assertEqual(proc.returncode, 0 if ok else 1, proc.stderr)
         return proc.stdout
 
+    def working_release(self):
+        source = self.f.root / 'working'
+        test_k0.k0.stage(source, self.f.key, 2, self.two)
+        kernel = self.plan.parent / 'kernel-2026.12.16.1/zImage'
+        (self.live / 'embedded.sha256').write_bytes(sha256(kernel.read_bytes()).digest())
+        return source
+
+    def test_working_release(self):
+        import publish
+        source = self.working_release()
+        publish.include_working_kernel(self.two, self.f.key, 2)
+        data = (self.two / 'k0-working.bin').read_bytes()
+        self.assertEqual(len(data), 1224)
+        self.assertEqual(data, (source / 'k0-working.bin').read_bytes())
+        shutil.copyfile(self.two / 'kernel.zip', source / 'kernel.zip')
+        with zipfile.ZipFile(source / 'kernel.zip') as archive:
+            for name in ('boot.img', 'smokemainline-kernel.deb'):
+                (source / name).write_bytes(archive.read(name))
+        target = source / 'transition.bin'
+        old = self.plan.read_bytes()
+        for offset in (0, 575, 576, 1087, 1088, 1223):
+            edited = bytearray(data)
+            edited[offset] ^= 1
+            target.write_bytes(edited)
+            self.run_copy('working-payload', source, False)
+            self.assertFalse((source / 'trial').exists())
+        target.write_bytes(data)
+        self.run_copy('working-payload', source)
+        self.assertEqual(self.plan.read_bytes(), data[:576])
+        self.assertEqual((self.plan.parent / 'previous.bin').read_bytes(), old)
+        self.assertEqual((self.plan.parent / 'kernel-2026.12.16.1/select.bin').read_bytes(), old)
+        self.assertEqual((self.plan.parent / 'kernel-2026.12.16.2/select.bin').read_bytes(), data[:576])
+        self.assertEqual(self.tail.read_bytes(), bytes(1 << 20))
+        self.run_copy('working', source, False)
+        self.result.write_bytes(report(self.plan.read_bytes()))
+        self.release = '7.3.9-smoke-2'
+        self.run_copy('working', source, False)
+        third = self.f.root / 'third'
+        test_k0.k0.stage(third, self.f.key, 3, self.f.source(3))
+        self.run_copy('working', third)
+        self.assertEqual((self.plan.parent / 'previous.bin').read_bytes(), data[:576])
+        for n in (1, 2, 3):
+            self.assertTrue((self.live / f'UDA/usr/lib/modules/7.3.9-smoke-{n}/test.ko').is_file())
+        self.assertEqual(self.tail.read_bytes(), bytes(1 << 20))
+
+    def test_working_refusals(self):
+        source = self.working_release()
+        old = self.plan.read_bytes()
+        self.run_copy('working', self.next, False)
+        choice = source / 'APP/kernels/kernel-2026.12.16.2/select.bin'
+        new = choice.read_bytes()
+        choice.write_bytes(old)
+        self.run_copy('working', source, False)
+        choice.write_bytes(new)
+        conflict = self.live / 'UDA/usr/lib/modules/7.3.9-smoke-2/test.ko'
+        conflict.parent.mkdir()
+        conflict.write_bytes(b'keep me')
+        self.run_copy('working', source, False)
+        self.assertEqual(conflict.read_bytes(), b'keep me')
+        self.assertEqual(self.plan.read_bytes(), old)
+        self.assertEqual(self.tail.read_bytes(), bytes(1 << 20))
+
+    def test_working_sync_boundaries(self):
+        source = self.working_release()
+        old = self.plan.read_bytes()
+        final = (source / 'APP/kernels/plan.bin').read_bytes()
+        pristine = self.f.root / 'pristine'
+        shutil.copytree(self.live, pristine)
+        for full in (False, True):
+            for point in range(1, 150, 2 if full else 1):
+                shutil.rmtree(self.live)
+                shutil.copytree(pristine, self.live)
+                proc = subprocess.run([self.exe, self.live, self.key, self.result, self.release,
+                                       'public', 'working', source], capture_output=True,
+                                      env=dict(os.environ, SMOKE_TEST_SYNC=str(-point if full else point)))
+                if not proc.returncode:
+                    self.assertGreater(point, 20)
+                    break
+                self.assertEqual(proc.returncode, 1 if full else 80, (point, proc.stderr))
+                current = self.plan.read_bytes()
+                self.assertIn(current, (old, final))
+                if current == old:
+                    self.run_copy('working', source)
+                self.assertEqual(self.plan.read_bytes(), final)
+                self.assertEqual((self.plan.parent / 'previous.bin').read_bytes(), old)
+                self.assertEqual(self.tail.read_bytes(), bytes(1 << 20))
+            else:
+                self.fail('missing end of sync sequence')
+
     def pending(self):
         self.run_copy()
         plan = self.plan.read_bytes()
