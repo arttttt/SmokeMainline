@@ -7,6 +7,7 @@ import io
 import json
 from pathlib import Path
 import re
+import shlex
 import stat
 import struct
 import subprocess
@@ -28,6 +29,12 @@ def identifier(name):
     return name.encode('ascii')
 
 
+def fdt_flags():
+    flags = subprocess.run(['pkg-config', '--cflags', '--libs', 'libfdt'],
+                           capture_output=True, text=True)
+    return shlex.split(flags.stdout) if not flags.returncode else ['-lfdt']
+
+
 def check_tree(path, dev):
     """Match the memory, PSCI and console constraints of the Mocha port."""
     def get(option, node, *prop):
@@ -42,6 +49,12 @@ def check_tree(path, dev):
     # handoff tree, never to the signed input (even when disabled).
     if get('-l', '/chosen'):
         raise ValueError('Unexpected /chosen child nodes')
+    with tempfile.TemporaryDirectory() as work:
+        checker = Path(work) / 'kernel-tree'
+        subprocess.run(['c++', '-std=c++17', Path(__file__).with_name('kernel_tree.cpp'),
+                        '-o', checker, *fdt_flags()], check=True)
+        if subprocess.run([checker, path]).returncode:
+            raise ValueError('Invalid kernel tree or framebuffer reference')
     if dev and get('-ts', '/chosen', 'stdout-path') != ['serial0:115200n8']:
         raise ValueError('Unexpected development console')
     if [n for n in get('-l', '/') if n == 'memory' or n.startswith('memory@')] != ['memory@80000000']:

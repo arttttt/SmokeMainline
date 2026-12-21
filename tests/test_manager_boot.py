@@ -6,6 +6,7 @@ import tempfile
 import unittest
 
 from test_bootimg import image_fixture
+from k0 import fdt_flags
 
 
 class BootLayout(unittest.TestCase):
@@ -14,7 +15,7 @@ class BootLayout(unittest.TestCase):
         with tempfile.TemporaryDirectory() as work:
             probe = Path(work) / 'probe'
             subprocess.run(['c++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-I', app,
-                            '-x', 'c++', '-', '-o', probe], input='''
+                            '-x', 'c++', '-', '-o', probe, *fdt_flags()], input='''
 #include "boot.hpp"
 #include <fstream>
 int main(int, char **argv) {
@@ -23,6 +24,37 @@ int main(int, char **argv) {
 }
 ''', text=True, check=True)
             image = Path(work) / 'boot.img'
+            source = '''/dts-v1/; / {
+                compatible = "xiaomi,mocha", "nvidia,tegra124";
+                k0,framebuffer-handoff-v1 = <17>;
+                chosen {};
+                host1x@50000000 { dc@54200000 {
+                    compatible = "nvidia,tegra124-dc";
+                    phandle = <17>;
+                    status = "okay";
+                }; };
+            };'''
+            for change, replacement, allowed in [
+                ('okay', 'okay', True), ('okay', 'ok', True), ('okay', 'disabled', False),
+                ('<17>;', '<18>;', False), ('<17>;', '<17 0>;', False),
+                ('<17>;', '<0>;', False), ('<17>;', '<0xffffffff>;', False),
+                ('54200000', '54240000', False), ('tegra124-dc', 'tegra210-dc', False),
+                ('chosen {};', 'chosen { k0,boot-result = <1>; };', False),
+                ('chosen {};', 'chosen { k0,signed-plan; };', False),
+                ('chosen {};', 'chosen { other {}; };', False),
+                ('chosen {};', 'chosen { stdout-path = "serial0:115200n8"; };', True),
+                ('chosen {};', 'chosen {}; extra { k0,boot-result; };', False),
+                ('chosen {};', 'extra { linux,phandle = <17>; };', False),
+                ('chosen {};', 'fb { compatible = "simple-framebuffer"; };', False),
+                ('k0,framebuffer-handoff-v1', 'k0,framebuffer-handoff-v2', False),
+                ('k0,framebuffer-handoff-v1 = <17>;\n                chosen {};',
+                 'chosen { k0,framebuffer-handoff-v1 = <17>; };', False),
+            ]:
+                with self.subTest(replacement=replacement):
+                    dt = subprocess.check_output(['dtc', '-q', '-q', '-q', '-f', '-I', 'dts', '-O', 'dtb'],
+                        input=source.replace(change, replacement, 1).encode())
+                    image.write_bytes(image_fixture(tree=dt)[0])
+                    self.assertEqual(subprocess.run([probe, image]).returncode, int(not allowed))
             base = image_fixture()[0]
             for data, allowed in [(base, True), (base[:-2048], False),
                                   (base.replace(b'ANDROID!', b'xxxxxxxx'), False),

@@ -35,7 +35,7 @@ class Trial(unittest.TestCase):
         flags = subprocess.check_output(['pkg-config', '--cflags', '--libs', 'openssl'], text=True)
         subprocess.run(['c++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-I',
                         tests.parent / 'rootfs/apps/mipad-manager', tests / 'k0_copy.cpp',
-                        '-o', cls.exe, *shlex.split(flags)], check=True)
+                        '-o', cls.exe, *shlex.split(flags), *test_k0.k0.fdt_flags()], check=True)
 
     def setUp(self):
         f = test_k0.Staging()

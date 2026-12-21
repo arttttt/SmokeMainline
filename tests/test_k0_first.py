@@ -65,7 +65,7 @@ class Installation(unittest.TestCase):
         image = zipfile.ZipFile(source / 'kernel.zip').read('boot.img')
         (root / 'old').write_bytes(image + bytes(8192))
         test_k0.k0.stage(root / 'current', f.key, 1, source)
-        # The synthetic DTB is only a header. Exercise the real composer
+        # Observe the requested loader properties. Exercise the real composer
         # and template bounds while leaving the test DTB unmodified.
         real_run = subprocess.run
 
@@ -96,5 +96,5 @@ class Installation(unittest.TestCase):
         flags = subprocess.check_output(['pkg-config', '--cflags', '--libs', 'openssl'], text=True)
         subprocess.run(['c++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-I',
                         tests.parent / 'rootfs/apps/mipad-manager', tests / 'k0_first.cpp',
-                        '-o', root / 'verify', *shlex.split(flags)], check=True)
+                        '-o', root / 'verify', *shlex.split(flags), *test_k0.k0.fdt_flags()], check=True)
         subprocess.run([root / 'verify', root], check=True)

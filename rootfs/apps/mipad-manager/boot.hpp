@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #pragma once
+#include "kernel_tree.hpp"
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -32,10 +33,5 @@ inline bool standalone_boot(std::istream &input) {
 
     std::string tree(dt, '\0');
     if (!input.seekg(offset) || !input.read(tree.data(), dt)) return false;
-    auto bytes = reinterpret_cast<const unsigned char *>(tree.data());
-    auto size = (uint32_t(bytes[4]) << 24) | (uint32_t(bytes[5]) << 16) |
-                (uint32_t(bytes[6]) << 8) | bytes[7];
-    return std::memcmp(bytes, "\xd0\x0d\xfe\xed", 4) == 0 && size == dt &&
-           tree.find(std::string("xiaomi,mocha\0", 13)) != std::string::npos &&
-           tree.find("k0,") == std::string::npos;
+    return kernel_tree(tree.data(), tree.size());
 }

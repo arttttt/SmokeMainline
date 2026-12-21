@@ -2,6 +2,7 @@
 """Exercise the Mocha v0 format with small, non-bootable payloads."""
 
 import hashlib
+import subprocess
 from pathlib import Path
 import struct
 import sys
@@ -11,9 +12,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import bootimg
 
 
-def image_fixture(command_line=bootimg.CMDLINE):
+def image_fixture(command_line=bootimg.CMDLINE, tree=None):
     kernel = bytes(36) + struct.pack("<III", 0x016f2818, 0, 48)
-    dt = struct.pack(">II", 0xd00dfeed, 64) + b"xiaomi,mocha\0".ljust(56, b"\0")
+    dt = tree or subprocess.check_output(['dtc', '-I', 'dts', '-O', 'dtb'],
+        input=b'/dts-v1/; / { compatible = "xiaomi,mocha", "nvidia,tegra124"; chosen {}; };')
     ramdisk = b"r" * 2048  # Exactly one page: no extra padding.
     header = bytearray(2048)
     struct.pack_into("<8s9I", header, 0, b"ANDROID!", len(kernel), 0x10008000,

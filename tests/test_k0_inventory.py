@@ -24,7 +24,7 @@ class Inventory(unittest.TestCase):
         app = Path(__file__).resolve().parents[1] / 'rootfs/apps/mipad-manager'
         flags = subprocess.check_output(['pkg-config', '--cflags', '--libs', 'openssl'], text=True)
         subprocess.run(['c++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-I', app,
-                        '-x', 'c++', '-', '-o', cls.exe, *shlex.split(flags)], check=True, text=True, input=r"""
+                        '-x', 'c++', '-', '-o', cls.exe, *shlex.split(flags), *test_k0.k0.fdt_flags()], check=True, text=True, input=r"""
 #include "k0_model.hpp"
 #include "k0_inventory.hpp"
 #include <iostream>

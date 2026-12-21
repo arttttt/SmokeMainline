@@ -40,7 +40,7 @@ FROM debian:trixie-slim AS manager-tools
 RUN --mount=type=bind,from=tools,source=/usr/bin/qemu-arm-static,target=/usr/bin/qemu-arm-static \
     apt-get -o Acquire::Retries=3 update && DEBIAN_FRONTEND=noninteractive \
     apt-get install -y --no-install-recommends g++ pkg-config gettext libadwaita-1-dev \
-        libcurl4-openssl-dev libjson-glib-dev libssl-dev libarchive-dev \
+        libcurl4-openssl-dev libjson-glib-dev libssl-dev libarchive-dev libfdt-dev \
     && rm -rf /var/lib/apt/lists/*
 
 FROM manager-tools AS system-packages

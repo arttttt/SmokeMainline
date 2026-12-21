@@ -48,12 +48,12 @@ class LoaderUpdate(unittest.TestCase):
         flags = subprocess.check_output(['pkg-config', '--cflags', '--libs', 'openssl'], text=True)
         subprocess.run(['c++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-I',
                         tests.parent / 'rootfs/apps/mipad-manager', tests / 'k0_update.cpp',
-                        '-o', root / 'verify', *shlex.split(flags)], check=True)
+                        '-o', root / 'verify', *shlex.split(flags), *test_k0.k0.fdt_flags()], check=True)
         fallback = root / 'boot.img'
         out = root / 'update.k0'
         image = bytes(image_fixture(k0_update.bootimg.PUBLIC_ARGS)[0])
         fallback.write_bytes(image)
-        # This fixture has a stub DTB. Do not mask signing or assembly.
+        # Keep the fallback DT fixed while comparing template sizes.
         run = subprocess.run
         def dt(args, **kw):
             if args[0] != 'fdtput':

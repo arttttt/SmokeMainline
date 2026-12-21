@@ -65,6 +65,14 @@ class InputTree(unittest.TestCase):
                         subprocess.run(['fdtput', '-ts', path, '/chosen', 'stdout-path',
                                         'serial0:115200n8'], check=True)
                     k0.check_tree(path, dev)
+                    dc = '/host1x@50000000/dc@54200000'
+                    subprocess.run(['fdtput', '-p', '-ts', path, dc, 'compatible', 'nvidia,tegra124-dc'], check=True)
+                    subprocess.run(['fdtput', '-tx', path, dc, 'phandle', '20'], check=True)
+                    subprocess.run(['fdtput', '-tx', path, '/', 'k0,framebuffer-handoff-v1', '20'], check=True)
+                    k0.check_tree(path, dev)
+                    subprocess.run(['fdtput', '-tx', path, dc, 'phandle', '21'], check=True)
+                    with self.assertRaisesRegex(ValueError, 'framebuffer reference'):
+                        k0.check_tree(path, dev)
                     subprocess.run(['fdtput', '-p', '-ts', path, '/chosen/framebuffer',
                                     'status', 'disabled'], check=True)
                     with self.assertRaisesRegex(ValueError, 'child nodes'):
