@@ -55,6 +55,9 @@ int main(int argc, char **args) {
         assert(!kernel_restriction("kernel", dir, ready));
         assert(!read_status(file, "dev-build", nullptr, "3").available());
         std::ofstream(file, std::ios::app) << "working=3\n";
+        assert(!read_status(file, "dev-build", nullptr, "3").available());
+        std::ofstream(file) << "[release]\ninstalled=dev-build\nstate=available\nsequence=4\n"
+                               "version=public-build\nworking=3\n";
         assert(read_status(file, "dev-build", nullptr, "3").available());
         assert(!read_status(file, "dev-build", nullptr, "4").available());
         fs::remove(dir / "working-only");

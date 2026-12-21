@@ -193,7 +193,8 @@ inline Status read_status(const fs::path &path, const string &local, const char 
     s.version = candidate;
     s.date = date;
     s.sequence = g_key_file_get_int64(key, "release", "sequence", nullptr);
-    if (s.available() && (s.sequence <= 0 || s.version.empty() || s.version == s.local))
+    if (s.available() && (s.sequence <= 0 || s.version.empty() || s.version == s.local ||
+                          (!working.empty() && s.sequence <= g_ascii_strtoll(working.c_str(), nullptr, 10))))
         s.state = "unknown";
     if (s.available()) s.actions = get("actions");
     if (s.available() || s.version == s.local) {
