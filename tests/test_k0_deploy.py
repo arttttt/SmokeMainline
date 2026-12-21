@@ -4,11 +4,14 @@ from hashlib import sha256
 import json
 import shutil
 import subprocess
+from unittest.mock import Mock, patch
+import os
 
 import test_k0
 import test_k0_trial
 from test_bootimg import image_fixture
 import k0
+import k0_deploy
 
 
 def build(src, tag):
@@ -57,6 +60,27 @@ class Deploy(test_k0_trial.CopyTests):
         self.assertEqual((self.live / 'tail.bin').read_bytes(), bytes(1 << 20))
         if not ok:
             self.assertEqual(self.plan.read_bytes(), self.old)
+
+    def test_reject_stale_report_and_fallback(self):
+        report = (self.live / 'report').read_bytes()
+        k0_deploy.check_report(report, self.old)
+        for offset in (6, 8, 48, 80, 82, 83, 88):
+            bad = bytearray(report)
+            bad[offset] ^= 1
+            with self.assertRaises(ValueError):
+                k0_deploy.check_report(bad, self.old)
+
+    @patch.dict(os.environ, K0_SERIAL='ABC')
+    def test_disconnect_does_not_replay_or_reboot(self):
+        tablet = k0_deploy.Tablet()
+        new = (self.next / 'APP/kernels/plan.bin').read_bytes()
+        for state, result in [(self.old, 'Original plan'), (new, 'already selected'),
+                              (RuntimeError('offline'), 'Unknown plan')]:
+            tablet.run = Mock(side_effect=[RuntimeError('lost connection'), state])
+            with self.assertRaisesRegex(RuntimeError, result):
+                tablet.publish('stage', b'', self.old, new)
+            self.assertEqual(tablet.run.call_count, 2)
+            self.assertIn('debugfs -R "cat /kernels/plan.bin"', tablet.run.call_args.args[0])
 
     def test_resume(self):
         self.attempt(False, 'public')

@@ -78,6 +78,9 @@ Follow the [Debian guide](DEBIAN.md) for the Docker rootfs, menu option
 The console font is included in the standard series. This mode leaves
 the USB controller available for Ethernet.
 
+On a provisioned development tablet, use the [k0 development workflow](Documentation/k0.md#local-development)
+to deploy this build from Debian and select a saved kernel over SSH.
+
 ## Diagnose a boot without UART
 
 Press `U` in the menu before selecting a check or a full build. The equivalent
