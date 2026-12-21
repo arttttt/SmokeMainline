@@ -63,7 +63,8 @@ inline Inventory inventory(const Tree &tree, View key, const Running &boot, View
         // A staged copy is outside the signed slot namespace. Only
         // fill_stage may resume it, after checking every existing file.
         auto name = dir.filename().string();
-        if (name.rfind(".k0-kernel-", 0) == 0 && name.compare(name.size() - 4, 4, ".new") == 0)
+        if ((name.rfind(".k0-kernel-", 0) == 0 || (boot.dev && name.rfind(".k0-dev-", 0) == 0)) &&
+            name.compare(name.size() - 4, 4, ".new") == 0)
             continue;
         try {
             if (dir.filename() == "plan.bin.new" || dir.filename() == "previous.bin.new") {
@@ -131,24 +132,41 @@ void select_working(Storage &store, const Inventory &list, View choice) {
     check(store.tree.plan() == choice, "selection readback");
 }
 
-// A public working release is an explicit permanent selection. Never
-// promote a trial or change its attempt sectors on a read-only loader.
+// A dev kit always has sequence 1. Its signed plan generation advances
+// relative to the selected plan, independently of public release ordering.
 template<class Storage>
 void install_working(Storage &store, const Tree &incoming, View key, const Running &boot,
-                     View embedded_hash) {
+                     View embedded_hash, bool development = false) {
     auto old = store.tree.plan();
     auto next = incoming.plan();
-    check(!boot.dev && !validate_plan(old, key) && !validate_plan(next, key),
-          "expected public working plans");
-    boot_result(boot.result, old, boot.release, false, false, false);
+    check(boot.dev == development && !validate_plan(old, key) && !validate_plan(next, key),
+          "unexpected working profile");
+    boot_result(boot.result, old, boot.release, false, false, development);
     Slot active(View(old).substr(128, 192)), target(View(next).substr(128, 192));
-    auto sequence = incoming.verify(target, key, false);
-    check(sequence == generation(next) && sequence > store.tree.verify(active, key, false) &&
-          target.folder != active.folder && target.release != active.release &&
+    auto sequence = incoming.verify(target, key, development);
+    auto current = store.tree.verify(active, key, development);
+    if (development) {
+        check(generation(next) > generation(old), "stale development plan");
+        // Old development runs may have left a module tree outside APP.
+        // Authenticate it before adding a kit that would refer to it.
+        if (fs::exists(fs::symlink_status(store.tree.modules / target.release))) {
+            auto existing = incoming;
+            existing.modules = store.tree.modules;
+            existing.check_mount = store.tree.check_mount;
+            existing.verify(target, key, true);
+        }
+        auto list = inventory(store.tree, key, boot, embedded_hash);
+        check(!list.invalid && std::none_of(list.items.begin(), list.items.end(), [&](const Kernel &k) {
+            return k.release == target.release && k.hash != target.hash;
+        }), "conflicting development release");
+    } else {
+        check(sequence == generation(next) && sequence > current, "stale public release");
+    }
+    check(target.folder != active.folder && target.release != active.release &&
           target.archive != active.archive && target.hash != active.hash &&
           read_file(incoming.kernels / target.folder / "select.bin", 576) == next,
           "conflicting working update");
-    copy_kit(store.tree, incoming, target, key, false);
+    copy_kit(store.tree, incoming, target, key, development);
     auto list = inventory(store.tree, key, boot, embedded_hash);
     check(!list.invalid && list.plan == old &&
           std::any_of(list.items.begin(), list.items.end(), [](const Kernel &k) { return k.embedded; }) &&

@@ -856,7 +856,8 @@ int main(int argc, char **argv) try {
     }
     string id = argc > 2 ? argv[2] : "";
     bool manage = mode == "select-kernel" || mode == "remove-kernel";
-    if (!manage && mode != "offline" && mode != "confirm-k0" && mode != "stage-k0" && mode != "k0-status")
+    bool dev = mode == "install-dev" && argc == 3 && !getuid() && !geteuid();
+    if (!dev && !manage && mode != "offline" && mode != "confirm-k0" && mode != "stage-k0" && mode != "k0-status")
         require(std::find(components.begin(), components.end(), id) != components.end(), "component");
     if (mode == "fetch" && argc == 4 && geteuid() != 0) {
         fetch(id, std::stol(argv[3]));
@@ -875,6 +876,20 @@ int main(int argc, char **argv) try {
     fs::create_directories(data);
     int fd = open((data / "lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     require(fd >= 0 && !flock(fd, LOCK_EX | LOCK_NB), "update in progress", UpdateIssue::busy);
+    if (dev) {
+        // Only a root SSH session on a provisioned development tablet.
+        // Staging is private to this process and disappears after delivery.
+        struct stat st{};
+        require(!lstat(".", &st) && !st.st_uid && !(st.st_mode & 0077) &&
+                !getenv("PKEXEC_UID"), "expected a private development directory");
+        auto incoming = k0::staged(fs::current_path());
+        k0::change_working([&](k0::Device &store, const k0::Installed &installed, const k0::Running &boot) {
+            require(boot.dev && installed.state == "development" &&
+                    k0::hex(k0::digest(installed.plan)) == id, "development plan changed");
+            k0::install_working(store, incoming, installed.key, boot, installed.emergency, true);
+        });
+        return 0;
+    }
     if (mode == "k0-status" && argc == 2) {
         k0::report_status();
         return 0;

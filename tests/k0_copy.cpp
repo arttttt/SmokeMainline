@@ -55,7 +55,7 @@ int main(int argc, char **args) try {
     } else if (k0::View(args[6]) == "working") {
         auto tree = k0::staged(args[7]);
         auto embedded = k0::read_file(std::filesystem::path(args[1]) / "embedded.sha256", 32);
-        k0::install_working(store, tree, key, boot, embedded);
+        k0::install_working(store, tree, key, boot, embedded, boot.dev);
     } else if (k0::View(args[6]) == "payload" || k0::View(args[6]) == "working-payload") {
         namespace fs = std::filesystem;
         fs::path source = args[7];

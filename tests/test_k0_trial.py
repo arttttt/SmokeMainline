@@ -23,7 +23,7 @@ def report(plan, trial=False, pending=False):
                        0, role, 30000 if pending else 0, kit)
 
 
-class Trial(unittest.TestCase):
+class CopyTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         if not shutil.which('pkg-config') or subprocess.call(['pkg-config', '--exists', 'openssl']):
@@ -37,6 +37,8 @@ class Trial(unittest.TestCase):
                         tests.parent / 'rootfs/apps/mipad-manager', tests / 'k0_copy.cpp',
                         '-o', cls.exe, *shlex.split(flags), *test_k0.k0.fdt_flags()], check=True)
 
+
+class Trial(CopyTests):
     def setUp(self):
         f = test_k0.Staging()
         f.setUp()
