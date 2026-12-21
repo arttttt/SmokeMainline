@@ -1,0 +1,12 @@
+{
+  "en": [
+    "Update MiPad Manager to 2026.12.21 or later first. Open Updates and select Install next to k0. The installer supports the original SmokeMainline kernel-2026.12.16 boot image.",
+    "k0 starts a signed kernel from APP and keeps the original kernel in LNX for emergency use. A kernel that hangs after starting will not roll back automatically.",
+    "Back up any files you need from APP before approving partition preparation. This can erase the former Android system partition. Keep power connected during installation."
+  ],
+  "ru": [
+    "Сначала обновите MiPad Manager до 2026.12.21 или новее. Откройте «Обновления» и нажмите «Установить» рядом с k0. Поддерживается исходный загрузочный образ SmokeMainline kernel-2026.12.16.",
+    "k0 загружает подписанное ядро из APP. Исходное ядро остаётся в LNX для аварийной загрузки. Если новое ядро зависнет после старта, автоматического отката не будет.",
+    "Перед подтверждением подготовки APP сохраните нужные файлы с этого раздела. Подготовка может стереть бывший системный раздел Android. Оставьте питание подключённым во время установки."
+  ]
+}
