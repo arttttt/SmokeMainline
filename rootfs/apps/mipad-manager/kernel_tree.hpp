@@ -18,7 +18,7 @@ inline bool kernel_tree(const void *tree, size_t size) {
     if (ref && (!handle || handle == UINT32_MAX)) return false;
 
     int bus = -1, dc = -1, chosen = -1;
-    bool requested = false, bound = false, compatible = false, status = false;
+    bool requested = false, bound = false, compatible = false;
     int depth = -1, node = -1;
     while ((node = fdt_next_node(tree, node, &depth)) >= 0 && depth >= 0) {
         const char *name = fdt_get_name(tree, node, nullptr);
@@ -37,6 +37,7 @@ inline bool kernel_tree(const void *tree, size_t size) {
             if (dc >= 0) return false;
             dc = node;
         }
+        bool status = false, alias = false;
         int pos;
         fdt_for_each_property_offset(pos, tree, node) {
             const char *key = nullptr;
@@ -51,18 +52,21 @@ inline bool kernel_tree(const void *tree, size_t size) {
                 fdt_stringlist_contains(value.data(), length, "simple-framebuffer")) return false;
             if (!ref) continue;
             if (node == dc && prop == "compatible") {
-                if (compatible || value != "nvidia,tegra124-dc\0"sv) return false;
+                if (compatible || value.empty() || value.back() != '\0' ||
+                    !fdt_stringlist_contains(value.data(), length, "nvidia,tegra124-dc"))
+                    return false;
                 compatible = true;
             }
-            if (node == dc && prop == "status") {
+            if ((node == bus || node == dc) && prop == "status") {
                 if (status || (value != "okay\0"sv && value != "ok\0"sv)) return false;
                 status = true;
             }
             if (prop == "phandle" || prop == "linux,phandle") {
                 bool matches = length == 4 && fdt32_ld(static_cast<const fdt32_t *>(raw)) == handle;
-                if (node == dc && prop == "phandle") {
-                    if (bound || !matches) return false;
-                    bound = true;
+                if (node == dc) {
+                    bool &seen = prop == "phandle" ? bound : alias;
+                    if (seen || !matches) return false;
+                    seen = true;
                 } else if (matches) return false;
             }
         }
