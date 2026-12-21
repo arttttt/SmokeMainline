@@ -1,0 +1,93 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] thermal: tegra124: Keep SoCTHERM running in suspend-to-idle
+
+Tegra124 can still execute code while the thermal core has stopped
+polling in suspend-to-idle. Resetting SoCTHERM and gating both clocks
+leaves the CPU without autonomous temperature monitoring until resume.
+
+Drain the thermal and overcurrent handlers as usual, but leave the
+sensors and hardware trips running. Resume only needs to let the
+handlers run again. Keep the existing late suspend and early resume
+sequence for system suspend to RAM.
+
+Assisted-by: LLM
+---
+diff --git a/drivers/thermal/tegra/soctherm.c b/drivers/thermal/tegra/soctherm.c
+index 9286c5f..530b5d4 100644
+--- a/drivers/thermal/tegra/soctherm.c
++++ b/drivers/thermal/tegra/soctherm.c
+@@ -2593,6 +2593,12 @@ static int soctherm_restore(struct device *dev)
+ 	return soctherm_release_throttle(tegra);
+ }
+ 
++static bool soctherm_keep_running(struct tegra_soctherm *ts)
++{
++	return ts->soc->keep_running_in_s2idle &&
++	       pm_suspend_target_state == PM_SUSPEND_TO_IDLE;
++}
++
+ static int soctherm_suspend(struct device *dev)
+ {
+ 	struct tegra_soctherm *ts = dev_get_drvdata(dev);
+@@ -2603,6 +2609,10 @@ static int soctherm_suspend(struct device *dev)
+ 		return -EIO;
+ 
+ 	if (ts->irqs_suspended) {
++		/* Do not rely on retention after a failed restore. */
++		if (soctherm_keep_running(ts))
++			return -EIO;
++
+ 		/* A previous freeze may have failed to restore the clocks. */
+ 		err = soctherm_restore(dev);
+ 		if (err)
+@@ -2618,6 +2628,10 @@ static int soctherm_suspend(struct device *dev)
+ 		ts->irqs_suspended = true;
+ 	}
+ 
++	/* CPUs can still execute in s2idle. Leave both clocks and trips live. */
++	if (soctherm_keep_running(ts))
++		return 0;
++
+ 	err = soctherm_hold_throttle(ts);
+ 	if (err) {
+ 		ret = soctherm_release_throttle(ts);
+@@ -2645,9 +2659,11 @@ static int __maybe_unused soctherm_resume(struct device *dev)
+ 	struct tegra_soctherm *ts = dev_get_drvdata(dev);
+ 	int err;
+ 
+-	err = soctherm_restore(dev);
+-	if (err)
+-		return err;
++	if (!soctherm_keep_running(ts)) {
++		err = soctherm_restore(dev);
++		if (err)
++			return err;
++	}
+ 
+ 	soctherm_resume_irqs(ts);
+ 	return 0;
+diff --git a/drivers/thermal/tegra/soctherm.h b/drivers/thermal/tegra/soctherm.h
+index e445f82..cb5eb9a 100644
+--- a/drivers/thermal/tegra/soctherm.h
++++ b/drivers/thermal/tegra/soctherm.h
+@@ -137,6 +137,8 @@ struct tegra_soctherm_soc {
+ 	bool rearm_l0;
+ 	/* Program all hardware trips before starting temperature capture. */
+ 	bool defer_tsensors;
++	/* Keep autonomous thermal protection running in suspend-to-idle. */
++	bool keep_running_in_s2idle;
+ 	/* Switch the CPU skipper between CAR and SoCTHERM at system sleep. */
+ 	int (*set_cpu_therm_control)(bool enable);
+ 	const unsigned int bptt;
+diff --git a/drivers/thermal/tegra/tegra124-soctherm.c b/drivers/thermal/tegra/tegra124-soctherm.c
+index 898e792..4632ff3 100644
+--- a/drivers/thermal/tegra/tegra124-soctherm.c
++++ b/drivers/thermal/tegra/tegra124-soctherm.c
+@@ -222,6 +222,7 @@ const struct tegra_soctherm_soc tegra124_soctherm = {
+ 	.l0_strict_step = 500,
+ 	.rearm_l0 = true,
+ 	.defer_tsensors = true,
++	.keep_running_in_s2idle = true,
+ #ifdef CONFIG_PM_SLEEP
+ 	.set_cpu_therm_control = tegra124_cpu_set_therm_control,
+ #endif
