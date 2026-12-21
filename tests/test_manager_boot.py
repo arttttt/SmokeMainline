@@ -51,7 +51,8 @@ int main(int, char **argv) {
                  'chosen { k0,framebuffer-handoff-v1 = <17>; };', False),
             ]:
                 with self.subTest(replacement=replacement):
-                    dt = subprocess.check_output(['dtc', '-q', '-q', '-q', '-f', '-I', 'dts', '-O', 'dtb'],
+                    dt = subprocess.check_output(['dtc', '-q', '-q', '-q', '-f', '-I', 'dts',
+                                                  '-O', 'dtb', '-S', '85765'],
                         input=source.replace(change, replacement, 1).encode())
                     image.write_bytes(image_fixture(tree=dt)[0])
                     self.assertEqual(subprocess.run([probe, image]).returncode, int(not allowed))

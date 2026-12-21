@@ -24,11 +24,20 @@ def image_fixture(command_line=bootimg.CMDLINE, tree=None):
     header[64:64 + len(cmdline)] = cmdline
     contents = b"".join(p + struct.pack("<I", len(p)) for p in (kernel, ramdisk, b"", dt))
     header[576:596] = hashlib.sha1(contents).digest()
-    image = header + kernel.ljust(2048, b"\0") + ramdisk + dt.ljust(2048, b"\0")
+    image = header + kernel.ljust(2048, b"\0") + ramdisk + dt + bytes(-len(dt) % 2048)
     return image, kernel, ramdisk, dt
 
 
 class BootTests(unittest.TestCase):
+    def test_multi_page_tree(self):
+        source = b'/dts-v1/; / { compatible = "xiaomi,mocha", "nvidia,tegra124"; chosen {}; };'
+        for size in (4096, 4097):
+            with self.subTest(size=size):
+                dt = subprocess.check_output(
+                    ['dtc', '-I', 'dts', '-O', 'dtb', '-S', str(size)], input=source)
+                self.assertEqual(len(dt), size)
+                bootimg.verify(*image_fixture(tree=dt))
+
     def test_watchdog_is_explicit_and_checked_in_the_header(self):
         baseline = bootimg.cmdline(False)
         diagnostic = bootimg.cmdline(True)
