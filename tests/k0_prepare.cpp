@@ -3,6 +3,65 @@
 #include "k0_prepare.hpp"
 #include <iostream>
 
+static void check_erase(const k0::File &file, uint64_t size) {
+    using namespace k0;
+    UpdateIssue issue = UpdateIssue::changed;
+    const string source(128, 'a'), identity(64, 'b');
+    const auto state = app_hash(file, size), saved = source + identity + state;
+    const auto consent = approval("erase", identity, state, source);
+    int reads = 0;
+    auto read = [&] { ++reads; return app_state(file, size, issue); };
+    Assessment app{identity, "", "", "erase", size};
+    bind_app_state(app, source, false, "", "", read);
+    check(reads == 1 && app.token(source) == consent, "erase preview");
+    bind_app_state(app, source, false, "", consent, read);
+    check(reads == 2 && app.state == state, "confirmation reused preview");
+    for (auto action : {"erase", "repair"}) {
+        app = {identity, "", "", action, size};
+        bind_app_state(app, source, true, saved, consent, read);
+        check(reads == 2 && app.action == "erase" && app.state == state, "offline erase binding");
+    }
+    check(read() == app.state && reads == 3, "final erase pass");
+    auto reject = [](auto test) {
+        try { test(); } catch (const std::runtime_error &) { return; }
+        check(false, "accepted stale erase");
+    };
+    for (auto bad : {string(), saved.substr(1), saved + "0", "f" + saved.substr(1),
+                     source + string(64, 'd') + state, saved.substr(0, 255) + "Z"})
+        reject([&] { bind_app_state(app, source, true, bad, consent, read); });
+    reject([&] { bind_app_state(app, source, true, saved, "erase-bad", read); });
+    for (auto action : {"", "retry"}) {
+        Assessment other{identity, "", "", action, size};
+        reject([&] { bind_app_state(other, source, true, saved, consent, read); });
+    }
+    for (auto op : {"retry", "repair"}) {
+        Assessment other{identity, "", "", "repair", size};
+        bind_app_state(other, source, true, saved, approval(op, identity, state, source), read);
+        check(other.action == "repair" && other.state == state, "implicit erase");
+    }
+    check(reads == 5, "unexpected deferred read");
+    for (auto pos : {uint64_t(0), size / 2, size - 1}) {
+        auto old = file.read(pos, 1);
+        char byte = old[0] ^ 1;
+        check(pwrite(file.fd, &byte, 1, pos) == 1 && read() != state, "missed change");
+        check(pwrite(file.fd, old.data(), 1, pos) == 1, "restore byte");
+    }
+    for (auto offset : {0, 524288}) {
+        const auto pos = size - app_reserve + offset;
+        auto old = file.read(pos, 5);
+        check(classify_app(file.read(1024, 512), file.read(size - app_reserve, app_reserve),
+                           size) != Preparation::Recovery, "existing test record");
+        check(pwrite(file.fd, "K0TRY", 5, pos) == 5, "insert late record");
+        reject([&] { read(); });
+        check(issue == UpdateIssue::k0_interrupted, "missed attempt before hash");
+        issue = UpdateIssue::changed;
+        reject([&] { check_attempts(file, size, issue); });
+        check(issue == UpdateIssue::k0_interrupted && file.read(pos, 5) == "K0TRY", "commit guard");
+        check(pwrite(file.fd, old.data(), 5, pos) == 5, "restore record");
+    }
+    check(read() == state, "changed test medium");
+}
+
 int main(int argc, char **argv) try {
     using namespace k0;
     check(geteuid() != 0 && fs::is_empty("."), "use a fresh directory without privileges");
@@ -44,6 +103,7 @@ int main(int argc, char **argv) try {
     constexpr uint64_t partial = (2 << 20) + 4096;
     fs::resize_file("short", partial);
     check(app_hash(small, partial) == hex(digest(small.read(0, partial))), "partial final chunk");
+    check_erase(small, partial);
     auto original = app_hash(image, app_bytes);
     check(pwrite(image.fd, "X", 1, app_bytes - 1) == 1 &&
           app_hash(image, app_bytes) != original, "missed final byte");

@@ -102,6 +102,41 @@ struct Assessment {
     string token(View source) const { return approval(action, identity, state, source); }
 };
 
+// Only an explicit offline erase can defer reading APP until the final
+// exclusive open. This is the expected digest, never evidence of a match.
+template<class ReadState>
+inline void bind_app_state(Assessment &app, const string &source, bool offline,
+                           const string &saved, View consent, ReadState read_state) {
+    if (!offline || consent.rfind("erase-", 0) != 0) {
+        if (app.action == "erase" || app.action == "repair") app.state = read_state();
+        return;
+    }
+    auto prefix = source + app.identity;
+    check((app.action == "erase" || app.action == "repair") &&
+          saved.size() == prefix.size() + 64 && saved.compare(0, prefix.size(), prefix) == 0,
+          "changed erase snapshot");
+    auto state = saved.substr(prefix.size());
+    check(state.find_first_not_of("0123456789abcdef") == string::npos &&
+          consent == approval("erase", app.identity, state, source), "invalid erase confirmation");
+    app.state = state;
+    app.action = "erase";
+}
+
+inline void check_attempts(const File &media, uint64_t bytes, UpdateIssue &issue) {
+    check_app_size(media, bytes);
+    for (auto offset : attempt_offsets) {
+        if (media.read(bytes - app_reserve + offset, 5) == "K0TRY") {
+            issue = UpdateIssue::k0_interrupted;
+            check(false, "existing k0 attempts");
+        }
+    }
+}
+
+inline string app_state(const File &media, uint64_t bytes, UpdateIssue &issue) {
+    check_attempts(media, bytes, issue);
+    return app_hash(media, bytes);
+}
+
 inline bool empty_for_install(const path &root, UpdateIssue &issue) {
     // Refuse to traverse an untrusted kernels symlink or replace a plan.
     if (fs::exists(fs::symlink_status(root / "kernels"))) {
@@ -205,11 +240,7 @@ inline Assessment assess(const path &lnx, const File &boot, UpdateIssue &issue) 
         if (result.action.empty()) check(fs::space(mountpoint).available >= app_free, "APP space");
         inspect.finish();
     }
-    if (!result.action.empty()) {
-        File media(node, O_RDONLY | O_EXCL);
-        check_node(app, media);
-        result.state = app_hash(media, result.bytes);
-    } else result.state = result.pin;
+    if (result.action.empty()) result.state = result.pin;
     return result;
 }
 

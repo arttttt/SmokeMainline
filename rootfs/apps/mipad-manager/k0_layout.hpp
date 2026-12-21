@@ -34,9 +34,11 @@ inline bool usable_superblock(View sb, uint64_t bytes, bool allow_full = false) 
 }
 
 enum class Preparation { Ready, Repair, Erase, Recovery };
+constexpr uint64_t attempt_offsets[] = {0, app_reserve / 2};
+
 inline Preparation classify_app(View sb, View tail, uint64_t bytes) {
     check(sb.size() >= 340 && tail.size() == app_reserve, "short APP inspection");
-    for (size_t i : {0, 524288})
+    for (auto i : attempt_offsets)
         if (tail.substr(i, 5) == "K0TRY") return Preparation::Recovery;
     if (!zero(tail)) return Preparation::Erase;
     if (usable_superblock(sb, bytes)) return Preparation::Ready;

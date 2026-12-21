@@ -384,12 +384,23 @@ inline void migrate(const string &bundle, const path &work, bool offline, Update
     auto before = assess(lnx, media, issue);
     const auto app_bytes = before.bytes;
     auto source = hex(digest(original)) + hex(digest(bundle));
-    auto snapshot = source + before.identity + before.state;
     auto dir = work.parent_path();
+    string saved;
     if (offline) {
         issue = UpdateIssue::changed;
         consent = read_file(dir / "consent", 128);
-        auto saved = read_file(dir / "snapshot", 1024);
+        saved = read_file(dir / "snapshot", 1024);
+    }
+    auto app = partition("APP");
+    bind_app_state(before, source, offline, saved, consent, [&] {
+        issue = UpdateIssue::k0_app;
+        File src(device(app), O_RDONLY | O_EXCL);
+        check_node(app, src);
+        return app_state(src, app_bytes, issue);
+    });
+    auto snapshot = source + before.identity + before.state;
+    if (offline) {
+        issue = UpdateIssue::changed;
         if (consent == approval("retry", before.identity, "", source)) {
             // The desktop could not inspect a mounted APP. This authorizes
             // only a second inspection and a normal install on an empty APP.
@@ -401,7 +412,6 @@ inline void migrate(const string &bundle, const path &work, bool offline, Update
             consent.clear();
         } else check(saved == snapshot, "changed before migration");
     }
-    auto app = partition("APP");
     auto scratch = work / "prepared.img";
     if (before.action == "repair") {
         // A dirty superblock says nothing about occupancy. Inspect the
@@ -442,10 +452,12 @@ inline void migrate(const string &bundle, const path &work, bool offline, Update
     check_uda_path(backup.parent_path());
     auto reserve = work / "reserve";
     reserve_lnx(reserve, original, bundle);
-    auto commit = [&] {
+    auto commit = [&](const File &target) {
         issue = UpdateIssue::changed;
         check(app_identity(lnx, media) == before.identity && read_lnx(media) == original &&
               untouched(), "layout or LNX changed");
+        check_node(partition("APP"), target);
+        check_attempts(target, app_bytes, issue);
         issue = UpdateIssue::k0_backup;
         commit_reserve(work, backup, issue, [] { return read_battery(); });
     };
@@ -454,12 +466,12 @@ inline void migrate(const string &bundle, const path &work, bool offline, Update
         File target(device(app), O_RDWR | O_EXCL);
         check_node(app, target);
         issue = UpdateIssue::changed;
-        check(app_hash(target, app_bytes) == before.state, "APP changed");
+        check(app_state(target, app_bytes, issue) == before.state, "APP changed");
         issue = UpdateIssue::k0_backup;
         auto record = consent + "\n" + before.identity + "\n";
         if (before.action == "erase") {
             publish(reserve / "preparing", record + "format");
-            commit();
+            commit(target);
             format_app(target, app_bytes);
         } else {
             check(before.action == "repair", "unexpected APP action");
@@ -468,7 +480,7 @@ inline void migrate(const string &bundle, const path &work, bool offline, Update
             flush(scratch);
             fs::rename(scratch, reserve / "APP.img");
             publish(reserve / "preparing", record + expected);
-            commit();
+            commit(target);
             check(app_hash(prepared, app_bytes, &target) == expected &&
                   app_hash(target, app_bytes) == expected, "APP readback");
         }
@@ -487,7 +499,7 @@ inline void migrate(const string &bundle, const path &work, bool offline, Update
         issue = UpdateIssue::changed;
         check(app_pin(app, target) == pin && zero(target.read(app_bytes - app_reserve, app_reserve)),
               "APP layout or attempt records changed");
-        commit();
+        commit(target);
     }
     copy_tree(staged.proofs, proofs);
     {
