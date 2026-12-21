@@ -118,23 +118,35 @@ inline bool empty_for_install(const path &root, UpdateIssue &issue) {
     return true;
 }
 
-// Only the private, checked file is attached. The backing file and loop
-// device are read-only and the kernel releases the mapping on final close.
+// Keep the mapping open until the tools have exited. Only its backing
+// descriptor selects the target. For a fresh APP the attempt area is
+// outside the mapping, even if a tool tries to use the whole device.
+struct AppLoop {
+    path node;
+    File loop;
+    static path unused() {
+        File control("/dev/loop-control", O_RDWR);
+        int index = ioctl(control.fd, LOOP_CTL_GET_FREE);
+        check(index >= 0, "no free loop device");
+        return "/dev/loop" + std::to_string(index);
+    }
+    AppLoop(const File &src, uint64_t bytes, bool writable) : node(unused()), loop(node, O_RDWR) {
+        struct loop_config cfg{};
+        cfg.fd = src.fd;
+        cfg.info.lo_sizelimit = bytes;
+        cfg.info.lo_flags = LO_FLAGS_AUTOCLEAR | (writable ? 0 : LO_FLAGS_READ_ONLY);
+        check(!ioctl(loop.fd, LOOP_CONFIGURE, &cfg) && loop.size() == bytes, "APP loop geometry");
+    }
+};
+
 inline bool empty_image(const path &image, UpdateIssue &issue) {
-    File src(image, O_RDONLY), control("/dev/loop-control", O_RDWR);
-    int index = ioctl(control.fd, LOOP_CTL_GET_FREE);
-    check(index >= 0, "no free loop device");
-    path node = "/dev/loop" + std::to_string(index);
-    File loop(node, O_RDONLY);
-    struct loop_config cfg{};
-    cfg.fd = src.fd;
-    cfg.info.lo_flags = LO_FLAGS_READ_ONLY | LO_FLAGS_AUTOCLEAR;
-    check(!ioctl(loop.fd, LOOP_CONFIGURE, &cfg), "cannot attach APP copy");
+    File src(image, O_RDONLY);
+    AppLoop mapping(src, fs::file_size(image), false);
     auto root = image.parent_path() / "inspect";
     check(fs::create_directory(root), "APP inspection directory");
     bool empty;
     try {
-        check(!mount(node.c_str(), root.c_str(), "ext4",
+        check(!mount(mapping.node.c_str(), root.c_str(), "ext4",
                      MS_RDONLY | MS_NODEV | MS_NOSUID | MS_NOEXEC | MS_NOATIME, "noload"),
               "cannot inspect APP copy");
         try {
@@ -219,27 +231,44 @@ inline void commit_reserve(const path &work, const path &backup, UpdateIssue &is
     flush(work);
 }
 
-// Never run a formatter on a live partition. Build or repair a private file
-// on UDA, verify it, then use the already checked exclusive APP descriptor.
-inline void prepare_image(const path &image, const File &src, const Assessment &before) {
-    check(before.action == "repair" || before.action == "erase", "APP consent");
-    bool repair = before.action == "repair";
+inline void make_ext4(const path &node, uint64_t bytes) {
+    check(bytes >= app_free && !(bytes % 4096), "APP filesystem size");
+    check(!fs_tool({"/usr/sbin/mke2fs", "-q", "-F", "-t", "ext4", "-b", "4096", "-I", "256",
+                    "-L", "SMOKE_APP", "-O", "none,extent,filetype,sparse_super,large_file,dir_index,ext_attr",
+                    "-E", "nodiscard,lazy_itable_init=0", node, std::to_string(bytes / 4096)}),
+          "APP format");
+}
+
+// Called only after explicit erase approval and the durable LNX backup.
+inline void format_app(const File &target, uint64_t bytes) {
+    check_app_size(target, bytes);
+    const auto length = bytes - app_reserve;
+    {
+        AppLoop mapping(target, length, true);
+        make_ext4(mapping.node, length);
+        check(!fsync(mapping.loop.fd) && !fs_tool({"/usr/sbin/e2fsck", "-fn", mapping.node}),
+              "APP consistency");
+    }
+    string blank(app_reserve, 0);
+    check(pwrite(target.fd, blank.data(), blank.size(), length) == ssize_t(blank.size()) &&
+          !fsync(target.fd) && target.read(length, app_reserve) == blank &&
+          usable_superblock(target.read(1024, 512), bytes), "APP format readback");
+}
+
+// Repairs still run on a private copy, never on the user's filesystem.
+inline void repair_image(const path &image, const File &src, const Assessment &before) {
+    check(before.action == "repair", "APP repair consent");
     const auto app_bytes = before.bytes;
     check_app_size(src, app_bytes);
     int fd = open(image.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
     check(fd >= 0, "APP scratch");
     int rc = ftruncate(fd, app_bytes);
     check(!close(fd) && !rc, "APP scratch size");
-    if (repair) {
+    {
         File out(image, O_RDWR);
         check(app_hash(src, app_bytes, &out) == before.state, "changed APP");
         int result = fs_tool({"/usr/sbin/e2fsck", "-pf", image});
         check(result == 0 || result == 1, "manual repair required");
-    } else {
-        check(!fs_tool({"/usr/sbin/mke2fs", "-q", "-t", "ext4", "-b", "4096", "-I", "256",
-                        "-L", "SMOKE_APP", "-O", "none,extent,filetype,sparse_super,large_file,dir_index,ext_attr",
-                        "-E", "nodiscard,lazy_itable_init=0", image,
-                        std::to_string((app_bytes - app_reserve) / 4096)}), "APP format");
     }
     check(fs::file_size(image) == app_bytes && !fs_tool({"/usr/sbin/e2fsck", "-fn", image}),
           "APP consistency");

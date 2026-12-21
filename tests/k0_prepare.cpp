@@ -29,11 +29,9 @@ int main(int argc, char **argv) try {
     try { empty_for_install("inspect", issue); }
     catch (const std::runtime_error &) { blocked = issue == UpdateIssue::k0_interrupted; }
     check(blocked, "unknown plan mistaken for Android");
-    publish("./old", "Android");
-    fs::resize_file("old", app_bytes);
-    File source("old", O_RDONLY);
-    prepare_image("fresh", source, Assessment{"", "", "", "erase", app_bytes});
-    check(source.read(0,7) == "Android", "modified input");
+    publish("./fresh", "Android");
+    fs::resize_file("fresh", app_bytes);
+    make_ext4("fresh", app_bytes - app_reserve);
     File image("fresh", O_RDWR);
     auto sb = image.read(1024, 512), tail = image.read(app_bytes - app_reserve, app_reserve);
     check(classify_app(sb, tail, app_bytes) == Preparation::Ready, "empty image");
@@ -68,7 +66,7 @@ int main(int argc, char **argv) try {
     check(pwrite(image.fd, "\0", 1, 1024+58) == 1 && !fsync(image.fd), "fixture");
     auto changed = app_hash(image, app_bytes);
     check(consent != approval("erase", "device", changed, "installer"), "stale confirmation");
-    prepare_image("repair", image, Assessment{"", changed, "", "repair", app_bytes});
+    repair_image("repair", image, Assessment{"", changed, "", "repair", app_bytes});
     File repaired("repair", O_RDONLY);
     check(app_hash(image, app_bytes) == changed && usable_superblock(repaired.read(1024,512), app_bytes),
           "repair touched source");

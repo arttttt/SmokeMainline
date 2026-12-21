@@ -403,20 +403,18 @@ inline void migrate(const string &bundle, const path &work, bool offline, Update
     }
     auto app = partition("APP");
     auto scratch = work / "prepared.img";
-    if (before.action == "repair" || before.action == "erase") {
-        issue = UpdateIssue::space;
-        check(fs::space(dir).available >= app_bytes + (128 << 20), "APP preparation space");
-    }
     if (before.action == "repair") {
         // A dirty superblock says nothing about occupancy. Inspect the
         // repaired copy before offering a repair, including lost+found.
         if (consent == approval("erase", before.identity, before.state, source)) {
             before.action = "erase";
         } else if (offline || consent.empty()) {
+            issue = UpdateIssue::space;
+            check(fs::space(dir).available >= app_bytes + (128 << 20), "APP repair space");
             issue = UpdateIssue::k0_app;
             File src(device(app), O_RDONLY | O_EXCL);
             check_node(app, src);
-            prepare_image(scratch, src, before);
+            repair_image(scratch, src, before);
             if (!empty_image(scratch, issue)) before.action = "erase";
         }
     }
@@ -440,13 +438,6 @@ inline void migrate(const string &bundle, const path &work, bool offline, Update
         return;
     }
     auto pin = before.pin;
-    if (before.action == "erase") {
-        issue = UpdateIssue::k0_app;
-        File src(device(app), O_RDONLY | O_EXCL);
-        check_node(app, src);
-        prepare_image(scratch, src, before);
-        check(empty_image(scratch, issue), "unexpected files after format");
-    }
     issue = UpdateIssue::k0_backup;
     check_uda_path(backup.parent_path());
     auto reserve = work / "reserve";
@@ -462,23 +453,32 @@ inline void migrate(const string &bundle, const path &work, bool offline, Update
     if (!before.action.empty()) {
         File target(device(app), O_RDWR | O_EXCL);
         check_node(app, target);
-        File prepared(scratch, O_RDONLY);
-        auto expected = app_hash(prepared, app_bytes);
         issue = UpdateIssue::changed;
         check(app_hash(target, app_bytes) == before.state, "APP changed");
         issue = UpdateIssue::k0_backup;
-        flush(scratch);
-        fs::rename(scratch, reserve / "APP.img");
-        publish(reserve / "preparing", consent + "\n" + before.identity + "\n" + expected);
-        commit();
-        check(app_hash(prepared, app_bytes, &target) == expected && app_hash(target, app_bytes) == expected,
-              "APP readback");
+        auto record = consent + "\n" + before.identity + "\n";
+        if (before.action == "erase") {
+            publish(reserve / "preparing", record + "format");
+            commit();
+            format_app(target, app_bytes);
+        } else {
+            check(before.action == "repair", "unexpected APP action");
+            File prepared(scratch, O_RDONLY);
+            auto expected = app_hash(prepared, app_bytes);
+            flush(scratch);
+            fs::rename(scratch, reserve / "APP.img");
+            publish(reserve / "preparing", record + expected);
+            commit();
+            check(app_hash(prepared, app_bytes, &target) == expected &&
+                  app_hash(target, app_bytes) == expected, "APP readback");
+        }
         pin = app_pin(app, target);
         publish(backup / "prepared", pin);
     }
     {
         Device inspect(pin, false);
         empty_app(mountpoint);
+        check(fs::space(mountpoint).available >= app_free, "APP space");
         inspect.finish();
     }
     if (before.action.empty()) {
@@ -521,7 +521,7 @@ inline void migrate(const string &bundle, const path &work, bool offline, Update
           actual == 1 && read_text(lnx / "ro") == "1", "LNX protection");
     check(written == ssize_t(image.size()) && !synced &&
           media.read(0, image.size()) == image, "LNX installation");
-    if (!before.action.empty()) {
+    if (before.action == "repair") {
         fs::remove(backup / "APP.img");
         flush(backup);
     }
