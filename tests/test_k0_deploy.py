@@ -2,8 +2,11 @@
 """Dev working plans, with interrupted delivery to a disposable APP."""
 from hashlib import sha256
 import json
+from pathlib import Path
 import shutil
 import subprocess
+import tempfile
+import unittest
 from unittest.mock import Mock, patch
 import os
 
@@ -12,6 +15,103 @@ import test_k0_trial
 from test_bootimg import image_fixture
 import k0
 import k0_deploy
+
+
+class BootInventory(unittest.TestCase):
+    """Run the remote shell against a private, simulated boot."""
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.plan = b'working plan'
+        self.digest = sha256(self.plan).hexdigest()
+        self.row = 'dev-a release ' + 'a' * 64 + ' 1 1 0 0 0 0\n'
+        self.listing = self.digest + ' 0\n' + self.row
+        self.unit = ('ActiveState=inactive\nConditionResult=yes\nResult=success\n'
+                     'ExecMainStatus=0\nExecMainExitTimestampMonotonic=12000\n')
+        (self.root / 'unit').write_text(self.unit)
+        (self.root / 'k0-kernels').write_text(self.listing)
+        os.utime(self.root / 'k0-kernels', (10, 10))
+        (self.root / 'k0-status').write_text('development v1 ' + 'a' * 64 + ' ' + 'b' * 64 + ' updated\n')
+        (self.root / 'boot_id').write_text('boot')
+        (self.root / 'mountinfo').write_text('1 0 1:0 / / rw\n')
+        (self.root / 'stat').write_text('0 0 0 0 2 0 0 0 0 0 0 0 0 0 0\n')
+        with patch.dict(os.environ, K0_SERIAL='ABC'):
+            self.tablet = k0_deploy.Tablet()
+        self.tablet.guard = ''
+        self.tablet.run = self.shell
+        self.tablet.inventory = Mock(return_value='rescanned')
+
+    def shell(self, command, **kwargs):
+        script = command.replace(k0_deploy.LOCK, 'locked=yes\n')
+        script = script.replace('/proc/sys/kernel/random/boot_id', 'boot_id')
+        script = script.replace('/run/smoke', '.').replace('/var/lib/mipad-manager/', './')
+        script = script.replace('/sys/class/block/$app/stat', 'stat')
+        script = script.replace('/proc/self/mountinfo', 'mountinfo')
+        stubs = '''
+systemctl() { if [ "$1" = is-active ]; then echo inactive; else cat unit; fi; }
+readlink() { echo APP; }
+debugfs() { test "$locked" = yes && printf 'working plan'; }
+findmnt() { echo tmpfs; }
+find() { if [ -f changed ]; then echo module; fi; }
+'''
+        return subprocess.check_output(['sh', '-eu', '-c', stubs + script], cwd=self.root)
+
+    def test_completed_scan_and_zero_sector_flush(self):
+        digest, rows = self.tablet.boot_inventory('boot', self.plan)
+        self.assertEqual(digest, self.digest)
+        self.assertEqual(rows['dev-a'], self.row.split())
+        self.tablet.inventory.assert_not_called()
+
+    @patch('builtins.print')
+    def test_rescan_when_uncertain(self, _print):
+        for field in ('Result=failed', 'ConditionResult=no', 'ActiveState=activating',
+                      'ExecMainStatus=1', 'ExecMainExitTimestampMonotonic=0'):
+            key = field.split('=')[0]
+            (self.root / 'unit').write_text('\n'.join(
+                field if line.startswith(key + '=') else line for line in self.unit.splitlines()))
+            self.assertEqual(self.tablet.boot_inventory('boot', self.plan), 'rescanned', field)
+        (self.root / 'unit').write_text(self.unit)
+        for index in (7, 9, 14):
+            fields = ['0'] * 15
+            fields[index - 1] = '1'
+            (self.root / 'stat').write_text(' '.join(fields) + '\n')
+            self.assertEqual(self.tablet.boot_inventory('boot', self.plan), 'rescanned')
+        (self.root / 'stat').write_text('0 ' * 15 + '\n')
+        (self.root / 'changed').touch()
+        self.assertEqual(self.tablet.boot_inventory('boot', self.plan), 'rescanned')
+        (self.root / 'changed').unlink()
+        (self.root / 'mountinfo').write_text('2 1 1:1 / /usr/lib/modules/release rw\n')
+        self.assertEqual(self.tablet.boot_inventory('boot', self.plan), 'rescanned')
+        (self.root / 'mountinfo').write_text('1 0 1:0 / / rw\n')
+        os.utime(self.root / 'k0-status', (5, 5))
+        self.assertEqual(self.tablet.boot_inventory('boot', self.plan), 'rescanned')
+        os.utime(self.root / 'k0-status', None)
+        (self.root / 'k0-kernels').unlink()
+        self.assertEqual(self.tablet.boot_inventory('boot', self.plan), 'rescanned')
+
+    def test_wrong_boot_or_plan_stops(self):
+        for boot, plan in [('other', self.plan), ('boot', b'other')]:
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.tablet.boot_inventory(boot, plan)
+        self.tablet.inventory.assert_not_called()
+
+    def test_reject_partial_or_ambiguous_inventory(self):
+        for bad in ['', self.digest + ' 0\n', self.listing.replace(' 0\n', ' 1\n', 1),
+                    self.listing + self.row, self.listing.replace('1 1', '1 0'),
+                    self.listing + self.row.replace('1 1', '0 0'), self.listing[:-3]]:
+            with self.assertRaises(ValueError):
+                k0_deploy.parse_inventory(bad.encode())
+
+    def test_verify_entire_kit_set_on_install_and_selection(self):
+        old = {'dev-b': ['dev-b', 'old', 'b' * 64, '0', '0']}
+        new = {**old, 'dev-a': self.row.split()}
+        args = ('dev-a', 'release', 'a' * 64)
+        k0_deploy.check_kits(old, new, *args)
+        k0_deploy.check_kits(new, new, *args)
+        for bad in [old, {'dev-a': new['dev-a']}, {**new, 'dev-b': ['dev-b', 'old', 'c' * 64]}]:
+            with self.assertRaises(ValueError):
+                k0_deploy.check_kits(old, bad, *args)
 
 
 def build(src, tag):

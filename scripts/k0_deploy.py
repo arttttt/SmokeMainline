@@ -26,6 +26,9 @@ LOCK = f'''exec 9<>/var/lib/mipad-manager/lock
 flock -n 9
 test -z "$(findmnt -rn -S "$(readlink -f {APP})")"
 '''
+DEV_STATUS = r"grep -Eq '^development [^ ]+ [0-9a-f]{64} [0-9a-f]{64}( updated)?$' /run/smoke/k0-status"
+# The boot scan has a 90-second systemd timeout. Allow for SSH and polling.
+SCAN_TIMEOUT = 105
 
 
 def require(ok, message):
@@ -89,6 +92,27 @@ def check_report(report, plan):
             and report == expected, 'Unexpected boot, fallback or stale k0 plan')
 
 
+def parse_inventory(data):
+    lines = data.decode().splitlines()
+    require(len(lines) >= 2, 'Missing kernel inventory')
+    digest, invalid = lines[0].split()
+    rows = [line.split() for line in lines[1:]]
+    require(invalid == '0' and re.fullmatch('[0-9a-f]{64}', digest) and
+            all(len(r) == 9 and re.fullmatch('[0-9a-f]{64}', r[2]) and
+                set(r[3:]) <= {'0', '1'} and r[3] == r[4] for r in rows) and
+            all(len({r[i] for r in rows}) == len(rows) for i in range(3)) and
+            sum(r[3] == '1' for r in rows) == 1, 'Invalid kernel inventory')
+    return digest, {r[0]: r for r in rows}
+
+
+def check_kits(before, after, saved, release, target):
+    # A truncated list may still contain the running kit in its first row.
+    expected = {name: row[1:3] for name, row in before.items()}
+    expected[saved] = [release, target]
+    require({name: row[1:3] for name, row in after.items()} == expected and
+            after[saved][3:5] == ['1', '1'], 'Selected kit or modules did not verify')
+
+
 class Tablet:
     def __init__(self):
         serial = os.environ['K0_SERIAL']
@@ -101,6 +125,7 @@ test -f /etc/smokemainline/k0/working-only
 test ! -e /proc/device-tree/chosen/k0,probe
 test ! -e /run/smoke/k0-trial
 test ! -L /system-update
+test ! -e /system-update
 test ! -e /var/lib/mipad-manager/pending
 test "$(blockdev --getro {LNX})" = 1
 '''
@@ -132,15 +157,47 @@ test "$(blockdev --getro {LNX})" = 1
                 status = 'Unknown plan. Inspect APP before retrying'
             raise RuntimeError(f'{exc}. {status}. No reboot requested.') from exc
 
-    def inventory(self):
-        lines = self.run(f'''{HELPER} k0-status
-grep -q '^development ' /run/smoke/k0-status
-cat /run/smoke/k0-kernels''').decode().splitlines()
-        digest, invalid = lines[0].split()
-        rows = [line.split() for line in lines[1:]]
-        require(invalid == '0' and all(len(r) == 9 for r in rows) and
-                sum(r[3:5] == ['1', '1'] for r in rows) == 1, 'Invalid kernel inventory')
-        return digest, {r[0]: r for r in rows}
+    def inventory(self, check=LOCK):
+        return parse_inventory(self.run(f'''{HELPER} k0-status
+{check}
+{DEV_STATUS}
+cat /run/smoke/k0-kernels''', timeout=SCAN_TIMEOUT))
+
+    def boot_inventory(self, current, plan):
+        # The oneshot already verifies every kit and module under the updater
+        # lock. Wait outside that lock, then check the live plan and snapshot.
+        # A removal can change APP without changing the selected plan. Count
+        # sectors written/discarded, since debugfs can issue a zero-byte flush.
+        # The helper creates the tmpfs mountpoint before checking modules.
+        unit = 'ActiveState,Result,ConditionResult,ExecMainStatus,ExecMainExitTimestampMonotonic'
+        check = LOCK + self.guard + f'''
+test "$(cat /proc/sys/kernel/random/boot_id)" = {shlex.quote(current)}
+test ! -e /var/lib/mipad-manager/k0-reboot
+test ! -e /var/lib/mipad-manager/k0-modules/transition.pending
+test "$(debugfs -R "cat /kernels/plan.bin" {APP} 2>/dev/null | sha256sum | cut -d' ' -f1)" = {sha256(plan).hexdigest()}
+'''
+        data = self.run(f'''while [ "$(systemctl is-active mipad-k0.service)" = activating ]; do sleep 1; done
+{check}
+cd /run/smoke
+app=$(basename "$(readlink -f {APP})")
+if unit=$(systemctl show mipad-k0.service -p {unit}) &&
+   echo "$unit" | grep -qx 'ActiveState=inactive' &&
+   echo "$unit" | grep -qx 'Result=success' &&
+   echo "$unit" | grep -qx 'ConditionResult=yes' &&
+   echo "$unit" | grep -qx 'ExecMainStatus=0' &&
+   echo "$unit" | grep -Eq '^ExecMainExitTimestampMonotonic=[1-9][0-9]*$' &&
+   test "$(findmnt -rn -o FSTYPE -T .)" = tmpfs &&
+   test -s k0-kernels && test k0-status -nt k0-kernels && {DEV_STATUS} &&
+   awk 'NF >= 15 && $7 == 0 && $9 == 0 && $14 == 0 {{ ok=1 }} END {{ exit !ok }}' "/sys/class/block/$app/stat" &&
+   awk '$5 ~ "^/usr($|/lib($|/modules(/|$)))" {{ exit 1 }}' /proc/self/mountinfo &&
+   changed=$(find /usr/lib/modules -cnewer k0-app -print -quit) && test -z "$changed"; then
+    cat k0-kernels
+fi''', timeout=SCAN_TIMEOUT)
+        if data:
+            return parse_inventory(data)
+        # The helper takes the same lock. Only invoke it after SSH releases it.
+        print('Boot inventory unavailable or changed, rescanning kits', flush=True)
+        return self.inventory(check)
 
     def state(self):
         return self.run(f'''cat /proc/sys/kernel/random/boot_id
@@ -204,12 +261,10 @@ systemctl --no-block reboot''')
         else:
             raise RuntimeError('No verified reboot. Inspect UART and the selected plan before retrying.')
         check_report(self.report(), plan)
+        digest, verified = self.boot_inventory(current, plan)
         require(self.state() == [current, release, lnx], 'Wrong kernel or changed LNX')
-        # Wait for the boot-time inventory scan to release the update lock.
-        self.run('while [ "$(systemctl is-active mipad-k0.service)" = activating ]; do sleep 1; done')
-        digest, rows = self.inventory()
-        require(digest == sha256(plan).hexdigest() and rows[saved][1:5] == [release, target, '1', '1'],
-                'Selected kit or modules did not verify')
+        require(digest == sha256(plan).hexdigest(), 'Unexpected inventory plan')
+        check_kits(rows, verified, saved, release, target)
         print('Verified', release, current, 'LNX unchanged', lnx, f'{time.monotonic()-started:.1f}s')
 
 
