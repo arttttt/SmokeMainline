@@ -1,0 +1,12 @@
+{
+  "en": [
+    "Installing or updating k0 normally takes one restart. If APP is busy, Manager can still restart first to check it before login.",
+    "First installation is faster when you choose to erase APP. Manager uses a quick format and avoids a repeated full read. Old data may remain in free space.",
+    "Once installation starts, a system service continues even if you close the app. If the restart is delayed, Manager keeps the backup until it verifies a successful boot from APP."
+  ],
+  "ru": [
+    "Для установки и обновления k0 обычно достаточно одной перезагрузки. Если раздел APP занят, Manager может сначала перезагрузить планшет и проверить раздел до входа в систему.",
+    "Первая установка с очисткой APP стала быстрее. Manager использует быстрое форматирование и пропускает повторное чтение всего раздела. В свободном месте могут остаться прежние данные.",
+    "После начала установки системная служба продолжит работу, даже если закрыть приложение. При отложенной перезагрузке Manager сохранит резервную копию до подтверждения успешной загрузки из APP."
+  ]
+}
