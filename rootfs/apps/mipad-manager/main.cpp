@@ -697,6 +697,7 @@ static string loader_description() {
     string message = _("loader.unknown");
     if (state == "retry") message = _("loader.resume");
     if (state == "plain") message = _("loader.plain");
+    if (state == "reboot") message = _("loader.reboot_required");
     if (status.installed()) {
         message = state == "development" ? _("loader.dev") : _("loader.working");
         if (status.version != "-") message = status.version + " · " + message;

@@ -636,7 +636,20 @@ static string replace_loader_checked(const string &bytes, const fs::path &dir, b
     }
 }
 
-static void stage_loader(const string &consent) {
+// A transient system service owns the write even if GNOME exits. It
+// consumes a one-use request from the current boot under the Manager lock.
+static void start_loader(const fs::path &dir, int lock) {
+    auto ticket = k0::read_text("/proc/sys/kernel/random/uuid");
+    k0::publish(dir / "request", k0::boot_id() + ticket);
+    require(!flock(lock, LOCK_UN), "loader handoff");
+    execl("/usr/bin/systemd-run", "systemd-run", "--quiet", "--wait", "--collect",
+        "--unit=mipad-loader", "--property=PrivateMounts=yes", "--property=TimeoutStopSec=infinity",
+        "--property=ExecStopPost=/usr/libexec/mipad-update protect-k0",
+        "/usr/libexec/mipad-update", "apply-k0", ticket.c_str(), nullptr);
+    throw Failure(UpdateIssue::package, "cannot start loader service");
+}
+
+static void stage_loader(const string &consent, int lock) {
     device_ready();
     string bytes(k0::install_limit + 1, 0);
     bytes.resize(fread(bytes.data(), 1, bytes.size(), stdin));
@@ -668,6 +681,8 @@ static void stage_loader(const string &consent) {
             k0::publish(dir / "initial.k0", bytes);
             k0::publish(dir / "component", "k0");
         }
+        if (!retry && consent.rfind("retry-", 0) != 0)
+            return start_loader(dir, lock);
         if (retry) {
             require(!renameat2(AT_FDCWD, dir.c_str(), AT_FDCWD, pending.c_str(), RENAME_EXCHANGE),
                     "pending replacement", UpdateIssue::k0_interrupted);
@@ -742,40 +757,125 @@ static void stage(const string &id) {
         throw;
     }
 }
+static GUnixFDList *inhibit_loader() {
+    g_autoptr(GDBusConnection) bus = g_bus_get_sync(G_BUS_TYPE_SYSTEM, nullptr, nullptr);
+    require(bus, "system bus", UpdateIssue::busy);
+    g_autoptr(GUnixFDList) locks = nullptr;
+    g_autoptr(GVariant) result = g_dbus_connection_call_with_unix_fd_list_sync(
+        bus, "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager",
+        "Inhibit", g_variant_new("(ssss)", "sleep:shutdown", "mipad-manager", "k0", "block"),
+        G_VARIANT_TYPE("(h)"), G_DBUS_CALL_FLAGS_NONE, 5000, nullptr, &locks, nullptr, nullptr);
+    require(result && locks && g_unix_fd_list_get_length(locks) == 1, "logind inhibitor", UpdateIssue::busy);
+    for (auto property : {"PreparingForShutdown", "PreparingForSleep"}) {
+        g_autoptr(GVariant) value = g_dbus_connection_call_sync(
+            bus, "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.DBus.Properties",
+            "Get", g_variant_new("(ss)", "org.freedesktop.login1.Manager", property),
+            G_VARIANT_TYPE("(v)"), G_DBUS_CALL_FLAGS_NONE, 5000, nullptr, nullptr);
+        require(value, "logind state", UpdateIssue::busy);
+        g_autoptr(GVariant) flag = nullptr;
+        g_variant_get(value, "(v)", &flag);
+        require(g_variant_is_of_type(flag, G_VARIANT_TYPE_BOOLEAN) && !g_variant_get_boolean(flag),
+                "sleep or shutdown in progress", UpdateIssue::busy);
+    }
+    return g_steal_pointer(&locks);
+}
+
+static void lock_packages(const k0::File &file) {
+    struct flock lock{};
+    lock.l_type = F_WRLCK;
+    lock.l_whence = SEEK_SET;
+    require(!fcntl(file.fd, F_OFD_SETLK, &lock), "package installation active", UpdateIssue::busy);
+}
+
+// Shared by the live service and the pre-login path for a busy APP.
+static void apply_loader(const fs::path &dir, const string &component) {
+    device_ready();
+    if (component == "k0-update") {
+        auto file = k0::read_file(dir / "update.k0", k0::install_limit);
+        auto target = replace_loader_checked(file, dir, true);
+        save(data / "result", "k0-update written " + target);
+    } else {
+        require(component == "k0", "loader component");
+        migrate_first(k0::read_file(dir / "initial.k0", k0::install_limit), dir, true);
+        save(data / "result", "k0 installed");
+    }
+}
+
+static void reboot_loader(bool recovery) {
+    sync();
+    k0::check_update_links();
+    // Both paths need the bootloader, even if a kexec kernel is loaded.
+    require(!setenv("SYSTEMCTL_SKIP_AUTO_KEXEC", "1", 1) &&
+            !setenv("SYSTEMCTL_SKIP_AUTO_SOFT_REBOOT", "1", 1), "reboot mode", UpdateIssue::reboot);
+    std::vector<string> args{"/usr/bin/systemctl", "--no-block", "--check-inhibitors=yes"};
+    if (recovery) args.push_back("--reboot-argument=recovery");
+    args.push_back("reboot");
+    command(args);
+}
+
+static void live_loader(const string &ticket) {
+    auto dir = data / "download";
+    k0::check_uda_path(dir);
+    require(ticket.size() == 36 && k0::read_file(dir / "request", 72) == k0::boot_id() + ticket &&
+            !fs::exists(fs::symlink_status(pending)), "stale loader request", UpdateIssue::changed);
+    require(fs::remove(dir / "request"), "loader request consumed");
+    auto component = line(dir / "component");
+    g_autoptr(GUnixFDList) inhibitor = inhibit_loader();
+    k0::File frontend("/var/lib/dpkg/lock-frontend", O_RDWR);
+    lock_packages(frontend);
+    k0::File database("/var/lib/dpkg/lock", O_RDWR);
+    lock_packages(database);
+    try {
+        apply_loader(dir, component);
+    } catch (const Failure &e) {
+        save(data / "result", component + " error " + std::to_string(int(e.issue)));
+        fs::remove_all(dir);
+        k0::report_status();
+        if (e.issue == UpdateIssue::k0_write) {
+            g_clear_object(&inhibitor);
+            reboot_loader(true);
+        }
+        throw;
+    }
+    fs::remove_all(dir);
+    k0::report_status();
+    g_clear_object(&inhibitor);
+    reboot_loader(false);
+}
+
+// ExecStopPost also runs if the writer dies while LNX is unlocked.
+static void protect_loader() {
+    if (!fs::exists(k0::awaiting)) return;
+    auto lnx = k0::partition("LNX");
+    if (k0::read_text(lnx / "ro") == "1") return;
+    k0::File media(k0::device(lnx), O_RDONLY | O_EXCL);
+    k0::check_node(lnx, media);
+    int ro = 1;
+    require(!ioctl(media.fd, BLKROSET, &ro) && k0::read_text(lnx / "ro") == "1",
+            "restore LNX protection", UpdateIssue::k0_write);
+}
+
 static void offline() {
     if (!fs::is_symlink("/system-update") || fs::read_symlink("/system-update") != pending) return;
     fs::remove("/system-update");
     sync();
     auto component = line(pending / "component");
-    if (component == "k0-update") {
+    if (component == "k0-update" || component == "k0") {
+        bool recovery = false;
         try {
-            device_ready();
-            auto file = k0::read_file(pending / "update.k0", k0::install_limit);
-            auto target = replace_loader_checked(file, pending, true);
-            save(data / "result", "k0-update written " + target);
-        } catch (const std::exception &e) {
-            std::cerr << "k0 update failed: " << e.what() << '\n';
-            auto failure = dynamic_cast<const Failure *>(&e);
-            save(data / "result", "k0-update error " + std::to_string(failure ? int(failure->issue) : 1));
-            if (failure && failure->issue == UpdateIssue::k0_write) {
-                // A short write may have left no bootable LNX. Recovery is
-                // independent of LNX and can read the verified UDA backup.
-                fs::remove_all(pending);
-                sync();
-                command({"/usr/bin/systemctl", "--no-block", "--reboot-argument=recovery", "reboot"});
-                return;
-            }
-        }
-    } else if (component == "k0") {
-        try {
-            device_ready();
-            migrate_first(k0::read_file(pending / "initial.k0", k0::install_limit), pending, true);
-            save(data / "result", "k0 installed");
+            apply_loader(pending, component);
         } catch (const std::exception &e) {
             std::cerr << "k0 installation failed: " << e.what() << '\n';
             auto failure = dynamic_cast<const Failure *>(&e);
-            save(data / "result", "k0 error " + std::to_string(failure ? int(failure->issue) : 1));
+            save(data / "result", component + " error " + std::to_string(failure ? int(failure->issue) : 1));
+            recovery = failure && failure->issue == UpdateIssue::k0_write;
         }
+        fs::remove_all(pending);
+        sync();
+        if (recovery)
+            command({"/usr/bin/systemctl", "--no-block", "--reboot-argument=recovery", "reboot"});
+        else command({"/usr/bin/systemctl", "--no-block", "reboot"});
+        return;
     } else try {
         string id = line(pending / "component");
         require(id == "kernel" || id == "mesa" || id == "system", "component");
@@ -857,7 +957,9 @@ int main(int argc, char **argv) try {
     string id = argc > 2 ? argv[2] : "";
     bool manage = mode == "select-kernel" || mode == "remove-kernel";
     bool dev = mode == "install-dev" && argc == 3 && !getuid() && !geteuid();
-    if (!dev && !manage && mode != "offline" && mode != "confirm-k0" && mode != "stage-k0" && mode != "k0-status")
+    bool worker = (mode == "apply-k0" || mode == "protect-k0") && !getuid() && !geteuid() &&
+                  getenv("INVOCATION_ID") && !getenv("PKEXEC_UID");
+    if (!worker && !dev && !manage && mode != "offline" && mode != "confirm-k0" && mode != "stage-k0" && mode != "k0-status")
         require(std::find(components.begin(), components.end(), id) != components.end(), "component");
     if (mode == "fetch" && argc == 4 && geteuid() != 0) {
         fetch(id, std::stol(argv[3]));
@@ -878,8 +980,18 @@ int main(int argc, char **argv) try {
     // postinst queues the scan while the previous updater still owns this lock.
     // Mutating commands must never queue behind another installation.
     bool scan = mode == "k0-status" && argc == 2;
-    require(fd >= 0 && !flock(fd, scan ? LOCK_EX : (LOCK_EX | LOCK_NB)),
+    require(fd >= 0 && !flock(fd, scan || mode == "protect-k0" ? LOCK_EX : (LOCK_EX | LOCK_NB)),
             "update in progress", UpdateIssue::busy);
+    if (worker && mode == "protect-k0" && argc == 2) {
+        protect_loader();
+        return 0;
+    }
+    if (!scan)
+        require(!fs::exists(fs::symlink_status(k0::awaiting)), "loader boot pending", UpdateIssue::pending);
+    if (worker && mode == "apply-k0" && argc == 3) {
+        live_loader(id);
+        return 0;
+    }
     if (dev) {
         // Only a root SSH session on a provisioned development tablet.
         // Staging is private to this process and disappears after delivery.
@@ -910,7 +1022,7 @@ int main(int argc, char **argv) try {
         sync();
         command({"/usr/bin/systemctl", "--no-block", "reboot"});
     } else if (mode == "offline" && argc == 2) offline();
-    else if (mode == "stage-k0" && (argc == 2 || argc == 3)) stage_loader(id);
+    else if (mode == "stage-k0" && (argc == 2 || argc == 3)) stage_loader(id, fd);
     else if (mode == "stage" && argc == 3) stage(id);
     else return 2;
     return 0;

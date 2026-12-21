@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "k0_update.hpp"
+#include "k0_reboot.hpp"
 #include "k0_gpt.hpp"
 #include <iostream>
 
@@ -134,6 +135,38 @@ int main(int argc, char **args) try {
     report += digest(first.kit);
     report.resize(128);
     check(first_status(first, installed, report, release) == "working", "working boot");
+    const string session = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+    const string next = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+    using Phase = BootReceipt::Phase;
+    for (bool update : {false, true}) {
+        auto &target = update ? live_image : installed;
+        BootReceipt receipt{session, hex(digest(target)), BootReceipt::bind("device", "pin", first.plan), update};
+        auto record = receipt.encode();
+        reject([&] { BootReceipt::parse(record.substr(1)); });
+        reject([&] { BootReceipt::parse(record + "0"); });
+        for (auto off : {0, 8, 36, 37, 101}) {
+            auto bad = record;
+            bad[off] = 'Z';
+            reject([&] { BootReceipt::parse(bad); });
+        }
+        publish(root / "awaiting", record);
+        for (int scan = 0; scan < 2; ++scan) {
+            auto gate = BootReceipt::parse(read_file(root / "awaiting", 165));
+            check(gate.phase(session, target) == Phase::Restart && fs::exists(backup / "LNX.img"),
+                  "premature confirmation after deferred reboot");
+        }
+        auto gate = BootReceipt::parse(read_file(root / "awaiting", 165));
+        auto torn = target;
+        torn.back() ^= 1;
+        check(gate.phase(next, torn) == Phase::WrongImage && gate.phase(next, old) == Phase::WrongImage &&
+              gate.phase(next, target) == Phase::Verify, "wrong boot gate");
+        check(gate.matches_boot(update, "device", "pin", first.plan) &&
+              !gate.matches_boot(!update, "device", "pin", first.plan) &&
+              !gate.matches_boot(update, "other", "pin", first.plan) &&
+              !gate.matches_boot(update, "device", "other", first.plan) &&
+              !gate.matches_boot(update, "device", "pin", "other"), "changed boot binding");
+        fs::remove(root / "awaiting");
+    }
     report[48] ^= 1;
     reject([&] { first_status(first, installed, report, release); });
     report.replace(5, 3, "\2\0\5", 3);

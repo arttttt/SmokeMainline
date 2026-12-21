@@ -98,11 +98,20 @@ inline string replace_loader(View bytes, const path &dir, bool offline, UpdateIs
     save_previous(dir, bytes, original, image, boot);
     issue = UpdateIssue::changed;
     auto app = partition("APP");
+    {
+        Device inspect(boot.pin, false);
+        check(inspect.tree.plan() == boot.plan && manual_layout(inspect, boot.pin),
+              "loader plan or attempts changed");
+        inspect.finish();
+    }
     File guard(device(app), O_RDONLY | O_EXCL);
+    check_node(app, guard);
     check(app_pin(app, guard, {}, true) == boot.pin && app_identity(lnx, media) == boot.identity &&
           read_text(lnx / "ro") == "1" && read_lnx(media) == original, "loader media changed");
     issue = read_battery().readiness();
     check(issue == UpdateIssue::none, "power changed");
+    issue = UpdateIssue::k0_backup;
+    expect_boot(true, replaced_partition(original, image), boot.identity, boot.pin, boot.plan);
     issue = UpdateIssue::k0_write;
     write_loader(lnx, media, original, image);
     return target;

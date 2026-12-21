@@ -4,6 +4,7 @@
 #include "k0_inventory.hpp"
 #include "k0_update.hpp"
 #include "k0_prepare.hpp"
+#include "k0_reboot.hpp"
 #include <iostream>
 
 namespace k0 {
@@ -238,6 +239,14 @@ inline string inspect_boot() {
     auto lnx = partition("LNX");
     File media(device(lnx), O_RDONLY | O_EXCL);
     auto image = read_lnx(media);
+    std::unique_ptr<BootReceipt> receipt;
+    if (fs::exists(fs::symlink_status(awaiting))) {
+        receipt = std::make_unique<BootReceipt>(BootReceipt::parse(read_file(awaiting, 165)));
+        auto phase = receipt->phase(boot_id(), image);
+        if (read_text(lnx / "ro") != "1" || phase == BootReceipt::Phase::WrongImage)
+            return receipt->update ? "update-interrupted" : "interrupted";
+        if (phase == BootReceipt::Phase::Restart) return "reboot";
+    }
     auto pending = backup.parent_path() / "pending";
     if (unmanaged()) {
         std::istringstream input(image);
@@ -258,6 +267,8 @@ inline string inspect_boot() {
     }
     auto result = installed_loader(lnx, media, image);
     if (result.state == "working" || result.state == "development") {
+        if (receipt && !receipt->matches_boot(result.replaced, result.identity, result.pin, result.plan))
+            return receipt->update ? "update-interrupted" : "interrupted";
         try {
             Device store(result.pin, false);
             auto list = inventory(store.tree, result.key, running(), result.emergency);
@@ -266,7 +277,13 @@ inline string inspect_boot() {
             if (restricted)
                 for (auto &item : list.items) item.selectable = item.removable = false;
             write_inventory(list);
-            if (!restricted && !list.invalid) finish_loader(result, image);
+            if (!restricted && !list.invalid) {
+                finish_loader(result, image);
+                if (receipt) {
+                    fs::remove(awaiting);
+                    flush(awaiting.parent_path());
+                }
+            }
             if (!restricted && !result.dev && !list.invalid &&
                 std::any_of(list.items.begin(), list.items.end(), [](const Kernel &k) { return k.embedded; })) {
                 // Record only a running, verified version. A manual rollback
@@ -289,6 +306,8 @@ inline string inspect_boot() {
             std::cerr << "kernel inventory: " << error.what() << '\n';
         }
     }
+    if (receipt && fs::exists(awaiting) && result.state != "embedded")
+        return receipt->update ? "update-interrupted" : "interrupted";
     if (result.state == "interrupted" && fs::exists(saved_loader)) return "update-interrupted";
     auto status = result.status();
     std::ifstream saved(backup.parent_path() / "result");
@@ -360,8 +379,8 @@ inline void write_config(const First &package, const string &pin) {
     install_guard("/etc/systemd/system", files);
 }
 
-// Run twice under the Manager lock. The offline run cannot reuse a successful
-// check from the desktop session. Only it can open LNX for writing.
+// The service repeats the preview under the Manager lock. The "offline"
+// phase uses staged files only, either live or before login on busy APP.
 inline void migrate(const string &bundle, const path &work, bool offline, UpdateIssue &issue, string consent) {
     issue = UpdateIssue::integrity;
     First package(bundle, release_key());
@@ -454,6 +473,7 @@ inline void migrate(const string &bundle, const path &work, bool offline, Update
     reserve_lnx(reserve, original, bundle);
     auto commit = [&](const File &target) {
         issue = UpdateIssue::changed;
+        check_update_links();
         check(app_identity(lnx, media) == before.identity && read_lnx(media) == original &&
               untouched(), "layout or LNX changed");
         check_node(partition("APP"), target);
@@ -513,16 +533,20 @@ inline void migrate(const string &bundle, const path &work, bool offline, Update
         verify.tree.verify(package.slot(), package.key, false);
         verify.finish();
     }
-    {
-        File verified(device(app), O_RDONLY | O_EXCL);
-        check_node(app, verified);
-        check(app_identity(lnx, media) == before.identity && app_pin(app, verified) == pin &&
-              zero(verified.read(app_bytes - app_reserve, app_reserve)) &&
-              read_lnx(media) == original, "layout changed");
-    }
+    File verified(device(app), O_RDONLY | O_EXCL);
+    check_node(app, verified);
     write_config(package, pin);
     sync();
-    check(read_battery().readiness() == UpdateIssue::none, "power changed");
+    issue = UpdateIssue::changed;
+    check(app_identity(lnx, media) == before.identity && app_pin(app, verified) == pin &&
+          zero(verified.read(app_bytes - app_reserve, app_reserve)) &&
+          read_lnx(media) == original, "layout changed");
+    auto expected = replaced_partition(original, image);
+    issue = read_battery().readiness();
+    check(issue == UpdateIssue::none, "power changed");
+    issue = UpdateIssue::k0_backup;
+    expect_boot(false, expected, before.identity, pin, package.plan);
+    issue = UpdateIssue::k0_write;
     // All persistent metadata is durable. LNX is the final write.
     auto written = pwrite(media.fd, image.data(), image.size(), 0);
     int synced = fsync(media.fd);
@@ -531,8 +555,9 @@ inline void migrate(const string &bundle, const path &work, bool offline, Update
     int ro = 1, actual = 0;
     check(!ioctl(media.fd, BLKROSET, &ro) && !ioctl(media.fd, BLKROGET, &actual) &&
           actual == 1 && read_text(lnx / "ro") == "1", "LNX protection");
-    check(written == ssize_t(image.size()) && !synced &&
-          media.read(0, image.size()) == image, "LNX installation");
+    check(written == ssize_t(image.size()) && !synced && !ioctl(media.fd, BLKFLSBUF) &&
+          read_lnx(media) == expected, "LNX installation");
+    issue = UpdateIssue::k0_backup;
     if (before.action == "repair") {
         fs::remove(backup / "APP.img");
         flush(backup);

@@ -264,7 +264,7 @@ msgid "loader.invalid"
 msgstr "Choose a valid .k0 file signed for SmokeMainline."
 
 msgid "loader.confirm"
-msgstr "The tablet will restart to back up LNX and install k0. Your current kernel will remain available as an emergency fallback. Keep power connected."
+msgstr "Manager will back up LNX, install k0 and restart the tablet. Your current kernel will remain available as an emergency fallback. Keep power connected."
 
 msgid "loader.checking"
 msgstr "Checking partitions and kernel files…"
@@ -288,13 +288,13 @@ msgid "loader.layout"
 msgstr "The eMMC layout does not match the verified partition map. Recheck it or use recovery mode for diagnosis. No partition was changed."
 
 msgid "loader.erase"
-msgstr "APP contains files or has an incompatible format. A quick format will remove all files from APP, including any old Android system. Data may remain in free space. Debian on UDA stays intact. The tablet will restart, format APP and install k0 in LNX. Cancel to keep APP unchanged."
+msgstr "A quick format removes all files from APP, including any old Android system. Data may remain in free space. Debian on UDA stays intact. Manager will format APP, install k0 and restart the tablet. Cancel to leave APP unchanged."
 
 msgid "loader.erase_action"
 msgstr "Erase APP and continue"
 
 msgid "loader.repair"
-msgstr "APP needs a filesystem check. On restart, Manager will try to repair a copy, verify it and write the repaired filesystem back to APP. Repair can change files. Installation requires an empty APP. Cancel to leave it untouched."
+msgstr "Manager will check and repair a copy of APP before writing it back. Repair can change files. Installation requires an empty APP. Cancel to leave it untouched."
 
 msgid "loader.repair_action"
 msgstr "Check and repair APP"
@@ -330,10 +330,10 @@ msgid "loader.incompatible"
 msgstr "Choose a .k0 file for the installed loader, APP profile and emergency kernel. First installation and update files are different."
 
 msgid "loader.write"
-msgstr "Could not verify LNX. In recovery mode, check LNX.img against LNX.sha256 in /var/lib/mipad-manager/k0-previous on Debian before restoring."
+msgstr "LNX verification failed. Use recovery to verify LNX.img against LNX.sha256 in the k0-original or k0-previous directory under /var/lib/mipad-manager before restoring."
 
 msgid "loader.update_confirm"
-msgstr "The tablet will restart, verify the emergency kernel and update k0. Your kernels and APP will stay unchanged. Keep power connected."
+msgstr "Manager will verify the emergency kernel, update k0 and restart the tablet. Your kernels and APP will stay unchanged. Keep power connected."
 
 msgid "loader.updated"
 msgstr "Update verified"
@@ -400,3 +400,6 @@ msgstr "From file"
 
 msgid "loader.no_package"
 msgstr "No matching k0 package for this installation."
+
+msgid "loader.reboot_required"
+msgstr "Restart the tablet to finish installing k0."
