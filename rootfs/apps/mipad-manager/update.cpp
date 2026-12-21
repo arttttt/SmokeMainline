@@ -804,13 +804,19 @@ static void apply_loader(const fs::path &dir, const string &component) {
 static void reboot_loader(bool recovery) {
     sync();
     k0::check_update_links();
-    // Both paths need the bootloader, even if a kexec kernel is loaded.
-    require(!setenv("SYSTEMCTL_SKIP_AUTO_KEXEC", "1", 1) &&
-            !setenv("SYSTEMCTL_SKIP_AUTO_SOFT_REBOOT", "1", 1), "reboot mode", UpdateIssue::reboot);
-    std::vector<string> args{"/usr/bin/systemctl", "--no-block", "--check-inhibitors=yes"};
-    if (recovery) args.push_back("--reboot-argument=recovery");
-    args.push_back("reboot");
-    command(args);
+    // systemctl --check-inhibitors=yes also refuses the GNOME session
+    // which requested this installation. Ask logind for a hardware reboot
+    // with SD_LOGIND_ROOT_CHECK_INHIBITORS and no kexec or soft reboot.
+    g_autoptr(GDBusConnection) bus = g_bus_get_sync(G_BUS_TYPE_SYSTEM, nullptr, nullptr);
+    require(bus, "system bus", UpdateIssue::reboot);
+    auto call = [&](const char *method, GVariant *args) {
+        g_autoptr(GVariant) result = g_dbus_connection_call_sync(
+            bus, "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager",
+            method, args, G_VARIANT_TYPE_UNIT, G_DBUS_CALL_FLAGS_NONE, 15000, nullptr, nullptr);
+        require(result, method, UpdateIssue::reboot);
+    };
+    if (recovery) call("SetRebootParameter", g_variant_new("(s)", "recovery"));
+    call("RebootWithFlags", g_variant_new("(t)", guint64(1)));
 }
 
 static void live_loader(const string &ticket) {
@@ -819,6 +825,13 @@ static void live_loader(const string &ticket) {
     require(ticket.size() == 36 && k0::read_file(dir / "request", 72) == k0::boot_id() + ticket &&
             !fs::exists(fs::symlink_status(pending)), "stale loader request", UpdateIssue::changed);
     require(fs::remove(dir / "request"), "loader request consumed");
+    struct Cleanup {
+        fs::path path;
+        ~Cleanup() {
+            std::error_code ec;
+            fs::remove_all(path, ec);
+        }
+    } cleanup{dir};
     auto component = line(dir / "component");
     g_autoptr(GUnixFDList) inhibitor = inhibit_loader();
     k0::File frontend("/var/lib/dpkg/lock-frontend", O_RDWR);
@@ -829,7 +842,6 @@ static void live_loader(const string &ticket) {
         apply_loader(dir, component);
     } catch (const Failure &e) {
         save(data / "result", component + " error " + std::to_string(int(e.issue)));
-        fs::remove_all(dir);
         k0::report_status();
         if (e.issue == UpdateIssue::k0_write) {
             g_clear_object(&inhibitor);
@@ -837,7 +849,6 @@ static void live_loader(const string &ticket) {
         }
         throw;
     }
-    fs::remove_all(dir);
     k0::report_status();
     g_clear_object(&inhibitor);
     reboot_loader(false);
