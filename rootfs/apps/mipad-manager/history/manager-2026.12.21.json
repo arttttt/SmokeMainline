@@ -3,12 +3,12 @@
     "Install or update k0 from Updates. You can still select a signed local file. Updating MiPad Manager alone leaves the bootloader and kernel unchanged.",
     "Open Kernels on a compatible k0 installation to select a saved kernel or remove an unused version. The current kernel stays available after an update.",
     "Review APP preparation before installing k0. Erasing existing files requires separate confirmation.",
-    "English and Russian translations are now built in. Fixed outdated kernel update offers and clarified the recovery action."
+    "English and Russian translations are now built in. Fixed stale boot status after a Manager update and outdated kernel update offers."
   ],
   "ru": [
     "В разделе «Обновления» можно установить или обновить k0. Выбор подписанного локального файла тоже доступен. Само обновление MiPad Manager сохраняет загрузчик и ядро.",
     "На совместимой системе с k0 в разделе «Ядра» можно выбрать сохранённое ядро или удалить неиспользуемую версию. После обновления прежнее ядро остаётся доступным.",
     "Перед установкой k0 можно проверить, что требуется для подготовки APP. Удаление файлов требует отдельного подтверждения.",
-    "Английский и русский переводы встроены в приложение. Исправлены устаревшие предложения обновить ядро и уточнена подпись кнопки перехода в рекавери."
+    "Английский и русский переводы встроены в приложение. Исправлены обновление статуса загрузки после установки Manager и устаревшие предложения обновить ядро."
   ]
 }

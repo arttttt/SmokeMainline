@@ -875,7 +875,11 @@ int main(int argc, char **argv) try {
     require(geteuid() == 0, "authorization required");
     fs::create_directories(data);
     int fd = open((data / "lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-    require(fd >= 0 && !flock(fd, LOCK_EX | LOCK_NB), "update in progress", UpdateIssue::busy);
+    // postinst queues the scan while the previous updater still owns this lock.
+    // Mutating commands must never queue behind another installation.
+    bool scan = mode == "k0-status" && argc == 2;
+    require(fd >= 0 && !flock(fd, scan ? LOCK_EX : (LOCK_EX | LOCK_NB)),
+            "update in progress", UpdateIssue::busy);
     if (dev) {
         // Only a root SSH session on a provisioned development tablet.
         // Staging is private to this process and disappears after delivery.
@@ -890,7 +894,7 @@ int main(int argc, char **argv) try {
         });
         return 0;
     }
-    if (mode == "k0-status" && argc == 2) {
+    if (scan) {
         k0::report_status();
         return 0;
     }

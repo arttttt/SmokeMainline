@@ -7,4 +7,5 @@ ConditionPathExists=!/run/smoke/k0-trial
 
 [Service]
 Type=oneshot
+TimeoutStartSec=90s
 ExecStart=/usr/libexec/mipad-update k0-status
