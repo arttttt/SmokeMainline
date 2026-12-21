@@ -19,6 +19,13 @@ publication. An interrupted upload keeps its original notes.
 
 ## Non-interactive use
 
+For an independent kernel update on public k0 installations, set
+`K0_KEY` to the path of the matching APP signing key on the release host
+before preparing the draft. Verify that the draft includes
+`k0-working.bin` alongside `kernel.zip`. Without that key the publisher
+creates a standalone kernel release and working-only k0 installations
+cannot use it. See [kernel updates](Documentation/k0.md#kernel-updates-in-mipad-manager).
+
 An agent can prepare a draft and report the JSON result for review.
 
 ```sh
