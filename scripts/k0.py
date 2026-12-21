@@ -237,7 +237,12 @@ def stage(output, key, generation, working, trial=None, dev=False):
                                      origin, sha256(kit).digest()))
         header = struct.pack('<8sQBB6x64s40s', b'K0PLAN\1\0', generation, 2 if trial else 0,
                              int(trial is not None), PROFILE, b'APP')
-        (app / 'plan.bin').write_bytes(sign(header + b''.join(slots), key, work))
+        signed_plan = sign(header + b''.join(slots), key, work)
+        (app / 'plan.bin').write_bytes(signed_plan)
+        if not trial:
+            # Keep the authorization with its kit when another plan takes
+            # over. Never turn an unconfirmed trial into a standalone choice.
+            (folder / 'select.bin').write_bytes(signed_plan)
         if trial:
             # This checkpoint keeps the current kernel bootable while replacing
             # both state sectors. It never grants a trial attempt.

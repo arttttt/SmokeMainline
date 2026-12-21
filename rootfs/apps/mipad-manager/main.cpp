@@ -538,6 +538,126 @@ static void choose_loader(GtkButton *, gpointer) {
     g_object_unref(dialog);
 }
 
+static GtkWidget *kernel_page, *kernel_note;
+static void list_kernels();
+
+static void kernel_finished(GObject *source, GAsyncResult *result, gpointer) {
+    auto task = G_SUBPROCESS(source);
+    bool exited = g_subprocess_wait_finish(task, result, nullptr) && g_subprocess_get_if_exited(task);
+    int status = exited ? g_subprocess_get_exit_status(task) : -1;
+    g_object_unref(task);
+    busy = false;
+    gtk_window_set_deletable(window, true);
+    display_status();
+    list_kernels();
+    if (status && status != 126) set(kernel_note, _("kernels.failed"));
+}
+
+static void kernel_confirm(GtkButton *button, gpointer) {
+    if (busy) return;
+    auto get = [button](const char *name) {
+        return static_cast<const char *>(g_object_get_data(G_OBJECT(button), name));
+    };
+    bool remove = g_object_get_data(G_OBJECT(button), "remove") != nullptr;
+    auto dialog = ADW_ALERT_DIALOG(adw_alert_dialog_new(get("version"),
+        remove ? _("kernels.remove_confirm") : _("kernels.select_confirm")));
+    adw_alert_dialog_add_responses(dialog, "cancel", _("action.cancel"), "apply",
+        remove ? _("kernels.remove") : _("kernels.select"), nullptr);
+    adw_alert_dialog_set_close_response(dialog, "cancel");
+    adw_alert_dialog_set_default_response(dialog, "cancel");
+    adw_alert_dialog_set_response_appearance(dialog, "apply",
+        remove ? ADW_RESPONSE_DESTRUCTIVE : ADW_RESPONSE_SUGGESTED);
+    if (remove) g_object_set_data(G_OBJECT(dialog), "remove", GINT_TO_POINTER(1));
+    for (auto key : {"plan", "target"})
+        g_object_set_data_full(G_OBJECT(dialog), key, g_strdup(get(key)), g_free);
+    g_signal_connect(dialog, "response", G_CALLBACK(+[](AdwAlertDialog *d, const char *id, gpointer) {
+        if (busy || !g_str_equal(id, "apply")) return;
+        auto get = [d](const char *key) {
+            return static_cast<const char *>(g_object_get_data(G_OBJECT(d), key));
+        };
+        auto task = g_subprocess_new(G_SUBPROCESS_FLAGS_NONE, nullptr, "/usr/bin/pkexec", helper,
+            get("remove") ? "remove-kernel" : "select-kernel", get("plan"), get("target"), nullptr);
+        if (!task) { set(kernel_note, _("updates.launch_error")); return; }
+        busy = true;
+        gtk_window_set_deletable(window, false);
+        display_status();
+        set(kernel_note, _("kernels.checking"));
+        g_subprocess_wait_async(task, nullptr, kernel_finished, nullptr);
+    }), nullptr);
+    adw_dialog_present(ADW_DIALOG(dialog), GTK_WIDGET(window));
+}
+
+static void list_kernels() {
+    while (auto child = gtk_widget_get_first_child(kernel_page))
+        gtk_box_remove(GTK_BOX(kernel_page), child);
+    auto title = caption(_("tab.kernels"), "title-1");
+    add(kernel_page, title);
+    kernel_note = caption({}, "dim-label");
+    add(kernel_page, kernel_note);
+    std::ifstream input("/run/smoke/k0-kernels");
+    string plan, folder, release, target;
+    unsigned invalid;
+    if (!(input >> plan >> invalid)) {
+        auto state = LoaderStatus().state;
+        auto explanation = state == "plain" ? _("kernels.plain") :
+            state == "diagnostic" ? _("loader.diagnostic") :
+            state == "embedded" ? _("loader.embedded") : _("kernels.unavailable");
+        set(kernel_note, explanation);
+        add(kernel_page, caption(running_kernel, "heading"));
+        return;
+    }
+    bool running, selected, emergency, previous, selectable, removable;
+    int count = 0;
+    bool changed = false;
+    while (input >> folder >> release >> target >> running >> selected >> emergency
+                 >> previous >> selectable >> removable) {
+        ++count;
+        changed |= running != selected;
+        auto card = box(GTK_ORIENTATION_VERTICAL, 8);
+        gtk_widget_add_css_class(card, "card");
+        gtk_widget_add_css_class(card, "reading");
+        string version = display_version("kernel", release);
+        if (folder.rfind("dev-", 0) == 0) version += " · " + folder;
+        else if (folder.rfind("kernel-", 0) == 0)
+            version = display_version("kernel", release, folder.substr(7));
+        add(card, caption(version, "heading"));
+        string state;
+        auto tag = [&](const char *text) {
+            if (!state.empty()) state += " · ";
+            state += text;
+        };
+        if (running) tag(_("kernels.running"));
+        if (selected) tag(_("kernels.next"));
+        if (previous && !running) tag(_("kernels.previous"));
+        if (emergency) tag(_("kernels.emergency"));
+        if (state.empty()) tag(selectable ? _("kernels.installed") : _("kernels.no_plan"));
+        add(card, caption(state, "dim-label"));
+        if (selectable || removable) {
+            auto actions = box(GTK_ORIENTATION_HORIZONTAL, 8);
+            auto action = [&](bool remove) {
+                auto button = gtk_button_new_with_label(remove ? _("kernels.remove") : _("kernels.select"));
+                for (auto key : {"plan", "target", "version"})
+                    g_object_set_data_full(G_OBJECT(button), key,
+                        g_strdup(g_str_equal(key, "plan") ? plan.c_str() :
+                                 g_str_equal(key, "target") ? target.c_str() : version.c_str()), g_free);
+                if (remove) {
+                    g_object_set_data(G_OBJECT(button), "remove", GINT_TO_POINTER(1));
+                    gtk_widget_add_css_class(button, "error");
+                }
+                g_signal_connect(button, "clicked", G_CALLBACK(kernel_confirm), nullptr);
+                add(actions, button);
+            };
+            if (selectable) action(false);
+            if (removable) action(true);
+            add(card, actions);
+        }
+        add(kernel_page, card);
+    }
+    auto heading = string(_("tab.kernels")) + " · " + std::to_string(count);
+    set(title, heading);
+    set(kernel_note, invalid ? _("kernels.invalid") : changed ? _("kernels.restart") : _("kernels.description"));
+}
+
 static GtkWidget *loader_row() {
     auto row = box(GTK_ORIENTATION_HORIZONTAL, 12);
     auto text = box(GTK_ORIENTATION_VERTICAL, 4);
@@ -556,6 +676,7 @@ static GtkWidget *loader_row() {
             message += string(" · ") + install_error(static_cast<UpdateIssue>(status.error), read_battery());
     }
     if (state == "embedded") message = status.version + " · " + _("loader.embedded");
+    if (state == "diagnostic") message = _("loader.diagnostic");
     if (state == "interrupted") message = _("loader.interrupted");
     if (state == "update-interrupted") message = _("loader.write");
     if (state == "error") message = install_error(static_cast<UpdateIssue>(status.error), read_battery());
@@ -741,6 +862,8 @@ static void show(GtkApplication *app, bool open_updates) {
         restart_menu = restart_button();
         attach(overview(), "overview", _("tab.overview"), "computer-symbolic");
         attach(updates(), "updates", _("tab.updates"), "folder-download-symbolic");
+        kernel_page = box(GTK_ORIENTATION_VERTICAL, 12);
+        attach(kernel_page, "kernels", _("tab.kernels"), "drive-harddisk-symbolic");
         checks = watch_checks<display_status>();
         auto header = adw_header_bar_new();
         adw_header_bar_pack_start(ADW_HEADER_BAR(header), restart_menu);
@@ -754,7 +877,9 @@ static void show(GtkApplication *app, bool open_updates) {
         g_signal_connect(window, "notify::is-active", G_CALLBACK(schedule), nullptr);
         g_signal_connect(stack, "notify::visible-child-name", G_CALLBACK(+[](GObject *, GParamSpec *, gpointer) {
             schedule(nullptr, nullptr, nullptr);
-            if (g_str_equal(adw_view_stack_get_visible_child_name(stack), "updates")) show_updates();
+            auto page = adw_view_stack_get_visible_child_name(stack);
+            if (g_str_equal(page, "updates")) show_updates();
+            if (g_str_equal(page, "kernels")) list_kernels();
         }), nullptr);
         g_signal_connect(window, "close-request", G_CALLBACK(+[](GtkWindow *, gpointer) -> gboolean {
             if (busy) return TRUE;

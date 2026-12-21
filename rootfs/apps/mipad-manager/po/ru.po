@@ -331,3 +331,60 @@ msgstr "Файл соответствует образу k0 и ключу APP. �
 
 msgid "loader.updated"
 msgstr "Обновление проверено"
+
+msgid "tab.kernels"
+msgstr "Ядра"
+
+msgid "loader.diagnostic"
+msgstr "Диагностическая загрузка. Для управления k0 перезагрузите устройство обычным способом."
+
+msgid "kernels.running"
+msgstr "Запущено"
+
+msgid "kernels.next"
+msgstr "Следующая загрузка"
+
+msgid "kernels.emergency"
+msgstr "Аварийная копия в LNX"
+
+msgid "kernels.previous"
+msgstr "Предыдущее"
+
+msgid "kernels.installed"
+msgstr "Установлено"
+
+msgid "kernels.no_plan"
+msgstr "Выбор для загрузки недоступен"
+
+msgid "kernels.description"
+msgstr "Проверенные ядра во внутренней памяти. Аварийная копия защищена."
+
+msgid "kernels.select"
+msgstr "Выбрать для загрузки"
+
+msgid "kernels.remove"
+msgstr "Удалить"
+
+msgid "kernels.remove_confirm"
+msgstr "Удалить это ядро, дерево устройства и начальную файловую систему из APP? Общие модули сохранятся."
+
+msgid "kernels.select_confirm"
+msgstr "Загружать это ядро по умолчанию со следующей перезагрузки? Текущее ядро останется доступно."
+
+msgid "kernels.checking"
+msgstr "Проверка файлов ядра…"
+
+msgid "kernels.invalid"
+msgstr "Часть файлов не прошла проверку. Изменения недоступны."
+
+msgid "kernels.failed"
+msgstr "Не удалось изменить список ядер. Проверьте загрузочные файлы и отложенные обновления."
+
+msgid "kernels.restart"
+msgstr "Перезагрузите устройство, чтобы запустить выбранное ядро."
+
+msgid "kernels.plain"
+msgstr "Доступно только текущее ядро. Для управления несколькими версиями нужен k0."
+
+msgid "kernels.unavailable"
+msgstr "Не удалось проверить установленные ядра. Показана только запущенная версия."

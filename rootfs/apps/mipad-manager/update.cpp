@@ -451,7 +451,7 @@ static void verify_asset(const Release &r, const fs::path &dir) {
     }
 }
 static fs::path boot_partition(const fs::path &image) {
-    require(!fs::exists("/proc/device-tree/chosen/k0,boot-result") &&
+    require(!k0::diagnostic_boot() && !fs::exists("/proc/device-tree/chosen/k0,boot-result") &&
             !fs::exists("/proc/device-tree/chosen/k0,signed-plan") &&
             !fs::exists("/etc/smokemainline/k0") && !fs::exists(k0::backup), "kernel layout", UpdateIssue::boot_layout);
     fs::path found;
@@ -757,7 +757,8 @@ int main(int argc, char **argv) try {
         return result;
     }
     string id = argc > 2 ? argv[2] : "";
-    if (mode != "offline" && mode != "confirm-k0" && mode != "stage-k0" && mode != "k0-status")
+    bool manage = mode == "select-kernel" || mode == "remove-kernel";
+    if (!manage && mode != "offline" && mode != "confirm-k0" && mode != "stage-k0" && mode != "k0-status")
         require(std::find(components.begin(), components.end(), id) != components.end(), "component");
     if (mode == "fetch" && argc == 4 && geteuid() != 0) fetch(id, std::stol(argv[3]));
     if (mode == "verify" && argc == 4 && geteuid() != 0) {
@@ -769,13 +770,17 @@ int main(int argc, char **argv) try {
         return 0;
     }
     require(geteuid() == 0, "authorization required");
+    fs::create_directories(data);
+    int fd = open((data / "lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    require(fd >= 0 && !flock(fd, LOCK_EX | LOCK_NB), "update in progress", UpdateIssue::busy);
     if (mode == "k0-status" && argc == 2) {
         k0::report_status();
         return 0;
     }
-    fs::create_directories(data);
-    int fd = open((data / "lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-    require(fd >= 0 && !flock(fd, LOCK_EX | LOCK_NB), "update in progress", UpdateIssue::busy);
+    if (manage && argc == 4) {
+        k0::kernel_action(id, argv[3], mode == "remove-kernel");
+        return 0;
+    }
     if (mode == "confirm-k0") {
         require(argc == 2 && fs::is_regular_file("/run/smoke/k0-trial"), "no pending k0 trial");
         auto seq = k0::accept(app_key());

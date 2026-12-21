@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #pragma once
 #include "k0_device.hpp"
+#include "k0_inventory.hpp"
 #include "k0_update.hpp"
 #include "k0_prepare.hpp"
 #include <iostream>
@@ -16,12 +17,18 @@ inline string read_lnx(const File &lnx) {
     return lnx.read(0, bytes);
 }
 
+inline bool diagnostic_boot() {
+    return fs::exists(chosen.parent_path() / "k0,probe");
+}
+
 inline bool unmanaged() {
+    if (diagnostic_boot()) return false;
     return !fs::exists(config) && !fs::exists(saved_loader) && !fs::exists(backup) && !fs::exists(chosen) &&
            !fs::exists(chosen.parent_path() / "k0,signed-plan");
 }
 
 inline bool untouched() {
+    if (diagnostic_boot()) return false;
     for (const auto &file : {config, config.parent_path() / "k0.new", backup, saved_loader, chosen, proofs,
                              chosen.parent_path() / "k0,signed-plan",
                              path("/etc/systemd/system/smoke-protect-lnx.service"),
@@ -42,6 +49,7 @@ inline void restartable(const path &dir, const string &bytes, const path &lnx, c
 
 struct Installed {
     string state, version, image_hash, key, plan, identity, pin, fallback;
+    string emergency;
     bool dev = false;
 
     string status() const {
@@ -55,6 +63,7 @@ struct Installed {
 // composition. Only the LNX fingerprint and loader version can advance.
 inline Installed installed_loader(const path &lnx, const File &media, const string &image) {
     Installed result;
+    check(!diagnostic_boot(), "diagnostic boot");
     result.state = "interrupted";
     if (!fs::exists(config) || !fs::exists(config / "working-only") || !fs::exists(chosen)) {
         result.state = fs::exists(backup) ? "interrupted" : "unknown";
@@ -79,6 +88,10 @@ inline Installed installed_loader(const path &lnx, const File &media, const stri
         result.version = recorded_version(record, saved, image, result.key, result.dev);
         if (result.version.empty()) return result;
         result.fallback = record.fallback;
+        auto prefix = result.version == record.to ? record.loader.size() : record.previous;
+        auto size = le32(View(image).substr(8, 4));
+        check(size > prefix && size <= image.size() - 2048, "embedded kernel size");
+        result.emergency = digest(View(image).substr(2048 + prefix, size - prefix));
     }
     auto size = original_size(image);
     check(size <= image.size(), "truncated installed boot image");
@@ -97,17 +110,22 @@ inline Installed installed_loader(const path &lnx, const File &media, const stri
             check(result.fallback == first.source, "different emergency kernel");
             first.target = actual; // already matched the signed transition and full partition
         }
-        auto state = first_status(first, image, boot.result, boot.release);
-        if (state != "working") {
-            result.state = state;
+        result.emergency = first.kit.substr(344, 32);
+        if (actual != first.target || (boot.result.size() == 128 && boot.result[5] == 2)) {
+            result.state = first_status(first, image, boot.result, boot.release);
             return result;
         }
         result.plan = first.plan;
     }
     Device inspect(result.pin, false);
     auto plan = inspect.tree.plan();
-    check(!validate_plan(plan, result.key) && (boot.dev || plan == result.plan),
-          "unexpected working plan");
+    check(!validate_plan(plan, result.key), "unexpected working plan");
+    if (!boot.dev && plan != result.plan) {
+        Slot selected(View(plan).substr(128, 192));
+        directory(inspect.tree.kernels / selected.folder);
+        check(read_file(inspect.tree.kernels / selected.folder / "select.bin", 576) == plan,
+              "unknown working plan");
+    }
     boot_result(boot.result, plan, boot.release, false, false, boot.dev);
     inspect.tree.verify(Slot(View(plan).substr(128, 192)), result.key, boot.dev);
     inspect.finish();
@@ -116,7 +134,47 @@ inline Installed installed_loader(const path &lnx, const File &media, const stri
     return result;
 }
 
+inline const path list_file = "/run/smoke/k0-kernels";
+
+inline void write_inventory(const Inventory &list) {
+    publish(list_file, list.describe());
+    fs::permissions(list_file, fs::perms(0644));
+}
+
+inline bool kernels_busy() {
+    for (const auto &file : {path("/system-update"), path("/run/smoke/k0-trial"),
+                             backup.parent_path() / "pending", proofs / "transition.pending"})
+        if (fs::exists(fs::symlink_status(file))) return true;
+    return false;
+}
+
+inline bool manual_layout(Device &store, const string &pin) {
+    if (pin.rfind("app-working-v1 ", 0) == 0) return true;
+    if (pin.rfind("app-tail-v1 ", 0) != 0) return false;
+    auto state = store.read_pair();
+    return zero(state.a) && zero(state.b);
+}
+
+inline void kernel_action(View expected, View target, bool remove) {
+    check(!kernels_busy(), "another update is pending");
+    auto lnx = partition("LNX");
+    File media(device(lnx), O_RDONLY | O_EXCL);
+    auto installed = installed_loader(lnx, media, read_lnx(media));
+    check(installed.state == "development" || installed.state == "working", "inactive k0");
+    auto boot = running();
+    // Never open LNX for writing or modify attempt records.
+    Device inspect(installed.pin, false);
+    check(manual_layout(inspect, installed.pin), "outstanding k0 attempt");
+    inspect.finish();
+    Device store(installed.pin, true);
+    check(!kernels_busy() && store.tree.plan() == installed.plan, "changed k0 layout");
+    auto list = manage_kernel(store, installed.key, boot, installed.emergency, expected, target, remove);
+    store.finish();
+    write_inventory(list);
+}
+
 inline string inspect_boot() {
+    if (diagnostic_boot()) return "diagnostic";
     auto lnx = partition("LNX");
     File media(device(lnx), O_RDONLY | O_EXCL);
     auto image = read_lnx(media);
@@ -139,6 +197,19 @@ inline string inspect_boot() {
         return "plain " + hash;
     }
     auto result = installed_loader(lnx, media, image);
+    if (result.state == "working" || result.state == "development") {
+        try {
+            Device store(result.pin, false);
+            auto list = inventory(store.tree, result.key, running(), result.emergency);
+            bool restricted = kernels_busy() || !manual_layout(store, result.pin);
+            store.finish();
+            if (restricted)
+                for (auto &item : list.items) item.selectable = item.removable = false;
+            write_inventory(list);
+        } catch (const std::exception &error) {
+            std::cerr << "kernel inventory: " << error.what() << '\n';
+        }
+    }
     if (result.state == "interrupted" && fs::exists(saved_loader)) return "update-interrupted";
     auto status = result.status();
     std::ifstream saved(backup.parent_path() / "result");
@@ -155,6 +226,7 @@ inline string inspect_boot() {
 inline void report_status() {
     string state;
     try {
+        fs::remove(list_file);
         state = inspect_boot();
     } catch (const std::exception &error) {
         std::cerr << "k0 status check failed: " << error.what() << '\n';

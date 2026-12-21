@@ -331,3 +331,60 @@ msgstr "This file matches the installed k0 image and APP key. The tablet will re
 
 msgid "loader.updated"
 msgstr "Update verified"
+
+msgid "tab.kernels"
+msgstr "Kernels"
+
+msgid "loader.diagnostic"
+msgstr "Diagnostic boot. Restart normally to manage k0."
+
+msgid "kernels.running"
+msgstr "Running"
+
+msgid "kernels.next"
+msgstr "Next boot"
+
+msgid "kernels.emergency"
+msgstr "Emergency copy in LNX"
+
+msgid "kernels.previous"
+msgstr "Previous"
+
+msgid "kernels.installed"
+msgstr "Installed"
+
+msgid "kernels.no_plan"
+msgstr "No boot selection available"
+
+msgid "kernels.description"
+msgstr "Verified kernels on internal storage. The emergency copy is protected."
+
+msgid "kernels.select"
+msgstr "Use on next boot"
+
+msgid "kernels.remove"
+msgstr "Remove"
+
+msgid "kernels.remove_confirm"
+msgstr "Remove this kernel, its device tree and initial ramdisk from APP? Shared modules will be kept."
+
+msgid "kernels.select_confirm"
+msgstr "Use this kernel by default starting with the next restart? The running kernel will remain available."
+
+msgid "kernels.checking"
+msgstr "Verifying kernel files…"
+
+msgid "kernels.invalid"
+msgstr "Some files could not be verified. Changes are disabled."
+
+msgid "kernels.failed"
+msgstr "Could not update the kernel list. Check the boot files and any pending updates."
+
+msgid "kernels.restart"
+msgstr "Restart to boot the selected kernel."
+
+msgid "kernels.plain"
+msgstr "Only the current kernel is available. Managing multiple versions requires k0."
+
+msgid "kernels.unavailable"
+msgstr "The installed kernels could not be verified. Only the running version is shown."
