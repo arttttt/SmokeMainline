@@ -590,8 +590,7 @@ static void kernel_confirm(GtkButton *button, gpointer) {
 static void list_kernels() {
     while (auto child = gtk_widget_get_first_child(kernel_page))
         gtk_box_remove(GTK_BOX(kernel_page), child);
-    auto title = caption(_("tab.kernels"), "title-1");
-    add(kernel_page, title);
+    add(kernel_page, caption(_("tab.kernels"), "title-1"));
     kernel_note = caption({}, "dim-label");
     add(kernel_page, kernel_note);
     std::ifstream input("/run/smoke/k0-kernels");
@@ -607,11 +606,9 @@ static void list_kernels() {
         return;
     }
     bool running, selected, emergency, previous, selectable, removable;
-    int count = 0;
     bool changed = false;
     while (input >> folder >> release >> target >> running >> selected >> emergency
                  >> previous >> selectable >> removable) {
-        ++count;
         changed |= running != selected;
         auto card = box(GTK_ORIENTATION_VERTICAL, 8);
         gtk_widget_add_css_class(card, "card");
@@ -653,8 +650,6 @@ static void list_kernels() {
         }
         add(kernel_page, card);
     }
-    auto heading = string(_("tab.kernels")) + " · " + std::to_string(count);
-    set(title, heading);
     set(kernel_note, invalid ? _("kernels.invalid") : changed ? _("kernels.restart") : _("kernels.description"));
 }
 
