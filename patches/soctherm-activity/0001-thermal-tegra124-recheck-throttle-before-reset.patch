@@ -1,0 +1,262 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] thermal: tegra124: Recheck throttle activity up to suspend reset
+
+Masking interrupts does not stop the throttle controller. The suspend
+path samples activity on either side of the CPU skipper transfer and
+after disabling global throttling, but checks PLLX only once. Even a
+switch to software control cannot cancel an ongoing ramp.
+
+Check the RUN policy, PLLX state and software ratio twice before the
+CAR write. Revalidate them together with the expected selector, global
+state and throttle activity before clearing GLOBAL.ENB and before reset.
+Take two samples per boundary to reject persistent activity even if
+one read reports idle. A transition after the last sample can still
+escape detection.
+
+On a late veto, keep monitoring live. Skip the redundant GLOBAL write
+if both enable indications are already stable. Restore the CPU selector
+before allowing CPUFreq to return to DFLL.
+
+Assisted-by: LLM
+---
+diff --git a/drivers/clk/tegra/clk-tegra124.c b/drivers/clk/tegra/clk-tegra124.c
+index bf3a3f2..bab3826 100644
+--- a/drivers/clk/tegra/clk-tegra124.c
++++ b/drivers/clk/tegra/clk-tegra124.c
+@@ -1367,40 +1367,63 @@ static bool tegra124_write_cclkg_divider(u32 div)
+ 	writel(div, clk_base + T124_CCLKG_DIVIDER);
+ 	return !((readl(clk_base + T124_CCLKG_DIVIDER) ^ div) & T124_CDIV_CONTROL_MASK);
+ }
+ 
++static bool tegra124_cpu_therm_idle(u32 div)
++{
++	u32 status;
++
++	/* Do not select a latent software throttle ratio. */
++	if ((div & T124_CDIV_ENABLE) &&
++	    FIELD_GET(T124_CDIV_M, div) != FIELD_GET(T124_CDIV_N, div))
++		return false;
++
++	if ((readl(clk_base + CCLKG_BURST_POLICY) & T124_CCLK_RUN_MASK) != T124_CCLK_PLLP)
++		return false;
++
++	if (!(readl(clk_base + T124_PLLX_HW_CTRL_CFG) & T124_PLLX_SWCTL))
++		return false;
++
++	/* SWCTL does not cancel a ramp already in progress (TRM 37.3.4.5). */
++	status = readl(clk_base + T124_PLLX_HW_CTRL_STATUS);
++	return (status & T124_PLLX_SWCTL) &&
++	       !(status & (T124_PLLX_SEQ_STATUS | T124_PLLX_RAMP_ACTIVE |
++			   T124_PLLX_HW_THROTTLE));
++}
++
++bool tegra124_cpu_therm_held(void)
++{
++	u32 div;
++
++	if (!clk_base)
++		return false;
++
++	div = readl(clk_base + T124_CCLKG_DIVIDER);
++	return !(div & T124_CDIV_THERM) && tegra124_cpu_therm_idle(div);
++}
++EXPORT_SYMBOL_GPL(tegra124_cpu_therm_held);
++
+ /*
+  * Tegra K1 TRM 37.3.2-3. CPUFreq owns the RUN parent. The thermal
+  * controller owns neither PLLX nor the software M/N values.
+  */
+ int tegra124_cpu_set_therm_control(bool enable)
+ {
+-	u32 div, status;
++	u32 div;
+ 
+ 	if (!clk_base)
+ 		return -ENODEV;
+ 
+ 	div = readl(clk_base + T124_CCLKG_DIVIDER);
+ 	if (!enable) {
+-		if (!(div & T124_CDIV_THERM))
+-			return -EBUSY;
+-
+-		if ((readl(clk_base + CCLKG_BURST_POLICY) & T124_CCLK_RUN_MASK) !=
+-		    T124_CCLK_PLLP)
+-			return -EBUSY;
+-
+-		if (!(readl(clk_base + T124_PLLX_HW_CTRL_CFG) & T124_PLLX_SWCTL))
+-			return -EBUSY;
++		u32 check;
+ 
+-		status = readl(clk_base + T124_PLLX_HW_CTRL_STATUS);
+-		if (!(status & T124_PLLX_SWCTL) ||
+-		    (status & (T124_PLLX_SEQ_STATUS | T124_PLLX_RAMP_ACTIVE |
+-			       T124_PLLX_HW_THROTTLE)))
++		if (!(div & T124_CDIV_THERM) || !tegra124_cpu_therm_idle(div))
+ 			return -EBUSY;
+ 
+-		/* Do not select a latent software throttle ratio. */
+-		if ((div & T124_CDIV_ENABLE) &&
+-		    FIELD_GET(T124_CDIV_M, div) != FIELD_GET(T124_CDIV_N, div))
++		check = readl(clk_base + T124_CCLKG_DIVIDER);
++		if (((check ^ div) & T124_CDIV_CONTROL_MASK) ||
++		    !tegra124_cpu_therm_idle(check))
+ 			return -EBUSY;
+ 
+ 		/*
+ 		 * A failed readback cannot tell us whether the write landed.
+diff --git a/drivers/thermal/tegra/soctherm.c b/drivers/thermal/tegra/soctherm.c
+index b982205..006d736 100644
+--- a/drivers/thermal/tegra/soctherm.c
++++ b/drivers/thermal/tegra/soctherm.c
+@@ -2545,8 +2545,34 @@ static bool soctherm_throttling(struct tegra_soctherm *ts)
+ 	       (readl(ts->regs + OC_INTR_STATUS) & readl(ts->regs + OC_INTR_ENABLE) &
+ 		GENMASK(3, 0));
+ }
+ 
++static bool soctherm_global_matches(struct tegra_soctherm *ts, bool enable)
++{
++	return !!(readl(ts->regs + THROT_GLOBAL_CFG) & THROT_GLOBAL_ENB_MASK) == enable &&
++	       !!(readl(ts->regs + THROT_STATUS) & THROT_STATUS_ENABLED_MASK) == enable;
++}
++
++static bool soctherm_handoff_busy(struct tegra_soctherm *ts, bool global)
++{
++	unsigned int i;
++
++	/*
++	 * IRQ masking does not stop hardware throttling. Take two samples
++	 * at each boundary so a single false idle cannot hide persistent
++	 * activity. CAR checks its own inputs before taking the skipper.
++	 */
++	for (i = 0; i < 2; i++) {
++		if (ts->throttle_held &&
++		    (!ts->soc->cpu_therm_held() || !soctherm_global_matches(ts, global)))
++			return true;
++		if (soctherm_throttling(ts))
++			return true;
++	}
++
++	return false;
++}
++
+ static int soctherm_global_throttle(struct tegra_soctherm *ts, bool enable)
+ {
+ 	u32 cfg = readl(ts->regs + THROT_GLOBAL_CFG);
+ 
+@@ -2555,13 +2581,9 @@ static int soctherm_global_throttle(struct tegra_soctherm *ts, bool enable)
+ 	else
+ 		cfg &= ~THROT_GLOBAL_ENB_MASK;
+ 
+ 	writel(cfg, ts->regs + THROT_GLOBAL_CFG);
+-	if (!!(readl(ts->regs + THROT_GLOBAL_CFG) & THROT_GLOBAL_ENB_MASK) != enable ||
+-	    !!(readl(ts->regs + THROT_STATUS) & THROT_STATUS_ENABLED_MASK) != enable)
+-		return -EIO;
+-
+-	return 0;
++	return soctherm_global_matches(ts, enable) ? 0 : -EIO;
+ }
+ 
+ static int soctherm_release_throttle(struct tegra_soctherm *ts)
+ {
+@@ -2569,11 +2591,14 @@ static int soctherm_release_throttle(struct tegra_soctherm *ts)
+ 
+ 	if (!ts->throttle_held)
+ 		return 0;
+ 
+-	err = soctherm_global_throttle(ts, true);
+-	if (err)
+-		return err;
++	/* A veto after taking the skipper can leave GLOBAL untouched. */
++	if (!soctherm_global_matches(ts, true) || !soctherm_global_matches(ts, true)) {
++		err = soctherm_global_throttle(ts, true);
++		if (err)
++			return err;
++	}
+ 
+ 	err = ts->soc->set_cpu_therm_control(true);
+ 	if (!err)
+ 		ts->throttle_held = false;
+@@ -2582,10 +2607,9 @@ static int soctherm_release_throttle(struct tegra_soctherm *ts)
+ }
+ 
+ static bool soctherm_cpu_throttle_ready(struct tegra_soctherm *ts)
+ {
+-	return (readl(ts->regs + THROT_GLOBAL_CFG) & THROT_GLOBAL_ENB_MASK) &&
+-	       (readl(ts->regs + THROT_STATUS) & THROT_STATUS_ENABLED_MASK) &&
++	return soctherm_global_matches(ts, true) &&
+ 	       (readl(ts->clk_regs + CAR_SUPER_CCLKG_DIVIDER) & CDIVG_USE_THERM_CONTROLS_MASK);
+ }
+ 
+ static int soctherm_check_cpu_throttle(struct tegra_soctherm *ts)
+@@ -2616,9 +2640,9 @@ static int soctherm_hold_throttle(struct tegra_soctherm *ts)
+ 	err = soctherm_check_cpu_throttle(ts);
+ 	if (err)
+ 		return err;
+ 
+-	if (soctherm_throttling(ts))
++	if (soctherm_handoff_busy(ts, true))
+ 		return -EBUSY;
+ 
+ 	/* Verify the safe parent and PLLX before touching GLOBAL.ENB. */
+ 	err = ts->soc->set_cpu_therm_control(false);
+@@ -2628,16 +2652,16 @@ static int soctherm_hold_throttle(struct tegra_soctherm *ts)
+ 	if (err)
+ 		return err;
+ 
+ 	ts->throttle_held = true;
+-	if (soctherm_throttling(ts))
++	if (soctherm_handoff_busy(ts, true))
+ 		return -EBUSY;
+ 
+ 	err = soctherm_global_throttle(ts, false);
+ 	if (err)
+ 		return err;
+ 
+-	return soctherm_throttling(ts) ? -EBUSY : 0;
++	return soctherm_handoff_busy(ts, false) ? -EBUSY : 0;
+ }
+ 
+ /* Only compare fields owned by the driver, never live status or reserved bits. */
+ static bool soctherm_matches(struct device *dev, u32 offset, u32 mask, u32 expected)
+diff --git a/drivers/thermal/tegra/soctherm.h b/drivers/thermal/tegra/soctherm.h
+index 1bef517..5d1e7fb 100644
+--- a/drivers/thermal/tegra/soctherm.h
++++ b/drivers/thermal/tegra/soctherm.h
+@@ -141,8 +141,9 @@ struct tegra_soctherm_soc {
+ 	bool keep_running_in_s2idle;
+ 	/* Switch the CPU skipper between CAR and SoCTHERM at system sleep. */
+ 	int (*set_cpu_therm_control)(bool enable);
+ 	void (*cpu_therm_control_lost)(void);
++	bool (*cpu_therm_held)(void);
+ 	const unsigned int bptt;
+ 	const bool use_ccroc;
+ 	struct tsensor_group_thermtrips *thermtrips;
+ };
+diff --git a/drivers/thermal/tegra/tegra124-soctherm.c b/drivers/thermal/tegra/tegra124-soctherm.c
+index b67e04a..347b2e0 100644
+--- a/drivers/thermal/tegra/tegra124-soctherm.c
++++ b/drivers/thermal/tegra/tegra124-soctherm.c
+@@ -225,8 +225,9 @@ const struct tegra_soctherm_soc tegra124_soctherm = {
+ 	.keep_running_in_s2idle = true,
+ #ifdef CONFIG_PM_SLEEP
+ 	.set_cpu_therm_control = tegra124_cpu_set_therm_control,
+ 	.cpu_therm_control_lost = tegra124_cpu_therm_control_lost,
++	.cpu_therm_held = tegra124_cpu_therm_held,
+ #endif
+ 	.bptt = TEGRA124_BPTT,
+ 	.use_ccroc = false,
+ };
+diff --git a/include/linux/clk/tegra.h b/include/linux/clk/tegra.h
+index 3632c9a..13b1390 100644
+--- a/include/linux/clk/tegra.h
++++ b/include/linux/clk/tegra.h
+@@ -203,8 +203,9 @@ struct tegra124_emc_clk_state {
+ int tegra124_emc_clk_snapshot(struct tegra124_emc_clk_state *state);
+ unsigned long tegra124_lp1_wake_pclk(void);
+ int tegra124_cpu_set_therm_control(bool enable);
+ void tegra124_cpu_therm_control_lost(void);
++bool tegra124_cpu_therm_held(void);
+ #if defined(CONFIG_ARCH_TEGRA_124_SOC) && defined(CONFIG_PM_SLEEP)
+ bool tegra124_cpu_therm_control_pending(void);
+ #else
+ static inline bool tegra124_cpu_therm_control_pending(void)

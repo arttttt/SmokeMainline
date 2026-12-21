@@ -209,5 +209,7 @@ patches/soctherm-monitoring/0001-thermal-tegra124-retain-verified-zones.patch
 
 patches/soctherm-preflight/0001-thermal-tegra124-check-cpu-throttle-ownership.patch
 
+patches/soctherm-activity/0001-thermal-tegra124-recheck-throttle-before-reset.patch
+
 patches/watchdog-handoff/0001-watchdog-tegra-adopt-running-counter.patch
 patches/watchdog-handoff/0002-arm-mocha-bound-watchdog-handoff.patch
