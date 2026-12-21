@@ -36,6 +36,41 @@ def package(version, wrong=False):
             + b'\x60\n' + payload)
 
 
+class InputTree(unittest.TestCase):
+    def test_chosen(self):
+        source = """ /dts-v1/;
+        / {
+            #address-cells = <2>;
+            #size-cells = <2>;
+            compatible = "xiaomi,mocha", "nvidia,tegra124";
+            chosen { };
+            memory@80000000 { device_type = "memory"; reg = <0 0x80000000 0 0x80000000>; };
+            psci { compatible = "arm,psci-0.2"; method = "smc"; };
+            reserved-memory {
+                #address-cells = <2>;
+                #size-cells = <2>;
+                ranges;
+                ramoops@fd400000 { reg = <0 0xfd400000 0 0xc0000>; no-map; };
+                reserved@fd4c0000 { reg = <0 0xfd4c0000 0 0x140000>; no-map; };
+            };
+        };
+        """
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / 'board.dtb'
+            for dev in (False, True):
+                with self.subTest(dev=dev):
+                    subprocess.run(['dtc', '-I', 'dts', '-O', 'dtb', '-o', path],
+                                   input=source, text=True, check=True)
+                    if dev:
+                        subprocess.run(['fdtput', '-ts', path, '/chosen', 'stdout-path',
+                                        'serial0:115200n8'], check=True)
+                    k0.check_tree(path, dev)
+                    subprocess.run(['fdtput', '-p', '-ts', path, '/chosen/framebuffer',
+                                    'status', 'disabled'], check=True)
+                    with self.assertRaisesRegex(ValueError, 'child nodes'):
+                        k0.check_tree(path, dev)
+
+
 class Staging(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

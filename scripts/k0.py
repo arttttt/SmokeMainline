@@ -38,6 +38,10 @@ def check_tree(path, dev):
         raise ValueError('Unexpected DT reservation map')
     if get('-p', '/chosen') != (['stdout-path'] if dev else []):
         raise ValueError('Unexpected /chosen properties')
+    # k0 expects END_NODE here. A live framebuffer belongs to the final
+    # handoff tree, never to the signed input (even when disabled).
+    if get('-l', '/chosen'):
+        raise ValueError('Unexpected /chosen child nodes')
     if dev and get('-ts', '/chosen', 'stdout-path') != ['serial0:115200n8']:
         raise ValueError('Unexpected development console')
     if [n for n in get('-l', '/') if n == 'memory' or n.startswith('memory@')] != ['memory@80000000']:
