@@ -184,6 +184,63 @@ class ReleaseTest(unittest.TestCase):
                 publish.run(['prepare', 'manager'])
         self.assertEqual(self.builds, 0)
 
+    def test_k0_public_channel(self):
+        import struct
+        import zipfile
+        from hashlib import sha256
+        import test_k0
+        import k0_install
+        import k0_loader
+
+        folder = self.notes.parent / 'loaders'
+        folder.mkdir()
+        f = test_k0.Staging()
+        f.setUp()
+        try:
+            public = subprocess.check_output(['openssl', 'pkey', '-in', f.key, '-pubout',
+                                              '-outform', 'DER'])[-32:]
+            pub = f.root / 'public.raw'
+            pub.write_bytes(public)
+            template = struct.pack('<I28x', 64) + public
+            loader = f.root / 'k0.zip'
+            with zipfile.ZipFile(loader, 'w') as archive:
+                archive.writestr('k0.template', template)
+                archive.writestr('k0.json', json.dumps(dict(
+                    board='mocha', target='armv7a-none-eabi', version='2026.12.21.1',
+                    features=['firmware', 'mocha', 'handoff', 'split', 'verify', 'ext4'],
+                    size=64, size_word=0, sha256=sha256(template).hexdigest(), max_payload=65536)))
+            digest = pkg.digest(loader)
+            source = f.source(1)
+            with zipfile.ZipFile(source / 'kernel.zip') as archive:
+                image = sha256(archive.read('boot.img')).hexdigest()
+            k0_install.build(source, loader, digest, f.key, pkg.KEY, folder / 'first.k0')
+            k0_loader.build(loader, digest, pub, pkg.KEY, folder / 'update.k0')
+        finally:
+            f.doCleanups()
+        prepare = ['prepare', 'k0', '--k0-dir', str(folder)]
+        duplicate = folder / 'duplicate.k0'
+        duplicate.write_bytes((folder / 'first.k0').read_bytes())
+        with self.assertRaisesRegex(ValueError, 'Duplicate'):
+            publish.run(prepare)
+        duplicate.write_bytes(b'bad')
+        with self.assertRaisesRegex(ValueError, 'Invalid loader'):
+            publish.run(prepare)
+        duplicate.unlink()
+        plan = publish.run(prepare)
+        self.assertEqual(plan['id'], 'k0-2026.12.21.1')
+        self.assertEqual(plan, publish.run(['prepare', 'k0']))
+        directory = publish.STATE / plan['id']
+        index = json.loads((directory / 'k0.json').read_text())
+        self.assertEqual(set(index), {'loader', image})
+        for name in index:
+            self.assertEqual(pkg.digest(directory / (name + '.k0')), index[name]['sha256'])
+        self.assertEqual(publish.run(['publish', plan['id']])['status'], 'published')
+        _, doc = publish.channel_info(self.api, 'k0')
+        self.assertEqual(doc['sha256'], pkg.digest(directory / 'k0.json'))
+        self.assertEqual(doc['version'], '2026.12.21.1')
+        self.assertIn('/SmokeMainline/releases/download/', doc['url'])
+        self.assertEqual(self.builds, 0)
+
     def test_calendar(self):
         tags = ['manager-2026.01.02.9', 'manager-2026.01.02.10', '2026.01.02', 'kernel-channel']
         for k, expected in [('manager', 'manager-2026.01.02.11'), ('kernel', 'kernel-2026.01.02'),

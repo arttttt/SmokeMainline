@@ -49,7 +49,8 @@ inline void restartable(const path &dir, const string &bytes, const path &lnx, c
 
 struct Installed {
     string state, version, image_hash, key, plan, identity, pin, fallback;
-    string emergency;
+    string emergency, proof;
+    bool replaced = false;
     unsigned initial_sequence = 0;
     bool dev = false;
 
@@ -77,47 +78,65 @@ inline Installed installed_loader(const path &lnx, const File &media, const stri
     result.pin = read_text(config / "layout");
     result.key = read_file(config / "k0-public.raw", 32);
     result.version = "-";
-    if (fs::exists(saved_loader)) {
-        directory(saved_loader);
-        check_uda_path(saved_loader);
-        Replacement record(read_file(saved_loader / "update.k0", install_limit), release_key());
-        auto saved = read_file(saved_loader / "LNX.img", image.size());
-        check(saved.size() == image.size() &&
-              read_file(saved_loader / "LNX.sha256", 128) == hex(digest(saved)) + "  LNX.img\n" &&
-              read_file(saved_loader / "identity", 512) == result.identity + "\n" + result.pin,
-              "unverified previous LNX");
-        result.version = recorded_version(record, saved, image, result.key, result.dev);
-        if (result.version.empty()) return result;
-        result.fallback = record.fallback;
-        auto prefix = result.version == record.to ? record.loader.size() : record.previous;
-        auto size = le32(View(image).substr(8, 4));
-        check(size > prefix && size <= image.size() - 2048, "embedded kernel size");
-        result.emergency = digest(View(image).substr(2048 + prefix, size - prefix));
-    }
     auto size = original_size(image);
     check(size <= image.size(), "truncated installed boot image");
     auto actual = digest(View(image).substr(0, size));
     result.image_hash = hex(actual);
+    std::unique_ptr<First> first;
     if (boot.dev) {
         check(!fs::exists(backup), "unexpected public installer on development tablet");
     } else {
         if (!fs::exists(backup / "installer.k0")) return result;
-        First first(read_file(backup / "installer.k0", install_limit), release_key());
-        check(first.key == result.key, "original APP key");
-        if (result.fallback.empty()) {
-            result.version = first.version;
-            result.fallback = first.source;
+        first = std::make_unique<First>(read_file(backup / "installer.k0", install_limit), release_key());
+        check(first->key == result.key, "original APP key");
+    }
+    if (fs::exists(saved_loader)) {
+        directory(saved_loader);
+        check_uda_path(saved_loader);
+        check(read_file(saved_loader / "identity", 512) == result.identity + "\n" + result.pin,
+              "unverified previous LNX");
+        auto full = hex(digest(image));
+        auto proof = saved_loader / "update.k0";
+        if (fs::exists(saved_loader / "after.sha256")) {
+            result.replaced = read_file(saved_loader / "after.sha256", 64) == full;
+            if (!result.replaced) {
+                if (!fs::exists(saved_loader / "before.sha256") || read_file(saved_loader / "before.sha256", 64) != full) return result;
+                if (fs::exists(saved_loader / "prior.k0")) proof = saved_loader / "prior.k0";
+                else if (first) proof.clear(); // The first installation is its own proof.
+            }
         } else {
-            check(result.fallback == first.source, "different emergency kernel");
-            first.target = actual; // already matched the signed transition and full partition
+            // Previous Manager releases kept an entire LNX. Validate it once
+            // before switching to the compact record on a successful boot.
+            Replacement record(read_file(proof, install_limit), release_key());
+            auto saved = read_file(saved_loader / "LNX.img", image.size());
+            check(saved.size() == image.size() &&
+                  read_file(saved_loader / "LNX.sha256", 128) == hex(digest(saved)) + "  LNX.img\n",
+                  "unverified previous LNX");
+            auto version = recorded_version(record, saved, image, result.key, result.dev);
+            if (version.empty()) return result;
+            result.replaced = version == record.to;
         }
-        result.emergency = first.kit.substr(344, 32);
-        result.initial_sequence = le32(View(first.kit).substr(8, 4));
-        if (actual != first.target || (boot.result.size() == 128 && boot.result[5] == 2)) {
-            result.state = first_status(first, image, boot.result, boot.release);
+        if (!proof.empty()) {
+            result.proof = read_file(proof, install_limit);
+            result.version = identify_loader(result.proof, release_key(), image, result.key, result.dev,
+                                             first.get(), result.fallback, result.emergency);
+        }
+    }
+    if (first) {
+        if (result.fallback.empty()) {
+            result.version = first->version;
+            result.fallback = first->source;
+        } else {
+            check(result.fallback == first->source, "different emergency kernel");
+            first->target = actual; // independently verified by identify_loader
+        }
+        result.emergency = first->kit.substr(344, 32);
+        result.initial_sequence = le32(View(first->kit).substr(8, 4));
+        if (actual != first->target || (boot.result.size() == 128 && boot.result[5] == 2)) {
+            result.state = first_status(*first, image, boot.result, boot.release);
             return result;
         }
-        result.plan = first.plan;
+        result.plan = first->plan;
     }
     Device inspect(result.pin, false);
     auto plan = inspect.tree.plan();
@@ -195,6 +214,25 @@ inline void update_working(const Tree &incoming) {
     fs::remove(working_file);
 }
 
+// Keep temporary recovery images through the first verified APP boot.
+// The signed records remain sufficient to authenticate subsequent boots.
+inline void finish_loader(const Installed &installed, View image) {
+    if (installed.replaced) {
+        if (!fs::exists(saved_loader / "after.sha256"))
+            publish(saved_loader / "after.sha256", hex(digest(image)), true);
+        flush(saved_loader);
+        for (auto name : {"LNX.img", "LNX.sha256", "prior.k0", "before.sha256"})
+            fs::remove(saved_loader / name);
+        flush(saved_loader);
+    }
+    if (!installed.dev && fs::exists(backup / "LNX.img")) {
+        check_uda_path(backup);
+        fs::remove(backup / "LNX.img");
+        fs::remove(backup / "LNX.sha256");
+        flush(backup);
+    }
+}
+
 inline string inspect_boot() {
     if (diagnostic_boot()) return "diagnostic";
     auto lnx = partition("LNX");
@@ -228,6 +266,7 @@ inline string inspect_boot() {
             if (restricted)
                 for (auto &item : list.items) item.selectable = item.removable = false;
             write_inventory(list);
+            if (!restricted && !list.invalid) finish_loader(result, image);
             if (!restricted && !result.dev && !list.invalid &&
                 std::any_of(list.items.begin(), list.items.end(), [](const Kernel &k) { return k.embedded; })) {
                 // Record only a running, verified version. A manual rollback

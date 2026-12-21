@@ -24,7 +24,7 @@ OWNER = 'arttttt'
 KEY = Path.home() / '.config/smokemainline/release-ed25519.pem'
 SYSTEM = 'smokemainline-system'
 ARTIFACT = {'system': SYSTEM + '.deb', 'kernel': 'kernel.zip', 'manager': 'mipad-manager.deb', 'mesa': 'mesa.zip',
-            'debian': 'SmokeMainline-mocha.zip'}
+            'debian': 'SmokeMainline-mocha.zip', 'k0': 'k0.json'}
 
 
 def repository(kind):
@@ -165,7 +165,7 @@ def verify_catalog(blob, kind):
             or not 0 < doc['sequence'] < 2**31
             or not re.fullmatch(r'[a-zA-Z0-9.+:~-]+', doc['version'])
             or not re.fullmatch(r'\*|[a-zA-Z0-9.+:~-]+', doc['peer'])
-            or (kind in ('manager', 'system') and (doc['version'] != version or doc['peer'] != '*'))):
+            or (kind in ('manager', 'system', 'k0') and (doc['version'] != version or doc['peer'] != '*'))):
         raise ValueError('Invalid release manifest')
     if kind == 'system':
         system_packages(doc['packages'])
@@ -216,7 +216,20 @@ def kernel_sections(image, command_line=bootimg.PUBLIC_ARGS):
 def pack(args, directory):
     kind = args.component
     source = args.source
-    if kind == 'mesa':
+    if kind == 'k0':
+        asset = directory / ARTIFACT[kind]
+        version = calendar_version(kind, args.tag)
+        index = {}
+        for image, (original, record) in args.loaders.items():
+            path = directory / (image + '.k0')
+            shutil.copyfile(original, path)
+            if digest(path) != record['sha256'] or path.stat().st_size != record['size']:
+                raise ValueError('Loader changed after inspection')
+            index[image] = record
+        asset.write_text(json.dumps(index, sort_keys=True, separators=(',', ':')) + '\n')
+        if asset.stat().st_size > 65536:
+            raise ValueError('Loader index too large')
+    elif kind == 'mesa':
         if len(list(source.glob('*.deb'))) != len(MESA):
             raise ValueError('Expected five SmokeMesa packages')
         versions = set()
@@ -254,7 +267,7 @@ def check_signer(key):
 
 
 def prepare(args):
-    if args.component not in ('manager', 'kernel', 'mesa', 'system'):
+    if args.component not in ('manager', 'kernel', 'mesa', 'system', 'k0'):
         raise ValueError('Unknown component')
     check_signer(args.key)
     args.output.mkdir(parents=True, exist_ok=True)
@@ -267,7 +280,7 @@ def prepare(args):
         directory = Path(tmp) / tag
         directory.mkdir()
         version, asset = pack(args, directory)
-        if args.component in ('manager', 'system') and version != release:
+        if args.component in ('manager', 'system', 'k0') and version != release:
             raise ValueError('Package version must match its tag')
         extra = {'packages': pack_system(args.source, directory, version)} if args.component == 'system' else {}
         payload = json.dumps({

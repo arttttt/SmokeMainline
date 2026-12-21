@@ -5,10 +5,15 @@
 namespace k0 {
 // Keep one independently verifiable recovery copy on UDA. Before a second
 // replacement the previous evidence stays live until the exchange is durable.
-inline void save_previous(const path &pending, View bytes, View original, const Installed &boot) {
+inline void save_previous(const path &pending, View bytes, View original, View target, const Installed &boot) {
     check_uda_path(pending);
     auto next = pending / "previous";
     check(fs::create_directory(next), "unfinished loader backup");
+    publish(next / "before.sha256", hex(digest(original)));
+    auto expected = hex(digest(replaced_partition(original, target)));
+    publish(next / "after.sha256", expected);
+    if (!boot.proof.empty()) publish(next / "prior.k0", boot.proof);
+    original = original.substr(0, original_size(original));
     publish(next / "LNX.img", original);
     publish(next / "LNX.sha256", hex(digest(original)) + "  LNX.img\n");
     publish(next / "update.k0", bytes);
@@ -22,7 +27,9 @@ inline void save_previous(const path &pending, View bytes, View original, const 
     } else fs::rename(next, saved_loader);
     flush(saved_loader.parent_path());
     flush(pending);
-    check(read_file(saved_loader / "LNX.img", original.size()) == original &&
+    check(read_file(saved_loader / "after.sha256", 64) == expected &&
+          (boot.proof.empty() || read_file(saved_loader / "prior.k0", install_limit) == boot.proof) &&
+          read_file(saved_loader / "LNX.img", original.size()) == original &&
           read_file(saved_loader / "identity", 512) == boot.identity + "\n" + boot.pin &&
           read_file(saved_loader / "LNX.sha256", 128) == hex(digest(original)) + "  LNX.img\n" &&
           read_file(saved_loader / "update.k0", install_limit) == bytes, "loader backup readback");
@@ -56,7 +63,7 @@ inline void write_loader(const path &lnx, const File &media, View previous, View
 
 inline string replace_loader(View bytes, const path &dir, bool offline, UpdateIssue &issue) {
     issue = UpdateIssue::integrity;
-    Replacement change(bytes, release_key());
+    auto trusted = release_key();
     issue = UpdateIssue::k0_layout;
     auto lnx = partition("LNX");
     File media(device(lnx), O_RDONLY | O_EXCL);
@@ -64,32 +71,31 @@ inline string replace_loader(View bytes, const path &dir, bool offline, UpdateIs
     issue = UpdateIssue::k0_incompatible;
     auto boot = installed_loader(lnx, media, original);
     check((boot.state == "working" || boot.state == "development") &&
-          (boot.version == "-" || boot.version == change.from) &&
-          (boot.fallback.empty() || boot.fallback == change.fallback) &&
           !fs::exists("/run/smoke/k0-trial"), "incompatible loader");
-    if (!boot.dev) {
-        issue = UpdateIssue::k0_backup;
-        check_uda_path(backup);
-        auto initial = read_file(backup / "LNX.img", original.size());
-        check(initial.size() == original.size() &&
-              read_file(backup / "LNX.sha256", 128) == hex(digest(initial)) + "  LNX.img\n",
-              "invalid original LNX backup");
-        First first(read_file(backup / "installer.k0", install_limit), release_key());
-        InitialKit kit;
-        first.wrap(initial, first.slot().release, kit);
+    string image;
+    if (Loader::accepts(bytes)) {
+        Loader change(bytes, trusted);
+        check(!boot.dev && boot.version != change.version && boot.key == change.key,
+              "incompatible public loader");
+        First first(read_file(backup / "installer.k0", install_limit), trusted);
+        image = change.compose(first, original);
+    } else {
+        Replacement change(bytes, trusted);
+        check((boot.version == "-" || boot.version == change.from) &&
+              (boot.fallback.empty() || boot.fallback == change.fallback), "wrong loader version");
+        image = change.replace(original, boot.key, boot.dev);
     }
-    issue = UpdateIssue::k0_incompatible;
-    auto image = change.replace(original, boot.key, boot.dev);
+    auto target = hex(digest(image));
     auto snapshot = hex(digest(bytes)) + hex(digest(original)) + boot.identity +
                     hex(digest(boot.pin)) + hex(digest(boot.plan));
     if (!offline) {
         publish(dir / "snapshot", snapshot);
-        return hex(change.target);
+        return target;
     }
     issue = UpdateIssue::changed;
     check(read_file(dir / "snapshot", snapshot.size()) == snapshot, "loader update changed");
     issue = UpdateIssue::k0_backup;
-    save_previous(dir, bytes, original, boot);
+    save_previous(dir, bytes, original, image, boot);
     issue = UpdateIssue::changed;
     auto app = partition("APP");
     File guard(device(app), O_RDONLY | O_EXCL);
@@ -99,6 +105,6 @@ inline string replace_loader(View bytes, const path &dir, bool offline, UpdateIs
     check(issue == UpdateIssue::none, "power changed");
     issue = UpdateIssue::k0_write;
     write_loader(lnx, media, original, image);
-    return hex(change.target);
+    return target;
 }
 } // namespace k0

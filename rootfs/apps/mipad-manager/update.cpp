@@ -56,6 +56,7 @@ static string downloads(const string &id) {
         "/releases/download/";
 }
 static string asset(const string &id) {
+    if (id == "k0") return "k0.json";
     if (id == "system") return string(system_package) + ".deb";
     return id == "manager" ? "mipad-manager.deb" : id + ".zip";
 }
@@ -142,7 +143,7 @@ static Release verify(const string &envelope, const string &id) {
     Release r{id, field(obj, "version"), field(obj, "sha256"), field(obj, "peer"),
               field(obj, "tag"), long(seq), long(bytes), {}, {}, {}, {}, {}};
     r.date = release_date(id, r.tag);
-    if (id == "manager" || id == "system")
+    if (id == "manager" || id == "system" || id == "k0")
         require(r.version == r.date && r.peer == "*", "component version");
     require(field(obj, "component") == id && field(obj, "system") == "smokemainline-armhf-v1" &&
             field(obj, "device") == "mocha" && field(obj, "url") == r.url(asset(id)) &&
@@ -229,6 +230,7 @@ static bool later_version(const string &candidate, const string &current) {
     return WEXITSTATUS(rc) == 0;
 }
 static bool newer(const Release &r) {
+    if (r.id == "k0" && !LoaderStatus().eligible()) return false;
     require(!kernel_restriction(r.id), "k0 trials unavailable", UpdateIssue::k0_readonly);
     if (working_kernel(r.id) && r.sequence <= std::stol(line(k0::working_file))) return false;
     auto previous = line(data / (r.id + ".sequence"));
@@ -294,6 +296,34 @@ static long request(const string &url, FILE *file, long limit, long seconds, lon
     require(code == 404 || (rc == CURLE_OK && code == 200), "download failed", UpdateIssue::download);
     return code;
 }
+// Only the first installation depends on a specific standalone LNX.
+// All installed public versions use the same signed template.
+static bool select_loader(Release &release) {
+    LoaderStatus boot;
+    if (!boot.eligible()) return false;
+    require(release.size <= 65536 && release.checksum.size() == 64, "loader index size");
+    std::unique_ptr<FILE, decltype(&fclose)> file(tmpfile(), fclose);
+    require(file && request(release.url("k0.json"), file.get(), release.size, 15) == 200,
+            "loader index unavailable", UpdateIssue::download);
+    rewind(file.get());
+    string bytes(release.size, 0);
+    require(fread(bytes.data(), 1, bytes.size(), file.get()) == bytes.size() &&
+            k0::hex(k0::digest(bytes)) == release.checksum, "loader index");
+    g_autoptr(JsonParser) json = json_parser_new();
+    auto root = parse(json, bytes);
+    if (!json_object_has_member(root, boot.asset().c_str())) return false;
+    auto node = json_object_get_member(root, boot.asset().c_str());
+    require(JSON_NODE_HOLDS_OBJECT(node), "loader entry");
+    auto item = json_node_get_object(node);
+    if (!boot.matches(field(item, "kernel"), field(item, "key"),
+                      line("/proc/sys/kernel/osrelease"))) return false;
+    auto size = json_object_get_int_member_with_default(item, "size", 0);
+    auto hash = field(item, "sha256");
+    require(size > 0 && size <= long(k0::install_limit) && LoaderStatus::fingerprint(hash), "loader limits");
+    release.files = {{boot.asset() + ".k0", hash, release.version, long(size)}};
+    return true;
+}
+
 static bool save_status(const string &id, const char *state, const Release *release = nullptr) {
     g_autoptr(GKeyFile) key = g_key_file_new();
     auto put = [&](const char *name, const string &value) {
@@ -302,6 +332,7 @@ static bool save_status(const string &id, const char *state, const Release *rele
     auto previous = status(id);
     put("installed", previous.local);
     if (working_kernel(id)) put("working", line(k0::working_file));
+    if (id == "k0") put("binding", loader_binding());
     if (!previous.local_date.empty()) put("installed_date", previous.local_date);
     put("state", state);
     if (release) {
@@ -318,6 +349,7 @@ static bool save_status(const string &id, const char *state, const Release *rele
 static int check(const string &id) {
     auto catalog = cache() / (id + ".json");
     try {
+        if (id == "k0" && !LoaderStatus().eligible()) return 0;
         if (auto restriction = kernel_restriction(id)) {
             require(save_status(id, restriction), "status");
             return 0;
@@ -328,14 +360,21 @@ static int check(const string &id) {
         if (request(downloads(id) + id + "-channel/latest.json", file.get(), 8191, 15) == 404) {
             // An unpublished channel has no release. Do not lose a known one.
             require(!fs::exists(catalog), "channel unavailable", UpdateIssue::download);
-            require(save_status(id, "current"), "status");
+            require(save_status(id, id == "k0" ? "no-loader" : "current"), "status");
         } else {
             rewind(file.get());
             char buf[8192];
             string text(buf, fread(buf, 1, sizeof(buf), file.get()));
             if (!text.empty() && text.back() == '\n') text.pop_back();
             auto r = verify(text, id);
+            if (id == "k0" && fs::exists(catalog)) {
+                auto prior = verify(line(catalog), id);
+                require(r.sequence > prior.sequence || (r.sequence == prior.sequence &&
+                        r.tag == prior.tag && r.checksum == prior.checksum), "older loader catalog");
+            }
             auto state = newer(r) ? "available" : "current";
+            if (id == "k0" && string(state) == "available" && !select_loader(r))
+                state = "no-loader";
             if (working_kernel(id) && string(state) == "available") {
                 std::unique_ptr<FILE, decltype(close_file)> sidecar(tmpfile(), close_file);
                 require(bool(sidecar), "temporary file");
@@ -353,7 +392,7 @@ static int check(const string &id) {
         return 0;
     } catch (const std::exception &e) {
         std::cerr << id << ": " << e.what() << '\n';
-        if (status(id).state == "unknown") save_status(id, "error");
+        if (id == "k0" || status(id).state == "unknown") save_status(id, "error");
         auto failure = dynamic_cast<const Failure *>(&e);
         return failure ? static_cast<int>(failure->issue) : 1;
     }
@@ -378,6 +417,19 @@ static void fetch(const string &id, long expected) {
     require(!text.empty(), "missing cached manifest", UpdateIssue::changed);
     auto r = verify(text, id);
     require(r.sequence == expected && newer(r), "release changed", UpdateIssue::changed);
+    if (id == "k0") {
+        require(select_loader(r), "no matching loader", UpdateIssue::k0_incompatible);
+        const auto &part = r.files.front();
+        // The unprivileged UI supplies an anonymous file. Return the original
+        // signed bytes to its normal k0 confirmation and APP repair flow.
+        std::unique_ptr<FILE, decltype(&fclose)> output(fdopen(3, "r+b"), fclose);
+        require(output && request(r.url(part.filename), output.get(), part.size, 300, part.size) == 200,
+                "loader download", UpdateIssue::download);
+        rewind(output.get());
+        validate_file(output.get(), part);
+        require(fgetc(output.get()) == EOF && !ferror(output.get()), "extra loader data");
+        return;
+    }
     FILE *file = tmpfile();
     require(file && fprintf(file, "%s\n", text.c_str()) > 0, "temporary file");
     auto offset = ftell(file);
@@ -587,7 +639,7 @@ static void stage_loader(const string &consent) {
     bytes.resize(fread(bytes.data(), 1, bytes.size(), stdin));
     require(feof(stdin) && !ferror(stdin) && bytes.size() <= k0::install_limit, "k0 file");
     bool retry = fs::exists(fs::symlink_status(pending));
-    bool update = k0::Replacement::accepts(bytes);
+    bool update = k0::Replacement::accepts(bytes) || k0::Loader::accepts(bytes);
     if (update)
         require(!retry && consent.empty(), "pending installation", UpdateIssue::pending);
     if (retry) {
@@ -803,7 +855,11 @@ int main(int argc, char **argv) try {
     bool manage = mode == "select-kernel" || mode == "remove-kernel";
     if (!manage && mode != "offline" && mode != "confirm-k0" && mode != "stage-k0" && mode != "k0-status")
         require(std::find(components.begin(), components.end(), id) != components.end(), "component");
-    if (mode == "fetch" && argc == 4 && geteuid() != 0) fetch(id, std::stol(argv[3]));
+    if (mode == "fetch" && argc == 4 && geteuid() != 0) {
+        fetch(id, std::stol(argv[3]));
+        return 0;
+    }
+    require(id != "k0" || mode == "stage-k0", "use the dedicated loader installer");
     if (mode == "verify" && argc == 4 && geteuid() != 0) {
         fs::path dir = argv[3];
         auto r = verify(line(dir / "latest.json"), id);

@@ -15,6 +15,7 @@ import zlib
 import test_k0
 import k0_install
 import k0_lnx
+import k0_loader
 
 
 def gpt(root):
@@ -91,6 +92,21 @@ class Installation(unittest.TestCase):
             with self.assertRaises(ValueError):
                 k0_install.build(source, loader, digest, f.key, f.key, root / 'invalid')
             k0_install.build(source, loader, digest, f.key, signer, root / 'initial.k0')
+            pub = root / 'app.pub'
+            pub.write_bytes(key)
+            for n, length in enumerate([2560, 80], 1):
+                code = struct.pack('<I', length) + bytes(length - 36) + key
+                meta.update(size=length, version='2026.12.21.' + str(n),
+                            sha256=sha256(code).hexdigest(), max_payload=65536)
+                package = root / 'release.zip'
+                with zipfile.ZipFile(package, 'w') as bundle:
+                    bundle.writestr('k0.template', code)
+                    bundle.writestr('k0.json', json.dumps(meta))
+                data = package.read_bytes()
+                checksum = sha256(data).hexdigest()
+                k0_loader.build(package, checksum, pub, signer, root / f'loader{n}.k0')
+                expected = k0_lnx.compose(image, data, checksum, key)
+                (root / f'expected{n}').write_bytes(expected)
         gpt(root)
         tests = Path(__file__).parent.resolve()
         flags = subprocess.check_output(['pkg-config', '--cflags', '--libs', 'openssl'], text=True)

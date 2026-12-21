@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-#include "k0_first.hpp"
+#include "k0_update.hpp"
 #include "k0_gpt.hpp"
 #include <iostream>
 
@@ -48,6 +48,27 @@ int main(int argc, char **args) try {
     old[2048] ^= 1;
     auto image = first.wrap(old, release, working);
     check(image == read_file(root / "expected", 20 << 20), "fallback differs from host");
+    auto live_image = replaced_partition(old, image);
+    auto initial = live_image;
+    for (auto n : {"1", "2"}) {
+        auto proof = read_file(root / (string("loader") + n + ".k0"), install_limit);
+        Loader loader(proof, key);
+        auto reference = read_file(root / (string("expected") + n), 20 << 20);
+        check(loader.compose(first, live_image) == reference, "changed fallback");
+        check(loader.compose(first, initial) == reference, "skip release");
+        auto result = replaced_partition(live_image, reference);
+        string fallback, emergency;
+        check(identify_loader(proof, key, result, first.key, false, &first, fallback, emergency)
+              == loader.version && fallback == first.source, "loader identity");
+        reject([&] { identify_loader(proof, key, result, first.key, true, &first, fallback, emergency); });
+        reject([&] { identify_loader(proof, key, live_image, first.key, false, &first, fallback, emergency); });
+        auto damaged = result;
+        damaged[2048 + loader.code.size()] ^= 1;
+        reject([&] { loader.compose(first, damaged); });
+        proof.back() ^= 1;
+        reject([&] { Loader invalid(proof, key); });
+        live_image = result;
+    }
     Tree stage{root / "stage/kernels", root / "current/UDA/usr/lib/modules", root / "stage/proofs"};
     stage_first(first, working, stage);
     auto pending = root / "pending";
@@ -83,7 +104,7 @@ int main(int argc, char **args) try {
     auto backup = root / "backup";
     reserve_lnx(backup, old, bytes);
     reject([&] { reserve_lnx(backup, old, bytes); });
-    check(read_file(backup / "LNX.img", old.size()) == old, "backup mismatch");
+    check(read_file(backup / "LNX.img", old.size()) == old.substr(0, original_size(old)), "backup mismatch");
     Tree live{root / "media/APP/kernels", stage.modules, root / "proofs"};
     fs::create_directories(root / "media/APP");
     copy_tree(stage.proofs, live.proofs);

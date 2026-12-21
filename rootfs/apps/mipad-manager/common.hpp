@@ -19,7 +19,7 @@ using std::string;
 #define _(s) message_text(s)
 constexpr const char *app_id = "com.github.arttttt.MiPadManager";
 constexpr const char *helper = "/usr/libexec/mipad-update";
-constexpr std::array<const char *, 4> components{"kernel", "mesa", "system", "manager"};
+constexpr std::array<const char *, 5> components{"kernel", "mesa", "system", "manager", "k0"};
 constexpr int component_count = components.size();
 constexpr const char *system_package = "smokemainline-system";
 constexpr const char *absent = "-";
@@ -48,6 +48,7 @@ inline const char *message_text(std::string_view id) {
 }
 
 inline string label(const string &id) {
+    if (id == "k0") return _("loader.title");
     if (id == "system") return _("component.system");
     return id == "kernel" ? _("component.kernel") : id == "mesa" ? _("component.mesa") : _("app.name");
 }
@@ -122,7 +123,53 @@ inline const char *kernel_restriction(const string &id,
     return nullptr;
 }
 
+struct LoaderStatus {
+    string state, version, image, key, result;
+    int error = 1;
+    explicit LoaderStatus(const string &report = line("/run/smoke/k0-status")) {
+        std::istringstream input(report);
+        input >> state;
+        if (state == "plain" || state == "retry") input >> image;
+        else if (state == "error") input >> error >> image;
+        else input >> version >> image >> key >> result >> error;
+    }
+    static bool fingerprint(const string &value) {
+        return value.size() == 64 && value.find_first_not_of("0123456789abcdef") == string::npos;
+    }
+    bool retry() const { return state == "retry"; }
+    bool installed() const {
+        return (state == "development" || state == "working") && fingerprint(image) && fingerprint(key);
+    }
+    bool initial() const {
+        return (state == "plain" || state == "error" || state == "retry") && fingerprint(image);
+    }
+
+    bool eligible() const {
+        return (initial() && state != "retry") ||
+               (installed() && state == "working" && !version.empty() && version != "-");
+    }
+    string binding(const string &kernel) const {
+        if (!eligible()) return {};
+        return state + "/" + image + "/" + version + "/" + key + "/" + kernel;
+    }
+    string asset() const { return initial() ? image : "loader"; }
+    bool matches(const string &release, const string &app_key, const string &kernel) const {
+        if (!eligible() || !fingerprint(app_key)) return false;
+        if (initial()) return !kernel.empty() && release == kernel;
+        return release == "-" && key == app_key;
+    }
+};
+
+inline string loader_binding() {
+    return LoaderStatus().binding(line("/proc/sys/kernel/osrelease"));
+}
+
 inline string installed(const string &id) {
+    if (id == "k0") {
+        LoaderStatus boot;
+        if (boot.initial()) return absent;
+        return boot.version == "-" ? string() : boot.version;
+    }
     if (id == "kernel" && fs::exists("/etc/smokemainline/k0"))
         return line("/proc/sys/kernel/osrelease");
     auto &all = package_states();
@@ -143,7 +190,7 @@ inline string historical_date(const string &id, const string &version,
 
 // Keep package identities intact for comparisons, signatures and module paths.
 inline string display_version(const string &id, const string &version, string date = {}) {
-    if (version.empty() || id == "manager" || id == "system") return version;
+    if (version.empty() || id == "k0" || id == "manager" || id == "system") return version;
     auto base = version.substr(0, version.find(id == "kernel" ? "-smoke-" : "-0smoke"));
     if (date.empty()) date = historical_date(id, version);
     return date.empty() ? base : base + "-" + date;
@@ -167,7 +214,7 @@ struct Status {
 };
 
 inline Status read_status(const fs::path &path, const string &local, const char *restriction = nullptr,
-                          const string &working = {}) {
+                          const string &working = {}, const string &binding = {}) {
     Status s;
     s.local = local;
     if (restriction) s.state = restriction;
@@ -183,7 +230,7 @@ inline Status read_status(const fs::path &path, const string &local, const char 
     auto candidate = get("version");
     auto date = get("date");
     if (candidate == local) s.local_date = date;
-    if (get("installed") != s.local || get("working") != working) return s;
+    if (get("installed") != s.local || get("working") != working || get("binding") != binding) return s;
     if (s.local_date.empty()) s.local_date = get("installed_date");
     if (restriction) return s;
     auto state = get("state");
@@ -205,6 +252,16 @@ inline Status read_status(const fs::path &path, const string &local, const char 
 }
 
 inline Status status(const string &id) {
+    if (id == "k0") {
+        LoaderStatus boot;
+        if (!boot.eligible()) {
+            Status result;
+            result.local = installed(id);
+            result.state = boot.state == "development" ? "development" : "local";
+            return result;
+        }
+        return read_status(cache() / "k0.status", installed(id), nullptr, {}, loader_binding());
+    }
     return read_status(cache() / (id + ".status"), installed(id), kernel_restriction(id),
                        working_kernel(id) ? line("/run/smoke/k0-working") : "");
 }

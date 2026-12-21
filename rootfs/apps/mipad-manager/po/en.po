@@ -333,7 +333,7 @@ msgid "loader.write"
 msgstr "Could not verify LNX. In recovery mode, check LNX.img against LNX.sha256 in /var/lib/mipad-manager/k0-previous on Debian before restoring."
 
 msgid "loader.update_confirm"
-msgstr "This file matches the installed k0 image and APP key. The tablet will restart, verify the backup and update k0. Both kernels and APP will stay unchanged. Keep power connected."
+msgstr "The tablet will restart, verify the emergency kernel and update k0. Your kernels and APP will stay unchanged. Keep power connected."
 
 msgid "loader.updated"
 msgstr "Update verified"
@@ -394,3 +394,9 @@ msgstr "Only the current kernel is available. Managing multiple versions require
 
 msgid "kernels.unavailable"
 msgstr "The installed kernels could not be verified. Only the running version is shown."
+
+msgid "loader.file"
+msgstr "From file"
+
+msgid "loader.no_package"
+msgstr "No matching k0 package for this installation."

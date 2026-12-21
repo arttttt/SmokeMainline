@@ -5,8 +5,8 @@
 
 namespace k0 {
 constexpr size_t install_limit = 4 << 20;
-inline string release_key() {
-    auto file = fopen("/usr/share/mipad-manager/release.pub", "r");
+inline string release_key(const char *path = "/usr/share/mipad-manager/release.pub") {
+    auto file = fopen(path, "r");
     check(file, "release key");
     auto key = PEM_read_PUBKEY(file, nullptr, nullptr, nullptr);
     fclose(file);
@@ -122,6 +122,7 @@ inline void first_app(const First &package, const Tree &stage, const Tree &live)
 inline void reserve_lnx(const path &backup, View bytes, View bundle) {
     check(fs::create_directory(backup), "existing k0 backup");
     flush(backup.parent_path());
+    bytes = bytes.substr(0, original_size(bytes));
     publish(backup / "LNX.img", bytes);
     publish(backup / "LNX.sha256", hex(digest(bytes)) + "  LNX.img\n");
     publish(backup / "installer.k0", bundle);

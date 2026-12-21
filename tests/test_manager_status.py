@@ -29,6 +29,17 @@ class ManagerStatusTest(unittest.TestCase):
 #include <cassert>
 #include <iostream>
 int main(int argc, char **args) {
+    string hash(64, 'a'), pub(64, 'b');
+    LoaderStatus initial("plain " + hash);
+    assert(initial.matches("kernel", pub, "kernel") && initial.asset() == hash);
+    assert(!initial.matches("other", pub, "kernel"));
+    LoaderStatus boot("working 2026.12.19 " + hash + " " + pub);
+    assert(boot.matches("-", pub, "kernel") && boot.asset() == "loader");
+    assert(!boot.matches("-", hash, "kernel"));
+    assert(boot.binding("kernel") != initial.binding("kernel"));
+    assert(!LoaderStatus("retry " + hash).eligible());
+    assert(!LoaderStatus("development 2026.12.20 " + hash + " " + pub).eligible());
+    assert(!LoaderStatus("plain " + string(64, '/')).eligible());
     if (argc > 1 && string(args[1]) == "--messages") {
         setlocale(LC_ALL, "");
         for (int i = 2; i < argc; ++i) std::cout << message_text(args[i]) << '\0';

@@ -21,7 +21,7 @@ from github_releases import GitHub
 ROOT = Path(__file__).resolve().parents[1]
 STATE = ROOT / '.smoke/publish'
 TITLES = {'system': 'SmokeMainline System', 'kernel': 'SmokeMainline Kernel', 'manager': 'MiPad Manager',
-          'mesa': 'SmokeMesa', 'debian': 'SmokeMainline Debian'}
+          'mesa': 'SmokeMesa', 'debian': 'SmokeMainline Debian', 'k0': 'SmokeMainline k0'}
 SYNC = """set -euo pipefail
 cd "$HOME/DATA/projects/SmokeMainline"
 mkdir -p .smoke
@@ -124,10 +124,37 @@ def check_system_changes(previous, doc):
         require(item == last or number(item) > number(last), f'Bump the changed package version: {name}')
 
 
-def package(directory, kind, tag, commits, current, peer, manager, changes):
+def loader_inputs(folder):
+    """Derive all route identities from signed files, never their names."""
+    import k0
+    require(folder and folder.is_dir(), 'Use --k0-dir with a directory of signed .k0 files')
+    records = {}
+    identity = None
+    with tempfile.TemporaryDirectory() as work:
+        tool = Path(work) / 'k0-catalog'
+        flags = subprocess.check_output(['pkg-config', '--cflags', '--libs', 'openssl'], text=True)
+        subprocess.run(['c++', '-std=c++17', ROOT / 'scripts/k0_catalog.cpp',
+                        '-o', tool, *shlex.split(flags), *k0.fdt_flags()], check=True)
+        for path in sorted(folder.glob('*.k0')):
+            result = subprocess.run([tool, pkg.PUBLIC, path], capture_output=True, text=True)
+            require(result.returncode == 0, f'Invalid loader {path.name}: {result.stderr.strip()}')
+            image, kernel, version, key, template, word, digest = result.stdout.split()
+            tag = 'k0-' + version
+            pkg.calendar_version('k0', tag)
+            require(image not in records, 'Duplicate loader source')
+            current = (tag, key, template, word)
+            require(identity is None or current == identity, 'Mixed loader templates or APP keys')
+            identity = current
+            records[image] = (path, dict(kernel=kernel, key=key, size=path.stat().st_size, sha256=digest))
+    require('loader' in records, 'Include one signed public k0 loader template')
+    return tag, records
+
+
+def package(directory, kind, tag, commits, current, peer, manager, changes, loaders=None):
     with tempfile.TemporaryDirectory(dir=directory) as tmp:
         source = Path(tmp)
-        build(kind, tag, commits, manager, source)
+        if kind != 'k0':
+            build(kind, tag, commits, manager, source)
         if kind == 'debian':
             require(pkg.checked(source, 'recipe-commit').read_text().strip() == commits['SmokeMainline'],
                     'Unexpected installer revision')
@@ -141,7 +168,7 @@ def package(directory, kind, tag, commits, current, peer, manager, changes):
             sums = ''.join(f"{info['sha256']}  {name}\n" for name, info in files(directory).items())
             (directory / 'SHA256SUMS').write_text(sums)
             return versions
-        args = argparse.Namespace(component=kind, source=source, output=source / 'signed',
+        args = argparse.Namespace(component=kind, source=source, output=source / 'signed', loaders=loaders,
                                   tag=tag, peer=peer, key=pkg.KEY, changes=changes,
                                   sequence=current['sequence'] + 1 if current else 1)
         out = pkg.prepare(args)
@@ -261,12 +288,19 @@ def release_text(changes):
     return "## What's new\n\n" + lines + '\n\n---\n\n'
 
 
-def prepare(kind, api, peer='*', notes_file=None, interactive=False):
+def prepare(kind, api, peer='*', notes_file=None, interactive=False, k0_dir=None):
+    require(not k0_dir or kind == 'k0', '--k0-dir applies only to k0')
     require(peer == '*' or (kind in ('kernel', 'mesa') and re.fullmatch(r'[A-Za-z0-9.+:~-]+', peer)),
             'Only kernel and Mesa accept a peer package version')
     for record in STATE.glob('*/plan.json'):
         plan = json.loads(record.read_text())
         if plan['component'] == kind and plan['status'] != 'published':
+            if k0_dir:
+                tag, inputs = loader_inputs(k0_dir)
+                expected = {image + '.k0': r['sha256'] for image, (_, r) in inputs.items()}
+                require(tag == plan['tag'] and expected == {
+                    n: f['sha256'] for n, f in plan['files'].items() if n.endswith('.k0')
+                }, 'Loader files differ from the saved draft')
             require(peer == plan.get('peer'), 'An unfinished release uses another peer')
             if notes_file:
                 require(pkg.read_changes(plan['tag'], notes_file) == plan.get('changes'),
@@ -287,8 +321,15 @@ def prepare(kind, api, peer='*', notes_file=None, interactive=False):
         require(not r['draft'], f"Resolve the existing draft {r['tag_name']} first")
         tags.add(r['tag_name'])
     today = datetime.now(timezone.utc).date()
-    tags.update(api.tags_today(next_tag(kind, (), today)))
-    tag = next_tag(kind, tags, today)
+    loaders = None
+    if kind == 'k0':
+        if interactive and not k0_dir:
+            k0_dir = Path(input('Directory of signed .k0 files: ').strip()).expanduser()
+        tag, loaders = loader_inputs(k0_dir)
+        require(tag not in tags and not api.tag_target(tag), 'Loader version already published')
+    else:
+        tags.update(api.tags_today(next_tag(kind, (), today)))
+        tag = next_tag(kind, tags, today)
     changes = pkg.read_changes(tag, notes_file, interactive)
     current = manager = None
     if kind == 'debian':
@@ -303,7 +344,7 @@ def prepare(kind, api, peer='*', notes_file=None, interactive=False):
     with tempfile.TemporaryDirectory(dir=STATE) as tmp:
         directory = Path(tmp) / tag
         directory.mkdir()
-        versions = package(directory, kind, tag, commits, current, peer, manager, changes)
+        versions = package(directory, kind, tag, commits, current, peer, manager, changes, loaders)
         if kind == 'kernel' and peer == '*' and os.environ.get('K0_KEY'):
             doc = pkg.verify_catalog((directory / 'latest.json').read_bytes(), kind)
             include_working_kernel(directory, Path(os.environ['K0_KEY']), doc['sequence'])
@@ -400,6 +441,12 @@ def publish(plan, api):
         require(doc['tag'] == plan['tag'] and doc['sequence'] == plan['sequence'] and
                 doc['sha256'] == plan['files'][pkg.ARTIFACT[kind]]['sha256'],
                 'Wrong signed manifest')
+        if kind == 'k0':
+            index = json.loads((directory / 'k0.json').read_text())
+            expected = {image + '.k0': {k: record[k] for k in ('sha256', 'size')}
+                        for image, record in index.items()}
+            require(expected and expected == {n: v for n, v in plan['files'].items() if n.endswith('.k0')},
+                    'Loader files differ from signed index')
         if kind == 'system':
             for name, item in pkg.system_packages(doc['packages']).items():
                 if item['version'] != 'remove':
@@ -427,6 +474,7 @@ def run(argv):
     parser.add_argument('target', nargs='?', help='Component to prepare or release ID to publish')
     parser.add_argument('--peer', default='*', help='Required version of the other graphics component')
     parser.add_argument('--notes', type=Path, help='JSON release notes in English and Russian')
+    parser.add_argument('--k0-dir', type=Path, help='Directory of signed public .k0 files')
     args = parser.parse_args(argv)
     token = os.environ.pop('SMOKE_GITHUB_TOKEN', '') or os.environ.get('GITHUB_TOKEN', '')
     os.environ.pop('GITHUB_TOKEN', None)
@@ -434,25 +482,25 @@ def run(argv):
     interactive = args.action not in ('prepare', 'publish')
     if interactive:
         require(sys.stdin.isatty() and not args.target, 'Use prepare <component> or publish <release-id>')
-        kind = args.action or input('Release (kernel, mesa, system, manager, debian): ').strip()
+        kind = args.action or input('Release (kernel, mesa, system, manager, k0, debian): ').strip()
     elif args.action == 'prepare':
         kind = args.target
     else:
-        require(not args.notes, 'Notes belong to prepare, not publish')
+        require(not args.notes and not args.k0_dir, 'Supply release inputs during prepare')
         require(args.peer == '*' and args.target and re.fullmatch('[a-z0-9.-]+', args.target)
                 and args.target not in ('.', '..'), 'Expected the release ID from prepare')
         plan = json.loads((STATE / args.target / 'plan.json').read_text())
         kind = plan['component']
         require(plan['tag'] == args.target, 'Release ID mismatch')
         pkg.calendar_version(kind, args.target)
-    require(kind in TITLES, 'Choose kernel, mesa, system, manager or debian')
+    require(kind in TITLES, 'Choose kernel, mesa, system, manager, k0 or debian')
     api = GitHub(kind, token)
     STATE.mkdir(parents=True, exist_ok=True)
     with (STATE / 'lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if args.action == 'publish':
             return publish(plan, api)
-        plan = prepare(kind, api, args.peer, args.notes, interactive)
+        plan = prepare(kind, api, args.peer, args.notes, interactive, args.k0_dir)
         if interactive:
             print(plan['title'], plan['commit'], plan['url'], plan['notes'], sep='\n')
             for name, info in plan['files'].items():

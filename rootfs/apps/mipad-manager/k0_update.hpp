@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #pragma once
-#include "k0_first.hpp"
+#include "k0_loader.hpp"
 
 namespace k0 {
 // A release-signed transition between exact Android boot images. The
@@ -68,8 +68,7 @@ struct Replacement {
         return result;
     }
 };
-// Keep the full previous partition, including unused bytes. Replace only
-// the image prefix. An interrupted write cannot be classified by version.
+// Only write the image prefix. Include untouched bytes in the readback check.
 inline string replaced_partition(View old, View image) {
     check(image.size() <= old.size(), "short LNX");
     string result(image);
@@ -83,5 +82,32 @@ inline string recorded_version(const Replacement &update, View previous, View ac
     if (actual == previous) return update.from;
     if (actual == replaced_partition(previous, image)) return update.to;
     return {};
+}
+
+// Match the live image against independent signed evidence. A full-device
+// digest distinguishes a completed write from a torn write, but never
+// authorizes a loader by itself.
+inline string identify_loader(View proof, View trusted, View current, View key, bool dev,
+                              const First *first, string &fallback, string &emergency) {
+    auto size = original_size(current);
+    check(size <= current.size(), "truncated loader");
+    auto image = current.substr(0, size);
+    if (Loader::accepts(proof)) {
+        Loader record(proof, trusted);
+        check(!dev && first && record.key == key && record.compose(*first, current) == image,
+              "unverified public loader");
+        fallback = first->source;
+        return record.version;
+    }
+    Replacement record(proof, trusted);
+    check(record.dev == dev && record.key == key, "wrong loader profile");
+    bool target = matches(image, record.target);
+    check(target || matches(image, record.source), "unverified loader transition");
+    auto prefix = target ? record.loader.size() : record.previous;
+    auto length = le32(image.substr(8, 4));
+    check(length > prefix, "embedded kernel size");
+    emergency = digest(image.substr(2048 + prefix, length - prefix));
+    fallback = record.fallback;
+    return target ? record.to : record.from;
 }
 } // namespace k0
