@@ -1,0 +1,10 @@
+{
+  "en": [
+    "Fixed a GPT check that prevented k0 installation on tablets with a compact backup partition table.",
+    "Manager now uses the actual APP size when preparing and verifying the partition. Erasing APP still requires separate confirmation. Updating Manager alone leaves APP and the bootloader unchanged."
+  ],
+  "ru": [
+    "Исправлена проверка GPT, из-за которой не удавалось установить k0 на планшетах с компактной резервной таблицей разделов.",
+    "При подготовке и проверке APP учитывается фактический размер раздела. Очистка APP по-прежнему требует отдельного подтверждения. Само обновление Manager сохраняет APP и загрузчик."
+  ]
+}
