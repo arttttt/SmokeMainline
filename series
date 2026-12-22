@@ -237,5 +237,7 @@ patches/soctherm-irq-probe/0001-thermal-tegra-propagate-irq-failures.patch
 
 patches/tegra124-dfll-parent/0001-cpufreq-tegra124-check-parent-switches.patch
 
+patches/soctherm-dfll/0001-thermal-tegra124-qualify-dfll-provider.patch
+
 patches/watchdog-handoff/0001-watchdog-tegra-adopt-running-counter.patch
 patches/watchdog-handoff/0002-arm-mocha-bound-watchdog-handoff.patch
