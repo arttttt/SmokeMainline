@@ -221,5 +221,7 @@ patches/soctherm-progress/0001-thermal-tegra124-confirm-cpu-capture-progress.pat
 
 patches/soctherm-shared-trip/0001-thermal-tegra-respect-shared-limits.patch
 
+patches/soctherm-capture/0001-thermal-tegra124-confirm-changed-samples.patch
+
 patches/watchdog-handoff/0001-watchdog-tegra-adopt-running-counter.patch
 patches/watchdog-handoff/0002-arm-mocha-bound-watchdog-handoff.patch

@@ -1,0 +1,60 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] thermal: tegra124: Confirm CPU sample progress across two reads
+
+A single corrupt read of a retained CPU capture can appear to be a
+conversion. Resolve inconsistent baseline reads with a fresh sample
+and require two valid observations different from the baseline.
+Keep the existing poll deadline and allow identical temperatures.
+
+Assisted-by: LLM
+---
+diff --git a/drivers/thermal/tegra/soctherm.c b/drivers/thermal/tegra/soctherm.c
+index 02ea466..8a51445 100644
+--- a/drivers/thermal/tegra/soctherm.c
++++ b/drivers/thermal/tegra/soctherm.c
+@@ -488,13 +488,20 @@ static u32 soctherm_unready_groups(struct tegra_soctherm *ts)
+ 		void __iomem *base = ts->regs + sensor->base;
+ 		u32 raw = readl(base + SENSOR_STATUS0);
+ 
+ 		if (check_cpu && sensor->group->id == TEGRA124_SOCTHERM_SENSOR_CPU &&
+ 		    cpu < ARRAY_SIZE(ts->cpu_capture)) {
+-			if ((raw & (SENSOR_STATUS0_VALID_MASK | SENSOR_STATUS0_CAPTURE_MASK)) !=
+-			    ts->cpu_capture[cpu])
+-				changed = true;
++			u32 mask = SENSOR_STATUS0_VALID_MASK | SENSOR_STATUS0_CAPTURE_MASK;
++
++			/* A single false capture must not qualify a retained bank. */
++			if ((raw & mask) != ts->cpu_capture[cpu]) {
++				u32 next = readl(base + SENSOR_STATUS0);
++
++				if ((next & SENSOR_STATUS0_VALID_MASK) &&
++				    (next & mask) != ts->cpu_capture[cpu])
++					changed = true;
++			}
+ 			cpu++;
+ 		}
+ 
+ 		if (!(raw & SENSOR_STATUS0_VALID_MASK) ||
+ 		    !(readl(base + SENSOR_STATUS1) & SENSOR_STATUS1_TEMP_VALID_MASK) ||
+@@ -2439,13 +2446,18 @@ static void soctherm_capture_baseline(struct tegra_soctherm *ts)
+ 
+ 		if ((raw & SENSOR_STATUS0_VALID_MASK) ||
+ 		    (readl(base + SENSOR_STATUS1) & SENSOR_STATUS1_TEMP_VALID_MASK))
+ 			retained = true;
+ 		if (sensor->group->id == TEGRA124_SOCTHERM_SENSOR_CPU &&
+-		    cpu < ARRAY_SIZE(ts->cpu_capture))
+-			ts->cpu_capture[cpu++] = raw & (SENSOR_STATUS0_VALID_MASK |
+-						       SENSOR_STATUS0_CAPTURE_MASK);
++		    cpu < ARRAY_SIZE(ts->cpu_capture)) {
++			u32 mask = SENSOR_STATUS0_VALID_MASK | SENSOR_STATUS0_CAPTURE_MASK;
++
++			/* Resolve a torn or transient first sample before comparing. */
++			if ((raw ^ readl(base + SENSOR_STATUS0)) & mask)
++				raw = readl(base + SENSOR_STATUS0);
++			ts->cpu_capture[cpu++] = raw & mask;
++		}
+ 	}
+ 
+ 	/*
+ 	 * Retained channels need the usual startup margin too. This is
+ 	 * not a hardware guarantee of conversion latency. Keep the wait
