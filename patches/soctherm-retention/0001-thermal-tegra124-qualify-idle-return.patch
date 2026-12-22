@@ -1,0 +1,60 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] thermal: tegra124: Qualify s2idle retention before CPUFreq resume
+
+Run the retained monitor check in early resume so the normal CPUFreq
+callback cannot race it. Allow a short conversion gap, then confirm
+the programmed thresholds, throttle ownership and live channels.
+Restore IRQ service on failure but leave the CPU on PLLP.
+
+Assisted-by: LLM
+---
+diff --git a/drivers/thermal/tegra/soctherm.c b/drivers/thermal/tegra/soctherm.c
+index e012405..e44926e 100644
+--- a/drivers/thermal/tegra/soctherm.c
++++ b/drivers/thermal/tegra/soctherm.c
+@@ -3265,11 +3265,30 @@ static int __maybe_unused soctherm_resume(struct device *dev)
+ 
+ 	/* Never reset a live monitor after a failed handoff. */
+ 	if (ts->throttle_held && ts->clocks_enabled)
+ 		return -EIO;
+ 
+-	if (!soctherm_keep_running(ts)) {
++	if (soctherm_keep_running(ts)) {
++		u32 missing;
++
++		/*
++		 * Retaining clocks avoids a reset but does not by itself
++		 * qualify the live protection path. Leave monitoring running
++		 * on failure and veto the normal CPUFreq return to DFLL.
++		 */
++		err = read_poll_timeout(soctherm_unready_groups, missing, !missing,
++					100, 10000, false, ts);
++		if (err || !soctherm_verify_restore(dev) ||
++		    !soctherm_cpu_throttle_ready(ts) || !soctherm_cpu_throttle_ready(ts) ||
++		    soctherm_unready_groups(ts)) {
++			ts->soc->set_cpu_therm_pending(true);
++			dev_err(dev, "Unconfirmed thermal protection after s2idle, mask %#x\n",
++				missing);
++			soctherm_resume_irqs(ts);
++			return err ?: -EIO;
++		}
++	} else {
+ 		err = soctherm_restore(dev);
+ 		if (err)
+ 			return err;
+ 	}
+ 
+@@ -3280,11 +3299,12 @@ static int __maybe_unused soctherm_resume(struct device *dev)
+ /* CPUFreq switches to PLLP in suspend and back to DFLL in resume. */
+ static bool soctherm_late_pm(struct device *dev)
+ {
+ 	struct tegra_soctherm *ts = dev_get_drvdata(dev);
+ 
+-	return ts->soc->set_cpu_therm_control && pm_suspend_target_state == PM_SUSPEND_MEM;
++	return ts->soc->set_cpu_therm_control &&
++	       (pm_suspend_target_state == PM_SUSPEND_MEM || soctherm_keep_running(ts));
+ }
+ 
+ static int soctherm_suspend_normal(struct device *dev)
+ {
+ 	return soctherm_late_pm(dev) ? 0 : soctherm_suspend(dev);
