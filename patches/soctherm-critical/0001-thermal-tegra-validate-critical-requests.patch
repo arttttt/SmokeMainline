@@ -1,0 +1,155 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] thermal: tegra: Validate critical requests before programming shutdown
+
+Reject invalid sysfs temperatures before they can be clamped to the
+lowest hardware code. When a zone has several critical trips, use the
+lowest valid one and include a pending change while the zone is locked.
+Round a negative fractional shutdown temperature toward the lower code.
+
+Assisted-by: LLM
+---
+diff --git a/drivers/thermal/tegra/soctherm.c b/drivers/thermal/tegra/soctherm.c
+index a53901e..8296459 100644
+--- a/drivers/thermal/tegra/soctherm.c
++++ b/drivers/thermal/tegra/soctherm.c
+@@ -706,10 +706,17 @@ static int enforce_temp_range(struct device *dev, int trip_temp)
+ 		dev_dbg(dev, "soctherm: trip temperature %d forced to %d\n",
+ 			trip_temp, temp);
+ 	return temp;
+ }
+ 
++static int soctherm_shutdown_code(struct device *dev, int temp, int grain)
++{
++	temp = enforce_temp_range(dev, temp);
++	/* Integer division truncates negative temperatures toward zero. */
++	return temp / grain - (temp % grain < 0);
++}
++
+ /**
+  * thermtrip_program() - Configures the hardware to shut down the
+  * system if a given sensor group reaches a given temperature
+  * @dev: ptr to the struct device for the SOC_THERM IP block
+  * @sg: pointer to the sensor group to set the thermtrip temperature for
+@@ -750,11 +757,11 @@ static int thermtrip_program(struct device *dev,
+ 
+ 		if (peer->thermtrip_threshold_mask == sg->thermtrip_threshold_mask &&
+ 		    (ts->trip_valid & BIT(peer->id)))
+ 			trip_temp = min(trip_temp, ts->trip_request[peer->id]);
+ 	}
+-	temp = enforce_temp_range(dev, trip_temp) / ts->soc->thresh_grain;
++	temp = soctherm_shutdown_code(dev, trip_temp, ts->soc->thresh_grain);
+ 
+ 	r = readl(ts->regs + THERMCTL_THERMTRIP_CTL);
+ 	r = REG_SET_MASK(r, sg->thermtrip_threshold_mask, temp);
+ 	r = REG_SET_MASK(r, sg->thermtrip_enable_mask, 1);
+ 	r = REG_SET_MASK(r, sg->thermtrip_any_en_mask, 0);
+@@ -850,10 +857,35 @@ static int tsensor_group_thermtrip_get(struct tegra_soctherm *ts, int id)
+ 	}
+ 
+ 	return temp;
+ }
+ 
++struct soctherm_critical {
++	const struct thermal_trip *pending;
++	int requested;
++	int limit;
++	bool found;
++};
++
++static int soctherm_collect_critical(struct thermal_trip *trip, void *data)
++{
++	struct soctherm_critical *crit = data;
++	int temp;
++
++	if (trip->type != THERMAL_TRIP_CRITICAL)
++		return 0;
++
++	temp = trip == crit->pending ? crit->requested : trip->temperature;
++	if (temp == THERMAL_TEMP_INVALID)
++		return 0;
++
++	if (!crit->found || temp < crit->limit)
++		crit->limit = temp;
++	crit->found = true;
++	return 0;
++}
++
+ static int tegra_thermctl_set_trip_temp(struct thermal_zone_device *tz,
+ 					const struct thermal_trip *trip, int temp)
+ {
+ 	struct tegra_thermctl_zone *zone = thermal_zone_device_priv(tz);
+ 	struct tegra_soctherm *ts = zone->ts;
+@@ -862,23 +894,37 @@ static int tegra_thermctl_set_trip_temp(struct thermal_zone_device *tz,
+ 
+ 	if (!tz)
+ 		return -EINVAL;
+ 
+ 	if (trip->type == THERMAL_TRIP_CRITICAL) {
++		struct soctherm_critical crit = { .pending = trip, .requested = temp };
++
+ 		/*
+ 		 * If thermtrips property is set in DT,
+ 		 * doesn't need to program critical type trip to HW,
+ 		 * if not, program critical trip to HW.
+ 		 */
+ 		if (min_low_temp != tsensor_group_thermtrip_get(ts, sg->id))
+ 			return 0;
+ 
++		/*
++		 * The core permits invalidating a software trip. Never turn
++		 * that sentinel into a hardware shutdown at the minimum code.
++		 */
++		if (temp < min_low_temp || temp > max_high_temp)
++			return -EINVAL;
++
++		/* The caller holds this zone lock until it commits the trip. */
++		for_each_thermal_trip(tz, soctherm_collect_critical, &crit);
++		if (!crit.found)
++			return -EINVAL;
++
+ 		guard(mutex)(&ts->thermctl_lock);
+ 		if (!soctherm_accessible(ts) || !(ts->trip_valid & BIT(sg->id)))
+ 			return -EAGAIN;
+ 
+-		return thermtrip_program(dev, sg, temp);
++		return thermtrip_program(dev, sg, crit.limit);
+ 
+ 	} else if (trip->type == THERMAL_TRIP_HOT) {
+ 		int i;
+ 
+ 		for (i = 0; i < THROTTLE_SIZE; i++) {
+@@ -994,16 +1040,18 @@ static const struct thermal_trip *get_hot_trip(struct thermal_zone_device *tz)
+ 
+ static int soctherm_trip_temp(struct tegra_soctherm *ts,
+ 			      const struct tegra_tsensor_group *sg,
+ 			      struct thermal_zone_device *tz)
+ {
++	struct soctherm_critical crit = {};
+ 	int temp = tsensor_group_thermtrip_get(ts, sg->id);
+ 
+-	if (temp == min_low_temp && thermal_zone_get_crit_temp(tz, &temp))
+-		return max_high_temp;
++	if (temp != min_low_temp)
++		return temp;
+ 
+-	return temp;
++	thermal_zone_for_each_trip(tz, soctherm_collect_critical, &crit);
++	return crit.found ? crit.limit : max_high_temp;
+ }
+ 
+ static struct soctherm_throt_cfg *
+ soctherm_bound_throttle(struct tegra_soctherm *ts, struct thermal_zone_device *tz,
+ 			const struct thermal_trip *trip)
+@@ -3083,11 +3131,11 @@ static bool soctherm_verify_restore(struct device *dev)
+ 			if (peer != sg && peer->thermtrip_threshold_mask ==
+ 			    sg->thermtrip_threshold_mask)
+ 				temp = min(temp, soctherm_trip_temp(ts, peer,
+ 							ts->thermctl_tzs[peer->id]));
+ 		}
+-		temp = enforce_temp_range(dev, temp) / soc->thresh_grain;
++		temp = soctherm_shutdown_code(dev, temp, soc->thresh_grain);
+ 		mask |= sg->thermtrip_threshold_mask | sg->thermtrip_enable_mask |
+ 			sg->thermtrip_any_en_mask;
+ 		trip = REG_SET_MASK(trip, sg->thermtrip_threshold_mask, temp);
+ 		trip |= sg->thermtrip_enable_mask;
+ 
