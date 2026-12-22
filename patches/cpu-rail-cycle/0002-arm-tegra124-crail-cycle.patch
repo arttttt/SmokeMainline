@@ -1,0 +1,712 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] ARM: tegra: Add the Tegra124 CPU rail cycle for a running LP CPU
+
+Tegra K1 TRM 15.1.8.1 has the LP CPU turn the G cluster rail off and on
+through the PMC after a cluster switch that gated only the non-CPU
+partition. Add that sequence.
+
+PWRGATE_TOGGLE inverts the partition, so repeating a command that is
+still pending undoes it. tegra114_powergate_set() returns the same error
+before and after the command was sent. Keep the two apart here. An error
+with the rail state unchanged means that nothing was sent. Otherwise the
+state is unknown, no further command goes out, and only a confirmation of
+the pending one resolves it.
+
+Before each command check the CPU placement, partition isolation, PMC
+control bits, G clock source and FUSE and PLLP reshift clocks. Program
+the timers for the current PCLK, never below the values already in use,
+and put the old counts back once the command has finished. Leave them
+alone while its result is unknown, as they may still be running. For the
+same reason let the full delay pass after PWRGATE_STATUS has changed. It
+is a logical state and says nothing about the count or the voltage.
+
+After power up look at the clamp. The
+Tegra124 boot code in coreboot expects it to drop by itself, TRM 9.2.13
+asks for a command, so send that only if the clamp is still set. Then
+repair the RAMs. STS can hold a result from before power down. Accept the
+repair only after the new request was seen in progress and its clocks
+survived. Hold FUSE for the whole trip and release it once G is ready. A
+failed release is reported separately and does not make G unusable.
+
+R24.1 has a similar early path in pm-t3.c tegra_crail_startup_early(),
+used on E1735. It neither checks the clamp nor the previous repair state.
+
+Power off stays unavailable. TEGRA124_CRAIL_OFF depends on BROKEN until
+the LP CPU has thermal protection that works without the G sensors.
+Without it the sequence runs up to the command, returns -EOPNOTSUPP and
+restores the timers.
+
+Link: https://github.com/arttttt/SmokeR24.1-kernel/blob/26efd3919ceaf491b9635c33acbb772ed46c9809/drivers/platform/tegra/pm-t3.c#L409-L453
+Link: https://github.com/coreboot/coreboot/blob/11fd82dbf6771d8aea44ef21e2373272371b43d1/src/soc/nvidia/tegra124/power.c
+
+Assisted-by: LLM
+---
+ arch/arm/mach-tegra/Kconfig          |  10 +
+ arch/arm/mach-tegra/Makefile         |   2 +
+ arch/arm/mach-tegra/crail-tegra124.c | 574 +++++++++++++++++++++++++++++++++++
+ arch/arm/mach-tegra/crail-tegra124.h |  46 +++
+ 4 files changed, 632 insertions(+)
+
+diff --git a/arch/arm/mach-tegra/Kconfig b/arch/arm/mach-tegra/Kconfig
+index 3a06ba263e3450e1b8ee446729a71064c63af746..07ad5425b8a30ddfb8c97e9d3354e7e98b2686ca 100644
+--- a/arch/arm/mach-tegra/Kconfig
++++ b/arch/arm/mach-tegra/Kconfig
+@@ -17,3 +17,13 @@ menuconfig ARCH_TEGRA
+ 	select ZONE_DMA if ARM_LPAE
+ 	help
+ 	  This enables support for NVIDIA Tegra based systems.
++
++config TEGRA124_CRAIL_OFF
++	bool "Power the Tegra124 G cluster rail down from LP"
++	depends on ARCH_TEGRA_124_SOC && BROKEN
++	help
++	  Allow the kernel to send the PMC command that turns the CPU rail
++	  off while Linux runs on the LP CPU. The CPU temperature sensors
++	  lose power with the rail and no independent limit protects the LP
++	  CPU yet. Without this option the sequence stops right before the
++	  command and restores the registers it has borrowed.
+diff --git a/arch/arm/mach-tegra/Makefile b/arch/arm/mach-tegra/Makefile
+index a7180687dd94eb6b5d6038c27ccf051964b19663..ee2732713c49524e32143f6d37d7711960d5d679 100644
+--- a/arch/arm/mach-tegra/Makefile
++++ b/arch/arm/mach-tegra/Makefile
+@@ -16,6 +16,8 @@ obj-$(CONFIG_HOTPLUG_CPU)               += hotplug.o
+ obj-$(CONFIG_ARCH_TEGRA_114_SOC)	+= pm-tegra30.o
+ obj-$(CONFIG_ARCH_TEGRA_124_SOC)	+= pm-tegra30.o
+ 
++obj-$(CONFIG_ARCH_TEGRA_124_SOC)	+= crail-tegra124.o
++
+ ifdef CONFIG_ARCH_TEGRA_124_SOC
+ obj-$(CONFIG_PM_SLEEP)			+= wb0.o
+ endif
+diff --git a/arch/arm/mach-tegra/crail-tegra124.c b/arch/arm/mach-tegra/crail-tegra124.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..dc6b2f34776d1747e58f6f5e2899b3df53dc89e7
+--- /dev/null
++++ b/arch/arm/mach-tegra/crail-tegra124.c
+@@ -0,0 +1,574 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Tegra124 G cluster rail (CRAIL) control from the LP CPU
++ *
++ * Tegra K1 TRM 15.1.8.1: leave the G cluster with only its non-CPU partition
++ * gated, then toggle CRAIL in the PMC from the LP CPU. Power it up the same
++ * way before returning. The flow controller cannot do this for a running LP
++ * CPU, and it repairs the G cluster RAMs only when it raises the rail itself.
++ *
++ * PWRGATE_TOGGLE inverts the rail. Sending it twice undoes the first command,
++ * so a command that has not been confirmed is never repeated.
++ */
++
++#include <linux/atomic.h>
++#include <linux/bits.h>
++#include <linux/delay.h>
++#include <linux/device.h>
++#include <linux/err.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/irqflags.h>
++#include <linux/kernel.h>
++#include <linux/math64.h>
++#include <linux/of.h>
++#include <linux/of_platform.h>
++#include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
++#include <linux/string.h>
++
++#include <soc/tegra/pmc.h>
++
++#include <asm/cputype.h>
++
++#include "crail-tegra124.h"
++#include "iomap.h"
++
++#define PMC(x)			(IO_ADDRESS(TEGRA_PMC_BASE) + (x))
++#define PMC_CNTRL		0x00
++#define  CNTRL_CPUPWRGOOD_EN	BIT(19)
++#define  CNTRL_CPU_PWRREQ_OE	BIT(16)
++#define  CNTRL_SIDE_EFFECT_LP0	BIT(14)
++#define  CNTRL_PWRGATE_DIS	BIT(12)
++#define  CNTRL_MASK		(CNTRL_CPUPWRGOOD_EN | CNTRL_CPU_PWRREQ_OE | \
++				 CNTRL_SIDE_EFFECT_LP0 | CNTRL_PWRGATE_DIS)
++#define PMC_CLAMP_STATUS	0x2c
++#define PMC_PWRGATE_TOGGLE	0x30
++#define  TOGGLE_START		BIT(8)
++#define PMC_REMOVE_CLAMPING	0x34
++#define PMC_PWRGATE_STATUS	0x38
++#define PMC_CPUPWRGOOD_TIMER	0xc8
++#define PMC_CPUPWROFF_TIMER	0xcc
++
++#define FLOW(x)			(IO_ADDRESS(TEGRA_FLOW_CTRL_BASE) + (x))
++#define FLOW_CLUSTER_CONTROL	0x2c
++#define  CLUSTER_LP		BIT(0)
++#define FLOW_CPU_PWR_CSR	0x38
++#define  PWR_RAIL_ENABLE	BIT(0)
++#define FLOW_RAM_REPAIR		0x40
++#define  REPAIR_REQ		BIT(0)
++#define  REPAIR_STS		BIT(1)
++#define  REPAIR_BYPASS_EN	BIT(2)
++#define  REPAIR_DBG_EN		BIT(3)
++#define  REPAIR_DBG_REQ		GENMASK(15, 8)
++#define  REPAIR_DBG_STS		GENMASK(23, 16)
++#define  REPAIR_CONFIG		(REPAIR_BYPASS_EN | REPAIR_DBG_EN | REPAIR_DBG_REQ)
++#define  REPAIR_DONE		(REPAIR_DBG_STS | REPAIR_STS)
++
++#define CAR(x)			(IO_ADDRESS(TEGRA_CLK_RESET_BASE) + (x))
++#define CAR_RST_DEVICES_H	0x008
++#define CAR_CLK_OUT_ENB_H	0x014
++#define  CAR_H_FUSE		BIT(7)
++#define CAR_DVFS_DFLL_RESET	0x2f4
++#define  DFLL_DVCO_RESET	BIT(0)
++#define CAR_CCLKG_BURST_POLICY	0x368
++#define  CCLKG_SOURCES		16
++#define  CCLKG_DFLL		0xf
++#define CAR_PLLP_RESHIFT	0x528
++#define  PLLP_RESHIFT_ENABLE	GENMASK(1, 0)
++
++#define CRAIL			BIT(TEGRA_POWERGATE_CPU)
++#define G_CPUS			(BIT(TEGRA_POWERGATE_CPU0) | BIT(TEGRA_POWERGATE_CPU1) | \
++				 BIT(TEGRA_POWERGATE_CPU2) | BIT(TEGRA_POWERGATE_CPU3) | \
++				 BIT(TEGRA_POWERGATE_C0NC))
++
++#define CRAIL_ACCEPT_US		100	/* START, as in tegra114_powergate_set() */
++#define CRAIL_MARGIN_US		5000	/* on top of both rail timers */
++#define CRAIL_CLAMP_US		100
++#define CRAIL_REPAIR_US		500	/* as in R24.1 tegra_crail_startup_early() */
++
++static enum tegra124_crail_state crail_state = TEGRA124_CRAIL_ON;
++static bool crail_pending_on;	/* direction of the command left unknown */
++static bool crail_broken;	/* registers were not restored, stop using CRAIL */
++static bool crail_timers_borrowed;
++static u32 crail_old_good, crail_old_off;
++static struct tegra124_crail *crail_owner;	/* the only round trip allowed */
++
++enum tegra124_crail_state tegra124_crail_state(void)
++{
++	return READ_ONCE(crail_state);
++}
++
++static void crail_sample(struct tegra124_crail *c)
++{
++	c->regs = (struct tegra124_crail_regs) {
++		.power = readl(PMC(PMC_PWRGATE_STATUS)),
++		.clamp = readl(PMC(PMC_CLAMP_STATUS)),
++		.toggle = readl(PMC(PMC_PWRGATE_TOGGLE)),
++		.remove = readl(PMC(PMC_REMOVE_CLAMPING)),
++		.flow = readl(FLOW(FLOW_CPU_PWR_CSR)),
++		.repair = readl(FLOW(FLOW_RAM_REPAIR)),
++		.good = readl(PMC(PMC_CPUPWRGOOD_TIMER)),
++		.off = readl(PMC(PMC_CPUPWROFF_TIMER)),
++		.cntrl = readl(PMC(PMC_CNTRL)),
++		.dfll = readl(CAR(CAR_DVFS_DFLL_RESET)),
++	};
++}
++
++static bool crail_on_lp(void)
++{
++	return MPIDR_AFFINITY_LEVEL(read_cpuid_mpidr(), 1) == 1 &&
++	       (readl(FLOW(FLOW_CLUSTER_CONTROL)) & CLUSTER_LP);
++}
++
++/* The repair chain is clocked by FUSE and by the PLLP reshift output. */
++static bool crail_repair_clocks(void)
++{
++	return (readl(CAR(CAR_CLK_OUT_ENB_H)) & CAR_H_FUSE) &&
++	       !(readl(CAR(CAR_RST_DEVICES_H)) & CAR_H_FUSE) &&
++	       (readl(CAR(CAR_PLLP_RESHIFT)) & PLLP_RESHIFT_ENABLE) == PLLP_RESHIFT_ENABLE;
++}
++
++static bool crail_g_uses_dfll(void)
++{
++	u32 policy = readl(CAR(CAR_CCLKG_BURST_POLICY));
++	unsigned int i;
++
++	for (i = 0; i < CCLKG_SOURCES; i += 4)
++		if (((policy >> i) & 0xf) == CCLKG_DFLL)
++			return true;
++	return false;
++}
++
++/* The rail is in the requested state and every G partition is isolated. */
++static bool crail_settled(bool on)
++{
++	u32 power = readl(PMC(PMC_PWRGATE_STATUS)) & (CRAIL | G_CPUS);
++	u32 clamp = readl(PMC(PMC_CLAMP_STATUS)) & (CRAIL | G_CPUS);
++
++	return power == (on ? CRAIL : 0) && clamp == (on ? G_CPUS : G_CPUS | CRAIL);
++}
++
++static bool crail_idle(void)
++{
++	return !(readl(PMC(PMC_PWRGATE_TOGGLE)) & TOGGLE_START) &&
++	       !(readl(PMC(PMC_REMOVE_CLAMPING)) & CRAIL);
++}
++
++/* Everything that must hold on LP before either command may be sent. */
++static int crail_admit(bool on)
++{
++	u32 cntrl = readl(PMC(PMC_CNTRL));
++
++	if (!crail_on_lp())
++		return -EPERM;
++	/* The rail follows CPU_PWR_REQ and its delays come from the timers. */
++	if ((cntrl & CNTRL_MASK) != CNTRL_CPU_PWRREQ_OE ||
++	    (readl(FLOW(FLOW_CPU_PWR_CSR)) & PWR_RAIL_ENABLE) || crail_g_uses_dfll())
++		return -EINVAL;
++	if (!crail_repair_clocks())
++		return -EIO;
++	/* A request that hardware may still be serving forbids a new one. */
++	if (!crail_idle() || !crail_settled(!on))
++		return -EBUSY;
++	return 0;
++}
++
++/* Never shorten a delay. The boot firmware may know more than the DT. */
++static int crail_ticks(u32 us, unsigned long rate, u32 current_ticks, u32 *ticks)
++{
++	u64 v = DIV_ROUND_UP_ULL((u64)us * rate, USEC_PER_SEC);
++
++	/* TRM 9.2.52: the power off count must never be zero. */
++	if (!current_ticks || !v || v > U32_MAX)
++		return -ERANGE;
++	*ticks = max_t(u32, v, current_ticks);
++	return 0;
++}
++
++static bool crail_check_timers(u32 good, u32 off)
++{
++	return readl(PMC(PMC_CPUPWRGOOD_TIMER)) == good &&
++	       readl(PMC(PMC_CPUPWROFF_TIMER)) == off;
++}
++
++static bool crail_write_timers(u32 good, u32 off)
++{
++	writel(good, PMC(PMC_CPUPWRGOOD_TIMER));
++	writel(off, PMC(PMC_CPUPWROFF_TIMER));
++	return crail_check_timers(good, off);
++}
++
++/* After a failure keep the old counts for the power up that may follow. */
++static int crail_restore_timers(void)
++{
++	if (!crail_timers_borrowed)
++		return 0;
++	if (!crail_write_timers(crail_old_good, crail_old_off)) {
++		crail_broken = true;
++		return -EIO;
++	}
++	crail_timers_borrowed = false;
++	return 0;
++}
++
++/*
++ * PWRGATE_STATUS is logical and could change before the PMC has finished its
++ * count. Once it did, let the whole programmed delay pass again before the
++ * timers, the clamp or the other direction are touched.
++ */
++static void crail_wait_count(bool on, const struct tegra124_crail_clock *clk)
++{
++	u32 ticks = readl(PMC(on ? PMC_CPUPWRGOOD_TIMER : PMC_CPUPWROFF_TIMER));
++	u32 us = DIV_ROUND_UP_ULL((u64)ticks * USEC_PER_SEC, clk->rate);
++
++	us = max_t(u32, us, on ? clk->good_us : clk->off_us);
++	usleep_range(us, us + 50);
++}
++
++static int crail_set_off(const struct tegra124_crail_clock *clk)
++{
++	crail_wait_count(false, clk);
++	WRITE_ONCE(crail_state, TEGRA124_CRAIL_OFF);
++	return crail_restore_timers();
++}
++
++/*
++ * Send one command and wait for its result. PCLK and all other powergate
++ * users are locked out. The timers are borrowed for this command only. They
++ * stay as programmed while it is unresolved, since they may still be counting.
++ */
++static int crail_command(struct tegra124_crail *c, bool on,
++			 const struct tegra124_crail_clock *clk,
++			 tegra124_crail_veto_t veto, void *data)
++{
++	u32 good, off, v;
++	unsigned long flags;
++	bool settled;
++	u64 wait;
++	int ret;
++
++	ret = crail_admit(on);
++	if (ret)
++		return ret;
++
++	if (!crail_timers_borrowed) {
++		crail_old_good = readl(PMC(PMC_CPUPWRGOOD_TIMER));
++		crail_old_off = readl(PMC(PMC_CPUPWROFF_TIMER));
++	}
++	ret = crail_ticks(clk->good_us, clk->rate, crail_old_good, &good);
++	if (!ret)
++		ret = crail_ticks(clk->off_us, clk->rate, crail_old_off, &off);
++	if (ret)
++		return ret;
++	wait = DIV_ROUND_UP_ULL(((u64)good + off) * USEC_PER_SEC, clk->rate) + CRAIL_MARGIN_US;
++	if (wait > USEC_PER_SEC)
++		return -ERANGE;
++
++	crail_timers_borrowed = true;
++	if (!crail_write_timers(good, off)) {
++		ret = -EIO;
++		goto restore;
++	}
++	/* TRM 9.2.13: at least 20 APB cycles between toggle requests. */
++	udelay(DIV_ROUND_UP(20 * USEC_PER_SEC, clk->rate) + 1);
++
++	local_irq_save(flags);
++	ret = crail_admit(on);
++	if (!ret && !crail_check_timers(good, off))
++		ret = -EIO;
++	if (!ret && veto && veto(data))
++		ret = -ECANCELED;
++	if (!ret && !on && !IS_ENABLED(CONFIG_TEGRA124_CRAIL_OFF))
++		ret = -EOPNOTSUPP;
++	/* Open loop is not enough. The oscillator runs from the CPU rail. */
++	if (!ret && !on && !(readl(CAR(CAR_DVFS_DFLL_RESET)) & DFLL_DVCO_RESET))
++		ret = -EINVAL;
++	if (!ret) {
++		crail_pending_on = on;
++		WRITE_ONCE(crail_state, TEGRA124_CRAIL_UNKNOWN);
++		writel(TOGGLE_START | TEGRA_POWERGATE_CPU, PMC(PMC_PWRGATE_TOGGLE));
++	}
++	local_irq_restore(flags);
++	if (ret)
++		goto restore;
++
++	ret = readl_poll_timeout(PMC(PMC_PWRGATE_TOGGLE), v, !(v & TOGGLE_START),
++				 1, CRAIL_ACCEPT_US);
++	if (ret)
++		return -ETIMEDOUT;
++	if (on)
++		ret = readl_poll_timeout(PMC(PMC_PWRGATE_STATUS), v, v & CRAIL, 10, wait);
++	else
++		ret = read_poll_timeout(crail_settled, settled, settled, 10, wait, false, false);
++	return ret;
++restore:
++	return crail_restore_timers() ?: ret;
++}
++
++/*
++ * The clamps drop on their own in the coreboot Tegra124 boot path, while TRM
++ * 9.2.13 asks for a command. Look first and ask once if they are still set.
++ */
++static int crail_unclamp(void)
++{
++	u32 v;
++
++	if (!readl_poll_timeout(PMC(PMC_CLAMP_STATUS), v, !(v & CRAIL), 1, CRAIL_CLAMP_US))
++		return 0;
++	if (!(readl(PMC(PMC_PWRGATE_STATUS)) & CRAIL) || !crail_idle())
++		return -EIO;
++
++	writel(CRAIL, PMC(PMC_REMOVE_CLAMPING));
++	if (readl_poll_timeout(PMC(PMC_REMOVE_CLAMPING), v, !(v & CRAIL), 1, CRAIL_CLAMP_US))
++		return -ETIMEDOUT;
++	return readl_poll_timeout(PMC(PMC_CLAMP_STATUS), v, !(v & CRAIL), 1, CRAIL_CLAMP_US);
++}
++
++/*
++ * STS may keep a value from before the rail went down. Accept the repair only
++ * after this request was seen in progress. It takes about 20 us, so the first
++ * read cannot miss it with interrupts disabled. TRM 15.1.8.2: a request must
++ * stay asserted until it is acknowledged, so do not withdraw it on timeout.
++ */
++static int crail_repair(void)
++{
++	unsigned long flags;
++	u32 v, seen;
++
++	v = readl(FLOW(FLOW_RAM_REPAIR));
++	if ((v & (REPAIR_CONFIG | REPAIR_REQ)) || !crail_repair_clocks())
++		return -EIO;
++
++	local_irq_save(flags);
++	writel(REPAIR_REQ, FLOW(FLOW_RAM_REPAIR));
++	seen = readl(FLOW(FLOW_RAM_REPAIR));
++	local_irq_restore(flags);
++	if (!(seen & REPAIR_REQ) || (seen & REPAIR_STS))
++		return -EIO;
++
++	if (readl_poll_timeout(FLOW(FLOW_RAM_REPAIR), v,
++			       (v & (REPAIR_CONFIG | REPAIR_REQ | REPAIR_DONE)) == REPAIR_DONE,
++			       1, CRAIL_REPAIR_US))
++		return -ETIMEDOUT;
++	/* A clock lost during the repair makes its completion meaningless. */
++	return crail_repair_clocks() ? 0 : -EIO;
++}
++
++/* A late confirmation of the pending command is as good as a timely one. */
++static bool crail_confirm(bool on)
++{
++	if (crail_pending_on != on || !crail_idle())
++		return false;
++	return on ? readl(PMC(PMC_PWRGATE_STATUS)) & CRAIL : crail_settled(false);
++}
++
++/**
++ * tegra124_crail_get() - prepare for a round trip before leaving G
++ * @c: round trip to initialize
++ *
++ * There is one rail, so only one round trip can exist. An active one is left
++ * untouched, even if the same @c is passed again. After an error @c must not be
++ * passed to the other functions. One task at a time may use @c.
++ *
++ * Hold the FUSE clock until the caller is back on G and the RAMs are repaired.
++ * FUSE probe pulses its reset, so wait for a bound driver. It cannot unbind,
++ * bind attributes are suppressed and the driver is built in.
++ */
++int tegra124_crail_get(struct tegra124_crail *c)
++{
++	struct platform_device *pdev;
++	struct device_node *np;
++	struct device *dev;
++	bool bound;
++	int ret;
++
++	if (cmpxchg(&crail_owner, NULL, c))
++		return -EBUSY;
++	memset(c, 0, sizeof(*c));
++	ret = -EIO;
++	if (crail_broken || tegra124_crail_state() != TEGRA124_CRAIL_ON)
++		goto release;
++
++	ret = -ENODEV;
++	np = of_find_compatible_node(NULL, NULL, "nvidia,tegra124-efuse");
++	if (!np)
++		goto release;
++	pdev = of_find_device_by_node(np);
++	of_node_put(np);
++	if (!pdev)
++		goto release;
++	dev = &pdev->dev;
++
++	ret = -EBUSY;
++	if (!device_trylock(dev))
++		goto put;
++	bound = device_is_bound(dev);
++	device_unlock(dev);
++	ret = -ENODEV;
++	if (!bound || !pm_runtime_enabled(dev))
++		goto put;
++
++	ret = pm_runtime_resume_and_get(dev);
++	if (ret < 0)
++		goto put;
++	c->fuse = dev;
++	if (crail_repair_clocks())
++		return 0;
++
++	tegra124_crail_put(c);
++	return -EIO;
++put:
++	put_device(dev);
++release:
++	WRITE_ONCE(crail_owner, NULL);
++	return ret;
++}
++
++/**
++ * tegra124_crail_put() - drop the FUSE clock after the round trip
++ * @c: round trip to finish
++ *
++ * An error describes only the runtime PM release. The usage count is dropped
++ * in any case, so never call this again for the same reference, and do not
++ * treat the error as a failed return to G. See tegra124_crail_ready().
++ */
++int tegra124_crail_put(struct tegra124_crail *c)
++{
++	struct device *dev = c->fuse;
++	int ret;
++
++	if (!dev)
++		return 0;
++	/* The repair still to be done needs this clock. */
++	if (WARN_ON(tegra124_crail_state() != TEGRA124_CRAIL_ON))
++		return -EBUSY;
++	c->fuse = NULL;
++	ret = pm_runtime_put_sync(dev);
++	put_device(dev);
++	WRITE_ONCE(crail_owner, NULL);
++	/* Another user keeps the clock running or its state is changing. */
++	if (ret == -EAGAIN || ret == -EBUSY || ret == -EINPROGRESS)
++		return 0;
++	return min(ret, 0);
++}
++
++/**
++ * tegra124_crail_off() - power the G cluster rail down from LP
++ * @c: active round trip
++ * @veto: last chance to cancel, called with interrupts disabled
++ * @data: argument for @veto
++ *
++ * The caller keeps CPU1-3 offline, blocks deeper LP idle and stays on LP until
++ * tegra124_crail_ready(). It must also have put the DFLL oscillator in reset
++ * and has to program the DFLL again after the return.
++ *
++ * Returns: 0 once the rail is confirmed off. After an error look at
++ * tegra124_crail_state(). TEGRA124_CRAIL_ON means that no command was sent. In
++ * any other state call tegra124_crail_on(), also to get the timers restored.
++ */
++int tegra124_crail_off(struct tegra124_crail *c, tegra124_crail_veto_t veto, void *data)
++{
++	struct tegra124_crail_clock clk;
++	int ret;
++
++	might_sleep();
++	if (!c->fuse)
++		return -EIO;
++	ret = tegra124_pmc_crail_lock(&clk);
++	if (ret)
++		return ret;
++	if (crail_broken || tegra124_crail_state() != TEGRA124_CRAIL_ON) {
++		tegra124_pmc_crail_unlock();
++		return -EIO;
++	}
++	if ((readl(FLOW(FLOW_RAM_REPAIR)) & (REPAIR_CONFIG | REPAIR_REQ)) == 0)
++		ret = crail_command(c, false, &clk, veto, data);
++	else
++		ret = -EINVAL;
++	if (tegra124_crail_state() == TEGRA124_CRAIL_UNKNOWN) {
++		if (crail_confirm(false))
++			ret = crail_set_off(&clk);
++		else
++			ret = ret ?: -EINPROGRESS;
++	}
++	crail_sample(c);
++	tegra124_pmc_crail_unlock();
++	return ret;
++}
++
++/**
++ * tegra124_crail_on() - power the G cluster rail up and repair its RAMs
++ * @c: active round trip
++ *
++ * Can be called again while the state is unknown. It then only looks for the
++ * confirmation of the command already sent and continues from there.
++ *
++ * Returns: 0 once G may run again.
++ */
++int tegra124_crail_on(struct tegra124_crail *c)
++{
++	struct tegra124_crail_clock clk;
++	int ret = 0;
++
++	might_sleep();
++	if (tegra124_crail_state() == TEGRA124_CRAIL_ON)
++		return 0;
++	if (!c->fuse)
++		return -EIO;
++	ret = tegra124_pmc_crail_lock(&clk);
++	if (ret)
++		return ret;
++
++	if (tegra124_crail_state() == TEGRA124_CRAIL_UNKNOWN && !crail_pending_on) {
++		ret = -EINPROGRESS;
++		if (!crail_confirm(false))
++			goto out;
++		/* Getting the rail back matters more than a bad timer. */
++		crail_set_off(&clk);
++	}
++	if (tegra124_crail_state() == TEGRA124_CRAIL_OFF)
++		ret = crail_command(c, true, &clk, NULL, NULL);
++	else
++		ret = crail_confirm(true) ? 0 : -EINPROGRESS;
++	if (tegra124_crail_state() == TEGRA124_CRAIL_UNKNOWN && !crail_confirm(true)) {
++		ret = ret ?: -EINPROGRESS;
++		goto out;
++	}
++	if (tegra124_crail_state() != TEGRA124_CRAIL_UNKNOWN)
++		goto out;
++
++	crail_wait_count(true, &clk);
++	/* A bad timer blocks the next trip but says nothing about the rail. */
++	crail_restore_timers();
++	ret = crail_unclamp();
++	/* The CPU partitions must have stayed isolated the whole time. */
++	if (!ret && !crail_settled(true))
++		ret = -EIO;
++	if (!ret)
++		ret = crail_repair();
++	if (!ret && !crail_settled(true))
++		ret = -EIO;
++	if (!ret)
++		WRITE_ONCE(crail_state, TEGRA124_CRAIL_ON);
++out:
++	crail_sample(c);
++	tegra124_pmc_crail_unlock();
++	return ret;
++}
++
++/**
++ * tegra124_crail_ready() - check that the CPU may enter G
++ * @c: active round trip
++ *
++ * Decide from the rail itself. FLOW RAIL_STS does not follow the PMC while
++ * USE_FLOW_STS is clear, and releasing FUSE later cannot undo a repair. A
++ * toggle of another partition may be in progress and does not matter.
++ */
++bool tegra124_crail_ready(struct tegra124_crail *c)
++{
++	crail_sample(c);
++	return tegra124_crail_state() == TEGRA124_CRAIL_ON &&
++	       (c->regs.power & CRAIL) && !(c->regs.clamp & CRAIL) &&
++	       (c->regs.repair & (REPAIR_CONFIG | REPAIR_REQ | REPAIR_DONE)) == REPAIR_DONE;
++}
+diff --git a/arch/arm/mach-tegra/crail-tegra124.h b/arch/arm/mach-tegra/crail-tegra124.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..98c53d7f70529f913f029d0fbb7cfc608e87527d
+--- /dev/null
++++ b/arch/arm/mach-tegra/crail-tegra124.h
+@@ -0,0 +1,46 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __MACH_TEGRA_CRAIL_TEGRA124_H
++#define __MACH_TEGRA_CRAIL_TEGRA124_H
++
++#include <linux/types.h>
++
++struct device;
++
++/**
++ * enum tegra124_crail_state - what is known about the G cluster rail
++ * @TEGRA124_CRAIL_ON: powered, not clamped, RAM repaired
++ * @TEGRA124_CRAIL_OFF: the PMC confirmed that the rail is off and clamped
++ * @TEGRA124_CRAIL_UNKNOWN: a command was sent and its result is not proven
++ *
++ * An operation that fails with the state unchanged did not send a command.
++ * In the unknown state no further command is ever sent. The CPU must stay on
++ * LP until the pending command is confirmed or the system restarts.
++ */
++enum tegra124_crail_state {
++	TEGRA124_CRAIL_ON,
++	TEGRA124_CRAIL_OFF,
++	TEGRA124_CRAIL_UNKNOWN,
++};
++
++/* Registers seen at the last decision, for reports by the caller. */
++struct tegra124_crail_regs {
++	u32 power, clamp, toggle, remove, flow, repair, good, off, cntrl, dfll;
++};
++
++/* One G to LP to G round trip. Owned by the task that switches clusters. */
++struct tegra124_crail {
++	struct device *fuse;
++	struct tegra124_crail_regs regs;
++};
++
++/* Called with interrupts disabled right before power off is requested. */
++typedef bool (*tegra124_crail_veto_t)(void *data);
++
++int tegra124_crail_get(struct tegra124_crail *c);
++int tegra124_crail_put(struct tegra124_crail *c);
++int tegra124_crail_off(struct tegra124_crail *c, tegra124_crail_veto_t veto, void *data);
++int tegra124_crail_on(struct tegra124_crail *c);
++bool tegra124_crail_ready(struct tegra124_crail *c);
++enum tegra124_crail_state tegra124_crail_state(void);
++
++#endif

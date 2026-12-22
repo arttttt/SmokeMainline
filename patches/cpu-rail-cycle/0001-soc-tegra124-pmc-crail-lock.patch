@@ -1,0 +1,103 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] soc/tegra: pmc: Let the Tegra124 CPU rail sequence pin PCLK
+
+The PMC counts the CPU rail power-good and power-off delays in PCLK
+cycles. A rate change while a count is running changes the delay that
+the PMIC really gets. The PCLK notifier of the probed PMC holds
+powergates_lock from before a change until it has ended or was aborted.
+
+Let the CPU rail sequence take the same mutex and read the rate under it.
+This also keeps generic power domains away from PWRGATE_TOGGLE. Do not
+use early_pmc for this. It has its own mutex and a copy of the rate made
+once in probe, so it neither blocks a change nor sees it.
+
+Assisted-by: LLM
+---
+ drivers/soc/tegra/pmc.c | 39 +++++++++++++++++++++++++++++++++++++++
+ include/soc/tegra/pmc.h |  9 +++++++++
+ 2 files changed, 48 insertions(+)
+
+diff --git a/drivers/soc/tegra/pmc.c b/drivers/soc/tegra/pmc.c
+index c8daf5ed4efcbbf2c787358235a580e8807eba84..e275d3d76ff083df22d518bd87b82074a2fa0dfe 100644
+--- a/drivers/soc/tegra/pmc.c
++++ b/drivers/soc/tegra/pmc.c
+@@ -540,6 +540,8 @@ static struct tegra_pmc *early_pmc = &(struct tegra_pmc) {
+ 	.base = NULL,
+ 	.suspend_mode = TEGRA_SUSPEND_NOT_READY,
+ };
++
++static struct tegra_pmc *tegra124_crail_pmc;
+ #endif
+ 
+ static inline struct tegra_powergate *
+@@ -3299,6 +3301,9 @@ static int tegra_pmc_probe(struct platform_device *pdev)
+ 	iounmap(early_pmc->base);
+ 	early_pmc->base = pmc->base;
+ 	mutex_unlock(&early_pmc->powergates_lock);
++	/* The clock notifier locks and updates this instance, not early_pmc. */
++	if (of_device_is_compatible(pmc->dev->of_node, "nvidia,tegra124-pmc"))
++		smp_store_release(&tegra124_crail_pmc, pmc);
+ #endif
+ 
+ 	tegra_pmc_clock_register(pmc, pdev->dev.of_node);
+@@ -5717,6 +5722,40 @@ int tegra_pmc_cpu_remove_clamping(unsigned int cpuid)
+ 	return tegra_pmc_powergate_remove_clamping(early_pmc, id);
+ }
+ 
++/**
++ * tegra124_pmc_crail_lock() - own the powergate commands and PCLK
++ * @clk: PCLK rate and board delays, valid until the lock is released
++ *
++ * The PMC counts the CPU rail delays in PCLK cycles. Its clock notifier
++ * holds the same mutex from before a rate change until it has ended, so the
++ * rate reported here cannot change under a running count. Use the probed
++ * instance. early_pmc has a mutex of its own and a copy of the boot rate.
++ *
++ * Returns: 0 with the lock held or a negative error code without it.
++ */
++int tegra124_pmc_crail_lock(struct tegra124_crail_clock *clk)
++{
++	struct tegra_pmc *pmc = smp_load_acquire(&tegra124_crail_pmc);
++
++	if (!pmc)
++		return -ENODEV;
++
++	mutex_lock(&pmc->powergates_lock);
++	clk->rate = pmc->rate;
++	clk->good_us = pmc->cpu_good_time;
++	clk->off_us = pmc->cpu_off_time;
++	if (clk->rate && clk->good_us && clk->off_us)
++		return 0;
++
++	mutex_unlock(&pmc->powergates_lock);
++	return -EINVAL;
++}
++
++void tegra124_pmc_crail_unlock(void)
++{
++	mutex_unlock(&tegra124_crail_pmc->powergates_lock);
++}
++
+ bool tegra_pmc_core_domain_state_synced(void)
+ {
+ 	return early_pmc->core_domain_state_synced;
+diff --git a/include/soc/tegra/pmc.h b/include/soc/tegra/pmc.h
+index 173ff0d36a02e15f81b5088e930c90028d5bf1de..ee03ff5ed49abd929912a3fa91b3f25a8a147ab1 100644
+--- a/include/soc/tegra/pmc.h
++++ b/include/soc/tegra/pmc.h
+@@ -252,6 +252,15 @@ bool tegra_pmc_cpu_is_powered(unsigned int cpuid);
+ int tegra_pmc_cpu_power_on(unsigned int cpuid);
+ int tegra_pmc_cpu_remove_clamping(unsigned int cpuid);
+ 
++struct tegra124_crail_clock {
++	unsigned long rate;
++	u32 good_us;
++	u32 off_us;
++};
++
++int tegra124_pmc_crail_lock(struct tegra124_crail_clock *clk);
++void tegra124_pmc_crail_unlock(void);
++
+ struct tegra_pmc_suspend_state {
+ 	u32 ctrl;
+ 	u32 good_time;
