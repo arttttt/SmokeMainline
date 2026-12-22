@@ -1,0 +1,27 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] soc/tegra: pmc: Keep thermal reset checksum inside its byte
+
+When the sum is zero modulo 256, subtracting it from 256 produces
+a carry into the low pinmux bit. Mask the complement rather than
+its input so an already balanced command gets a zero checksum.
+
+Assisted-by: LLM
+---
+diff --git a/drivers/soc/tegra/pmc.c b/drivers/soc/tegra/pmc.c
+index 08ebdc5..33531c8 100644
+--- a/drivers/soc/tegra/pmc.c
++++ b/drivers/soc/tegra/pmc.c
+@@ -2076,12 +2076,11 @@ static void tegra_pmc_init_tsense_reset(struct tegra_pmc *pmc)
+ 	 * Calculate checksum of SCRATCH54, SCRATCH55 fields. Bits 23:16 will
+ 	 * contain the checksum and are currently zero, so they are not added.
+ 	 */
+ 	checksum = reg_addr + reg_data + (value & 0xff) + ((value >> 8) & 0xff)
+ 		+ ((value >> 24) & 0xff);
+-	checksum &= 0xff;
+-	checksum = 0x100 - checksum;
++	checksum = (-checksum) & 0xff;
+ 
+ 	value |= checksum << PMC_SCRATCH55_CHECKSUM_SHIFT;
+ 
+ 	tegra_pmc_writel(pmc, value, PMC_SCRATCH55);
+ 

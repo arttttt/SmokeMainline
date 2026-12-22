@@ -229,5 +229,7 @@ patches/soctherm-live/0001-thermal-tegra124-recheck-live-groups.patch
 
 patches/soctherm-retention/0001-thermal-tegra124-qualify-idle-return.patch
 
+patches/pmc-thermtrip-checksum/0001-soc-tegra-mask-thermal-checksum.patch
+
 patches/watchdog-handoff/0001-watchdog-tegra-adopt-running-counter.patch
 patches/watchdog-handoff/0002-arm-mocha-bound-watchdog-handoff.patch
