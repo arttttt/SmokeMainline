@@ -237,6 +237,7 @@ patches/pmc-thermtrip/0002-soc-tegra124-confirm-armed-command.patch
 patches/soctherm-irq-probe/0001-thermal-tegra-propagate-irq-failures.patch
 
 patches/tegra124-dfll-parent/0001-cpufreq-tegra124-check-parent-switches.patch
+patches/tegra124-dfll-parent/0002-clk-tegra124-read-cclkg-source.patch
 
 patches/soctherm-dfll/0001-thermal-tegra124-qualify-dfll-provider.patch
 
