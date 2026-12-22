@@ -1,0 +1,356 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] clk: tegra: dfll: Stop the Tegra124 oscillator for a CPU rail cycle
+
+The CPU rail sequence refuses to power the G cluster rail off while the
+DFLL oscillator is out of reset. Open loop, as used for cluster power
+down, keeps it running. The system sleep callbacks cannot be used for
+this. They want the clock to be disabled by CPUFreq first and do not
+check what they have done.
+
+Add a stop and a start step between tegra124_dfll_idle_enter() and
+tegra124_dfll_idle_exit(). The clock stays enabled in the clock framework
+and the runtime PM reference is kept, so CPUFreq is not involved and the
+registers stay accessible. System suspend sees a DFLL that is in use and
+fails with -EBUSY, and debugfs cannot disable or lock it. The remove
+callback cannot refuse, so do not offer a manual unbind of the clock the
+CPU runs from.
+
+R24.1 only disables the DFLL after a cluster switch and leaves the reset
+alone, and the TRM does not ask for more. Use the reset anyway. It stops
+the oscillator, not the register interface, and the rail sequence can
+read it back.
+
+On start program the whole block, as system resume does, and compare the
+registers and the voltage table with the state before the stop. A wrong
+table entry would become a wrong CPU voltage once the loop is closed. Then
+wait for the monitor to count again. On failure put the oscillator back
+in reset, so that the caller can retry or stay on another clock.
+
+Both steps have to run on G. While LP executes the monitor does not
+deliver a single sample, even if the DFLL was only left in open loop.
+
+Assisted-by: LLM
+---
+ arch/arm/mach-tegra/crail-tegra124.c       |   3 +-
+ drivers/clk/tegra/clk-dfll.c               | 193 +++++++++++++++++++++++++----
+ drivers/clk/tegra/clk-tegra124-dfll-fcpu.c |   2 +
+ include/soc/tegra/cpuidle.h                |   3 +
+ 4 files changed, 178 insertions(+), 23 deletions(-)
+
+diff --git a/arch/arm/mach-tegra/crail-tegra124.c b/arch/arm/mach-tegra/crail-tegra124.c
+index dc6b2f34776d1747e58f6f5e2899b3df53dc89e7..26efd92a561f47136ef87ef0f055ce41be3ad6c6 100644
+--- a/arch/arm/mach-tegra/crail-tegra124.c
++++ b/arch/arm/mach-tegra/crail-tegra124.c
+@@ -461,7 +461,8 @@ int tegra124_crail_put(struct tegra124_crail *c)
+  *
+  * The caller keeps CPU1-3 offline, blocks deeper LP idle and stays on LP until
+  * tegra124_crail_ready(). It must also have put the DFLL oscillator in reset
+- * and has to program the DFLL again after the return.
++ * with tegra124_dfll_stop() and has to call tegra124_dfll_start() once it is back
++ * on G.
+  *
+  * Returns: 0 once the rail is confirmed off. After an error look at
+  * tegra124_crail_state(). TEGRA124_CRAIL_ON means that no command was sent. In
+diff --git a/drivers/clk/tegra/clk-dfll.c b/drivers/clk/tegra/clk-dfll.c
+index d3f4d5eb47253b51bf3792bdffc79937b3128ec2..1dee81823fbc8413fc1e6a5bec746318f8075182 100644
+--- a/drivers/clk/tegra/clk-dfll.c
++++ b/drivers/clk/tegra/clk-dfll.c
+@@ -29,6 +29,7 @@
+  */
+ 
+ #include <linux/clk.h>
++#include <linux/clk/tegra.h>
+ #include <linux/delay.h>
+ #include <linux/cpuidle.h>
+ #include <soc/tegra/cpuidle.h>
+@@ -49,6 +50,8 @@
+ #include <linux/reset.h>
+ #include <linux/seq_file.h>
+ 
++#include <asm/cputype.h>
++
+ #include "clk-dfll.h"
+ #include "cvb.h"
+ 
+@@ -202,6 +205,9 @@
+  */
+ #define REF_CLOCK_RATE			51000000UL
+ 
++/* Control registers and LUT that have to match after a CPU rail cycle. */
++#define DFLL_SAVED_REGS			(11 + MAX_DFLL_VOLTAGES)
++
+ #define DVCO_RATE_TO_MULT(rate, ref_rate)	((rate) / ((ref_rate) / 2))
+ #define MULT_TO_DVCO_RATE(mult, ref_rate)	((mult) * ((ref_rate) / 2))
+ 
+@@ -315,6 +321,10 @@ struct tegra_dfll {
+ 	struct pinctrl_state		*pwm_enable_state;
+ 	struct pinctrl_state		*pwm_disable_state;
+ 	u32				reg_init_uV;
++
++	/* The oscillator is in reset for a CPU rail cycle. */
++	bool				stopped;
++	u32				saved[DFLL_SAVED_REGS];
+ };
+ 
+ #define clk_hw_to_dfll(_hw) container_of(_hw, struct tegra_dfll, dfll_clk_hw)
+@@ -952,9 +962,9 @@ static int dfll_request_rate(struct tegra_dfll *td, unsigned long rate)
+  */
+ static int dfll_disable(struct tegra_dfll *td)
+ {
+-	if (td->mode != DFLL_OPEN_LOOP) {
++	if (td->mode != DFLL_OPEN_LOOP || td->stopped) {
+ 		dev_err(td->dev, "cannot disable DFLL in %s mode\n",
+-			mode_name[td->mode]);
++			td->stopped ? "stopped" : mode_name[td->mode]);
+ 		return -EINVAL;
+ 	}
+ 
+@@ -973,9 +983,10 @@ static int dfll_disable(struct tegra_dfll *td)
+  */
+ static int dfll_enable(struct tegra_dfll *td)
+ {
+-	if (td->mode != DFLL_DISABLED) {
++	/* tegra124_dfll_start() passes through this mode. */
++	if (td->mode != DFLL_DISABLED || td->stopped) {
+ 		dev_err(td->dev, "cannot enable DFLL in %s mode\n",
+-			mode_name[td->mode]);
++			td->stopped ? "stopped" : mode_name[td->mode]);
+ 		return -EPERM;
+ 	}
+ 
+@@ -1023,6 +1034,9 @@ static int dfll_lock(struct tegra_dfll *td)
+ {
+ 	struct dfll_rate_req *req = &td->last_req;
+ 
++	if (td->stopped)
++		return -EBUSY;
++
+ 	switch (td->mode) {
+ 	case DFLL_CLOSED_LOOP:
+ 		return 0;
+@@ -1451,6 +1465,20 @@ static int dfll_init_clks(struct tegra_dfll *td)
+ 	return 0;
+ }
+ 
++/* Program the whole IP block and leave it in DISABLED state. */
++static void dfll_program(struct tegra_dfll *td)
++{
++	dfll_set_mode(td, DFLL_DISABLED);
++	dfll_set_default_params(td);
++
++	if (td->soc->init_clock_trimmers)
++		td->soc->init_clock_trimmers();
++
++	dfll_set_open_loop_config(td);
++
++	dfll_init_out_if(td);
++}
++
+ /**
+  * dfll_init - Prepare the DFLL IP block for use
+  * @td: DFLL instance
+@@ -1497,15 +1525,7 @@ static int dfll_init(struct tegra_dfll *td)
+ 	pm_runtime_enable(td->dev);
+ 	pm_runtime_get_sync(td->dev);
+ 
+-	dfll_set_mode(td, DFLL_DISABLED);
+-	dfll_set_default_params(td);
+-
+-	if (td->soc->init_clock_trimmers)
+-		td->soc->init_clock_trimmers();
+-
+-	dfll_set_open_loop_config(td);
+-
+-	dfll_init_out_if(td);
++	dfll_program(td);
+ 
+ 	pm_runtime_put_sync(td->dev);
+ 
+@@ -1563,15 +1583,7 @@ int tegra_dfll_resume(struct device *dev)
+ 
+ 	pm_runtime_get_sync(td->dev);
+ 
+-	dfll_set_mode(td, DFLL_DISABLED);
+-	dfll_set_default_params(td);
+-
+-	if (td->soc->init_clock_trimmers)
+-		td->soc->init_clock_trimmers();
+-
+-	dfll_set_open_loop_config(td);
+-
+-	dfll_init_out_if(td);
++	dfll_program(td);
+ 
+ 	pm_runtime_put_sync(td->dev);
+ 
+@@ -2007,6 +2019,143 @@ int tegra124_dfll_idle_enter(void)
+ 
+ 	return 0;
+ }
++
++static void dfll_read_config(struct tegra_dfll *td, u32 *v)
++{
++	unsigned int i;
++
++	*v++ = dfll_readl(td, DFLL_CONFIG);
++	*v++ = dfll_readl(td, DFLL_PARAMS);
++	*v++ = dfll_readl(td, DFLL_TUNE0);
++	*v++ = dfll_readl(td, DFLL_TUNE1);
++	*v++ = dfll_readl(td, DFLL_DROOP_CTRL);
++	*v++ = dfll_readl(td, DFLL_MONITOR_CTRL);
++	*v++ = dfll_i2c_readl(td, DFLL_OUTPUT_CFG);
++	*v++ = dfll_readl(td, DFLL_OUTPUT_FORCE) & DFLL_OUTPUT_FORCE_ENABLE;
++	*v++ = dfll_i2c_readl(td, DFLL_I2C_CFG);
++	*v++ = dfll_i2c_readl(td, DFLL_I2C_VDD_REG_ADDR);
++	*v++ = __raw_readl(td->i2c_controller_base + DFLL_I2C_CLK_DIVISOR);
++	for (i = 0; i < MAX_DFLL_VOLTAGES; i++)
++		*v++ = __raw_readl(td->lut_base + i * 4);
++}
++
++/* The monitor delivers no samples while the LP CPU runs, a start cannot be checked. */
++static bool dfll_on_lp(void)
++{
++	return MPIDR_AFFINITY_LEVEL(read_cpuid_mpidr(), 1);
++}
++
++static bool dfll_ctrl_is(struct tegra_dfll *td, enum dfll_ctrl_mode mode)
++{
++	return (dfll_readl(td, DFLL_CTRL) & DFLL_CTRL_MODE_MASK) == mode - 1;
++}
++
++/* Skip the first sample, it can be from before the oscillator was started. */
++static bool dfll_oscillates(struct tegra_dfll *td)
++{
++	unsigned int i, seen = 0;
++	u32 v;
++
++	for (i = 0; i < 500; i++) {
++		v = dfll_readl(td, DFLL_MONITOR_DATA);
++		if ((v & DFLL_MONITOR_DATA_NEW_MASK) && seen++)
++			return v & DFLL_MONITOR_DATA_VAL_MASK;
++		udelay(2);
++	}
++
++	return false;
++}
++
++/**
++ * tegra124_dfll_stop - put the oscillator in reset before the CPU rail goes off
++ *
++ * Call on G after tegra124_dfll_idle_enter(), with the CPU on another clock. The
++ * enable count and runtime PM stay as they are, so the owner of the cluster
++ * switch does not have to take the clock away from CPUFreq. It has to hold its
++ * own enabled reference and keep out system sleep and driver removal until
++ * tegra124_dfll_start() has succeeded.
++ *
++ * Returns: 0 once the oscillator is stopped and in reset. After an error it
++ * still runs in open loop, unless tegra124_dfll_is_stopped() says otherwise.
++ */
++int tegra124_dfll_stop(void)
++{
++	struct tegra_dfll *td = READ_ONCE(tegra124_idle_dfll);
++	int ret;
++
++	if (!td || td->stopped || td->mode != DFLL_OPEN_LOOP || dfll_on_lp() ||
++	    !dfll_ctrl_is(td, DFLL_OPEN_LOOP) || tegra124_cclkg_source_matches(true) ||
++	    (dfll_i2c_readl(td, DFLL_OUTPUT_CFG) & DFLL_OUTPUT_CFG_I2C_ENABLE) ||
++	    (dfll_i2c_readl(td, DFLL_I2C_STS) & DFLL_I2C_STS_I2C_REQ_PENDING))
++		return -EBUSY;
++
++	dfll_read_config(td, td->saved);
++	/*
++	 * Leave td->mode alone. It keeps suspend, removal and debugfs from
++	 * taking the block for an unused one.
++	 */
++	WRITE_ONCE(td->stopped, true);
++	dfll_writel(td, DFLL_DISABLED - 1, DFLL_CTRL);
++	dfll_wmb(td);
++	ret = dfll_ctrl_is(td, DFLL_DISABLED) ? 0 : -EIO;
++	/* The registers stay accessible, only the ring oscillator is reset. */
++	ret = ret ?: reset_control_assert(td->dvco_rst);
++	if (ret)
++		return tegra124_dfll_start() ?: ret;
++
++	return 0;
++}
++
++/**
++ * tegra124_dfll_start - bring the oscillator back to open loop
++ *
++ * Call back on G, with the CPU still on another clock.
++ * Program everything again and compare it with the state before the stop, as a
++ * wrong LUT entry would become a wrong CPU voltage. The last rate request is
++ * kept. tegra124_dfll_idle_exit() closes the loop afterwards.
++ *
++ * Returns: 0 if the oscillator runs in open loop. After an error it is stopped
++ * and in reset again, and the call can be repeated.
++ */
++int tegra124_dfll_start(void)
++{
++	struct tegra_dfll *td = READ_ONCE(tegra124_idle_dfll);
++	u32 now[DFLL_SAVED_REGS];
++	int ret;
++
++	if (!td || !td->stopped || td->mode != DFLL_OPEN_LOOP)
++		return -EINVAL;
++	if (dfll_on_lp())
++		return -EBUSY;
++
++	ret = reset_control_deassert(td->dvco_rst);
++	if (ret)
++		return ret;
++	/* As R24.1 does after every change of this reset. */
++	udelay(2);
++
++	dfll_program(td);
++	dfll_read_config(td, now);
++	dfll_set_mode(td, DFLL_OPEN_LOOP);
++	if (!memcmp(now, td->saved, sizeof(now)) && dfll_ctrl_is(td, DFLL_OPEN_LOOP) &&
++	    dfll_oscillates(td)) {
++		WRITE_ONCE(td->stopped, false);
++		return 0;
++	}
++
++	dfll_writel(td, DFLL_DISABLED - 1, DFLL_CTRL);
++	dfll_wmb(td);
++	reset_control_assert(td->dvco_rst);
++
++	return -EIO;
++}
++
++bool tegra124_dfll_is_stopped(void)
++{
++	struct tegra_dfll *td = READ_ONCE(tegra124_idle_dfll);
++
++	return td && READ_ONCE(td->stopped);
++}
+ #endif
+ 
+ /**
+diff --git a/drivers/clk/tegra/clk-tegra124-dfll-fcpu.c b/drivers/clk/tegra/clk-tegra124-dfll-fcpu.c
+index 5bdea4775076818921c39f6678c97567f90be099..665d2e04dd6b69fdefdbb442fcec64e802a4db73 100644
+--- a/drivers/clk/tegra/clk-tegra124-dfll-fcpu.c
++++ b/drivers/clk/tegra/clk-tegra124-dfll-fcpu.c
+@@ -770,6 +770,8 @@ static struct platform_driver tegra124_dfll_fcpu_driver = {
+ 		.name = "tegra124-dfll",
+ 		.of_match_table = tegra124_dfll_fcpu_of_match,
+ 		.pm = &tegra124_dfll_pm_ops,
++		/* The CPU runs from it and the remove callback cannot refuse. */
++		.suppress_bind_attrs = true,
+ 	},
+ };
+ builtin_platform_driver(tegra124_dfll_fcpu_driver);
+diff --git a/include/soc/tegra/cpuidle.h b/include/soc/tegra/cpuidle.h
+index dd3fd8616f1a817f5a396a2b880ff8bc4d0af1bb..862c87e5d59c0df36940732a1fc1784edbc2829e 100644
+--- a/include/soc/tegra/cpuidle.h
++++ b/include/soc/tegra/cpuidle.h
+@@ -20,6 +20,9 @@ void tegra124_wake_timer_exit(void);
+ struct cpuidle_driver;
+ int tegra124_dfll_idle_enter(void);
+ bool tegra124_dfll_idle_exit(void);
++int tegra124_dfll_stop(void);
++int tegra124_dfll_start(void);
++bool tegra124_dfll_is_stopped(void);
+ bool tegra124_wake_timer_ready(unsigned long min_us);
+ void tegra124_tlk_add_c0nc(struct cpuidle_driver *drv, u32 cpu_state);
+ #endif
