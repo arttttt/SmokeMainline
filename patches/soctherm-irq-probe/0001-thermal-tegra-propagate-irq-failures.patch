@@ -1,0 +1,165 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] thermal: tegra: Propagate mandatory interrupt setup failures
+
+The binding requires both thermal and EDP interrupts. Resolve both
+before publishing the OC domain and let probe defer on a missing
+provider. Do not silently bind with only one handler after a failed
+request. Use managed teardown to release the handlers, domain and
+deferred work before the registered zones disappear.
+
+Assisted-by: LLM
+---
+diff --git a/drivers/thermal/tegra/soctherm.c b/drivers/thermal/tegra/soctherm.c
+index e44926e..de6d5bf 100644
+--- a/drivers/thermal/tegra/soctherm.c
++++ b/drivers/thermal/tegra/soctherm.c
+@@ -1554,28 +1554,19 @@ static int soctherm_irq_domain_xlate_twocell(struct irq_domain *d,
+ static const struct irq_domain_ops soctherm_oc_domain_ops = {
+ 	.map	= soctherm_oc_irq_map,
+ 	.xlate	= soctherm_irq_domain_xlate_twocell,
+ };
+ 
+-/**
+- * soctherm_oc_int_init() - Initial enabling of the over
+- * current interrupts
+- * @fwnode:	The devicetree node for soctherm
+- * @num_irqs:	The number of new interrupt requests
+- *
+- * Sets the over current interrupt request chip data
+- *
+- * Return: 0 on success or if overcurrent interrupts are not enabled,
+- * -ENOMEM (out of memory), or irq_base if the function failed to
+- * allocate the irqs
+- */
+-static int soctherm_oc_int_init(struct fwnode_handle *fwnode, int num_irqs)
++static int soctherm_oc_int_init(struct device *dev)
+ {
+-	if (!num_irqs) {
+-		pr_info("%s(): OC interrupts are not enabled\n", __func__);
+-		return 0;
+-	}
++	const struct irq_domain_info info = {
++		.fwnode = dev_fwnode(dev),
++		.size = TEGRA_SOC_OC_IRQ_MAX,
++		.hwirq_max = TEGRA_SOC_OC_IRQ_MAX,
++		.ops = &soctherm_oc_domain_ops,
++		.host_data = &soc_irq_cdata,
++	};
+ 
+ 	mutex_init(&soc_irq_cdata.irq_lock);
+ 	soc_irq_cdata.irq_enable = 0;
+ 
+ 	soc_irq_cdata.irq_chip.name = "soc_therm_oc";
+@@ -1585,19 +1576,12 @@ static int soctherm_oc_int_init(struct fwnode_handle *fwnode, int num_irqs)
+ 	soc_irq_cdata.irq_chip.irq_disable = soctherm_oc_irq_disable;
+ 	soc_irq_cdata.irq_chip.irq_enable = soctherm_oc_irq_enable;
+ 	soc_irq_cdata.irq_chip.irq_set_type = soctherm_oc_irq_set_type;
+ 	soc_irq_cdata.irq_chip.irq_set_wake = NULL;
+ 
+-	soc_irq_cdata.domain = irq_domain_create_linear(fwnode, num_irqs, &soctherm_oc_domain_ops,
+-							&soc_irq_cdata);
+-	if (!soc_irq_cdata.domain) {
+-		pr_err("%s: Failed to create IRQ domain\n", __func__);
+-		return -ENOMEM;
+-	}
+-
+-	pr_debug("%s(): OC interrupts enabled successful\n", __func__);
+-	return 0;
++	soc_irq_cdata.domain = devm_irq_domain_instantiate(dev, &info);
++	return PTR_ERR_OR_ZERO(soc_irq_cdata.domain);
+ }
+ 
+ #ifdef CONFIG_DEBUG_FS
+ static int regs_show(struct seq_file *s, void *data)
+ {
+@@ -2371,27 +2355,22 @@ stats:
+ static int soctherm_interrupts_init(struct platform_device *pdev,
+ 				    struct tegra_soctherm *tegra)
+ {
+ 	int thermal_irq, edp_irq, ret;
+ 
+-	ret = soctherm_oc_int_init(dev_fwnode(&pdev->dev), TEGRA_SOC_OC_IRQ_MAX);
+-	if (ret < 0) {
+-		dev_err(&pdev->dev, "soctherm_oc_int_init failed\n");
+-		return ret;
+-	}
+-
++	/* Resolve both mandatory lines before publishing the OC domain. */
+ 	thermal_irq = platform_get_irq(pdev, 0);
+-	if (thermal_irq < 0) {
+-		dev_dbg(&pdev->dev, "get 'thermal_irq' failed.\n");
+-		return 0;
+-	}
++	if (thermal_irq < 0)
++		return thermal_irq;
+ 
+ 	edp_irq = platform_get_irq(pdev, 1);
+-	if (edp_irq < 0) {
+-		dev_dbg(&pdev->dev, "get 'edp_irq' failed.\n");
+-		return 0;
+-	}
++	if (edp_irq < 0)
++		return edp_irq;
++
++	ret = soctherm_oc_int_init(&pdev->dev);
++	if (ret)
++		return ret;
+ 
+ 	/*
+ 	 * IRQF_ONESHOT masks the level IRQ until the thread clears status.
+ 	 * The core can skip set_trips() if the window did not change, so
+ 	 * do not mask individual threshold sources on interrupt entry.
+@@ -2546,10 +2525,17 @@ static const struct of_device_id tegra_soctherm_of_match[] = {
+ #endif
+ 	{ },
+ };
+ MODULE_DEVICE_TABLE(of, tegra_soctherm_of_match);
+ 
++static void soctherm_stop_l0(void *data)
++{
++	struct tegra_soctherm *ts = data;
++
++	disable_delayed_work_sync(&ts->l0_work);
++}
++
+ static int tegra_soctherm_probe(struct platform_device *pdev)
+ {
+ 	const struct of_device_id *match;
+ 	struct tegra_soctherm *tegra;
+ 	struct thermal_zone_device *z;
+@@ -2682,15 +2668,20 @@ static int tegra_soctherm_probe(struct platform_device *pdev)
+ 		err = tegra_soctherm_set_hwtrips(&pdev->dev, soc->ttgs[i], z);
+ 		if (err)
+ 			return err;
+ 	}
+ 
++	/* Drain the IRQs before cancelling work, then release the zones. */
++	err = devm_add_action_or_reset(&pdev->dev, soctherm_stop_l0, tegra);
++	if (err)
++		return err;
++
+ 	err = soctherm_interrupts_init(pdev, tegra);
+-	if (soc->defer_tsensors) {
+-		if (err)
+-			dev_warn(&pdev->dev, "IRQ setup failed: %d\n", err);
++	if (err)
++		return dev_err_probe(&pdev->dev, err, "Failed to set up interrupts\n");
+ 
++	if (soc->defer_tsensors) {
+ 		err = soctherm_start_tsensors(tegra);
+ 		if (err)
+ 			dev_warn(&pdev->dev, "Waiting for initial TSENSOR samples\n");
+ 
+ 		/* Registration deferred the first level zero window. */
+@@ -2706,11 +2697,10 @@ static int tegra_soctherm_probe(struct platform_device *pdev)
+ 
+ static void tegra_soctherm_remove(struct platform_device *pdev)
+ {
+ 	struct tegra_soctherm *tegra = platform_get_drvdata(pdev);
+ 
+-	disable_delayed_work_sync(&tegra->l0_work);
+ 	debugfs_remove_recursive(tegra->debugfs_dir);
+ }
+ 
+ static void soctherm_resume_irqs(struct tegra_soctherm *tegra)
+ {
