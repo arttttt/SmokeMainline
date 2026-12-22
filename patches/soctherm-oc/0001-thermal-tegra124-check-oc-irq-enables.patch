@@ -1,0 +1,27 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] thermal: tegra124: Check interrupt enables for unused OC slots
+
+An inherited OC interrupt can still be enabled when throttling for
+that source is disabled. Check the per-source enable mask, leaving
+latched status to the IRQ handler.
+
+Assisted-by: LLM
+---
+diff --git a/drivers/thermal/tegra/soctherm.c b/drivers/thermal/tegra/soctherm.c
+index 8296459..1289ade 100644
+--- a/drivers/thermal/tegra/soctherm.c
++++ b/drivers/thermal/tegra/soctherm.c
+@@ -3144,11 +3144,12 @@ static bool soctherm_verify_restore(struct device *dev)
+ 	}
+ 
+ 	/* Do not release an inherited OC vector absent from the DT. */
+ 	for (i = THROTTLE_OC1; i < THROTTLE_OC5; i++)
+ 		if (!ts->throt_cfgs[i].init &&
+-		    !soctherm_matches(dev, ALARM_CFG(i), OC1_CFG_EN_THROTTLE_MASK, 0))
++		    (!soctherm_matches(dev, ALARM_CFG(i), OC1_CFG_EN_THROTTLE_MASK, 0) ||
++		     !soctherm_matches(dev, OC_INTR_ENABLE, BIT(i - THROTTLE_OC1), 0)))
+ 			return false;
+ 
+ 	return soctherm_matches(dev, THERMCTL_THERMTRIP_CTL, mask, trip) &&
+ 	       soctherm_matches(dev, SENSOR_TEMP_SW_OVERRIDE, SENSOR_TEMP_SW_OVERRIDE_EN, 0);
+ }
