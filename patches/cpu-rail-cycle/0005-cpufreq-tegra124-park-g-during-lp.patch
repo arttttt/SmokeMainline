@@ -1,0 +1,284 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] cpufreq: tegra124: Return to G for a frequency change while LP runs
+
+LP has one fixed clock below the lowest OPP of the G cluster. CPUFreq can
+neither describe nor change it, and as long as the CPU clocks are owned by
+the cluster switch, clk_set_rate() reports success and does nothing. So a
+new minimum or a new governor would be lost.
+
+Let the owner of the switch park G at its lowest OPP and stop the
+governor. The policy is not locked while LP runs, limits can still change
+and sysfs does not block. A request for another rate goes through the
+intermediate frequency step of cpufreq-dt. Use this step to ask the owner
+to return to G and to wait for it. The request continues on G, or fails if
+G does not come back. A lower maximum, as set by a cooling device, never
+needs that, because the parked rate is the lowest one.
+
+Do the same when CPUFreq is suspended, and refuse to suspend the device if
+LP is still in use. A target chosen before the wait is dropped if the
+maximum has been lowered since. Fixed governors are refused, because the
+userspace governor drops a new speed while it is stopped.
+
+Assisted-by: LLM
+---
+ drivers/cpufreq/tegra124-cpufreq.c | 188 ++++++++++++++++++++++++++++++++++++-
+ include/soc/tegra/cpufreq.h        |  24 +++++
+ 2 files changed, 211 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/cpufreq/tegra124-cpufreq.c b/drivers/cpufreq/tegra124-cpufreq.c
+index 042d1a64f083ce71649020fac47242806ac1de61..057e4e0eae8218206b7513303b5d5d5d6f35e356 100644
+--- a/drivers/cpufreq/tegra124-cpufreq.c
++++ b/drivers/cpufreq/tegra124-cpufreq.c
+@@ -7,6 +7,7 @@
+ 
+ #include <linux/clk.h>
+ #include <linux/clk/tegra.h>
++#include <linux/completion.h>
+ #include <linux/cpufreq.h>
+ #include <linux/err.h>
+ #include <linux/init.h>
+@@ -18,6 +19,8 @@
+ #include <linux/pm_opp.h>
+ #include <linux/types.h>
+ 
++#include <soc/tegra/cpufreq.h>
++
+ #include "cpufreq-dt.h"
+ 
+ static struct platform_device *tegra124_cpufreq_pdev;
+@@ -89,6 +92,187 @@ static int tegra124_cpu_switch_to_dfll(struct tegra124_cpufreq_priv *priv)
+ 	return ret;
+ }
+ 
++/*
++ * The LP CPU has one fixed rate below the lowest OPP of G, so it is not an OPP
++ * and CPUFreq keeps to describe G. While LP is in use the governor is stopped
++ * and G is parked at its lowest OPP. New limits are accepted as usual. As long
++ * as the parked rate satisfies them nothing else happens. A request for any
++ * other rate passes the intermediate frequency step first, which brings the
++ * CPU back to G. If that fails so does the request. The clock framework would
++ * report success for it and change nothing.
++ */
++#define LP_LEAVE_TIMEOUT	msecs_to_jiffies(2000)
++
++static struct {
++	struct cpufreq_policy *policy;	/* set while LP may be in use */
++	unsigned int parked;		/* kHz */
++	void (*leave)(void *data);
++	void *data;
++	struct completion on_g;
++} lp_hold = {
++	.on_g = COMPLETION_INITIALIZER(lp_hold.on_g),
++};
++
++static int tegra124_cpufreq_leave_lp(void)
++{
++	/* Pairs with the release in tegra124_cpufreq_lp_hold(). */
++	if (!smp_load_acquire(&lp_hold.policy))
++		return 0;
++
++	lp_hold.leave(lp_hold.data);
++	if (!wait_for_completion_timeout(&lp_hold.on_g, LP_LEAVE_TIMEOUT))
++		return -ETIMEDOUT;
++
++	return 0;
++}
++
++static unsigned int tegra124_get_intermediate(struct cpufreq_policy *policy,
++					      unsigned int index)
++{
++	return smp_load_acquire(&lp_hold.policy) ? lp_hold.parked : 0;
++}
++
++static int tegra124_target_intermediate(struct cpufreq_policy *policy,
++					unsigned int index)
++{
++	unsigned int freq = policy->freq_table[index].frequency;
++	int ret = tegra124_cpufreq_leave_lp();
++
++	/*
++	 * The target is from before the wait. If a cooling device has lowered
++	 * the maximum since then, leave it to the pending limits update.
++	 */
++	if (!ret && freq > lp_hold.parked &&
++	    freq > freq_qos_read_value(&policy->constraints, FREQ_QOS_MAX))
++		ret = -EAGAIN;
++
++	return ret;
++}
++
++/* On error the later suspend of the clock is refused and sleep with it. */
++static int tegra124_policy_suspend(struct cpufreq_policy *policy)
++{
++	return tegra124_cpufreq_leave_lp() ?: cpufreq_generic_suspend(policy);
++}
++
++static const struct cpufreq_dt_platform_data tegra124_cpufreq_dt_data = {
++	.get_intermediate = tegra124_get_intermediate,
++	.target_intermediate = tegra124_target_intermediate,
++	.suspend = tegra124_policy_suspend,
++};
++
++#ifndef MODULE
++/**
++ * tegra124_cpufreq_lp_hold() - park G and stop the governor before using LP
++ * @leave: asks the caller to return to G
++ * @data: passed to @leave
++ *
++ * @leave runs in the context of the request that needs G, mostly with the policy
++ * locked, and must not wait. It can be called more than once and before this
++ * function returns. The caller then has two seconds to return to G and call
++ * tegra124_cpufreq_lp_release(). Until then it must not touch the policy.
++ *
++ * CPU hotplug does not come through here in time. The caller has to exclude it
++ * and has to be able to run while tasks are frozen for system sleep.
++ *
++ * Returns: 0 if G runs at its lowest OPP and stays there. -EBUSY if the limits
++ * do not allow that rate or if the governor is a fixed one. The userspace
++ * governor would drop a new speed without an error while it is stopped.
++ */
++int tegra124_cpufreq_lp_hold(void (*leave)(void *data), void *data)
++{
++	struct cpufreq_policy *policy = cpufreq_cpu_get(0);
++	unsigned int freq;
++	int ret = -EBUSY;
++
++	if (!policy)
++		return -ENODEV;
++
++	down_write(&policy->rwsem);
++	freq = policy->cpuinfo.min_freq;
++	if (lp_hold.policy || policy_is_inactive(policy) || policy->suspended ||
++	    !policy->governor || policy->min > freq ||
++	    !(policy->governor->flags & CPUFREQ_GOV_DYNAMIC_SWITCHING))
++		goto unlock;
++
++	cpufreq_stop_governor(policy);
++	ret = __cpufreq_driver_target(policy, freq, CPUFREQ_RELATION_L);
++	if (!ret && (policy->cur != freq ||
++		     clk_get_rate(policy->clk) != freq * 1000UL ||
++		     !tegra124_cclkg_source_matches(true)))
++		ret = -EIO;
++	if (ret) {
++		if (cpufreq_start_governor(policy))
++			pr_err("Cannot restart the governor\n");
++		goto unlock;
++	}
++
++	lp_hold.parked = freq;
++	lp_hold.leave = leave;
++	lp_hold.data = data;
++	reinit_completion(&lp_hold.on_g);
++	/* The reference is kept until the release. */
++	smp_store_release(&lp_hold.policy, policy);
++	up_write(&policy->rwsem);
++
++	return 0;
++
++unlock:
++	up_write(&policy->rwsem);
++	cpufreq_cpu_put(policy);
++
++	return ret;
++}
++
++/**
++ * tegra124_cpufreq_lp_release() - let CPUFreq control G again
++ *
++ * Call on G, with its clock back at the parked rate and free to change. A
++ * request that waits for it goes on at once. The governor starts with the
++ * limits that apply now.
++ */
++int tegra124_cpufreq_lp_release(void)
++{
++	struct cpufreq_policy *policy = lp_hold.policy;
++	int ret = 0;
++
++	if (!policy)
++		return -EINVAL;
++
++	WRITE_ONCE(lp_hold.policy, NULL);
++	complete_all(&lp_hold.on_g);
++
++	/* The waiting request holds this lock, so not any earlier. */
++	down_write(&policy->rwsem);
++	if (!policy_is_inactive(policy)) {
++		refresh_frequency_limits(policy);
++		/* Somebody may have started another governor meanwhile. */
++		cpufreq_stop_governor(policy);
++		ret = cpufreq_start_governor(policy);
++	}
++	up_write(&policy->rwsem);
++	cpufreq_cpu_put(policy);
++
++	return ret;
++}
++
++#endif /* !MODULE */
++
++static struct platform_device *tegra124_register_cpufreq_dt(struct device *dev)
++{
++	struct platform_device_info info = {
++		.name = "cpufreq-dt",
++		.parent = dev,
++		.data = &tegra124_cpufreq_dt_data,
++		.size_data = sizeof(tegra124_cpufreq_dt_data),
++	};
++
++	if (!of_machine_is_compatible("nvidia,tegra124"))
++		return cpufreq_dt_pdev_register(dev);
++
++	return platform_device_register_full(&info);
++}
++
+ static int tegra124_cpufreq_probe(struct platform_device *pdev)
+ {
+ 	struct device_node *np __free(device_node) = of_cpu_device_node_get(0);
+@@ -141,7 +325,7 @@ static int tegra124_cpufreq_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		goto out_put_pllp_clk;
+ 
+-	priv->cpufreq_dt_pdev = cpufreq_dt_pdev_register(&pdev->dev);
++	priv->cpufreq_dt_pdev = tegra124_register_cpufreq_dt(&pdev->dev);
+ 	if (IS_ERR(priv->cpufreq_dt_pdev)) {
+ 		ret = PTR_ERR(priv->cpufreq_dt_pdev);
+ 		if (tegra124_cpu_leave_dfll(priv))
+@@ -172,6 +356,8 @@ static int __maybe_unused tegra124_cpufreq_suspend(struct device *dev)
+ 
+ 	if (priv->thermal_failure)
+ 		return -EIO;
++	if (READ_ONCE(lp_hold.policy))
++		return -EBUSY;
+ 
+ 	/*
+ 	 * PLLP rate 408Mhz is below the CPU Fmax at Vmin and is safe to
+diff --git a/include/soc/tegra/cpufreq.h b/include/soc/tegra/cpufreq.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..1c5533342e062ab23548c89267402aa8a7fb128f
+--- /dev/null
++++ b/include/soc/tegra/cpufreq.h
+@@ -0,0 +1,24 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __SOC_TEGRA_CPUFREQ_H__
++#define __SOC_TEGRA_CPUFREQ_H__
++
++#include <linux/errno.h>
++#include <linux/kconfig.h>
++
++/* A module cannot stop and start the governor. */
++#if IS_BUILTIN(CONFIG_ARM_TEGRA124_CPUFREQ)
++int tegra124_cpufreq_lp_hold(void (*leave)(void *data), void *data);
++int tegra124_cpufreq_lp_release(void);
++#else
++static inline int tegra124_cpufreq_lp_hold(void (*leave)(void *data), void *data)
++{
++	return -ENODEV;
++}
++
++static inline int tegra124_cpufreq_lp_release(void)
++{
++	return -ENODEV;
++}
++#endif
++
++#endif /* __SOC_TEGRA_CPUFREQ_H__ */
