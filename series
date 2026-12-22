@@ -258,3 +258,4 @@ patches/cpu-rail-cycle/0002-arm-tegra124-crail-cycle.patch
 patches/cpu-rail-cycle/0003-clk-tegra124-stop-dfll-for-rail-cycle.patch
 patches/cpu-rail-cycle/0004-arm-tegra124-own-cpu-clocks.patch
 patches/cpu-rail-cycle/0005-cpufreq-tegra124-park-g-during-lp.patch
+patches/cpu-rail-cycle/0006-thermal-tegra124-lp-without-cpu-sensors.patch

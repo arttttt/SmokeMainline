@@ -1,0 +1,587 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] thermal: tegra124: Protect the LP CPU without the CPU sensors
+
+The LP CPU has no temperature sensor. The four CPU sensors are on the rail
+of the G cluster. They cannot be used while this rail is off, and R24.1
+stops them before it changes the rail, because they gave false readings.
+
+Let the owner of the cluster switch stop them in advance and rely on the
+PLLX, MEM and GPU sensors while LP runs. LP may start below 60 C and has to
+end above 70 C. The shutdown limits stay armed and are not changed. If all
+CPU sensors are stopped, the hardware derives the CPU temperature from PLLX.
+
+VALID does not prove that a sensor still converts, so every check wants a
+new code from each sensor since the last one. A conversion takes 41 ms, but equal codes in a
+row are common. Up to 331 ms without a change were seen on Mi Pad, so allow
+500 ms. The GPU sensor is required too. Nouveau keeps the GPU rail on
+as long as it is loaded.
+
+On the way back wait for a new sample of each CPU sensor. If one does not
+deliver, stop all four again and let the caller retry. A wrong setting or
+limit elsewhere is reported, but does not keep the CPU sensors off. System
+sleep is refused in the meantime. The checks take the zone locks, so do them
+outside of thermctl_lock.
+
+The difference between LP and the nearest sensor is not known. One busy G
+core at 1530 MHz was up to 6 C hotter than PLLX. LP runs at 102 MHz and
+needs a small fraction of that power. The limits are chosen with this margin,
+they are not a proven bound.
+
+A return to G does not reduce the load of the GPU. The caller has to limit
+the GPU itself. Nothing calls these functions yet.
+
+Once probed, the driver has to stay for its callers, so remove the bind and
+unbind files.
+
+See Tegra K1 TRM sections 37.4.32 and 37.4.81-86.
+
+Assisted-by: LLM
+---
+ drivers/thermal/tegra/soctherm.c | 423 ++++++++++++++++++++++++++++++++++++++-
+ include/soc/tegra/thermal.h      |  18 ++
+ 2 files changed, 439 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/thermal/tegra/soctherm.c b/drivers/thermal/tegra/soctherm.c
+index fb2ba18c0beacf82db9505b0ac67d11f9621536d..871971d3b4e6d940df77c6007581a61497b08084 100644
+--- a/drivers/thermal/tegra/soctherm.c
++++ b/drivers/thermal/tegra/soctherm.c
+@@ -34,6 +34,8 @@
+ #include <linux/thermal.h>
+ #include <linux/workqueue.h>
+ 
++#include <soc/tegra/thermal.h>
++
+ #include <dt-bindings/thermal/tegra114-soctherm.h>
+ #include <dt-bindings/thermal/tegra124-soctherm.h>
+ 
+@@ -337,7 +339,10 @@ struct soctherm_throt_cfg {
+ 	bool init;
+ };
+ 
++#define TEGRA124_NUM_TSENSORS	8
++
+ struct tegra_soctherm {
++	struct device *dev;
+ 	struct reset_control *reset;
+ 	struct clk *clock_tsensor;
+ 	struct clk *clock_soctherm;
+@@ -377,8 +382,18 @@ struct tegra_soctherm {
+ 	u32 l0_pending;
+ 	u32 l0_deferred;
+ 	struct delayed_work l0_work;
++
++	/* A cluster switch depends on the sensors, system sleep has to wait. */
++	bool lp_busy;
++	/* The CPU sensors are stopped, the G cluster can lose power. */
++	bool cpu_off;
++	u32 lp_capture[TEGRA124_NUM_TSENSORS];
++	ktime_t lp_progress;
+ };
+ 
++/* The one instance that can serve the LP CPU, set at the end of probe. */
++static struct tegra_soctherm *lp_soctherm;
++
+ struct soctherm_oc_irq_chip_data {
+ 	struct mutex		irq_lock; /* serialize OC IRQs */
+ 	struct irq_chip		irq_chip;
+@@ -609,12 +624,18 @@ static void soctherm_defer_l0(struct tegra_soctherm *ts,
+ 	thermal_irq_set_bits(ts, THERMCTL_INTR_DISABLE, mask);
+ 	writel(readl(ctrl) & ~THERMCTL_LVL0_CPU0_EN_MASK, ctrl);
+ 	ts->l0_deferred |= mask;
++	/* Nothing to wait for until tegra124_soctherm_cpu_on(). */
++	if (ts->cpu_off && sg->id == TEGRA124_SOCTHERM_SENSOR_CPU)
++		return;
+ 	schedule_delayed_work(&ts->l0_work, THERMAL_RECHECK_DELAY);
+ }
+ 
+ static bool soctherm_l0_ready(struct tegra_soctherm *ts,
+ 			      const struct tegra_tsensor_group *sg)
+ {
++	if (ts->cpu_off && sg->id == TEGRA124_SOCTHERM_SENSOR_CPU)
++		return false;
++
+ 	return !ts->soc->set_cpu_therm_control ||
+ 	       !(soctherm_unready_groups(ts) & BIT(sg->id));
+ }
+@@ -661,6 +682,95 @@ defer:
+ 	return false;
+ }
+ 
++static bool soctherm_sensor_read(struct tegra_soctherm *ts,
++				 const struct tegra_tsensor *sensor, int *temp)
++{
++	void __iomem *base = ts->regs + sensor->base;
++	u32 config = readl(base + SENSOR_CONFIG0);
++	u32 raw = readl(base + SENSOR_STATUS0);
++	u32 val = readl(base + SENSOR_STATUS1);
++
++	if (!(readl(base + SENSOR_CONFIG1) & SENSOR_CONFIG1_TEMP_ENABLE) ||
++	    (config & (SENSOR_CONFIG0_STOP | SENSOR_CONFIG0_CPTR_OVER |
++		       SENSOR_CONFIG0_OVER | SENSOR_CONFIG0_TCALC_OVER)) ||
++	    !(raw & SENSOR_STATUS0_VALID_MASK) ||
++	    !(val & SENSOR_STATUS1_TEMP_VALID_MASK))
++		return false;
++
++	*temp = translate_temp(val & SENSOR_STATUS1_TEMP_MASK);
++	return true;
++}
++
++/*
++ * VALID stays set when a converter hangs. Only a change of the raw code
++ * proves a new conversion. Ignore a code that changes while it is read.
++ */
++static bool soctherm_sensor_moved(struct tegra_soctherm *ts, unsigned int i)
++{
++	void __iomem *reg = ts->regs + ts->soc->tsensors[i].base + SENSOR_STATUS0;
++	u32 raw = readl(reg);
++
++	if (raw != readl(reg) || !(raw & SENSOR_STATUS0_VALID_MASK))
++		return false;
++
++	/* VALID alone can come back with the old code. */
++	raw &= SENSOR_STATUS0_CAPTURE_MASK;
++	if (raw == ts->lp_capture[i])
++		return false;
++
++	ts->lp_capture[i] = raw;
++	return true;
++}
++
++/* Take the code to compare with. Never keep an older one instead. */
++static bool soctherm_sensor_baseline(struct tegra_soctherm *ts, unsigned int i)
++{
++	void __iomem *reg = ts->regs + ts->soc->tsensors[i].base + SENSOR_STATUS0;
++	unsigned int tries;
++
++	for (tries = 0; tries < 5; tries++) {
++		u32 raw = readl(reg);
++
++		if (raw == readl(reg)) {
++			ts->lp_capture[i] = raw & SENSOR_STATUS0_CAPTURE_MASK;
++			return true;
++		}
++	}
++
++	return false;
++}
++
++/*
++ * Hottest sensor outside of the G cluster. All of them have to work. Nouveau
++ * keeps the GPU rail on while it is loaded, so a GPU sensor without a sample
++ * is a fault. Without nouveau LP is not available.
++ */
++static int soctherm_lp_temp(struct tegra_soctherm *ts, int *out_temp)
++{
++	int temp = INT_MIN;
++	unsigned int i;
++
++	lockdep_assert_held(&ts->thermctl_lock);
++
++	if (readl(ts->regs + SENSOR_TEMP_SW_OVERRIDE) & SENSOR_TEMP_SW_OVERRIDE_EN)
++		return -ENODATA;
++
++	for (i = 0; i < ts->soc->num_tsensors; i++) {
++		const struct tegra_tsensor *sensor = &ts->soc->tsensors[i];
++		int val;
++
++		if (sensor->group->id == TEGRA124_SOCTHERM_SENSOR_CPU)
++			continue;
++
++		if (!soctherm_sensor_read(ts, sensor, &val))
++			return -ENODATA;
++		temp = max(temp, val);
++	}
++
++	*out_temp = temp;
++	return 0;
++}
++
+ static int tegra_thermctl_get_temp(struct thermal_zone_device *tz, int *out_temp)
+ {
+ 	struct tegra_thermctl_zone *zone = thermal_zone_device_priv(tz);
+@@ -672,6 +782,24 @@ static int tegra_thermctl_get_temp(struct thermal_zone_device *tz, int *out_temp
+ 	if (!soctherm_accessible(zone->ts) || zone->ts->tsensors_pending)
+ 		return -EAGAIN;
+ 
++	/* The LP CPU has no sensor. Use the estimate for a gated cluster. */
++	if (zone->ts->cpu_off && zone->sg->id == TEGRA124_SOCTHERM_SENSOR_CPU) {
++		if (soctherm_lp_temp(zone->ts, out_temp))
++			return -EAGAIN;
++
++		/*
++		 * Only the owner of the switch checks for new samples, and it
++		 * stops at TEGRA124_LP_LEAVE. Never hide a temperature above.
++		 */
++		if (*out_temp <= TEGRA124_LP_LEAVE &&
++		    ktime_ms_delta(ktime_get(), zone->ts->lp_progress) >
++		    2 * (TEGRA124_LP_CHECK_MS + TEGRA124_LP_STALE_MS))
++			return -EAGAIN;
++
++		*out_temp += zone->sg->pllx_hotspot_diff * 1000;
++		return 0;
++	}
++
+ 	/* A group can lose a channel even after a successful handoff. */
+ 	if (zone->ts->soc->set_cpu_therm_control)
+ 		zone->ts->missing_samples = soctherm_unready_groups(zone->ts);
+@@ -2650,6 +2778,7 @@ static int tegra_soctherm_probe(struct platform_device *pdev)
+ 	mutex_init(&tegra->thermctl_lock);
+ 	INIT_DELAYED_WORK(&tegra->l0_work, soctherm_l0_recheck);
+ 	dev_set_drvdata(&pdev->dev, tegra);
++	tegra->dev = &pdev->dev;
+ 
+ 	tegra->soc = soc;
+ 	if (soc->set_cpu_therm_pending)
+@@ -2788,6 +2917,10 @@ static int tegra_soctherm_probe(struct platform_device *pdev)
+ 
+ 	soctherm_debug_init(pdev);
+ 
++	if (soc->set_cpu_therm_control &&
++	    !WARN_ON(soc->num_tsensors > TEGRA124_NUM_TSENSORS))
++		smp_store_release(&lp_soctherm, tegra);
++
+ 	return 0;
+ }
+ 
+@@ -3314,6 +3447,7 @@ static int soctherm_suspend(struct device *dev)
+ {
+ 	struct tegra_soctherm *ts = dev_get_drvdata(dev);
+ 	int err, ret;
++	bool busy;
+ 
+ 	/* Do not release the CPUFreq fallback after a failed handoff. */
+ 	if (ts->throttle_held)
+@@ -3335,8 +3469,19 @@ static int soctherm_suspend(struct device *dev)
+ 		if (ts->edp_irq)
+ 			disable_irq(ts->edp_irq);
+ 
+-		guard(mutex)(&ts->thermctl_lock);
+-		ts->irqs_suspended = true;
++		scoped_guard(mutex, &ts->thermctl_lock) {
++			/* The cluster switch has to end first. */
++			busy = ts->lp_busy;
++			if (!busy)
++				ts->irqs_suspended = true;
++		}
++		if (busy) {
++			if (ts->edp_irq)
++				enable_irq(ts->edp_irq);
++			if (ts->thermal_irq)
++				enable_irq(ts->thermal_irq);
++			return -EBUSY;
++		}
+ 	}
+ 
+ 	/* CPUs can still execute in s2idle. Leave both clocks and trips live. */
+@@ -3404,6 +3549,278 @@ static int __maybe_unused soctherm_resume(struct device *dev)
+ 	return 0;
+ }
+ 
++static const struct tegra_tsensor_group *soctherm_cpu_group(struct tegra_soctherm *ts)
++{
++	unsigned int i;
++
++	for (i = 0; i < ts->soc->num_ttgs; i++)
++		if (ts->soc->ttgs[i]->id == TEGRA124_SOCTHERM_SENSOR_CPU)
++			break;
++
++	return ts->soc->ttgs[i];
++}
++
++static void soctherm_stop_cpu(struct tegra_soctherm *ts, bool stop)
++{
++	unsigned int i;
++
++	for (i = 0; i < ts->soc->num_tsensors; i++) {
++		const struct tegra_tsensor *sensor = &ts->soc->tsensors[i];
++		void __iomem *reg = ts->regs + sensor->base + SENSOR_CONFIG0;
++
++		if (sensor->group->id == TEGRA124_SOCTHERM_SENSOR_CPU)
++			writel((readl(reg) & ~SENSOR_CONFIG0_STOP) |
++			       (stop ? SENSOR_CONFIG0_STOP : 0), reg);
++	}
++}
++
++static bool soctherm_cpu_stopped(struct tegra_soctherm *ts)
++{
++	unsigned int i;
++
++	for (i = 0; i < ts->soc->num_tsensors; i++) {
++		const struct tegra_tsensor *sensor = &ts->soc->tsensors[i];
++
++		if (sensor->group->id == TEGRA124_SOCTHERM_SENSOR_CPU &&
++		    !(readl(ts->regs + sensor->base + SENSOR_CONFIG0) & SENSOR_CONFIG0_STOP))
++			return false;
++	}
++
++	return true;
++}
++
++/* Takes the zone locks, so do not hold thermctl_lock. */
++static bool soctherm_lp_verify(struct tegra_soctherm *ts)
++{
++	return soctherm_verify_restore(ts->dev) && soctherm_cpu_throttle_ready(ts);
++}
++
++/*
++ * Wait until every sensor in use has a new code, compared with the last call.
++ * The first call after a sensor hangs can still take its last code as new, the
++ * next one finds it.
++ * At a constant temperature equal codes are common. Looking only once per
++ * call would take a healthy sensor for a frozen one, so poll. Do not wait
++ * any longer once the temperature is above @limit.
++ */
++static int soctherm_lp_wait(struct tegra_soctherm *ts, int *temp, int limit)
++{
++	ktime_t end = ktime_add_ms(ktime_get(), TEGRA124_LP_STALE_MS);
++	unsigned long todo = 0;
++	unsigned int i;
++	int err;
++
++	for (i = 0; i < ts->soc->num_tsensors; i++)
++		if (ts->soc->tsensors[i].group->id != TEGRA124_SOCTHERM_SENSOR_CPU)
++			todo |= BIT(i);
++
++	for (;;) {
++		scoped_guard(mutex, &ts->thermctl_lock) {
++			for_each_set_bit(i, &todo, ts->soc->num_tsensors)
++				if (soctherm_sensor_moved(ts, i))
++					__clear_bit(i, &todo);
++			err = soctherm_lp_temp(ts, temp);
++			if (err || *temp > limit)
++				return err;
++			if (!todo) {
++				ts->lp_progress = ktime_get();
++				return 0;
++			}
++		}
++		if (ktime_after(ktime_get(), end))
++			return -ENODATA;
++		/* A conversion takes 41 ms and LP is slow. */
++		usleep_range(4000, 6000);
++	}
++}
++
++static int soctherm_lp_start(struct tegra_soctherm *ts, int *temp)
++{
++	unsigned int i;
++
++	if (!soctherm_lp_verify(ts))
++		return -EIO;
++
++	scoped_guard(mutex, &ts->thermctl_lock)
++		for (i = 0; i < ts->soc->num_tsensors; i++)
++			if (!soctherm_sensor_baseline(ts, i))
++				return -EIO;
++
++	return soctherm_lp_wait(ts, temp, TEGRA124_LP_ENTER_MAX);
++}
++
++/**
++ * tegra124_soctherm_cpu_off() - prepare for a loss of the G cluster rail
++ *
++ * Call it on the LP CPU, before the rail goes off. The CPU sensors are on
++ * that rail and can give false temperatures when it moves, so stop them.
++ * From here on the remaining sensors and their shutdown limits are in use.
++ * Only one caller may use this and the two functions below. They sleep and some
++ * take the zone locks, so do not call them from cpuidle or a thermal zone
++ * callback.
++ *
++ * Returns: 0 on success. -ERANGE if the chip is too warm to start. -EBUSY if
++ * the sensors are not available or already stopped by this function. Any other
++ * error if the remaining protection is not complete. After an error the CPU
++ * sensors stay in use.
++ */
++int tegra124_soctherm_cpu_off(void)
++{
++	struct tegra_soctherm *ts = smp_load_acquire(&lp_soctherm);
++	int temp, err;
++
++	if (!ts)
++		return -ENODEV;
++
++	scoped_guard(mutex, &ts->thermctl_lock) {
++		if (!soctherm_accessible(ts) || ts->tsensors_pending ||
++		    ts->throttle_held || ts->lp_busy)
++			return -EBUSY;
++		ts->lp_busy = true;
++	}
++
++	err = soctherm_lp_start(ts, &temp);
++
++	guard(mutex)(&ts->thermctl_lock);
++	if (!err && temp > TEGRA124_LP_ENTER_MAX)
++		err = -ERANGE;
++	if (!err && (soctherm_unready_groups(ts) & BIT(TEGRA124_SOCTHERM_SENSOR_CPU)))
++		err = -EIO;
++	if (err) {
++		ts->lp_busy = false;
++		return err;
++	}
++
++	ts->cpu_off = true;
++	soctherm_defer_l0(ts, soctherm_cpu_group(ts));
++	soctherm_stop_cpu(ts, true);
++	/* The rail may go off after this. Do not rely on a single read. */
++	if (soctherm_cpu_stopped(ts) && soctherm_cpu_stopped(ts))
++		return 0;
++
++	soctherm_stop_cpu(ts, false);
++	ts->cpu_off = false;
++	ts->lp_busy = false;
++	schedule_delayed_work(&ts->l0_work, 0);
++	return -EIO;
++}
++
++/**
++ * tegra124_soctherm_lp_check() - check that the LP CPU can go on
++ *
++ * Call it at least every TEGRA124_LP_CHECK_MS between tegra124_soctherm_cpu_off()
++ * and tegra124_soctherm_cpu_on(), counted from the return of the last call. It
++ * sleeps until all sensors have delivered, for TEGRA124_LP_STALE_MS at most.
++ *
++ * Returns: 0 if the LP CPU can go on. -ERANGE if the chip is too warm.
++ * -ENODATA if the sensors do not deliver. Return to G on any error.
++ */
++int tegra124_soctherm_lp_check(void)
++{
++	struct tegra_soctherm *ts = smp_load_acquire(&lp_soctherm);
++	int temp, err;
++
++	if (!ts)
++		return -ENODEV;
++
++	scoped_guard(mutex, &ts->thermctl_lock)
++		if (!ts->cpu_off)
++			return -EINVAL;
++
++	err = soctherm_lp_wait(ts, &temp, TEGRA124_LP_LEAVE);
++	if (err)
++		return err;
++
++	return temp > TEGRA124_LP_LEAVE ? -ERANGE : 0;
++}
++
++/* One new conversion does not vouch for the other three sensors. */
++static int soctherm_wait_cpu(struct tegra_soctherm *ts)
++{
++	ktime_t end = ktime_add_ms(ktime_get(), TEGRA124_LP_STALE_MS);
++	unsigned long todo = 0;
++	unsigned int i;
++	int temp;
++
++	for (i = 0; i < ts->soc->num_tsensors; i++)
++		if (ts->soc->tsensors[i].group->id == TEGRA124_SOCTHERM_SENSOR_CPU)
++			todo |= BIT(i);
++
++	scoped_guard(mutex, &ts->thermctl_lock)
++		soctherm_stop_cpu(ts, false);
++
++	/*
++	 * The startup margin of soctherm_capture_baseline(). A code that changes
++	 * within it can be a leftover of the power up, so compare from here.
++	 */
++	usleep_range(1000, 2000);
++	scoped_guard(mutex, &ts->thermctl_lock)
++		for_each_set_bit(i, &todo, ts->soc->num_tsensors)
++			if (!soctherm_sensor_baseline(ts, i))
++				return -EIO;
++
++	for (;;) {
++		scoped_guard(mutex, &ts->thermctl_lock) {
++			for_each_set_bit(i, &todo, ts->soc->num_tsensors)
++				if (soctherm_sensor_read(ts, &ts->soc->tsensors[i], &temp) &&
++				    soctherm_sensor_moved(ts, i))
++					__clear_bit(i, &todo);
++			if (!todo && !(soctherm_unready_groups(ts) &
++				       BIT(TEGRA124_SOCTHERM_SENSOR_CPU)))
++				return 0;
++		}
++		if (ktime_after(ktime_get(), end))
++			return -ETIMEDOUT;
++		usleep_range(500, 1000);
++	}
++}
++
++/**
++ * tegra124_soctherm_cpu_on() - use the CPU sensors again
++ *
++ * Call it with the G cluster rail on and stable, before G leaves its lowest
++ * rate.
++ *
++ * Returns: 0 if every CPU sensor has delivered a new sample and the limits
++ * are intact. -EAGAIN if the CPU sensors do not deliver. They are stopped
++ * again then. Stay at the lowest rate, call tegra124_soctherm_lp_check() and
++ * retry. System sleep is refused until this ends, and only a restart helps if
++ * the CPU sensors never come back. -EIO if the CPU sensors are in use again,
++ * but a sensor setting, a limit or the hardware throttling is not in order. Do
++ * not raise the rate of G or start LP again then. New samples of the other
++ * sensors are not checked here. One call can take longer than
++ * TEGRA124_LP_CHECK_MS.
++ */
++int tegra124_soctherm_cpu_on(void)
++{
++	struct tegra_soctherm *ts = smp_load_acquire(&lp_soctherm);
++	int err;
++
++	if (!ts)
++		return -ENODEV;
++
++	scoped_guard(mutex, &ts->thermctl_lock)
++		if (!ts->cpu_off)
++			return -EINVAL;
++
++	err = soctherm_wait_cpu(ts);
++	scoped_guard(mutex, &ts->thermctl_lock) {
++		if (err) {
++			soctherm_stop_cpu(ts, true);
++			return -EAGAIN;
++		}
++		ts->cpu_off = false;
++	}
++
++	/* A fault elsewhere is no reason to run G without the CPU sensors. */
++	err = soctherm_lp_verify(ts) ? 0 : -EIO;
++
++	guard(mutex)(&ts->thermctl_lock);
++	ts->lp_busy = false;
++	schedule_delayed_work(&ts->l0_work, 0);
++	return err;
++}
++
+ /* CPUFreq switches to PLLP in suspend and back to DFLL in resume. */
+ static bool soctherm_late_pm(struct device *dev)
+ {
+@@ -3445,6 +3862,8 @@ static struct platform_driver tegra_soctherm_driver = {
+ 		.name = "tegra_soctherm",
+ 		.pm = &tegra_soctherm_pm,
+ 		.of_match_table = tegra_soctherm_of_match,
++		/* remove() cannot refuse while the LP CPU depends on us. */
++		.suppress_bind_attrs = true,
+ 	},
+ };
+ module_platform_driver(tegra_soctherm_driver);
+diff --git a/include/soc/tegra/thermal.h b/include/soc/tegra/thermal.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..d0611c36fe6435d35dde7d8ee081c04e688a54d5
+--- /dev/null
++++ b/include/soc/tegra/thermal.h
+@@ -0,0 +1,18 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __SOC_TEGRA_THERMAL_H__
++#define __SOC_TEGRA_THERMAL_H__
++
++#include <linux/units.h>
++
++/* Limits on the hottest sensor outside of the G cluster, in millicelsius. */
++#define TEGRA124_LP_ENTER_MAX	(60 * MILLI)
++#define TEGRA124_LP_LEAVE	(70 * MILLI)
++
++#define TEGRA124_LP_CHECK_MS	250
++#define TEGRA124_LP_STALE_MS	500
++
++int tegra124_soctherm_cpu_off(void);
++int tegra124_soctherm_lp_check(void);
++int tegra124_soctherm_cpu_on(void);
++
++#endif /* __SOC_TEGRA_THERMAL_H__ */
