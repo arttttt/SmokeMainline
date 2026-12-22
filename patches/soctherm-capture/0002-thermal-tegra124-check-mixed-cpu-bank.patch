@@ -1,0 +1,110 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] thermal: tegra124: Require progress from retained CPU captures
+
+A cold channel becoming valid must not hide a stopped set of retained
+CPU captures. Accept first validity for a fully cold bank. Otherwise
+wait for a change on one of the previously valid channels. Use both
+initial reads when deciding whether to apply the startup margin.
+
+Assisted-by: LLM
+---
+diff --git a/drivers/thermal/tegra/soctherm.c b/drivers/thermal/tegra/soctherm.c
+index b6b1edf..e0adf8f 100644
+--- a/drivers/thermal/tegra/soctherm.c
++++ b/drivers/thermal/tegra/soctherm.c
+@@ -477,11 +477,11 @@ static int translate_temp(u16 val)
+  */
+ static u32 soctherm_unready_groups(struct tegra_soctherm *ts)
+ {
+ 	bool check_cpu = ts->cpu_capture_pending &&
+ 			 !ktime_before(ktime_get(), ts->cpu_capture_after);
+-	bool changed = false;
++	bool changed = false, retained = false, newly_valid = false;
+ 	unsigned int i, cpu = 0;
+ 	u32 missing = 0;
+ 
+ 	for (i = 0; i < ts->soc->num_tsensors; i++) {
+ 		const struct tegra_tsensor *sensor = &ts->soc->tsensors[i];
+@@ -489,20 +489,24 @@ static u32 soctherm_unready_groups(struct tegra_soctherm *ts)
+ 		u32 raw = readl(base + SENSOR_STATUS0);
+ 
+ 		if (check_cpu && sensor->group->id == TEGRA124_SOCTHERM_SENSOR_CPU &&
+ 		    cpu < ARRAY_SIZE(ts->cpu_capture)) {
+ 			u32 mask = SENSOR_STATUS0_VALID_MASK | SENSOR_STATUS0_CAPTURE_MASK;
++			u32 before = ts->cpu_capture[cpu++];
+ 
+-			/* A single false capture must not qualify a retained bank. */
+-			if ((raw & mask) != ts->cpu_capture[cpu]) {
++			if (before & SENSOR_STATUS0_VALID_MASK)
++				retained = true;
++			if ((raw & mask) != before) {
+ 				u32 next = readl(base + SENSOR_STATUS0);
+ 
+-				if ((next & SENSOR_STATUS0_VALID_MASK) &&
+-				    (next & mask) != ts->cpu_capture[cpu])
+-					changed = true;
++				if ((next & SENSOR_STATUS0_VALID_MASK) && (next & mask) != before) {
++					if (before & SENSOR_STATUS0_VALID_MASK)
++						changed = true;
++					else
++						newly_valid = true;
++				}
+ 			}
+-			cpu++;
+ 		}
+ 
+ 		if (!(raw & SENSOR_STATUS0_VALID_MASK) ||
+ 		    !(readl(base + SENSOR_STATUS1) & SENSOR_STATUS1_TEMP_VALID_MASK) ||
+ 		    (readl(base + SENSOR_CONFIG0) & (SENSOR_CONFIG0_CPTR_OVER |
+@@ -511,11 +515,13 @@ static u32 soctherm_unready_groups(struct tegra_soctherm *ts)
+ 			missing |= BIT(sensor->group->id);
+ 	}
+ 
+ 	/* Keep an unconfirmed CPU group unavailable on the retry path too. */
+ 	if (ts->cpu_capture_pending) {
+-		if (changed && !(missing & BIT(TEGRA124_SOCTHERM_SENSOR_CPU)))
++		/* A newly live sibling cannot qualify a retained CPU bank. */
++		if ((retained ? changed : newly_valid) &&
++		    !(missing & BIT(TEGRA124_SOCTHERM_SENSOR_CPU)))
+ 			ts->cpu_capture_pending = false;
+ 		else
+ 			missing |= BIT(TEGRA124_SOCTHERM_SENSOR_CPU);
+ 	}
+ 
+@@ -2458,31 +2464,33 @@ static void soctherm_enable_tsensors(struct tegra_soctherm *ts)
+ 
+ /*
+  * LP1 and cancelled suspend can retain all VALID bits. Snapshot the
+  * four Tegra124 CPU captures after the last enable. A change in one
+  * raw code shows progress, not a common timestamp for every channel.
+- * A newly valid capture also counts after LP0.
++ * A newly valid capture suffices only for a fully cold CPU bank.
+  */
+ static void soctherm_capture_baseline(struct tegra_soctherm *ts)
+ {
+ 	unsigned int i, cpu = 0;
+ 	bool retained = false;
+ 
+ 	for (i = 0; i < ts->soc->num_tsensors; i++) {
+ 		const struct tegra_tsensor *sensor = &ts->soc->tsensors[i];
+ 		void __iomem *base = ts->regs + sensor->base;
+ 		u32 raw = readl(base + SENSOR_STATUS0);
++		u32 again = readl(base + SENSOR_STATUS0);
+ 
+-		if ((raw & SENSOR_STATUS0_VALID_MASK) ||
++		if (((raw | again) & SENSOR_STATUS0_VALID_MASK) ||
++		    (readl(base + SENSOR_STATUS1) & SENSOR_STATUS1_TEMP_VALID_MASK) ||
+ 		    (readl(base + SENSOR_STATUS1) & SENSOR_STATUS1_TEMP_VALID_MASK))
+ 			retained = true;
+ 		if (sensor->group->id == TEGRA124_SOCTHERM_SENSOR_CPU &&
+ 		    cpu < ARRAY_SIZE(ts->cpu_capture)) {
+ 			u32 mask = SENSOR_STATUS0_VALID_MASK | SENSOR_STATUS0_CAPTURE_MASK;
+ 
+ 			/* Resolve a torn or transient first sample before comparing. */
+-			if ((raw ^ readl(base + SENSOR_STATUS0)) & mask)
++			if ((raw ^ again) & mask)
+ 				raw = readl(base + SENSOR_STATUS0);
+ 			ts->cpu_capture[cpu++] = raw & mask;
+ 		}
+ 	}
+ 
