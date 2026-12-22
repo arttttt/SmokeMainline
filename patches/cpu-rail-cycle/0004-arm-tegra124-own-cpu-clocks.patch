@@ -1,0 +1,372 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] ARM: tegra124: Own the CPU clocks during a cluster switch
+
+LP can only start from a clock that runs on both sides of the switch.
+Add the steps that move G to PLLP_OUT4 at 102 MHz, prepare the RUN source
+of LP and undo both. Nothing calls them yet.
+
+The clock driver only changes the source of the state a cluster is in.
+The LP policy stays in IDLE, even while LP executes. Set the RUN source
+too, so that both states agree, and check them, the divider and PLLP_OUT4
+in the registers.
+
+Exclusive references keep the rates and the parents as they are. Hold the
+former parent of G as well, with a handle of our own, as it would lose its
+protection and its enable count once G has moved. If G does not return,
+the caller can retry from the common clock. If LP does not, G is released
+and LP is not used again.
+
+Assisted-by: LLM
+---
+ arch/arm/mach-tegra/Makefile        |   2 +-
+ arch/arm/mach-tegra/cclk-tegra124.c | 309 ++++++++++++++++++++++++++++++++++++
+ arch/arm/mach-tegra/cclk-tegra124.h |  13 ++
+ 3 files changed, 323 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm/mach-tegra/Makefile b/arch/arm/mach-tegra/Makefile
+index ee2732713c49524e32143f6d37d7711960d5d679..05ef3e2b0f2696d27c7b9abca7fbbbeb598b3b51 100644
+--- a/arch/arm/mach-tegra/Makefile
++++ b/arch/arm/mach-tegra/Makefile
+@@ -16,7 +16,7 @@ obj-$(CONFIG_HOTPLUG_CPU)               += hotplug.o
+ obj-$(CONFIG_ARCH_TEGRA_114_SOC)	+= pm-tegra30.o
+ obj-$(CONFIG_ARCH_TEGRA_124_SOC)	+= pm-tegra30.o
+ 
+-obj-$(CONFIG_ARCH_TEGRA_124_SOC)	+= crail-tegra124.o
++obj-$(CONFIG_ARCH_TEGRA_124_SOC)	+= cclk-tegra124.o crail-tegra124.o
+ 
+ ifdef CONFIG_ARCH_TEGRA_124_SOC
+ obj-$(CONFIG_PM_SLEEP)			+= wb0.o
+diff --git a/arch/arm/mach-tegra/cclk-tegra124.c b/arch/arm/mach-tegra/cclk-tegra124.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..db2454d813892d2aa7cbc379647f1590b1130fba
+--- /dev/null
++++ b/arch/arm/mach-tegra/cclk-tegra124.c
+@@ -0,0 +1,309 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * CPU clocks for a Tegra124 cluster switch
++ *
++ * Both clusters run from PLLP_OUT4 at 102 MHz around the switch. PLLP itself
++ * is 408 MHz, which can exceed a thermal limit that is active on G, and PLLX
++ * and the DFLL are not usable on both sides. Besides the CPU clocks only SCLK
++ * could use PLLP_OUT4, and the clock tree puts it on PLLP_OUT2.
++ *
++ * Exclusive references keep everybody else from changing the rate or the
++ * parent of both CPU clocks, of PLLP_OUT4 and of the clock G came from. Such a
++ * request fails with -EBUSY, except clk_set_rate() on a CPU clock. That one
++ * finds its parent fixed, rounds to the present rate and reports success. So
++ * CPUFreq has to be stopped before and must not trust its last rate.
++ */
++
++#include <linux/bitfield.h>
++#include <linux/clk.h>
++#include <linux/clk-provider.h>
++#include <linux/clk/tegra.h>
++#include <linux/clkdev.h>
++#include <linux/delay.h>
++#include <linux/err.h>
++#include <linux/io.h>
++#include <linux/kernel.h>
++#include <linux/string.h>
++
++#include <soc/tegra/cpuidle.h>
++
++#include <asm/cputype.h>
++
++#include "cclk-tegra124.h"
++#include "iomap.h"
++
++#define CAR(x)			(IO_ADDRESS(TEGRA_CLK_RESET_BASE) + (x))
++#define CAR_PLLP_OUTB		0x0a8
++#define  PLLP_OUT4_MASK		0xff070000
++#define  PLLP_OUT4_102MHZ	0x06070000	/* 408 MHz / 4, on, not in reset */
++#define CAR_PLLP_MISC		0x0ac
++#define  PLLP_OUT4_DIV_BYP	BIT(27)		/* 408 MHz whatever the divider says */
++#define CAR_CLK_OUT_ENB_V	0x360
++#define  CAR_V_CPUS		GENMASK(1, 0)	/* CPUG and CPULP */
++#define CAR_CCLKG_POLICY	0x368
++#define CAR_CCLKLP_POLICY	0x370
++#define CAR_CCLKLP_DIVIDER	0x374
++#define  CCLK_STATE		GENMASK(31, 28)
++#define  CCLK_STATE_IDLE	1
++#define  CCLK_STATE_RUN		2
++#define  CCLK_RUN_SOURCE	GENMASK(7, 4)
++#define  CCLK_IDLE_SOURCE	GENMASK(3, 0)
++#define  CCLK_PLLP_OUT4		5
++#define  CCLKLP_UNUSED		FIELD_PREP(CCLK_STATE, CCLK_STATE_IDLE)	/* on clk_m */
++
++#define BRIDGE_RATE		102000000
++
++enum { CCLK_G, CCLK_LP, CCLK_BRIDGE, CCLK_NUM };
++
++static const char * const cclk_name[CCLK_NUM] = { "cclk_g", "cclk_lp", "pll_p_out4" };
++
++/* One switch at a time. Kept for good if the LP clock does not come back. */
++static unsigned long cclk_owned;
++static struct clk *cclk[CCLK_NUM];
++static struct clk *cclk_g_parent, *cclk_lp_parent;
++static u32 cclk_g_policy, cclk_lp_policy;
++static bool cclk_g_moved;
++
++static bool cclk_on_g(void)
++{
++	return MPIDR_AFFINITY_LEVEL(read_cpuid_mpidr(), 1) == 0;
++}
++
++static bool cclk_bridge_ok(void)
++{
++	return (readl(CAR(CAR_PLLP_OUTB)) & PLLP_OUT4_MASK) == PLLP_OUT4_102MHZ &&
++	       !(readl(CAR(CAR_PLLP_MISC)) & PLLP_OUT4_DIV_BYP);
++}
++
++/**
++ * tegra124_cclk_ready() - can the CPU run on either cluster now
++ *
++ * Read the hardware, not the clock tree. Safe with interrupts disabled. Only
++ * true between tegra124_cclk_enter() and tegra124_cclk_leave().
++ */
++bool tegra124_cclk_ready(void)
++{
++	u32 g = readl(CAR(CAR_CCLKG_POLICY));
++	u32 lp = readl(CAR(CAR_CCLKLP_POLICY));
++
++	return cclk_g_moved && cclk_bridge_ok() &&
++	       (readl(CAR(CAR_CLK_OUT_ENB_V)) & CAR_V_CPUS) == CAR_V_CPUS &&
++	       FIELD_GET(CCLK_STATE, g) == CCLK_STATE_RUN &&
++	       FIELD_GET(CCLK_RUN_SOURCE, g) == CCLK_PLLP_OUT4 &&
++	       FIELD_GET(CCLK_RUN_SOURCE, lp) == CCLK_PLLP_OUT4 &&
++	       FIELD_GET(CCLK_IDLE_SOURCE, lp) == CCLK_PLLP_OUT4 &&
++	       !readl(CAR(CAR_CCLKLP_DIVIDER));
++}
++
++static void cclk_put_one(struct clk **clk, bool enabled)
++{
++	if (!IS_ERR_OR_NULL(*clk)) {
++		if (enabled)
++			clk_disable_unprepare(*clk);
++		clk_rate_exclusive_put(*clk);
++		clk_put(*clk);
++	}
++	*clk = NULL;
++}
++
++/* G is on its former clock again and does not depend on the rest. */
++static void cclk_release_g(void)
++{
++	cclk_put_one(&cclk[CCLK_G], false);
++	cclk_put_one(&cclk_g_parent, true);
++}
++
++static void cclk_release_lp(bool enabled)
++{
++	cclk_put_one(&cclk[CCLK_LP], enabled);
++	cclk_put_one(&cclk[CCLK_BRIDGE], enabled);
++	clear_bit_unlock(0, &cclk_owned);
++}
++
++/*
++ * A handle of our own. The one from clk_get_parent() is shared, and whoever
++ * holds it can change a rate in spite of the exclusive reference.
++ */
++static struct clk *cclk_get_g_parent(void)
++{
++	struct clk *parent = clk_get_parent(cclk[CCLK_G]);
++	int ret;
++
++	if (!parent)
++		return ERR_PTR(-EINVAL);
++	parent = clk_hw_get_clk(__clk_get_hw(parent), "cclk_g_parent");
++	if (IS_ERR(parent))
++		return parent;
++	ret = clk_prepare_enable(parent);
++	if (ret) {
++		clk_put(parent);
++		return ERR_PTR(ret);
++	}
++	clk_rate_exclusive_get(parent);
++
++	return parent;
++}
++
++/* The clock driver restores the source of the present state, which is IDLE. */
++static int cclk_restore_lp(void)
++{
++	u32 v = readl(CAR(CAR_CCLKLP_POLICY));
++
++	if (FIELD_GET(CCLK_STATE, v) != CCLK_STATE_IDLE)
++		return -EIO;
++	v &= ~CCLK_RUN_SOURCE;
++	writel(v | (cclk_lp_policy & CCLK_RUN_SOURCE), CAR(CAR_CCLKLP_POLICY));
++	if (clk_set_parent(cclk[CCLK_LP], cclk_lp_parent) ||
++	    readl(CAR(CAR_CCLKLP_POLICY)) != cclk_lp_policy)
++		return -EIO;
++
++	return 0;
++}
++
++/**
++ * tegra124_cclk_get() - own the CPU clocks and prepare the one of LP
++ *
++ * Call on G while it runs from the DFLL. The G clock is not touched yet, and
++ * after an error CPUFreq can go on as before.
++ */
++int tegra124_cclk_get(void)
++{
++	unsigned int i;
++	int ret;
++	u32 v;
++
++	might_sleep();
++	if (test_and_set_bit_lock(0, &cclk_owned))
++		return -EBUSY;
++
++	for (i = 0; i < CCLK_NUM; i++) {
++		cclk[i] = clk_get_sys(NULL, cclk_name[i]);
++		if (IS_ERR(cclk[i])) {
++			ret = PTR_ERR(cclk[i]);
++			goto release;
++		}
++		clk_rate_exclusive_get(cclk[i]);
++	}
++	/* As a parent it is protected and enabled only until G moves. */
++	cclk_g_parent = cclk_get_g_parent();
++	if (IS_ERR(cclk_g_parent)) {
++		ret = PTR_ERR(cclk_g_parent);
++		goto release;
++	}
++
++	cclk_lp_parent = clk_get_parent(cclk[CCLK_LP]);
++	cclk_g_policy = readl(CAR(CAR_CCLKG_POLICY));
++	cclk_lp_policy = readl(CAR(CAR_CCLKLP_POLICY));
++	ret = -EINVAL;
++	if (!cclk_on_g() || !cclk_lp_parent ||
++	    clk_get_rate(cclk[CCLK_BRIDGE]) != BRIDGE_RATE ||
++	    !tegra124_cclkg_source_matches(true) ||
++	    cclk_lp_policy != CCLKLP_UNUSED ||
++	    readl(CAR(CAR_CCLKLP_DIVIDER)))
++		goto release;
++
++	ret = clk_prepare_enable(cclk[CCLK_BRIDGE]);
++	if (ret)
++		goto release;
++	ret = clk_prepare_enable(cclk[CCLK_LP]);
++	if (ret) {
++		clk_disable_unprepare(cclk[CCLK_BRIDGE]);
++		goto release;
++	}
++
++	/*
++	 * This sets the source of the IDLE state, and LP stays in that state
++	 * even while it executes. Set RUN as well, so that the state does not
++	 * matter.
++	 */
++	ret = clk_set_parent(cclk[CCLK_LP], cclk[CCLK_BRIDGE]);
++	if (!ret) {
++		v = readl(CAR(CAR_CCLKLP_POLICY)) & ~CCLK_RUN_SOURCE;
++		writel(v | FIELD_PREP(CCLK_RUN_SOURCE, CCLK_PLLP_OUT4),
++		       CAR(CAR_CCLKLP_POLICY));
++		udelay(2);
++		v = readl(CAR(CAR_CCLKLP_POLICY));
++		if (FIELD_GET(CCLK_RUN_SOURCE, v) == CCLK_PLLP_OUT4 &&
++		    FIELD_GET(CCLK_IDLE_SOURCE, v) == CCLK_PLLP_OUT4 &&
++		    cclk_bridge_ok() && clk_get_rate(cclk[CCLK_LP]) == BRIDGE_RATE)
++			return 0;
++		ret = -EIO;
++	}
++
++	return tegra124_cclk_put() ?: ret;
++
++release:
++	cclk_release_g();
++	cclk_release_lp(false);
++	return ret;
++}
++
++/**
++ * tegra124_cclk_enter() - move G to the common clock
++ *
++ * If this fails G is on its former clock again, or else tegra124_cclk_leave()
++ * has to be called until it succeeds.
++ */
++int tegra124_cclk_enter(void)
++{
++	int ret;
++
++	if (!cclk[CCLK_G] || cclk_g_moved || !cclk_on_g())
++		return -EBUSY;
++	cclk_g_moved = true;
++	ret = clk_set_parent(cclk[CCLK_G], cclk[CCLK_BRIDGE]);
++	if (!ret && tegra124_cclk_ready())
++		return 0;
++
++	return tegra124_cclk_leave() ?: ret ?: -EIO;
++}
++
++/**
++ * tegra124_cclk_leave() - move G back to the clock it had before
++ *
++ * Call on G once that clock runs again and thermal protection allows its rate.
++ * On failure the CPU stays on the common clock and the call can be repeated.
++ */
++int tegra124_cclk_leave(void)
++{
++	int ret;
++
++	if (!cclk_on_g())
++		return -EBUSY;
++	if (!cclk_g_moved)
++		return 0;
++	if (tegra124_dfll_is_stopped())
++		return -EBUSY;
++	ret = clk_set_parent(cclk[CCLK_G], cclk_g_parent);
++	if (ret)
++		return ret;
++	/* Read twice, this is the clock the CPU runs from. */
++	if (readl(CAR(CAR_CCLKG_POLICY)) != cclk_g_policy ||
++	    readl(CAR(CAR_CCLKG_POLICY)) != cclk_g_policy) {
++		/* Or the next attempt finds the parent set and writes nothing. */
++		clk_set_parent(cclk[CCLK_G], cclk[CCLK_BRIDGE]);
++		return -EIO;
++	}
++	cclk_g_moved = false;
++
++	return 0;
++}
++
++/**
++ * tegra124_cclk_put() - give the CPU clocks back
++ *
++ * Refused while a CPU still depends on the common clock. After any other error
++ * G is free again, but the LP clock did not return to its former state. It then
++ * stays owned until reboot, so that nobody builds on it.
++ */
++int tegra124_cclk_put(void)
++{
++	if (!cclk[CCLK_G] || !cclk_on_g() || cclk_g_moved)
++		return -EBUSY;
++	cclk_release_g();
++	if (cclk_restore_lp())
++		return -EIO;
++	cclk_release_lp(true);
++
++	return 0;
++}
+diff --git a/arch/arm/mach-tegra/cclk-tegra124.h b/arch/arm/mach-tegra/cclk-tegra124.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..6c949b50c46e1b23ee001735669740fa5be1ebeb
+--- /dev/null
++++ b/arch/arm/mach-tegra/cclk-tegra124.h
+@@ -0,0 +1,13 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __MACH_TEGRA_CCLK_TEGRA124_H
++#define __MACH_TEGRA_CCLK_TEGRA124_H
++
++#include <linux/types.h>
++
++int tegra124_cclk_get(void);
++int tegra124_cclk_enter(void);
++bool tegra124_cclk_ready(void);
++int tegra124_cclk_leave(void);
++int tegra124_cclk_put(void);
++
++#endif

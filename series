@@ -256,3 +256,4 @@ patches/watchdog-handoff/0002-arm-mocha-bound-watchdog-handoff.patch
 patches/cpu-rail-cycle/0001-soc-tegra124-pmc-crail-lock.patch
 patches/cpu-rail-cycle/0002-arm-tegra124-crail-cycle.patch
 patches/cpu-rail-cycle/0003-clk-tegra124-stop-dfll-for-rail-cycle.patch
+patches/cpu-rail-cycle/0004-arm-tegra124-own-cpu-clocks.patch
