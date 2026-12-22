@@ -1,0 +1,116 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] thermal: tegra: Apply the stricter request to shared shutdown fields
+
+GPU and memory have independent critical trips but use the same
+temperature field. A write to one zone can silently raise the limit of
+the other. Resume also used to give the last registered group priority.
+
+Serialize requested temperatures with the register update. Use the
+lower of the requests for groups sharing a field, without nesting zone
+locks in the sysfs callback. Recompute the expected field from the
+thermal zones on resume, independently of the order of writes.
+
+Assisted-by: LLM
+---
+diff --git a/drivers/thermal/tegra/soctherm.c b/drivers/thermal/tegra/soctherm.c
+index 1b5b496..02ea466 100644
+--- a/drivers/thermal/tegra/soctherm.c
++++ b/drivers/thermal/tegra/soctherm.c
+@@ -357,10 +357,13 @@ struct tegra_soctherm {
+ 	u32 cpu_capture[4];
+ 	bool cpu_capture_pending;
+ 	ktime_t cpu_capture_after;
+ 	/* Groups with a hardware cooling device at initial setup. */
+ 	u32 bound_hot;
++	/* Per-zone requests, serialized with the shared THERMTRIP register. */
++	int trip_request[TEGRA124_SOCTHERM_SENSOR_NUM];
++	u32 trip_valid;
+ 
+ 	u32 *calib;
+ 	struct thermal_zone_device **thermctl_tzs;
+ 	struct tegra_soctherm_soc *soc;
+ 
+@@ -722,10 +725,27 @@ static int thermtrip_program(struct device *dev,
+ 	u32 r;
+ 
+ 	if (!sg || !sg->thermtrip_threshold_mask)
+ 		return -EINVAL;
+ 
++	lockdep_assert_held(&ts->thermctl_lock);
++
++	/*
++	 * GPU and memory have separate enables but one threshold. Remember
++	 * each request before applying the stricter limit. The sysfs caller
++	 * already holds one zone lock and has not committed its new trip yet.
++	 * Never take the peer zone lock here.
++	 */
++	ts->trip_request[sg->id] = trip_temp;
++	ts->trip_valid |= BIT(sg->id);
++	for (unsigned int i = 0; i < ts->soc->num_ttgs; i++) {
++		const struct tegra_tsensor_group *peer = ts->soc->ttgs[i];
++
++		if (peer->thermtrip_threshold_mask == sg->thermtrip_threshold_mask &&
++		    (ts->trip_valid & BIT(peer->id)))
++			trip_temp = min(trip_temp, ts->trip_request[peer->id]);
++	}
+ 	temp = enforce_temp_range(dev, trip_temp) / ts->soc->thresh_grain;
+ 
+ 	r = readl(ts->regs + THERMCTL_THERMTRIP_CTL);
+ 	r = REG_SET_MASK(r, sg->thermtrip_threshold_mask, temp);
+ 	r = REG_SET_MASK(r, sg->thermtrip_enable_mask, 1);
+@@ -843,11 +863,11 @@ static int tegra_thermctl_set_trip_temp(struct thermal_zone_device *tz,
+ 		 */
+ 		if (min_low_temp != tsensor_group_thermtrip_get(ts, sg->id))
+ 			return 0;
+ 
+ 		guard(mutex)(&ts->thermctl_lock);
+-		if (!soctherm_accessible(ts))
++		if (!soctherm_accessible(ts) || !(ts->trip_valid & BIT(sg->id)))
+ 			return -EAGAIN;
+ 
+ 		return thermtrip_program(dev, sg, temp);
+ 
+ 	} else if (trip->type == THERMAL_TRIP_HOT) {
+@@ -1026,17 +1046,18 @@ static int tegra_soctherm_set_hwtrips(struct device *dev,
+ 	const struct thermal_trip *hot_trip;
+ 	struct soctherm_throt_cfg *stc;
+ 	int temperature, ret;
+ 
+ 	temperature = soctherm_trip_temp(ts, sg, tz);
+-	ret = thermtrip_program(dev, sg, temperature);
++	scoped_guard(mutex, &ts->thermctl_lock)
++		ret = thermtrip_program(dev, sg, temperature);
+ 	if (ret) {
+ 		dev_err(dev, "thermtrip: %s: error during enable\n", sg->name);
+ 		return ret;
+ 	}
+ 
+-	dev_info(dev, "thermtrip: will shut down when %s reaches %d mC\n",
++	dev_info(dev, "thermtrip: %s requests shutdown at %d mC\n",
+ 		 sg->name, temperature);
+ 
+ 	hot_trip = get_hot_trip(tz);
+ 	if (!hot_trip) {
+ 		dev_info(dev, "throttrip: %s: missing hot temperature\n",
+@@ -3000,12 +3021,20 @@ static bool soctherm_verify_restore(struct device *dev)
+ 			val = REG_SET_MASK(0, sg->pllx_hotspot_mask, sg->pllx_hotspot_diff);
+ 			if (!soctherm_matches(dev, SENSOR_HOTSPOT_OFF, sg->pllx_hotspot_mask, val))
+ 				return false;
+ 		}
+ 
+-		/* Replay the programming order: GPU and MEM share one threshold. */
++		/* Recompute the shared limit independently of the write order. */
+ 		temp = soctherm_trip_temp(ts, sg, tz);
++		for (unsigned int j = 0; j < soc->num_ttgs; j++) {
++			const struct tegra_tsensor_group *peer = soc->ttgs[j];
++
++			if (peer != sg && peer->thermtrip_threshold_mask ==
++			    sg->thermtrip_threshold_mask)
++				temp = min(temp, soctherm_trip_temp(ts, peer,
++							ts->thermctl_tzs[peer->id]));
++		}
+ 		temp = enforce_temp_range(dev, temp) / soc->thresh_grain;
+ 		mask |= sg->thermtrip_threshold_mask | sg->thermtrip_enable_mask |
+ 			sg->thermtrip_any_en_mask;
+ 		trip = REG_SET_MASK(trip, sg->thermtrip_threshold_mask, temp);
+ 		trip |= sg->thermtrip_enable_mask;
