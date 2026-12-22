@@ -1,0 +1,34 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] thermal: tegra124: Reject inactive converters in live checks
+
+Configuration readback verifies STOP and TEMP_ENABLE once, but the
+subsequent group checks also run independently, including when
+rearming level zero. Do not accept retained valid status from a
+stopped or disabled converter. Reject software override before
+committing CPU capture progress. Preserve checks on the remaining
+groups when a single channel is unavailable.
+
+Assisted-by: LLM
+---
+diff --git a/drivers/thermal/tegra/soctherm.c b/drivers/thermal/tegra/soctherm.c
+--- a/drivers/thermal/tegra/soctherm.c
++++ b/drivers/thermal/tegra/soctherm.c
+@@ -512,11 +512,17 @@
+ 
+ 		if (!(raw & SENSOR_STATUS0_VALID_MASK) ||
+ 		    !(readl(base + SENSOR_STATUS1) & SENSOR_STATUS1_TEMP_VALID_MASK) ||
+-		    (readl(base + SENSOR_CONFIG0) & (SENSOR_CONFIG0_CPTR_OVER |
++		    !(readl(base + SENSOR_CONFIG1) & SENSOR_CONFIG1_TEMP_ENABLE) ||
++		    (readl(base + SENSOR_CONFIG0) & (SENSOR_CONFIG0_STOP |
++						    SENSOR_CONFIG0_CPTR_OVER |
+ 						    SENSOR_CONFIG0_OVER |
+ 						    SENSOR_CONFIG0_TCALC_OVER)))
+ 			missing |= BIT(sensor->group->id);
+ 	}
++
++	/* A software temperature cannot qualify a hardware conversion. */
++	if (readl(ts->regs + SENSOR_TEMP_SW_OVERRIDE) & SENSOR_TEMP_SW_OVERRIDE_EN)
++		return GENMASK(TEGRA124_SOCTHERM_SENSOR_NUM - 1, 0);
+ 
+ 	/* Keep an unconfirmed CPU group unavailable on the retry path too. */
+ 	if (ts->cpu_capture_pending) {
