@@ -225,6 +225,7 @@ patches/soctherm-capture/0001-thermal-tegra124-confirm-changed-samples.patch
 patches/soctherm-capture/0002-thermal-tegra124-check-mixed-cpu-bank.patch
 
 patches/soctherm-config/0001-thermal-tegra124-confirm-restored-fields.patch
+patches/soctherm-config/0002-thermal-tegra124-confirm-priority-ceiling.patch
 
 patches/soctherm-live/0001-thermal-tegra124-recheck-live-groups.patch
 

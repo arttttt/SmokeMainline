@@ -1,0 +1,38 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] thermal: tegra124: Confirm the shared throttle priority ceiling twice
+
+A single matching read could hide a priority ceiling lower than the
+configured HEAVY priority. Confirm the lower bound independently in
+both reads, as for the other programmed fields. The ceiling is shared,
+so a larger priority remains valid.
+
+Assisted-by: LLM
+---
+diff --git a/drivers/thermal/tegra/soctherm.c b/drivers/thermal/tegra/soctherm.c
+index e0adf8f..21bd881 100644
+--- a/drivers/thermal/tegra/soctherm.c
++++ b/drivers/thermal/tegra/soctherm.c
+@@ -3035,15 +3035,18 @@ static bool soctherm_verify_throttle(struct device *dev, struct soctherm_throt_c
+ 	    !soctherm_matches(dev, THROT_PRIORITY_CTRL(id), THROT_PRIORITY_LITE_PRIO_MASK,
+ 			      cfg->priority) ||
+ 	    !soctherm_matches(dev, THROT_DELAY_CTRL(id), U32_MAX, 0))
+ 		return false;
+ 
+-	/* The priority ceiling is shared with the other vectors. */
+-	val = readl(ts->regs + THROT_PRIORITY_LOCK) & THROT_PRIORITY_LOCK_PRIORITY_MASK;
+-	if (val < cfg->priority) {
+-		dev_err(dev, "%s priority %u exceeds ceiling %u\n", cfg->name, cfg->priority, val);
+-		return false;
++	/* A higher shared ceiling is valid. Confirm the lower bound twice. */
++	for (unsigned int i = 0; i < 2; i++) {
++		val = readl(ts->regs + THROT_PRIORITY_LOCK) & THROT_PRIORITY_LOCK_PRIORITY_MASK;
++		if (val < cfg->priority) {
++			dev_err(dev, "%s priority %u exceeds ceiling %u\n",
++				cfg->name, cfg->priority, val);
++			return false;
++		}
+ 	}
+ 
+ 	return true;
+ }
+ 
