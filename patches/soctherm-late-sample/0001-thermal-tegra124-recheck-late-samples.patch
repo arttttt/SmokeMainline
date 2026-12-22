@@ -1,0 +1,53 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] thermal: tegra124: Qualify late captures before the CPUFreq veto
+
+A sample may become valid while checking the programmed thresholds.
+After a timeout check the configuration and channels once more, then
+run the complete handoff checks again without extending the poll.
+Never undo a CPUFreq failure after the global disable. Report the
+effect on subsequent suspend requests explicitly.
+
+Assisted-by: LLM
+---
+diff --git a/drivers/cpufreq/tegra124-cpufreq.c b/drivers/cpufreq/tegra124-cpufreq.c
+index 8c17914..b58c347 100644
+--- a/drivers/cpufreq/tegra124-cpufreq.c
++++ b/drivers/cpufreq/tegra124-cpufreq.c
+@@ -185,11 +185,11 @@ static int __maybe_unused tegra124_cpufreq_resume(struct device *dev)
+ 	struct tegra124_cpufreq_priv *priv = dev_get_drvdata(dev);
+ 	int err;
+ 
+ 	/* Refuse to leave PLLP without the hardware throttle path. */
+ 	if (tegra124_cpu_therm_control_pending()) {
+-		dev_err(dev, "CPU throttle not restored, staying on PLLP\n");
++		dev_err(dev, "Unconfirmed throttle, PLLP only and no suspend until reboot\n");
+ 		priv->thermal_failure = true;
+ 		err = -EIO;
+ 		goto disable_cpufreq;
+ 	}
+ 
+diff --git a/drivers/thermal/tegra/soctherm.c b/drivers/thermal/tegra/soctherm.c
+index 1289ade..b6b1edf 100644
+--- a/drivers/thermal/tegra/soctherm.c
++++ b/drivers/thermal/tegra/soctherm.c
+@@ -3248,10 +3248,20 @@ static int soctherm_restore(struct device *dev)
+ 		}
+ 	}
+ 
+ 	if (soc->defer_tsensors) {
+ 		err = soctherm_start_tsensors(tegra);
++		/*
++		 * A conversion can finish while the configuration is being
++		 * read back. Accept it only within this handoff, before
++		 * CPUFreq resume. Run the normal full checks again.
++		 */
++		if (err == -ETIMEDOUT && tegra->throttle_held &&
++		    soctherm_verify_restore(dev) && !soctherm_unready_groups(tegra)) {
++			tegra->missing_samples = 0;
++			err = 0;
++		}
+ 		if (err) {
+ 			dev_err(dev, "TSENSOR not ready, group mask %#x\n",
+ 				tegra->missing_samples);
+ 			return soctherm_recover_monitoring(dev, err);
+ 		}
