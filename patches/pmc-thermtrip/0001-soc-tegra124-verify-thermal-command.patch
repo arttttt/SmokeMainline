@@ -1,0 +1,133 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] soc/tegra: pmc: Unblock and verify the Tegra124 thermal reset command
+
+On Tegra124 SENSOR_CTRL bit 2 blocks scratch accesses after a sensor
+reset. Clear it before programming the I2C command and check both
+scratch words before arming reset (Tegra K1 TRM 9.2.109, 149, 150).
+
+Leave an armed command intact, reporting any mismatch instead of
+claiming success. Preserve the existing sequence for other chips,
+including Tegra132 which shares the PMC data structure.
+
+Assisted-by: LLM
+---
+diff --git a/drivers/soc/tegra/pmc.c b/drivers/soc/tegra/pmc.c
+index 33531c8..d0bb875 100644
+--- a/drivers/soc/tegra/pmc.c
++++ b/drivers/soc/tegra/pmc.c
+@@ -127,10 +127,11 @@
+ 
+ #define PMC_CLK_OUT_CNTRL		0x1a8
+ #define  PMC_CLK_OUT_MUX_MASK		GENMASK(1, 0)
+ #define PMC_SENSOR_CTRL			0x1b0
+ #define  PMC_SENSOR_CTRL_SCRATCH_WRITE	BIT(2)
++#define  TEGRA124_SENSOR_CTRL_BLOCK_SCRATCH_WRITE BIT(2)
+ #define  PMC_SENSOR_CTRL_ENABLE_RST	BIT(1)
+ 
+ #define  PMC_RST_STATUS_POR		0
+ #define  PMC_RST_STATUS_WATCHDOG	1
+ #define  PMC_RST_STATUS_SENSOR		2
+@@ -2017,17 +2018,49 @@ static int tegra_pmc_init(struct tegra_pmc *pmc)
+ 		pmc->soc->init(pmc);
+ 
+ 	return 0;
+ }
+ 
++static bool tegra124_pmc_set_thermtrip(struct tegra_pmc *pmc, u32 cmd, u32 config)
++{
++	u32 ctrl = tegra_pmc_readl(pmc, PMC_SENSOR_CTRL);
++
++	/* Tegra K1 TRM 9.2.109: the PMC blocks scratch after a sensor reset. */
++	if (ctrl & TEGRA124_SENSOR_CTRL_BLOCK_SCRATCH_WRITE) {
++		ctrl &= ~TEGRA124_SENSOR_CTRL_BLOCK_SCRATCH_WRITE;
++		tegra_pmc_writel(pmc, ctrl, PMC_SENSOR_CTRL);
++		ctrl = tegra_pmc_readl(pmc, PMC_SENSOR_CTRL);
++		if (ctrl & TEGRA124_SENSOR_CTRL_BLOCK_SCRATCH_WRITE)
++			return false;
++	}
++
++	/* Do not replace half of a live command or disarm an existing reset. */
++	if (!(ctrl & PMC_SENSOR_CTRL_ENABLE_RST)) {
++		tegra_pmc_writel(pmc, cmd, PMC_SCRATCH54);
++		tegra_pmc_writel(pmc, config, PMC_SCRATCH55);
++	}
++	if (tegra_pmc_readl(pmc, PMC_SCRATCH54) != cmd ||
++	    tegra_pmc_readl(pmc, PMC_SCRATCH55) != config)
++		return false;
++
++	if (!(ctrl & PMC_SENSOR_CTRL_ENABLE_RST)) {
++		ctrl |= PMC_SENSOR_CTRL_ENABLE_RST;
++		tegra_pmc_writel(pmc, ctrl, PMC_SENSOR_CTRL);
++	}
++
++	ctrl = tegra_pmc_readl(pmc, PMC_SENSOR_CTRL);
++	return (ctrl & (TEGRA124_SENSOR_CTRL_BLOCK_SCRATCH_WRITE |
++			PMC_SENSOR_CTRL_ENABLE_RST)) == PMC_SENSOR_CTRL_ENABLE_RST;
++}
++
+ static void tegra_pmc_init_tsense_reset(struct tegra_pmc *pmc)
+ {
+ 	static const char disabled[] = "emergency thermal reset disabled";
+ 	u32 pmu_addr, ctrl_id, reg_addr, reg_data, pinmux;
+ 	struct device *dev = pmc->dev;
+ 	struct device_node *np;
+-	u32 value, checksum;
++	u32 cmd, value, checksum;
+ 
+ 	if (!pmc->soc->has_tsense_reset)
+ 		return;
+ 
+ 	np = of_get_child_by_name(pmc->dev->of_node, "i2c-thermtrip");
+@@ -2057,17 +2090,12 @@ static void tegra_pmc_init_tsense_reset(struct tegra_pmc *pmc)
+ 	}
+ 
+ 	if (of_property_read_u32(np, "nvidia,pinmux-id", &pinmux))
+ 		pinmux = 0;
+ 
+-	value = tegra_pmc_readl(pmc, PMC_SENSOR_CTRL);
+-	value |= PMC_SENSOR_CTRL_SCRATCH_WRITE;
+-	tegra_pmc_writel(pmc, value, PMC_SENSOR_CTRL);
+-
+-	value = (reg_data << PMC_SCRATCH54_DATA_SHIFT) |
+-		(reg_addr << PMC_SCRATCH54_ADDR_SHIFT);
+-	tegra_pmc_writel(pmc, value, PMC_SCRATCH54);
++	cmd = (reg_data << PMC_SCRATCH54_DATA_SHIFT) |
++	      (reg_addr << PMC_SCRATCH54_ADDR_SHIFT);
+ 
+ 	value = PMC_SCRATCH55_RESET_TEGRA;
+ 	value |= ctrl_id << PMC_SCRATCH55_CNTRL_ID_SHIFT;
+ 	value |= pinmux << PMC_SCRATCH55_PINMUX_SHIFT;
+ 	value |= pmu_addr << PMC_SCRATCH55_I2CSLV1_SHIFT;
+@@ -2080,15 +2108,28 @@ static void tegra_pmc_init_tsense_reset(struct tegra_pmc *pmc)
+ 		+ ((value >> 24) & 0xff);
+ 	checksum = (-checksum) & 0xff;
+ 
+ 	value |= checksum << PMC_SCRATCH55_CHECKSUM_SHIFT;
+ 
+-	tegra_pmc_writel(pmc, value, PMC_SCRATCH55);
++	if (of_device_is_compatible(dev->of_node, "nvidia,tegra124-pmc") &&
++	    !of_device_is_compatible(dev->of_node, "nvidia,tegra132-pmc")) {
++		if (!tegra124_pmc_set_thermtrip(pmc, cmd, value)) {
++			dev_err(dev, "Cannot verify emergency thermal reset command\n");
++			goto out;
++		}
++	} else {
++		u32 ctrl = tegra_pmc_readl(pmc, PMC_SENSOR_CTRL);
++
++		ctrl |= PMC_SENSOR_CTRL_SCRATCH_WRITE;
++		tegra_pmc_writel(pmc, ctrl, PMC_SENSOR_CTRL);
++		tegra_pmc_writel(pmc, cmd, PMC_SCRATCH54);
++		tegra_pmc_writel(pmc, value, PMC_SCRATCH55);
+ 
+-	value = tegra_pmc_readl(pmc, PMC_SENSOR_CTRL);
+-	value |= PMC_SENSOR_CTRL_ENABLE_RST;
+-	tegra_pmc_writel(pmc, value, PMC_SENSOR_CTRL);
++		ctrl = tegra_pmc_readl(pmc, PMC_SENSOR_CTRL);
++		ctrl |= PMC_SENSOR_CTRL_ENABLE_RST;
++		tegra_pmc_writel(pmc, ctrl, PMC_SENSOR_CTRL);
++	}
+ 
+ 	dev_info(pmc->dev, "emergency thermal reset enabled\n");
+ 
+ out:
+ 	of_node_put(np);
