@@ -1,0 +1,157 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] cpufreq: tegra124: Check the CPU clock parent and balance DFLL teardown
+
+Do not proceed to policy registration when either parent change fails.
+After unregistering the child, return the CPU to PLLP before dropping
+the DFLL enable reference. Apply the same rule on probe unwind and
+resume failure, including when a previous suspend already disabled it.
+
+Assisted-by: LLM
+---
+diff --git a/drivers/cpufreq/tegra124-cpufreq.c b/drivers/cpufreq/tegra124-cpufreq.c
+index a794b65..d64b7f0 100644
+--- a/drivers/cpufreq/tegra124-cpufreq.c
++++ b/drivers/cpufreq/tegra124-cpufreq.c
+@@ -25,35 +25,60 @@ struct tegra124_cpufreq_priv {
+ 	struct clk *cpu_clk;
+ 	struct clk *pllp_clk;
+ 	struct clk *pllx_clk;
+ 	struct clk *dfll_clk;
+ 	bool thermal_failure;
++	bool dfll_enabled;
+ 	struct platform_device *cpufreq_dt_pdev;
+ };
+ 
++static int tegra124_cpu_set_parent(struct tegra124_cpufreq_priv *priv, struct clk *parent)
++{
++	int err = clk_set_parent(priv->cpu_clk, parent);
++
++	if (err)
++		return err;
++
++	return clk_is_match(clk_get_parent(priv->cpu_clk), parent) ? 0 : -EIO;
++}
++
++static int tegra124_cpu_leave_dfll(struct tegra124_cpufreq_priv *priv)
++{
++	int err;
++
++	err = tegra124_cpu_set_parent(priv, priv->pllp_clk);
++	if (err)
++		return err;
++
++	if (priv->dfll_enabled) {
++		clk_disable_unprepare(priv->dfll_clk);
++		priv->dfll_enabled = false;
++	}
++
++	return 0;
++}
++
+ static int tegra124_cpu_switch_to_dfll(struct tegra124_cpufreq_priv *priv)
+ {
+-	struct clk *orig_parent;
+ 	int ret;
+ 
+ 	ret = clk_set_rate(priv->dfll_clk, clk_get_rate(priv->cpu_clk));
+ 	if (ret)
+ 		return ret;
+ 
+-	orig_parent = clk_get_parent(priv->cpu_clk);
+-	clk_set_parent(priv->cpu_clk, priv->pllp_clk);
++	ret = tegra124_cpu_leave_dfll(priv);
++	if (ret)
++		return ret;
+ 
+ 	ret = clk_prepare_enable(priv->dfll_clk);
+ 	if (ret)
+-		goto out;
+-
+-	clk_set_parent(priv->cpu_clk, priv->dfll_clk);
+-
+-	return 0;
++		return ret;
+ 
+-out:
+-	clk_set_parent(priv->cpu_clk, orig_parent);
++	priv->dfll_enabled = true;
++	ret = tegra124_cpu_set_parent(priv, priv->dfll_clk);
++	if (ret && tegra124_cpu_leave_dfll(priv))
++		pr_err("Cannot confirm PLLP after DFLL switch failure\n");
+ 
+ 	return ret;
+ }
+ 
+ static int tegra124_cpufreq_probe(struct platform_device *pdev)
+@@ -101,10 +126,12 @@ static int tegra124_cpufreq_probe(struct platform_device *pdev)
+ 		goto out_put_pllp_clk;
+ 
+ 	priv->cpufreq_dt_pdev = cpufreq_dt_pdev_register(&pdev->dev);
+ 	if (IS_ERR(priv->cpufreq_dt_pdev)) {
+ 		ret = PTR_ERR(priv->cpufreq_dt_pdev);
++		if (tegra124_cpu_leave_dfll(priv))
++			dev_err(&pdev->dev, "Cannot return to PLLP after registration failure\n");
+ 		goto out_put_pllp_clk;
+ 	}
+ 
+ 	platform_set_drvdata(pdev, priv);
+ 
+@@ -133,18 +160,16 @@ static int __maybe_unused tegra124_cpufreq_suspend(struct device *dev)
+ 	/*
+ 	 * PLLP rate 408Mhz is below the CPU Fmax at Vmin and is safe to
+ 	 * use during suspend and resume. So, switch the CPU clock source
+ 	 * to PLLP and disable DFLL.
+ 	 */
+-	err = clk_set_parent(priv->cpu_clk, priv->pllp_clk);
++	err = tegra124_cpu_leave_dfll(priv);
+ 	if (err < 0) {
+ 		dev_err(dev, "failed to reparent to PLLP: %d\n", err);
+ 		return err;
+ 	}
+ 
+-	clk_disable_unprepare(priv->dfll_clk);
+-
+ 	return 0;
+ }
+ 
+ static int __maybe_unused tegra124_cpufreq_resume(struct device *dev)
+ {
+@@ -167,20 +192,22 @@ static int __maybe_unused tegra124_cpufreq_resume(struct device *dev)
+ 	if (err < 0) {
+ 		dev_err(dev, "failed to enable DFLL clock for CPU: %d\n", err);
+ 		goto disable_cpufreq;
+ 	}
+ 
+-	err = clk_set_parent(priv->cpu_clk, priv->dfll_clk);
++	priv->dfll_enabled = true;
++	err = tegra124_cpu_set_parent(priv, priv->dfll_clk);
+ 	if (err < 0) {
+ 		dev_err(dev, "failed to reparent to DFLL clock: %d\n", err);
+ 		goto disable_dfll;
+ 	}
+ 
+ 	return 0;
+ 
+ disable_dfll:
+-	clk_disable_unprepare(priv->dfll_clk);
++	if (tegra124_cpu_leave_dfll(priv))
++		dev_err(dev, "Cannot confirm PLLP after resume failure\n");
+ disable_cpufreq:
+ 	disable_cpufreq();
+ 
+ 	return err;
+ }
+@@ -192,10 +219,13 @@ static void tegra124_cpufreq_remove(struct platform_device *pdev)
+ 	if (!IS_ERR(priv->cpufreq_dt_pdev)) {
+ 		platform_device_unregister(priv->cpufreq_dt_pdev);
+ 		priv->cpufreq_dt_pdev = ERR_PTR(-ENODEV);
+ 	}
+ 
++	if (tegra124_cpu_leave_dfll(priv))
++		dev_err(&pdev->dev, "Cannot confirm PLLP before CPUFreq removal\n");
++
+ 	clk_put(priv->pllp_clk);
+ 	clk_put(priv->pllx_clk);
+ 	clk_put(priv->dfll_clk);
+ 	clk_put(priv->cpu_clk);
+ }
