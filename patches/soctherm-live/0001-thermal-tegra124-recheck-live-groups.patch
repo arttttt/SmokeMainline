@@ -1,0 +1,50 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] thermal: tegra124: Check live coverage before serving a zone or arming L0
+
+A previous good capture does not guarantee that the hottest member
+of a group is still available. Keep the existing per-group retry and
+window recovery active after the CPU handoff as well. Leave hardware
+HOT and shutdown thresholds alone when a channel disappears.
+
+Assisted-by: LLM
+---
+diff --git a/drivers/thermal/tegra/soctherm.c b/drivers/thermal/tegra/soctherm.c
+index 0670dec..e012405 100644
+--- a/drivers/thermal/tegra/soctherm.c
++++ b/drivers/thermal/tegra/soctherm.c
+@@ -601,11 +601,12 @@ static void soctherm_defer_l0(struct tegra_soctherm *ts,
+ }
+ 
+ static bool soctherm_l0_ready(struct tegra_soctherm *ts,
+ 			      const struct tegra_tsensor_group *sg)
+ {
+-	return !ts->throttle_held || !(soctherm_unready_groups(ts) & BIT(sg->id));
++	return !ts->soc->set_cpu_therm_control ||
++	       !(soctherm_unready_groups(ts) & BIT(sg->id));
+ }
+ 
+ static bool soctherm_arm_l0(struct tegra_soctherm *ts,
+ 			    const struct tegra_tsensor_group *sg, u32 window)
+ {
+@@ -657,18 +658,18 @@ static int tegra_thermctl_get_temp(struct thermal_zone_device *tz, int *out_temp
+ 	guard(mutex)(&zone->ts->thermctl_lock);
+ 	/* Registration can call us before all hardware trips are set. */
+ 	if (!soctherm_accessible(zone->ts) || zone->ts->tsensors_pending)
+ 		return -EAGAIN;
+ 
+-	/* After a failed handoff, recheck every member on each access. */
+-	if (zone->ts->throttle_held)
++	/* A group can lose a channel even after a successful handoff. */
++	if (zone->ts->soc->set_cpu_therm_control)
+ 		zone->ts->missing_samples = soctherm_unready_groups(zone->ts);
+ 	else if (zone->ts->missing_samples & BIT(zone->sg->id))
+ 		zone->ts->missing_samples &= soctherm_missing_samples(zone->ts);
+ 
+ 	if (zone->ts->missing_samples & BIT(zone->sg->id)) {
+-		if (zone->ts->throttle_held &&
++		if (zone->ts->soc->set_cpu_therm_control &&
+ 		    (readl(zone->ts->regs + THERMCTL_INTR_ENABLE) & zone->sg->thermctl_isr_mask))
+ 			soctherm_defer_l0(zone->ts, zone->sg);
+ 		return -EAGAIN;
+ 	}
+ 

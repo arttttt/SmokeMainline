@@ -225,5 +225,7 @@ patches/soctherm-capture/0001-thermal-tegra124-confirm-changed-samples.patch
 
 patches/soctherm-config/0001-thermal-tegra124-confirm-restored-fields.patch
 
+patches/soctherm-live/0001-thermal-tegra124-recheck-live-groups.patch
+
 patches/watchdog-handoff/0001-watchdog-tegra-adopt-running-counter.patch
 patches/watchdog-handoff/0002-arm-mocha-bound-watchdog-handoff.patch
