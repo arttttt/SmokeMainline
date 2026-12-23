@@ -27,6 +27,8 @@ def build(release, loader, checksum, app_key, signer, output):
     with zipfile.ZipFile(io.BytesIO(archive)) as bundle:
         meta = json.loads(bundle.read('k0.json'))
     version = meta['version']
+    if meta.get('boot_report', k0_lnx.OLD_REPORT) != k0_lnx.REPORT:
+        raise ValueError('Expected a loader with the current boot report')
     if not re.fullmatch(r'[0-9][0-9A-Za-z._-]{0,30}', version):
         raise ValueError('Invalid loader version')
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
@@ -50,7 +52,7 @@ def build(release, loader, checksum, app_key, signer, output):
         offset = 2048 + sum((struct.unpack_from('<I', wrapped, pos)[0] + 2047) & ~2047
                             for pos in (8, 16))
         dtb = wrapped[offset:offset + struct.unpack_from('<I', wrapped, 40)[0]]
-        header = struct.pack('<8s32sIIII32s32s32s', b'K0INIT\1\0', version.encode(), len(template),
+        header = struct.pack('<8s32sIIII32s32s32s', b'K0INIT\2\0', version.encode(), len(template),
                              meta['size_word'], len(dtb), len(image), sha256(image).digest(),
                              sha256(wrapped).digest(), public)
         body = header + plan + kit + proof + wrapped[:2048] + template + dtb

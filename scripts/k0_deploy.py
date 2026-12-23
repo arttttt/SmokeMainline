@@ -86,8 +86,8 @@ def archive(stage):
 
 def check_report(report, plan):
     kit = plan[288:320]
-    expected = struct.pack('>8s8s32s32sBBBBI32s8x', b'K0BR\1\1\1\0', plan[8:16][::-1],
-                           kit, sha256(plan).digest(), 0, 0, 1, 1, 0, kit)
+    expected = struct.pack('>8s8s32s32sBBBBI32s8x48s', b'K0BR\2\1\1\0', plan[8:16][::-1],
+                           kit, sha256(plan).digest(), 0, 0, 1, 1, 0, kit, b'\1\3APP')
     require(len(plan) == 576 and plan[:8] == b'K0PLAN\1\0' and not any(plan[16:24])
             and report == expected, 'Unexpected boot, fallback or stale k0 plan')
 

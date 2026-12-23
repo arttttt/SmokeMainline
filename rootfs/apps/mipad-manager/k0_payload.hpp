@@ -21,7 +21,7 @@ inline void check_working_payload(View payload, View key, View tag, View version
 
 inline void check_payload(View payload, View key, const Running &boot, View version,
                           unsigned sequence, View checksum) {
-    check(!boot.dev && boot.result.size() == 128 && payload.size() == transition_size, "k0 transition");
+    check(!boot.dev && known_report(boot.result) && payload.size() == transition_size, "k0 transition");
     auto working = payload.substr(0, 576);
     auto plan = payload.substr(576, 576);
     auto kit = payload.substr(1152, 512);

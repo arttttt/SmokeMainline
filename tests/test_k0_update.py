@@ -33,7 +33,7 @@ class LoaderUpdate(unittest.TestCase):
         pem = root / 'manager.pem'
         pem.write_bytes(public(signer, 'PEM'))
 
-        def archive(name, version, size):
+        def archive(name, version, size, **extra):
             path = root / name
             template = struct.pack('<I', size) + bytes(size - 36) + key
             with zipfile.ZipFile(path, 'w') as bundle:
@@ -41,7 +41,7 @@ class LoaderUpdate(unittest.TestCase):
                 bundle.writestr('k0.json', json.dumps(dict(
                     board='mocha', target='armv7a-none-eabi', version=version,
                     features=['firmware', 'mocha', 'handoff', 'split', 'verify', 'ext4', 'storage'],
-                    size=size, size_word=0, sha256=sha256(template).hexdigest(), max_payload=65536)))
+                    size=size, size_word=0, sha256=sha256(template).hexdigest(), max_payload=65536, **extra)))
             return path, sha256(path.read_bytes()).hexdigest()
 
         tests = Path(__file__).parent.resolve()
@@ -53,16 +53,15 @@ class LoaderUpdate(unittest.TestCase):
         out = root / 'update.k0'
         image = bytes(image_fixture(k0_update.bootimg.PUBLIC_ARGS)[0])
         fallback.write_bytes(image)
-        # Keep the fallback DT fixed while comparing template sizes.
-        run = subprocess.run
-        def dt(args, **kw):
-            if args[0] != 'fdtput':
-                return run(args, **kw)
-
-        with patch.object(k0_update.component, 'PUBLIC', pem), patch('subprocess.run', dt):
-            for before, after in [(64, 4096), (4096, 64)]:
-                old, a = archive('old.zip', '2026.12.20.2', before)
-                new, b = archive('new.zip', '2026.12.20.10', after)
+        current = dict(boot_report=k0_update.k0_lnx.REPORT)
+        # Replace a loader with the old report size, then one with the current size.
+        with patch.object(k0_update.component, 'PUBLIC', pem):
+            for before, after, extra in [(64, 4096, {}), (4096, 64, {}), (64, 4096, current)]:
+                old, a = archive('old.zip', '2026.12.20.2', before, **extra)
+                new, b = archive('new.zip', '2026.12.20.10', after, **current)
+                stale, c = archive('stale.zip', '2026.12.20.10', after)
+                with self.assertRaisesRegex(ValueError, 'boot report'):
+                    k0_update.build(fallback, root / 'app.pub', old, stale, a, c, signer, out)
                 compose = k0_update.k0_lnx.compose
                 (root / 'previous').write_bytes(compose(image, old.read_bytes(), a, key))
                 (root / 'next').write_bytes(compose(image, new.read_bytes(), b, key))
@@ -71,5 +70,5 @@ class LoaderUpdate(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     k0_update.build(fallback, root / 'app.pub', old, new, a, a, signer, out)
                 k0_update.build(fallback, root / 'app.pub', old, new, a, b, signer, out)
-                run([root / 'verify', root], check=True)
+                subprocess.run([root / 'verify', root], check=True)
                 out.unlink()

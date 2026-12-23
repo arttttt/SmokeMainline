@@ -15,12 +15,13 @@ import test_k0
 from k0_app import record
 
 
-def report(plan, trial=False, pending=False):
+def report(plan, trial=False, pending=False, old=False):
     role = 2 if trial else 1
     kit = plan[480:512] if trial else plan[288:320]
-    return struct.pack('>5sBBB8s32s32sBBBBI32s8x', b'K0BR\1', 1, role, 0,
+    data = struct.pack('>5sBBB8s32s32sBBBBI32s8x', b'K0BR\1' if old else b'K0BR\2', 1, role, 0,
                        plan[8:16][::-1], kit, sha256(plan).digest(), pending, plan[17],
                        0, role, 30000 if pending else 0, kit)
+    return data if old else data + b'\1\3APP'.ljust(48, b'\0')
 
 
 class CopyTests(unittest.TestCase):

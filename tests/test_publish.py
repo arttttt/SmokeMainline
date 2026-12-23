@@ -208,7 +208,8 @@ class ReleaseTest(unittest.TestCase):
                 archive.writestr('k0.json', json.dumps(dict(
                     board='mocha', target='armv7a-none-eabi', version='2026.12.21.1',
                     features=['firmware', 'mocha', 'handoff', 'split', 'verify', 'ext4'],
-                    size=64, size_word=0, sha256=sha256(template).hexdigest(), max_payload=65536)))
+                    size=64, size_word=0, sha256=sha256(template).hexdigest(), max_payload=65536,
+                    boot_report=k0_install.k0_lnx.REPORT)))
             digest = pkg.digest(loader)
             source = f.source(1)
             with zipfile.ZipFile(source / 'kernel.zip') as archive:

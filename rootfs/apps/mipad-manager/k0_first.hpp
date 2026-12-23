@@ -32,15 +32,42 @@ inline size_t original_size(View image) {
     return total;
 }
 
+// k0 stops before any kernel unless the firmware tree reserves exactly the
+// size of its report. The old size belongs to loaders with K0BR version 1.
+inline string report_tree(View dtb) {
+    string tree(dtb);
+    tree.resize(dtb.size() + report_size + 8);
+    auto data = tree.data();
+    int length = 0;
+    check(!fdt_check_full(string(dtb).data(), dtb.size()) &&
+          !fdt_open_into(string(dtb).data(), data, tree.size()), "bad loader DTB");
+    auto node = fdt_path_offset(data, "/chosen");
+    auto old = node < 0 ? nullptr : fdt_getprop(data, node, "k0,boot-result", &length);
+    check(old && (size_t(length) == old_report_size || size_t(length) == report_size) &&
+          zero(View(static_cast<const char *>(old), length)), "boot report reservation");
+    string report(report_size, '\0');
+    check(!fdt_setprop(data, node, "k0,boot-result", report.data(), report.size()) &&
+          !fdt_pack(data), "resize boot report");
+    tree.resize(fdt_totalsize(data));
+    return tree;
+}
+
+// Version 2 of the signed files carries a loader with K0BR version 2. A
+// Manager without report_tree() must reject them. Version 1 of the first
+// installer is still the origin of APP on tablets with k0 2026.12.21.
 // The Manager key authorizes this exact template, fallback, APP key and
 // working-only plan. A loader archive alone is never sufficient.
 struct First {
     string version, key, plan, kit, proof, header, loader, dtb, source, target;
     unsigned size, word;
 
+    static bool accepts(View bytes) {
+        return bytes.substr(0, 8) == View("K0INIT\1\0", 8) || bytes.substr(0, 8) == View("K0INIT\2\0", 8);
+    }
+
     First(View file, View trusted) {
         check(file.size() > 3424 + 64 && file.size() <= install_limit &&
-              file.substr(0, 8) == View("K0INIT\1\0", 8) && signed_record(file, trusted),
+              accepts(file) && signed_record(file, trusted),
               "untrusted k0 installer");
         version = identifier(file.substr(8, 32));
         unsigned length = le32(file.substr(40, 4)), tree = le32(file.substr(48, 4));
@@ -64,6 +91,7 @@ struct First {
               le32(View(loader).substr(word, 4)) == le32(View(header).substr(8, 4)) &&
               le32(View(header).substr(40, 4)) == tree &&
               dtb.substr(0, 4) == string("\xd0\x0d\xfe\xed", 4), "k0 installer layout");
+        check(file[6] == 1 || dtb == report_tree(dtb), "boot report reservation");
         validate_kit(kit, slot(), key, false);
     }
     Slot slot() const { return Slot(View(plan).substr(128, 192)); }
@@ -166,8 +194,7 @@ inline void check_pending(const path &dir, const First &package, View bytes, Vie
 inline string first_status(const First &package, View lnx, View report, View running) {
     if (lnx.size() < 2048 || !matches(lnx.substr(0, original_size(lnx)), package.target))
         return "interrupted";
-    if (report.size() != 128 || report.substr(0, 5) != View("K0BR\1", 5) ||
-        report[82] || report[80] || !zero(report.substr(84, 4)) || !zero(report.substr(120)))
+    if (!known_report(report) || report[82] || report[80] || !zero(report.substr(84, 4)))
         return "unknown";
     if (report[5] == 2) {
         // A media failure can precede or follow a trusted working selection.
@@ -177,9 +204,10 @@ inline string first_status(const First &package, View lnx, View report, View run
         bool context = selected ?
             report.substr(8, 8) == gen && matches(package.plan, report.substr(48, 32)) &&
             matches(package.kit, report.substr(88, 32)) :
-            zero(report.substr(8, 8)) && zero(report.substr(48));
+            zero(report.substr(8, 8)) && zero(report.substr(48, 80));
         if (!context || report[6] || report[81] ||
-            (report[7] != 3 && report[7] != (selected ? 5 : 2)) ||
+            (report[7] != 3 && report[7] != (selected ? 5 : 2) &&
+             (selected || report[4] == 1 || report[7] != 10)) ||
             report.substr(16, 32) != View(package.kit).substr(344, 32) ||
             running != package.slot().release) return "unknown";
         return "embedded";

@@ -26,7 +26,7 @@ inline Running running() {
     struct utsname name{};
     auto profile = read_text(config / "profile");
     check(!uname(&name) && (profile == "public" || profile == "dev"), "k0 profile");
-    return {read_file(chosen, 128), name.release, profile == "dev"};
+    return {read_file(chosen, report_size), name.release, profile == "dev"};
 }
 
 inline path partition(const string &name) {

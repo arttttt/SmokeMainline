@@ -936,7 +936,7 @@ int main(int argc, char **argv) try {
         k0::Copy store(argv[2]);
         string profile = argv[7];
         require(profile == "public" || profile == "dev", "k0 profile");
-        k0::Running boot{k0::read_file(argv[4], 128), argv[5], profile == "dev"};
+        k0::Running boot{k0::read_file(argv[4], k0::report_size), argv[5], profile == "dev"};
         auto incoming = k0::staged(argv[3]);
         auto key = k0::read_file(argv[6], 32);
         if (k0::validate_plan(incoming.plan(), key)) {

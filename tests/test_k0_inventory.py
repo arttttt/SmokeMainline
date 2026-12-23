@@ -31,7 +31,7 @@ class Inventory(unittest.TestCase):
 int main(int, char **args) try {
     k0::Copy store(args[1]);
     auto key = k0::read_file(store.tree.kernels.parent_path().parent_path() / "k0-public.raw", 32);
-    k0::Running boot{k0::read_file(args[2], 128), args[3], false};
+    k0::Running boot{k0::read_file(args[2], k0::report_size), args[3], false};
     auto emergency = k0::read_file(args[4], 32);
     auto result = k0::View(args[5]) == "list" ? k0::inventory(store.tree, key, boot, emergency) :
         k0::manage_kernel(store, key, boot, emergency, args[6], args[7], k0::View(args[5]) == "remove");

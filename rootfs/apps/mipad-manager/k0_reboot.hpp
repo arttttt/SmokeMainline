@@ -22,7 +22,7 @@ inline string boot_id() {
     return id;
 }
 
-// K0BR v1 identifies the running kit and plan. It can still match after
+// K0BR identifies the running kit and plan. It can still match after
 // writing a different loader in the same Linux session.
 struct BootReceipt {
     string session, partition_hash, binding;

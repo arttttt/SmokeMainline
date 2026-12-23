@@ -46,6 +46,8 @@ int main(int argc, char **args) try {
         bytes[off] ^= 1;
     }
     First first(bytes, key);
+    if (bytes[6] == 1)
+        reject([&] { First wrong(read_file(root / "small.k0", install_limit), key); });
     auto release = first.slot().release;
     auto old = read_file(root / "old", 20 << 20);
     InitialKit working;
@@ -125,7 +127,9 @@ int main(int argc, char **args) try {
     auto installed = image + old.substr(image.size());
     reject([&] { first.wrap(installed, release, working); });
     check(first_status(first, installed, "", release) == "unknown", "RAM mistaken for APP");
+    for (char format : {'\1', '\2'}) {
     string report("K0BR\1\1\1\0", 8);
+    report[4] = format;
     string gen = first.plan.substr(8, 8);
     std::reverse(gen.begin(), gen.end());
     report += gen + digest(first.kit) + digest(first.plan);
@@ -134,6 +138,15 @@ int main(int argc, char **args) try {
     report.resize(88);
     report += digest(first.kit);
     report.resize(128);
+    if (format == 2) {
+        check(first_status(first, installed, report, release) == "unknown", "short report");
+        report += string("\1\3APP", 5) + string(43, '\0');
+        for (auto off : {120, 128, 129, 132, 133, 175}) {
+            report[off] ^= 1;
+            check(first_status(first, installed, report, release) == "unknown", "wrong report source");
+            report[off] ^= 1;
+        }
+    }
     check(first_status(first, installed, report, release) == "working", "working boot");
     const string session = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
     const string next = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
@@ -178,8 +191,12 @@ int main(int argc, char **args) try {
     report.replace(8, 8, 8, '\0');
     report.replace(48, 80, 80, '\0');
     check(first_status(first, installed, report, release) == "embedded", "invalid APP plan");
+    report[7] = 10;
+    check(first_status(first, installed, report, release) == (format == 2 ? "embedded" : "unknown"),
+          "unclean APP filesystem");
     report[7] = 7;
     check(first_status(first, installed, report, release) == "unknown", "unexpected trial");
+    }
     std::cout << "verified " << first.version << " / " << release << " / " << image.size() << "\n";
     return 0;
 } catch (const std::exception &e) {

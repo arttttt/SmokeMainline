@@ -17,6 +17,11 @@ import component
 import k0
 
 
+# Loaders from 2026.12.21 and earlier declare no report. They use 128 bytes.
+OLD_REPORT = {'version': 1, 'bytes': 128}
+REPORT = {'version': 2, 'bytes': 176}
+
+
 def attach(package, expected_sha256, public, kernel):
     """Treat the integration archive as data. Never execute its Python entry point."""
     if hashlib.sha256(package).hexdigest() != expected_sha256:
@@ -27,6 +32,9 @@ def attach(package, expected_sha256, public, kernel):
         meta = json.loads(archive.read('k0.json'))
         template = archive.read('k0.template')
     features = set(meta['features'])
+    report = meta.get('boot_report', OLD_REPORT)
+    if report not in (OLD_REPORT, REPORT):
+        raise ValueError('Unsupported k0 boot report')
     if (meta['board'] != 'mocha' or meta['target'] != 'armv7a-none-eabi'
             or not {'firmware', 'mocha', 'handoff', 'split', 'verify', 'ext4'} <= features
             or 'trial-model' in features or len(public) != 32 or template.count(public) != 1):
@@ -40,7 +48,7 @@ def attach(package, expected_sha256, public, kernel):
             or not total <= meta['max_payload'] <= 22 * 1024 * 1024 - 128 * 1024):
         raise ValueError('Bad k0 template or kernel size')
     payload = template[:word] + struct.pack('<I', total) + template[word + 4:] + kernel
-    return payload, 'logo' in features
+    return payload, 'logo' in features, report
 
 
 def compose(image, package, expected_sha256, public):
@@ -49,7 +57,7 @@ def compose(image, package, expected_sha256, public):
         raise ValueError('Unsupported fallback profile')
     dev = cmdline == bootimg.DEBIAN_ARGS
     kernel, initrd, tree = component.kernel_sections(image, cmdline)
-    payload, logo = attach(package, expected_sha256, public, kernel)
+    payload, logo, report = attach(package, expected_sha256, public, kernel)
     with tempfile.TemporaryDirectory() as tmp:
         dt = Path(tmp) / 'board.dtb'
         dt.write_bytes(tree)
@@ -61,7 +69,7 @@ def compose(image, package, expected_sha256, public):
         put('s', 'k0,boot-source', 'APP', '/kernels/plan.bin')
         put('x', 'k0,signed-plan')
         put('x', 'k0,handoff', '2')
-        put('x', 'k0,boot-result', *(['0'] * 32))
+        put('x', 'k0,boot-result', *(['0'] * (report['bytes'] // 4)))
         # A display-only build rejects the logo request before reading APP.
         if logo:
             put('x', 'k0,display', '3')

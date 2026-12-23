@@ -40,7 +40,7 @@ int main(int argc, char **args) try {
     if (argc != 8) return 2;
     Copy store(args[1]);
     auto key = k0::read_file(args[2], 32);
-    k0::Running boot{k0::read_file(args[3], 128), args[4], k0::View(args[5]) == "dev"};
+    k0::Running boot{k0::read_file(args[3], k0::report_size), args[4], k0::View(args[5]) == "dev"};
     if (auto stop = std::getenv("SMOKE_TEST_SYNC")) {
         k0::stop = std::stoi(stop);
         k0::full = k0::stop < 0;

@@ -69,19 +69,20 @@ class Installation(unittest.TestCase):
         image = zipfile.ZipFile(source / 'kernel.zip').read('boot.img')
         (root / 'old').write_bytes(image + bytes(8192))
         test_k0.k0.stage(root / 'current', f.key, 1, source)
-        # Observe the requested loader properties. Exercise the real composer
-        # and template bounds while leaving the test DTB unmodified.
+        # Observe the requested loader properties in the real composer.
         real_run = subprocess.run
 
         properties = []
 
         def run(args, **kw):
-            if args[0] != 'fdtput':
-                return real_run(args, **kw)
-            properties.append(args[5:])
+            if args[0] == 'fdtput':
+                properties.append(args[5:])
+            return real_run(args, **kw)
+
+        old_report = patch.object(k0_lnx, 'REPORT', k0_lnx.OLD_REPORT)
 
         with patch.object(k0_install.component, 'PUBLIC', pem), patch('subprocess.run', run):
-            (root / 'expected').write_bytes(k0_lnx.compose(image, loader.read_bytes(), digest, key))
+            k0_lnx.compose(image, loader.read_bytes(), digest, key)
             self.assertNotIn(['k0,display', '3'], properties)
             logo = root / 'logo.zip'
             with zipfile.ZipFile(loader) as src, zipfile.ZipFile(logo, 'w') as dst:
@@ -90,17 +91,29 @@ class Installation(unittest.TestCase):
                 dst.writestr('k0.json', json.dumps(meta))
                 dst.writestr('k0.template', template)
             data = logo.read_bytes()
-            k0_lnx.compose(image, data, sha256(data).hexdigest(), key)
+            # Later loaders keep this tree, so use the same display request.
+            loader, digest = logo, sha256(data).hexdigest()
+            (root / 'expected').write_bytes(k0_lnx.compose(image, data, digest, key))
             self.assertEqual(properties.count(['k0,display', '3']), 1)
             with self.assertRaises(ValueError):
                 k0_install.build(source, loader, digest, f.key, f.key, root / 'invalid')
-            k0_install.build(source, loader, digest, f.key, signer, root / 'initial.k0')
+            with self.assertRaisesRegex(ValueError, 'boot report'):
+                k0_install.build(source, loader, digest, f.key, signer, root / 'invalid')
+            # Tablets with k0 2026.12.21 keep its version 1 installer.
+            with old_report:
+                k0_install.build(source, loader, digest, f.key, signer, root / 'initial.k0')
+            body = bytearray((root / 'initial.k0').read_bytes()[:-64])
+            self.assertEqual(body[:8], b'K0INIT\2\0')
+            (root / 'small.k0').write_bytes((root / 'initial.k0').read_bytes())
+            body[6] = 1
+            (root / 'initial.k0').write_bytes(test_k0.k0.sign(bytes(body), signer, root))
             pub = root / 'app.pub'
             pub.write_bytes(key)
             for n, length in enumerate([2560, 80], 1):
                 code = struct.pack('<I', length) + bytes(length - 36) + key
                 meta.update(size=length, version='2026.12.21.' + str(n),
-                            sha256=sha256(code).hexdigest(), max_payload=65536)
+                            sha256=sha256(code).hexdigest(), max_payload=65536,
+                            boot_report=k0_lnx.REPORT)
                 package = root / 'release.zip'
                 with zipfile.ZipFile(package, 'w') as bundle:
                     bundle.writestr('k0.template', code)
@@ -110,6 +123,7 @@ class Installation(unittest.TestCase):
                 k0_loader.build(package, checksum, pub, signer, root / f'loader{n}.k0')
                 expected = k0_lnx.compose(image, data, checksum, key)
                 (root / f'expected{n}').write_bytes(expected)
+            k0_install.build(source, package, checksum, f.key, signer, root / 'current.k0')
         tests = Path(__file__).parent.resolve()
         flags = subprocess.check_output(['pkg-config', '--cflags', '--libs', 'openssl'], text=True)
         subprocess.run(['c++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-I',
@@ -121,4 +135,12 @@ class Installation(unittest.TestCase):
                 gpt(root, count, mirror)
                 subprocess.run([root / 'verify', root, 'valid' if valid else 'invalid'], check=True)
         gpt(root)
+        subprocess.run([root / 'verify', root], check=True)
+        # Install the current loader directly. Its APP report uses the same rules.
+        for name in ('stage', 'pending', 'backup', 'media', 'proofs', 'keep'):
+            path = root / name
+            shutil.rmtree(path) if path.is_dir() else path.unlink(missing_ok=True)
+        (root / 'current.k0').replace(root / 'initial.k0')
+        (root / 'expected2').replace(root / 'expected')
+        (root / 'expected2').write_bytes((root / 'expected').read_bytes())
         subprocess.run([root / 'verify', root], check=True)

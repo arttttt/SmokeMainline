@@ -133,7 +133,7 @@ inline Installed installed_loader(const path &lnx, const File &media, const stri
         }
         result.emergency = first->kit.substr(344, 32);
         result.initial_sequence = le32(View(first->kit).substr(8, 4));
-        if (actual != first->target || (boot.result.size() == 128 && boot.result[5] == 2)) {
+        if (actual != first->target || (known_report(boot.result) && boot.result[5] == 2)) {
             result.state = first_status(*first, image, boot.result, boot.release);
             return result;
         }

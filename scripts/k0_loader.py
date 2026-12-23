@@ -19,11 +19,13 @@ import k0_update
 def build(package, checksum, public_key, signer, output):
     component.check_signer(signer)
     archive, public = package.read_bytes(), public_key.read_bytes()
-    template, logo = k0_lnx.attach(archive, checksum, public, b'')
+    template, logo, report = k0_lnx.attach(archive, checksum, public, b'')
+    if report != k0_lnx.REPORT:
+        raise ValueError('Expected a loader with the current boot report')
     with zipfile.ZipFile(io.BytesIO(archive)) as bundle:
         meta = json.loads(bundle.read('k0.json'))
     k0_update.version(meta['version'], False)
-    header = struct.pack('<8s32s32sIIII', b'K0LOAD\1\0', meta['version'].encode(), public,
+    header = struct.pack('<8s32s32sIIII', b'K0LOAD\2\0', meta['version'].encode(), public,
                          meta['size_word'], len(template), meta['max_payload'], logo)
     if len(header) + len(template) + 64 > 4 << 20 or not any(public):
         raise ValueError('Invalid loader size or APP key')

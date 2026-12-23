@@ -106,21 +106,32 @@ inline string sector(View plan, unsigned phase) {
     return out;
 }
 
-// K0BR v1 uses big endian even though both signed and durable records are LE.
+// K0BR uses big endian even though both signed and durable records are LE.
+// Version 2 adds the requested location. Only k0 2026.12.21 writes version 1.
+// Keep reading it so that Manager can replace that loader.
+constexpr size_t report_size = 176, old_report_size = 128;
+inline bool known_report(View result) {
+    if (result.size() == old_report_size)
+        return result.substr(0, 5) == View("K0BR\1", 5) && zero(result.substr(120));
+    return result.size() == report_size && result.substr(0, 5) == View("K0BR\2", 5) &&
+           zero(result.substr(120, 8)) && result.substr(128, 5) == View("\1\3APP", 5) &&
+           zero(result.substr(133));
+}
+
 inline void boot_result(View result, View plan, View release, bool trial, bool pending, bool dev,
                         bool exhausted = false) {
     auto slot = plan.substr(trial ? 320 : 128, 192);
     auto requested = exhausted ? plan.substr(480, 32) : slot.substr(160);
     string gen(plan.substr(8, 8));
     std::reverse(gen.begin(), gen.end());
-    check(result.size() == 128 && result.substr(0, 6) == View("K0BR\1\1", 6) &&
+    check(known_report(result) && result[5] == 1 &&
           result[6] == (trial ? 2 : 1) && result[7] == (exhausted ? 7 : 0) &&
           result.substr(8, 8) == gen &&
           result.substr(16, 32) == slot.substr(160) && matches(plan, result.substr(48, 32)) &&
           result[80] == pending && result[81] == plan[17] && result[82] == dev &&
           result[83] == (exhausted ? 2 : result[6]) && result.substr(84, 4) ==
               (pending ? View("\0\0\x75\x30", 4) : View("\0\0\0\0", 4)) &&
-          result.substr(88, 32) == requested && zero(result.substr(120)) &&
+          result.substr(88, 32) == requested &&
           field(slot.substr(64, 64), release), "stale or unexpected k0 boot result");
 }
 } // namespace k0

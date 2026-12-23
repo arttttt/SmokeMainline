@@ -10,7 +10,7 @@ struct Replacement {
     unsigned previous, old_word, word;
     bool dev;
 
-    static bool accepts(View bytes) { return bytes.substr(0, 8) == View("K0SWAP\1\0", 8); }
+    static bool accepts(View bytes) { return bytes.substr(0, 8) == View("K0SWAP\2\0", 8); }
 
     Replacement(View bytes, View trusted) {
         check(accepts(bytes) && bytes.size() >= 252 + 32 + 64 && bytes.size() <= install_limit &&
@@ -61,8 +61,12 @@ struct Replacement {
         result += loader;
         result += kernel;
         result.resize(aligned(result.size()));
-        auto tail = 2048 + aligned(payload);
-        result += lnx.substr(tail, size - tail);
+        auto tail = 2048 + aligned(payload), ramdisk = aligned(le32(lnx.substr(16, 4)));
+        result += lnx.substr(tail, ramdisk);
+        auto tree = report_tree(lnx.substr(tail + ramdisk, le32(lnx.substr(40, 4))));
+        result.replace(40, 4, little(tree.size()));
+        result += tree;
+        result.resize(aligned(result.size()));
         check(result.size() <= lnx.size() && original_size(result) == result.size() &&
               matches(result, target), "wrong replacement image");
         return result;

@@ -68,6 +68,8 @@ in SmokeMainline. OrangeFox is installed separately.
 
 Use a verified Mocha integration ZIP with the public APP key and a calendar
 version. The publisher uses that version verbatim, including its revision.
+The archive must declare a K0BR v2 boot report. Publish a compatible Manager
+first, see [boot report size](Documentation/k0.md#boot-report-size).
 It does not build k0 or Linux. The Mac needs C++17, pkg-config, OpenSSL and
 libfdt. Check the archive digest independently before signing.
 
