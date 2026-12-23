@@ -1,0 +1,87 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] cpufreq: tegra124: Return to G when the policy is removed
+
+tegra124_cpufreq_lp_hold() keeps a reference to the policy while LP runs.
+If cpufreq-dt is unbound meanwhile, the core waits for that reference with
+the CPU hotplug lock held and without a time limit. Nobody asks the owner
+of the switch to give it up, so both hang.
+
+Add an exit callback to the platform data of cpufreq-dt and use it to ask
+for the return to G, as for a frequency change or system sleep. The owner
+gets the policy lock after the callback has returned, sees an inactive
+policy and drops the reference.
+
+Assisted-by: LLM
+---
+ drivers/cpufreq/cpufreq-dt.c       | 7 +++++++
+ drivers/cpufreq/cpufreq-dt.h       | 1 +
+ drivers/cpufreq/tegra124-cpufreq.c | 8 ++++++++
+ 3 files changed, 16 insertions(+)
+
+diff --git a/drivers/cpufreq/cpufreq-dt.c b/drivers/cpufreq/cpufreq-dt.c
+index 7d5079f..884449d 100644
+--- a/drivers/cpufreq/cpufreq-dt.c
++++ b/drivers/cpufreq/cpufreq-dt.c
+@@ -26,6 +26,7 @@
+ 
+ struct private_data {
+ 	struct list_head node;
++	const struct cpufreq_dt_platform_data *pdata;
+ 
+ 	cpumask_var_t cpus;
+ 	struct device *cpu_dev;
+@@ -134,6 +135,11 @@ static int cpufreq_offline(struct cpufreq_policy *policy)
+ 
+ static void cpufreq_exit(struct cpufreq_policy *policy)
+ {
++	struct private_data *priv = policy->driver_data;
++
++	if (priv->pdata && priv->pdata->exit)
++		priv->pdata->exit(policy);
++
+ 	clk_put(policy->clk);
+ }
+ 
+@@ -178,6 +184,7 @@ static int dt_cpufreq_early_init(struct device *dev, int cpu)
+ 
+ 	cpumask_set_cpu(cpu, priv->cpus);
+ 	priv->cpu_dev = cpu_dev;
++	priv->pdata = dev_get_platdata(dev);
+ 
+ 	/*
+ 	 * OPP layer will be taking care of regulators now, but it needs to know
+diff --git a/drivers/cpufreq/cpufreq-dt.h b/drivers/cpufreq/cpufreq-dt.h
+index fc1889a..75e7715 100644
+--- a/drivers/cpufreq/cpufreq-dt.h
++++ b/drivers/cpufreq/cpufreq-dt.h
+@@ -20,6 +20,7 @@ struct cpufreq_dt_platform_data {
+ 					       unsigned int index);
+ 	int (*suspend)(struct cpufreq_policy *policy);
+ 	int (*resume)(struct cpufreq_policy *policy);
++	void (*exit)(struct cpufreq_policy *policy);
+ };
+ 
+ struct platform_device *cpufreq_dt_pdev_register(struct device *dev);
+diff --git a/drivers/cpufreq/tegra124-cpufreq.c b/drivers/cpufreq/tegra124-cpufreq.c
+index 057e4e0..533683b 100644
+--- a/drivers/cpufreq/tegra124-cpufreq.c
++++ b/drivers/cpufreq/tegra124-cpufreq.c
+@@ -155,10 +155,18 @@ static int tegra124_policy_suspend(struct cpufreq_policy *policy)
+ 	return tegra124_cpufreq_leave_lp() ?: cpufreq_generic_suspend(policy);
+ }
+ 
++/* The core waits for the reference held for LP next, and has no time limit. */
++static void tegra124_policy_exit(struct cpufreq_policy *policy)
++{
++	if (tegra124_cpufreq_leave_lp())
++		pr_err("LP is still in use, removal waits for its owner\n");
++}
++
+ static const struct cpufreq_dt_platform_data tegra124_cpufreq_dt_data = {
+ 	.get_intermediate = tegra124_get_intermediate,
+ 	.target_intermediate = tegra124_target_intermediate,
+ 	.suspend = tegra124_policy_suspend,
++	.exit = tegra124_policy_exit,
+ };
+ 
+ #ifndef MODULE

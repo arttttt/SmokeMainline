@@ -1,0 +1,81 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] ARM: tegra124: Return G to the DFLL only in closed loop
+
+tegra124_cclk_leave() only checks that the oscillator is not stopped. After
+tegra124_dfll_start() it runs in open loop, where the rate follows the
+voltage and no request or thermal limit applies. If G went back to it then,
+the CPU could jump from 208 MHz to about 1.4 GHz, as measured on mocha.
+
+Refuse the return until the loop is closed and follows the last rate
+request. The CPU stays on the common clock and the caller can try again.
+Use a check of its own, because tegra124_dfll_idle_exit() closes the loop
+as a side effect.
+
+Assisted-by: LLM
+---
+ arch/arm/mach-tegra/cclk-tegra124.c |  8 +++++---
+ drivers/clk/tegra/clk-dfll.c        | 12 ++++++++++++
+ include/soc/tegra/cpuidle.h         |  1 +
+ 3 files changed, 18 insertions(+), 3 deletions(-)
+
+diff --git a/arch/arm/mach-tegra/cclk-tegra124.c b/arch/arm/mach-tegra/cclk-tegra124.c
+index db2454d..df1fbe5 100644
+--- a/arch/arm/mach-tegra/cclk-tegra124.c
++++ b/arch/arm/mach-tegra/cclk-tegra124.c
+@@ -261,8 +261,9 @@ int tegra124_cclk_enter(void)
+ /**
+  * tegra124_cclk_leave() - move G back to the clock it had before
+  *
+- * Call on G once that clock runs again and thermal protection allows its rate.
+- * On failure the CPU stays on the common clock and the call can be repeated.
++ * Call on G once that clock follows its rate request again and thermal
++ * protection allows the rate. On failure the CPU stays on the common clock and
++ * the call can be repeated.
+  */
+ int tegra124_cclk_leave(void)
+ {
+@@ -272,7 +273,8 @@ int tegra124_cclk_leave(void)
+ 		return -EBUSY;
+ 	if (!cclk_g_moved)
+ 		return 0;
+-	if (tegra124_dfll_is_stopped())
++	/* In open loop the rate is not limited by anything. */
++	if (!tegra124_dfll_is_locked())
+ 		return -EBUSY;
+ 	ret = clk_set_parent(cclk[CCLK_G], cclk_g_parent);
+ 	if (ret)
+diff --git a/drivers/clk/tegra/clk-dfll.c b/drivers/clk/tegra/clk-dfll.c
+index 1dee818..d177129 100644
+--- a/drivers/clk/tegra/clk-dfll.c
++++ b/drivers/clk/tegra/clk-dfll.c
+@@ -2150,6 +2150,18 @@ int tegra124_dfll_start(void)
+ 	return -EIO;
+ }
+ 
++/**
++ * tegra124_dfll_is_locked - does the DFLL follow its rate request
++ *
++ * Reads the registers and changes nothing, unlike tegra124_dfll_idle_exit().
++ */
++bool tegra124_dfll_is_locked(void)
++{
++	struct tegra_dfll *td = READ_ONCE(tegra124_idle_dfll);
++
++	return td && !READ_ONCE(td->stopped) && dfll_idle_locked(td);
++}
++
+ bool tegra124_dfll_is_stopped(void)
+ {
+ 	struct tegra_dfll *td = READ_ONCE(tegra124_idle_dfll);
+diff --git a/include/soc/tegra/cpuidle.h b/include/soc/tegra/cpuidle.h
+index 862c87e..da83111 100644
+--- a/include/soc/tegra/cpuidle.h
++++ b/include/soc/tegra/cpuidle.h
+@@ -22,6 +22,7 @@ int tegra124_dfll_idle_enter(void);
+ bool tegra124_dfll_idle_exit(void);
+ int tegra124_dfll_stop(void);
+ int tegra124_dfll_start(void);
++bool tegra124_dfll_is_locked(void);
+ bool tegra124_dfll_is_stopped(void);
+ bool tegra124_wake_timer_ready(unsigned long min_us);
+ void tegra124_tlk_add_c0nc(struct cpuidle_driver *drv, u32 cpu_state);
