@@ -1,0 +1,206 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] ARM: tegra124: Run the LP CPU at 408 MHz
+
+The rail of LP is not scaled with its rate, so a low rate saves nothing. It
+only keeps LP and its L2 cache powered for longer, and makes the system go
+back to G for work that LP could do.
+
+Run LP straight from PLLP while G is off. Around the switch both clusters
+still share the 102 MHz clock. LP can do four times the work now, so go there
+sooner and return to G only for a load that lasts 1.5 seconds. A lit screen,
+heat and frequency requests still bring G back at once.
+
+Assisted-by: LLM
+---
+ arch/arm/mach-tegra/cclk-tegra124.c    | 73 ++++++++++++++++++++++++----------
+ arch/arm/mach-tegra/cclk-tegra124.h    |  1 +
+ arch/arm/mach-tegra/cluster-tegra124.c | 20 +++++++---
+ 3 files changed, 66 insertions(+), 28 deletions(-)
+
+diff --git a/arch/arm/mach-tegra/cclk-tegra124.c b/arch/arm/mach-tegra/cclk-tegra124.c
+index df1fbe5..ba6e133 100644
+--- a/arch/arm/mach-tegra/cclk-tegra124.c
++++ b/arch/arm/mach-tegra/cclk-tegra124.c
+@@ -7,6 +7,9 @@
+  * and the DFLL are not usable on both sides. Besides the CPU clocks only SCLK
+  * could use PLLP_OUT4, and the clock tree puts it on PLLP_OUT2.
+  *
++ * LP alone may use PLLP in between. Its voltage does not depend on the rate, so
++ * the sooner the work is done the longer LP can be powered down.
++ *
+  * Exclusive references keep everybody else from changing the rate or the
+  * parent of both CPU clocks, of PLLP_OUT4 and of the clock G came from. Such a
+  * request fails with -EBUSY, except clk_set_rate() on a CPU clock. That one
+@@ -49,13 +52,15 @@
+ #define  CCLK_RUN_SOURCE	GENMASK(7, 4)
+ #define  CCLK_IDLE_SOURCE	GENMASK(3, 0)
+ #define  CCLK_PLLP_OUT4		5
++#define  CCLKLP_PLLP		4
+ #define  CCLKLP_UNUSED		FIELD_PREP(CCLK_STATE, CCLK_STATE_IDLE)	/* on clk_m */
+ 
+ #define BRIDGE_RATE		102000000
++#define PLLP_RATE		408000000
+ 
+-enum { CCLK_G, CCLK_LP, CCLK_BRIDGE, CCLK_NUM };
++enum { CCLK_G, CCLK_LP, CCLK_BRIDGE, CCLK_PLLP, CCLK_NUM };
+ 
+-static const char * const cclk_name[CCLK_NUM] = { "cclk_g", "cclk_lp", "pll_p_out4" };
++static const char * const cclk_name[CCLK_NUM] = { "cclk_g", "cclk_lp", "pll_p_out4", "pll_p" };
+ 
+ /* One switch at a time. Kept for good if the LP clock does not come back. */
+ static unsigned long cclk_owned;
+@@ -117,6 +122,7 @@ static void cclk_release_lp(bool enabled)
+ {
+ 	cclk_put_one(&cclk[CCLK_LP], enabled);
+ 	cclk_put_one(&cclk[CCLK_BRIDGE], enabled);
++	cclk_put_one(&cclk[CCLK_PLLP], false);
+ 	clear_bit_unlock(0, &cclk_owned);
+ }
+ 
+@@ -144,6 +150,45 @@ static struct clk *cclk_get_g_parent(void)
+ 	return parent;
+ }
+ 
++/*
++ * clk_set_parent() sets the source of the IDLE state, and LP stays in that state
++ * even while it executes. Set RUN as well, so that the state does not matter.
++ */
++static int cclk_set_lp(unsigned int parent, u32 source, unsigned long rate)
++{
++	int ret = clk_set_parent(cclk[CCLK_LP], cclk[parent]);
++	u32 v;
++
++	if (ret)
++		return ret;
++	v = readl(CAR(CAR_CCLKLP_POLICY)) & ~CCLK_RUN_SOURCE;
++	writel(v | FIELD_PREP(CCLK_RUN_SOURCE, source), CAR(CAR_CCLKLP_POLICY));
++	udelay(2);
++	v = readl(CAR(CAR_CCLKLP_POLICY));
++	if (FIELD_GET(CCLK_RUN_SOURCE, v) != source ||
++	    FIELD_GET(CCLK_IDLE_SOURCE, v) != source ||
++	    clk_get_rate(cclk[CCLK_LP]) != rate)
++		return -EIO;
++
++	return 0;
++}
++
++/**
++ * tegra124_cclk_lp_fast() - run LP from PLLP or from the common clock
++ * @fast: 408 MHz if true, 102 MHz if false
++ *
++ * Call on LP. Go back to the common clock before the switch to G.
++ */
++int tegra124_cclk_lp_fast(bool fast)
++{
++	if (!cclk[CCLK_LP] || !cclk_g_moved || cclk_on_g())
++		return -EBUSY;
++	if (fast)
++		return cclk_set_lp(CCLK_PLLP, CCLKLP_PLLP, PLLP_RATE);
++
++	return cclk_set_lp(CCLK_BRIDGE, CCLK_PLLP_OUT4, BRIDGE_RATE);
++}
++
+ /* The clock driver restores the source of the present state, which is IDLE. */
+ static int cclk_restore_lp(void)
+ {
+@@ -170,7 +215,6 @@ int tegra124_cclk_get(void)
+ {
+ 	unsigned int i;
+ 	int ret;
+-	u32 v;
+ 
+ 	might_sleep();
+ 	if (test_and_set_bit_lock(0, &cclk_owned))
+@@ -211,26 +255,11 @@ int tegra124_cclk_get(void)
+ 		goto release;
+ 	}
+ 
+-	/*
+-	 * This sets the source of the IDLE state, and LP stays in that state
+-	 * even while it executes. Set RUN as well, so that the state does not
+-	 * matter.
+-	 */
+-	ret = clk_set_parent(cclk[CCLK_LP], cclk[CCLK_BRIDGE]);
+-	if (!ret) {
+-		v = readl(CAR(CAR_CCLKLP_POLICY)) & ~CCLK_RUN_SOURCE;
+-		writel(v | FIELD_PREP(CCLK_RUN_SOURCE, CCLK_PLLP_OUT4),
+-		       CAR(CAR_CCLKLP_POLICY));
+-		udelay(2);
+-		v = readl(CAR(CAR_CCLKLP_POLICY));
+-		if (FIELD_GET(CCLK_RUN_SOURCE, v) == CCLK_PLLP_OUT4 &&
+-		    FIELD_GET(CCLK_IDLE_SOURCE, v) == CCLK_PLLP_OUT4 &&
+-		    cclk_bridge_ok() && clk_get_rate(cclk[CCLK_LP]) == BRIDGE_RATE)
+-			return 0;
+-		ret = -EIO;
+-	}
++	ret = cclk_set_lp(CCLK_BRIDGE, CCLK_PLLP_OUT4, BRIDGE_RATE);
++	if (!ret && cclk_bridge_ok())
++		return 0;
+ 
+-	return tegra124_cclk_put() ?: ret;
++	return tegra124_cclk_put() ?: ret ?: -EIO;
+ 
+ release:
+ 	cclk_release_g();
+diff --git a/arch/arm/mach-tegra/cclk-tegra124.h b/arch/arm/mach-tegra/cclk-tegra124.h
+index 6c949b5..1f48bc1 100644
+--- a/arch/arm/mach-tegra/cclk-tegra124.h
++++ b/arch/arm/mach-tegra/cclk-tegra124.h
+@@ -5,6 +5,7 @@
+ #include <linux/types.h>
+ 
+ int tegra124_cclk_get(void);
++int tegra124_cclk_lp_fast(bool fast);
+ int tegra124_cclk_enter(void);
+ bool tegra124_cclk_ready(void);
+ int tegra124_cclk_leave(void);
+diff --git a/arch/arm/mach-tegra/cluster-tegra124.c b/arch/arm/mach-tegra/cluster-tegra124.c
+index f9209e8..b930ad3 100644
+--- a/arch/arm/mach-tegra/cluster-tegra124.c
++++ b/arch/arm/mach-tegra/cluster-tegra124.c
+@@ -39,17 +39,18 @@
+ #include "crail-tegra124.h"
+ #include "pm.h"
+ 
+-#define LP_KHZ			102000
++#define LP_KHZ			408000
+ #define LP_GPU_MAX_KHZ		708000	/* the LP temperature limits assume it */
+ 
+ /*
+  * The G frequency changes too often to turn its busy time into kHz, so entry
+- * looks at the time alone: 5% of one CPU. LP runs at a fixed rate.
++ * looks at the time alone: 10% of one CPU. LP stays at one rate. Nobody waits
++ * for work that is done in the dark, so only a long load is worth a return to G.
+  */
+-#define LP_ENTER_BUSY_MS	50	/* per second, all CPUs together */
+-#define LP_LEAVE_LOAD		60000	/* kHz */
+-#define LP_ENTER_WINDOWS	10
+-#define LP_LEAVE_WINDOWS	2
++#define LP_ENTER_BUSY_MS	100	/* per second, all CPUs together */
++#define LP_LEAVE_LOAD		240000	/* kHz */
++#define LP_ENTER_WINDOWS	5
++#define LP_LEAVE_WINDOWS	10
+ 
+ #define LP_G_POLL		HZ
+ #define LP_POLL			msecs_to_jiffies(150)	/* TEGRA124_LP_CHECK_MS */
+@@ -217,6 +218,9 @@ static int lp_stay(void)
+ 	unsigned int busy = 0;
+ 	int err;
+ 
++	err = tegra124_cclk_lp_fast(true);
++	if (err)
++		goto slow;
+ 	lp_load(LP_KHZ);
+ 	/* Nothing but this CPU is powered now, let it go down as well. */
+ 	cpu_latency_qos_update_request(&lp_idle_qos, PM_QOS_DEFAULT_VALUE);
+@@ -237,6 +241,10 @@ static int lp_stay(void)
+ 	cpu_latency_qos_update_request(&lp_idle_qos, 0);
+ 	if (!lp_must_stop(NULL))
+ 		WRITE_ONCE(lp_stats.asked, ktime_get());
++slow:
++	/* G can only take over on the common clock. */
++	if (tegra124_cclk_lp_fast(false))
++		lp_fatal("LP clock", -EIO);
+ 
+ 	return err;
+ }
