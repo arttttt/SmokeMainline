@@ -1,0 +1,368 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Thu, 24 Dec 2026 01:52:10 +0200
+Subject: [PATCH] drm/nouveau: Remove the GK20A supply in LP0
+
+LP0 resets the GPU, yet its supply stays on for the whole sleep. Remove it
+in the noirq phase, when nothing can access the GPU any more, and restore it
+in the same phase of resume. The thermal driver checks the sensor of the GPU
+right after that.
+
+Finish the memory requests, apply the clamps, assert the reset, stop the
+clocks and only then disable the regulator. On resume enable the regulator and
+the clocks, remove the clamps, release the reset and let memory requests pass.
+Check the regulator before the first register access. Use the same order when
+the driver is removed.
+
+If clients are still busy, the GPU keeps its supply and the system sleeps
+anyway. If the GPU does not come back, unplug the DRM device, as an access to
+it can hang the CPU. The thermal driver still expects the GPU sensor then and
+may keep the CPU on PLLP.
+
+LP1, suspend-to-idle and device trees without the memory controller reset keep
+the supply on during sleep.
+
+Assisted-by: LLM
+---
+ .../gpu/drm/nouveau/include/nvkm/core/tegra.h |  12 ++
+ drivers/gpu/drm/nouveau/nouveau_platform.c    |  89 ++++++++++++--
+ .../drm/nouveau/nvkm/engine/device/tegra.c    | 111 +++++++++++++++---
+ 3 files changed, 183 insertions(+), 29 deletions(-)
+
+diff --git a/drivers/gpu/drm/nouveau/include/nvkm/core/tegra.h b/drivers/gpu/drm/nouveau/include/nvkm/core/tegra.h
+index d26ab995aa4d..ba71bc902bef 100644
+--- a/drivers/gpu/drm/nouveau/include/nvkm/core/tegra.h
++++ b/drivers/gpu/drm/nouveau/include/nvkm/core/tegra.h
+@@ -12,6 +12,7 @@ struct nvkm_device_tegra {
+ 	void __iomem *regs;
+ 
+ 	struct reset_control *rst;
++	struct reset_control *rst_mc;
+ 	struct clk *clk;
+ 	struct clk *clk_ref;
+ 	struct clk *clk_pwr;
+@@ -33,6 +34,15 @@ struct nvkm_device_tegra {
+ 		unsigned long pgshift;
+ 	} iommu;
+ 
++	/* The client tree is suspended until the system resumes. */
++	bool suspended;
++	/* No client needs the GPU, so this sleep may remove its supply. */
++	bool idle;
++	/* The GPU has no supply or is isolated. Do not access its registers. */
++	bool off;
++	/* The regulator refused to turn off, so the driver still holds it. */
++	bool vdd_held;
++
+ 	int gpu_speedo;
+ 	int gpu_speedo_id;
+ };
+@@ -57,6 +67,8 @@ struct nvkm_device_tegra_func {
+ };
+ 
+ int nvkm_device_tegra_reset(struct nvkm_device_tegra *);
++int nvkm_device_tegra_power_up(struct nvkm_device_tegra *);
++int nvkm_device_tegra_power_down(struct nvkm_device_tegra *);
+ int nvkm_device_tegra_new(const struct nvkm_device_tegra_func *,
+ 			  struct platform_device *,
+ 			  const char *cfg, const char *dbg,
+diff --git a/drivers/gpu/drm/nouveau/nouveau_platform.c b/drivers/gpu/drm/nouveau/nouveau_platform.c
+index 20e511a5e213..0176a6ddcceb 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_platform.c
++++ b/drivers/gpu/drm/nouveau/nouveau_platform.c
+@@ -55,44 +55,107 @@ static bool nouveau_platform_loses_context(struct device *dev)
+ 	       tegra_pmc_get_suspend_mode() == TEGRA_SUSPEND_LP0;
+ }
+ 
++static struct nvkm_device_tegra *nouveau_platform_tegra(struct device *dev)
++{
++	struct nouveau_drm *drm = dev_get_drvdata(dev);
++
++	return drm->nvkm->func->tegra(drm->nvkm);
++}
++
+ static int nouveau_platform_suspend(struct device *dev)
+ {
++	struct nvkm_device_tegra *tdev = nouveau_platform_tegra(dev);
+ 	struct nouveau_drm *drm = dev_get_drvdata(dev);
++	bool idle;
+ 	int ret;
+ 
++	/* An earlier resume could not restore the GPU. */
++	if (drm_dev_is_unplugged(drm->dev))
++		return 0;
++
+ 	ret = gk20a_devfreq_suspend(dev);
+ 	if (ret || !nouveau_platform_loses_context(dev))
+ 		return ret;
+ 
++	/* Busy clients do not prevent sleep. The GPU just keeps its supply. */
++	idle = !nouveau_drm_wait_idle(drm, HZ);
++
+ 	ret = nouveau_do_suspend(drm, false);
+-	if (ret)
++	if (ret) {
+ 		gk20a_devfreq_resume(dev);
++		return ret;
++	}
++
++	/* The memory controller must stop GPU requests before power goes. */
++	tdev->idle = idle && tdev->rst_mc && tdev->vdd;
++	tdev->suspended = true;
++
++	return 0;
++}
++
++static int nouveau_platform_suspend_noirq(struct device *dev)
++{
++	struct nvkm_device_tegra *tdev = nouveau_platform_tegra(dev);
++	int ret;
++
++	if (!tdev->idle)
++		return 0;
++
++	ret = nvkm_device_tegra_power_down(tdev);
++	if (ret)
++		dev_warn(dev, "GPU stays powered during sleep: %d\n", ret);
+ 
+-	return ret;
++	return 0;
++}
++
++static int nouveau_platform_resume_noirq(struct device *dev)
++{
++	struct nvkm_device_tegra *tdev = nouveau_platform_tegra(dev);
++	int ret;
++
++	if (!tdev->idle || !tdev->off)
++		return 0;
++
++	ret = nvkm_device_tegra_power_up(tdev);
++	if (ret)
++		dev_err(dev, "failed to power up the GPU: %d\n", ret);
++
++	return 0;
+ }
+ 
+ static int nouveau_platform_resume(struct device *dev)
+ {
++	struct nvkm_device_tegra *tdev = nouveau_platform_tegra(dev);
+ 	struct nouveau_drm *drm = dev_get_drvdata(dev);
+-	struct nvkm_device *device = drm->nvkm;
+ 	int ret;
+ 
+-	if (nouveau_platform_loses_context(dev)) {
+-		/* WB0 leaves GK20A in reset. No GPU MMIO is safe until release. */
+-		ret = nvkm_device_tegra_reset(device->func->tegra(device));
+-		if (ret)
+-			return ret;
++	if (tdev->suspended) {
++		tdev->suspended = false;
++		tdev->idle = false;
+ 
+-		ret = nouveau_do_resume(drm, false);
+-		if (ret)
+-			return ret;
++		/* WB0 leaves GK20A in reset. No GPU MMIO is safe until release. */
++		ret = tdev->off ? -ENODEV : nvkm_device_tegra_reset(tdev);
++		if (!ret)
++			ret = nouveau_do_resume(drm, false);
++
++		/* The system can run without the GPU, so only drop the device. */
++		if (ret) {
++			dev_err(dev, "GPU is not available until reboot: %d\n", ret);
++			drm_dev_unplug(drm->dev);
++			return 0;
++		}
++	} else if (drm_dev_is_unplugged(drm->dev)) {
++		return 0;
+ 	}
+ 
+ 	return gk20a_devfreq_resume(dev);
+ }
+ 
+-static SIMPLE_DEV_PM_OPS(nouveau_pm_ops, nouveau_platform_suspend,
+-			 nouveau_platform_resume);
++static const struct dev_pm_ops nouveau_pm_ops = {
++	SYSTEM_SLEEP_PM_OPS(nouveau_platform_suspend, nouveau_platform_resume)
++	NOIRQ_SYSTEM_SLEEP_PM_OPS(nouveau_platform_suspend_noirq,
++				  nouveau_platform_resume_noirq)
++};
+ #endif
+ 
+ #if IS_ENABLED(CONFIG_OF)
+diff --git a/drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c b/drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c
+index 757eb058f944..87d88e94fa67 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c
+@@ -30,7 +30,7 @@
+ #include <asm/dma-iommu.h>
+ #endif
+ 
+-/* Keep the existing clock and regulator references across system sleep. */
++/* The clocks and the supply stay on. */
+ int
+ nvkm_device_tegra_reset(struct nvkm_device_tegra *tdev)
+ {
+@@ -51,23 +51,67 @@ nvkm_device_tegra_reset(struct nvkm_device_tegra *tdev)
+ 		return ret;
+ 	udelay(10);
+ 
++	/* Flush the memory client once more after the reset. */
++	reset_control_assert(tdev->rst_mc);
++	udelay(10);
++
++	ret = reset_control_deassert(tdev->rst_mc);
++	if (ret)
++		return ret;
++	udelay(10);
++
+ 	return 0;
+ }
+ 
++/* Stop memory requests and isolate the GPU while it still has its supply. */
+ static int
+-nvkm_device_tegra_power_up(struct nvkm_device_tegra *tdev)
++nvkm_device_tegra_isolate(struct nvkm_device_tegra *tdev)
+ {
+ 	int ret;
+ 
++	ret = reset_control_assert(tdev->rst_mc);
++	if (ret)
++		return ret;
++	udelay(10);
++
++	ret = tegra_pmc_powergate_apply_clamping(tdev->pmc, TEGRA_POWERGATE_3D);
++	if (ret)
++		return ret;
++	udelay(10);
++
++	ret = reset_control_assert(tdev->rst);
++	if (ret)
++		return ret;
++	udelay(10);
++
++	return 0;
++}
++
++static void
++nvkm_device_tegra_stop_clocks(struct nvkm_device_tegra *tdev)
++{
++	clk_disable_unprepare(tdev->clk_pwr);
++	clk_disable_unprepare(tdev->clk_ref);
++	clk_disable_unprepare(tdev->clk);
++	udelay(10);
++}
++
++/* Bring up the GPU once its supply is requested. */
++static int
++nvkm_device_tegra_start(struct nvkm_device_tegra *tdev)
++{
++	int ret;
++
++	/* Without the supply, the first register access can hang the CPU. */
+ 	if (tdev->vdd) {
+-		ret = regulator_enable(tdev->vdd);
+-		if (ret)
+-			goto err_power;
++		ret = regulator_is_enabled(tdev->vdd);
++		if (ret <= 0)
++			return ret ?: -EIO;
+ 	}
+ 
+ 	ret = clk_prepare_enable(tdev->clk);
+ 	if (ret)
+-		goto err_clk;
++		return ret;
+ 	ret = clk_prepare_enable(tdev->clk_ref);
+ 	if (ret)
+ 		goto err_clk_ref;
+@@ -80,36 +124,65 @@ nvkm_device_tegra_power_up(struct nvkm_device_tegra *tdev)
+ 	if (!tdev->pdev->dev.pm_domain) {
+ 		ret = nvkm_device_tegra_reset(tdev);
+ 		if (ret)
+-			goto err_clamp;
++			goto err_reset;
+ 	}
+ 
++	tdev->off = false;
+ 	return 0;
+ 
+-err_clamp:
++err_reset:
++	nvkm_device_tegra_isolate(tdev);
+ 	clk_disable_unprepare(tdev->clk_pwr);
+ err_clk_pwr:
+ 	clk_disable_unprepare(tdev->clk_ref);
+ err_clk_ref:
+ 	clk_disable_unprepare(tdev->clk);
+-err_clk:
+-	if (tdev->vdd)
++	return ret;
++}
++
++int
++nvkm_device_tegra_power_up(struct nvkm_device_tegra *tdev)
++{
++	int ret;
++
++	/* The supply may be off despite the error. Only a full cycle is safe. */
++	if (tdev->vdd_held)
++		tdev->vdd_held = regulator_disable(tdev->vdd);
++
++	if (tdev->vdd && !tdev->vdd_held) {
++		ret = regulator_enable(tdev->vdd);
++		if (ret)
++			return ret;
++	}
++
++	ret = nvkm_device_tegra_start(tdev);
++	if (ret && tdev->vdd)
+ 		regulator_disable(tdev->vdd);
+-err_power:
++
+ 	return ret;
+ }
+ 
+-static int
++/* On failure the GPU runs again, or it is off and may keep its supply. */
++int
+ nvkm_device_tegra_power_down(struct nvkm_device_tegra *tdev)
+ {
+ 	int ret;
+ 
+-	clk_disable_unprepare(tdev->clk_pwr);
+-	clk_disable_unprepare(tdev->clk_ref);
+-	clk_disable_unprepare(tdev->clk);
+-	udelay(10);
++	if (tdev->off)
++		return 0;
++
++	if (!tdev->pdev->dev.pm_domain) {
++		ret = nvkm_device_tegra_isolate(tdev);
++		if (ret && !nvkm_device_tegra_reset(tdev))
++			return ret;
++	}
++
++	nvkm_device_tegra_stop_clocks(tdev);
++	tdev->off = true;
+ 
+ 	if (tdev->vdd) {
+ 		ret = regulator_disable(tdev->vdd);
++		tdev->vdd_held = ret;
+ 		if (ret)
+ 			return ret;
+ 	}
+@@ -313,6 +386,12 @@ nvkm_device_tegra_new(const struct nvkm_device_tegra_func *func,
+ 		goto free;
+ 	}
+ 
++	tdev->rst_mc = devm_reset_control_get_optional_exclusive(&pdev->dev, "mc");
++	if (IS_ERR(tdev->rst_mc)) {
++		ret = PTR_ERR(tdev->rst_mc);
++		goto free;
++	}
++
+ 	tdev->clk = devm_clk_get(&pdev->dev, "gpu");
+ 	if (IS_ERR(tdev->clk)) {
+ 		ret = PTR_ERR(tdev->clk);

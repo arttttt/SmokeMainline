@@ -266,3 +266,11 @@ patches/cpu-rail-cycle/0010-arm-tegra124-lp-cluster.patch
 patches/cpu-rail-cycle/0011-arm-tegra124-lp-cluster-idle.patch
 patches/cpu-rail-cycle/0012-arm-tegra124-lp-rate.patch
 patches/cpu-rail-cycle/0013-arm-tegra124-lp-keys.patch
+
+patches/gk20a-sleep-power/0001-soc-tegra-pmc-gpu-clamps.patch
+patches/gk20a-sleep-power/0002-dt-bindings-gk20a-mc-reset.patch
+patches/gk20a-sleep-power/0003-arm-tegra124-gpu-mc-reset.patch
+patches/gk20a-sleep-power/0004-drm-nouveau-wait-idle.patch
+patches/gk20a-sleep-power/0005-drm-nouveau-unplugged-device.patch
+patches/gk20a-sleep-power/0006-drm-nouveau-clk-forget-pstate.patch
+patches/gk20a-sleep-power/0007-drm-nouveau-gk20a-lp0-supply.patch

@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Thu, 24 Dec 2026 01:52:09 +0200
+Subject: [PATCH] ARM: tegra: Add the memory controller reset of the Tegra124
+ GPU
+
+It lets the driver finish the memory requests of the GPU before the GPU loses
+its supply.
+
+Assisted-by: LLM
+---
+ arch/arm/boot/dts/nvidia/tegra124.dtsi | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124.dtsi b/arch/arm/boot/dts/nvidia/tegra124.dtsi
+index bf9b01c8643b..f37f3a50bace 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124.dtsi
++++ b/arch/arm/boot/dts/nvidia/tegra124.dtsi
+@@ -330,8 +330,9 @@
+ 			 <&tegra_car TEGRA124_CLK_PLL_P_OUT5>,
+ 			 <&tegra_car TEGRA124_CLK_FUSE>;
+ 		clock-names = "gpu", "pwr", "fuse";
+-		resets = <&tegra_car 184>;
+-		reset-names = "gpu";
++		resets = <&tegra_car 184>,
++			 <&mc TEGRA124_MC_RESET_GPU>;
++		reset-names = "gpu", "mc";
+ 
+ 		iommus = <&mc TEGRA_SWGROUP_GPU>;
+ 

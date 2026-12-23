@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Thu, 24 Dec 2026 01:52:08 +0200
+Subject: [PATCH] dt-bindings: gpu: gk20a: Add the memory controller reset
+
+The memory controller can block the requests of the GPU and wait for those in
+flight. The driver needs this before it removes the GPU supply. Describe the
+reset as optional, as older device trees do not have it.
+
+Assisted-by: LLM
+---
+ .../devicetree/bindings/gpu/nvidia,gk20a.yaml  | 18 +++++++++++++++---
+ 1 file changed, 15 insertions(+), 3 deletions(-)
+
+diff --git a/Documentation/devicetree/bindings/gpu/nvidia,gk20a.yaml b/Documentation/devicetree/bindings/gpu/nvidia,gk20a.yaml
+index 768ebbd4613f..de63d89389a0 100644
+--- a/Documentation/devicetree/bindings/gpu/nvidia,gk20a.yaml
++++ b/Documentation/devicetree/bindings/gpu/nvidia,gk20a.yaml
+@@ -56,11 +56,16 @@ properties:
+       - enum: [ ref, fuse ]
+ 
+   resets:
+-    maxItems: 1
++    minItems: 1
++    items:
++      - description: GPU reset
++      - description: Memory controller reset for the GPU
+ 
+   reset-names:
++    minItems: 1
+     items:
+       - const: gpu
++      - const: mc
+ 
+   power-domains:
+     maxItems: 1
+@@ -118,6 +123,12 @@ allOf:
+       dependencies:
+         interconnects: [ interconnect-names ]
+         interconnect-names: [ interconnects ]
++    else:
++      properties:
++        resets:
++          maxItems: 1
++        reset-names:
++          maxItems: 1
+   - if:
+       properties:
+         compatible:
+@@ -191,7 +202,8 @@ examples:
+         clocks = <&tegra_car TEGRA124_CLK_GPU>,
+                  <&tegra_car TEGRA124_CLK_PLL_P_OUT5>;
+         clock-names = "gpu", "pwr";
+-        resets = <&tegra_car 184>;
+-        reset-names = "gpu";
++        resets = <&tegra_car 184>,
++                 <&mc TEGRA124_MC_RESET_GPU>;
++        reset-names = "gpu", "mc";
+         iommus = <&mc TEGRA_SWGROUP_GPU>;
+     };

@@ -1,0 +1,172 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Thu, 24 Dec 2026 01:52:09 +0200
+Subject: [PATCH] drm/nouveau: Add a bounded wait for all GPU clients
+
+nouveau_do_suspend() only waits for the kernel channels. This is not enough
+to remove the GPU supply, as jobs of a client, its channels and the release
+of its buffers may still access registers.
+
+Add a function that waits for the jobs and channels of every client and then
+flushes the deferred release of mappings and buffers. All clients share one
+time limit for jobs and channels.
+
+Assisted-by: LLM
+---
+ drivers/gpu/drm/nouveau/nouveau_chan.c  | 19 +++++++++
+ drivers/gpu/drm/nouveau/nouveau_chan.h  |  1 +
+ drivers/gpu/drm/nouveau/nouveau_drm.c   | 54 +++++++++++++++++++++++++
+ drivers/gpu/drm/nouveau/nouveau_drv.h   |  1 +
+ drivers/gpu/drm/nouveau/nouveau_sched.c |  8 ++++
+ drivers/gpu/drm/nouveau/nouveau_sched.h |  1 +
+ 6 files changed, 84 insertions(+)
+
+diff --git a/drivers/gpu/drm/nouveau/nouveau_chan.c b/drivers/gpu/drm/nouveau/nouveau_chan.c
+index 8cdb127beb5b..cc2ba19222a8 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_chan.c
++++ b/drivers/gpu/drm/nouveau/nouveau_chan.c
+@@ -62,6 +62,25 @@ nouveau_channel_killed(struct nvif_event *event, void *repv, u32 repc)
+ 	return NVIF_EVENT_DROP;
+ }
+ 
++/* Return the jiffies left, 0 if the channel is still busy, or an error. */
++long
++nouveau_channel_wait_idle(struct nouveau_channel *chan, long timeout)
++{
++	struct nouveau_fence *fence;
++	int ret;
++
++	if (!chan || !chan->fence || atomic_read(&chan->killed))
++		return timeout;
++
++	ret = nouveau_fence_new(&fence, chan);
++	if (ret)
++		return ret;
++
++	timeout = dma_fence_wait_timeout(&fence->base, false, timeout);
++	nouveau_fence_unref(&fence);
++	return timeout;
++}
++
+ int
+ nouveau_channel_idle(struct nouveau_channel *chan)
+ {
+diff --git a/drivers/gpu/drm/nouveau/nouveau_chan.h b/drivers/gpu/drm/nouveau/nouveau_chan.h
+index bb34b0a6082d..aacbeede2fdd 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_chan.h
++++ b/drivers/gpu/drm/nouveau/nouveau_chan.h
+@@ -60,6 +60,7 @@ int  nouveau_channel_new(struct nouveau_cli *, bool priv, u64 runm,
+ 			 u32 vram, u32 gart, struct nouveau_channel **);
+ void nouveau_channel_del(struct nouveau_channel **);
+ int  nouveau_channel_idle(struct nouveau_channel *);
++long nouveau_channel_wait_idle(struct nouveau_channel *, long timeout);
+ void nouveau_channel_kill(struct nouveau_channel *);
+ 
+ extern int nouveau_vram_pushbuf;
+diff --git a/drivers/gpu/drm/nouveau/nouveau_drm.c b/drivers/gpu/drm/nouveau/nouveau_drm.c
+index 183344b8e06c..83bfc76324d9 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_drm.c
++++ b/drivers/gpu/drm/nouveau/nouveau_drm.c
+@@ -946,6 +946,60 @@ nouveau_drm_remove(struct pci_dev *pdev)
+ 	pci_disable_device(pdev);
+ }
+ 
++static long
++nouveau_cli_wait_idle(struct nouveau_cli *cli, long timeout)
++{
++	struct nouveau_abi16_chan *chan;
++	struct nouveau_abi16 *abi16;
++
++	mutex_lock(&cli->mutex);
++	if (cli->sched)
++		timeout = nouveau_sched_wait_idle(cli->sched, timeout);
++
++	abi16 = cli->abi16;
++	if (abi16) {
++		list_for_each_entry(chan, &abi16->channels, head) {
++			if (timeout > 0 && chan->sched)
++				timeout = nouveau_sched_wait_idle(chan->sched, timeout);
++			if (timeout > 0)
++				timeout = nouveau_channel_wait_idle(chan->chan, timeout);
++		}
++	}
++	mutex_unlock(&cli->mutex);
++
++	return timeout;
++}
++
++/*
++ * Wait until no client needs the GPU. User space must be frozen. The schedulers
++ * have to keep running, as buffers may already hold the fences of queued jobs.
++ * Freed buffers and mappings are only released once those fences have signalled,
++ * so flush that work last.
++ */
++int
++nouveau_drm_wait_idle(struct nouveau_drm *drm, long timeout)
++{
++	struct nouveau_cli *cli;
++
++	mutex_lock(&drm->clients_lock);
++	list_for_each_entry(cli, &drm->clients, head) {
++		timeout = nouveau_cli_wait_idle(cli, timeout);
++		if (timeout <= 0) {
++			NV_PRINTK(warn, cli, "GPU work is not finished\n");
++			mutex_unlock(&drm->clients_lock);
++			return timeout ?: -EBUSY;
++		}
++	}
++
++	list_for_each_entry(cli, &drm->clients, head)
++		flush_work(&cli->work);
++	mutex_unlock(&drm->clients_lock);
++
++	flush_work(&drm->client.work);
++	flush_workqueue(drm->ttm.bdev.wq);
++	return 0;
++}
++
+ int
+ nouveau_do_suspend(struct nouveau_drm *drm, bool runtime)
+ {
+diff --git a/drivers/gpu/drm/nouveau/nouveau_drv.h b/drivers/gpu/drm/nouveau/nouveau_drv.h
+index 85de9e8d121b..940c544196e5 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_drv.h
++++ b/drivers/gpu/drm/nouveau/nouveau_drv.h
+@@ -330,6 +330,7 @@ nouveau_drm_use_coherent_gpu_mapping(struct nouveau_drm *drm)
+ 	return !(mmu->type[drm->ttm.type_host[0]].type & NVIF_MEM_UNCACHED);
+ }
+ 
++int nouveau_drm_wait_idle(struct nouveau_drm *, long timeout);
+ int nouveau_do_suspend(struct nouveau_drm *, bool);
+ int nouveau_do_resume(struct nouveau_drm *, bool);
+ int nouveau_pmops_suspend(struct device *);
+diff --git a/drivers/gpu/drm/nouveau/nouveau_sched.c b/drivers/gpu/drm/nouveau/nouveau_sched.c
+index 680ddffefca1..1d95eb081d5d 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_sched.c
++++ b/drivers/gpu/drm/nouveau/nouveau_sched.c
+@@ -497,6 +497,14 @@ nouveau_sched_job_list_empty(struct nouveau_sched *sched)
+ 	return empty;
+ }
+ 
++/* Return the jiffies left, or 0 if jobs are still pending. */
++long
++nouveau_sched_wait_idle(struct nouveau_sched *sched, long timeout)
++{
++	return wait_event_timeout(sched->job.wq,
++				  nouveau_sched_job_list_empty(sched), timeout);
++}
++
+ static void
+ nouveau_sched_fini(struct nouveau_sched *sched)
+ {
+diff --git a/drivers/gpu/drm/nouveau/nouveau_sched.h b/drivers/gpu/drm/nouveau/nouveau_sched.h
+index 51ce8dcf6285..621a086c463d 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_sched.h
++++ b/drivers/gpu/drm/nouveau/nouveau_sched.h
+@@ -115,5 +115,6 @@ struct nouveau_sched {
+ int nouveau_sched_create(struct nouveau_sched **psched, struct nouveau_drm *drm,
+ 			 struct workqueue_struct *wq, u32 credit_limit);
+ void nouveau_sched_destroy(struct nouveau_sched **psched);
++long nouveau_sched_wait_idle(struct nouveau_sched *sched, long timeout);
+ 
+ #endif

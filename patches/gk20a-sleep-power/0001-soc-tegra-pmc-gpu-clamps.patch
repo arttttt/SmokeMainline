@@ -1,0 +1,121 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Thu, 24 Dec 2026 01:52:08 +0200
+Subject: [PATCH] soc/tegra: pmc: Allow applying the GPU clamps
+
+The GPU of Tegra124 and later has a supply of its own, so its driver has to
+isolate it from the rest of the chip before it removes that supply. The PMC
+driver can only remove the clamps so far.
+
+Add the counterpart. Read the register back in both directions, because the
+caller goes on to change the reset or the supply.
+
+Assisted-by: LLM
+---
+ drivers/soc/tegra/pmc.c | 42 +++++++++++++++++++++++++++++++++++++++--
+ include/soc/tegra/pmc.h |  7 +++++++
+ 2 files changed, 47 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/soc/tegra/pmc.c b/drivers/soc/tegra/pmc.c
+index e275d3d76ff0..568c0cce3913 100644
+--- a/drivers/soc/tegra/pmc.c
++++ b/drivers/soc/tegra/pmc.c
+@@ -733,10 +733,22 @@ static int tegra_powergate_set(struct tegra_pmc *pmc, unsigned int id,
+ 	return err;
+ }
+ 
++static int tegra_powergate_set_gpu_clamps(struct tegra_pmc *pmc, bool clamp)
++{
++	tegra_pmc_writel(pmc, clamp, GPU_RG_CNTRL);
++
++	/* The caller changes the reset or the supply right after this. */
++	if (tegra_powergate_state(pmc, TEGRA_POWERGATE_3D) == clamp)
++		return -EIO;
++
++	return 0;
++}
++
+ static int __tegra_powergate_remove_clamping(struct tegra_pmc *pmc,
+ 					     unsigned int id)
+ {
+ 	u32 mask;
++	int err = 0;
+ 
+ 	mutex_lock(&pmc->powergates_lock);
+ 
+@@ -746,7 +758,7 @@ static int __tegra_powergate_remove_clamping(struct tegra_pmc *pmc,
+ 	 */
+ 	if (id == TEGRA_POWERGATE_3D) {
+ 		if (pmc->soc->has_gpu_clamps) {
+-			tegra_pmc_writel(pmc, 0, GPU_RG_CNTRL);
++			err = tegra_powergate_set_gpu_clamps(pmc, false);
+ 			goto out;
+ 		}
+ 	}
+@@ -767,7 +779,7 @@ static int __tegra_powergate_remove_clamping(struct tegra_pmc *pmc,
+ out:
+ 	mutex_unlock(&pmc->powergates_lock);
+ 
+-	return 0;
++	return err;
+ }
+ 
+ static int tegra_powergate_prepare_clocks(struct tegra_powergate *pg)
+@@ -1131,6 +1143,32 @@ int tegra_pmc_powergate_remove_clamping(struct tegra_pmc *pmc, unsigned int id)
+ }
+ EXPORT_SYMBOL(tegra_pmc_powergate_remove_clamping);
+ 
++/**
++ * tegra_pmc_powergate_apply_clamping() - apply power clamps to partition
++ * @pmc: power management controller
++ * @id: partition ID
++ *
++ * Only the GPU has clamps that software applies. It has a supply of its own
++ * and must be clamped before that supply is removed.
++ */
++int tegra_pmc_powergate_apply_clamping(struct tegra_pmc *pmc, unsigned int id)
++{
++	int err;
++
++	if (!tegra_powergate_is_available(pmc, id))
++		return -EINVAL;
++
++	if (id != TEGRA_POWERGATE_3D || !pmc->soc->has_gpu_clamps)
++		return -EINVAL;
++
++	mutex_lock(&pmc->powergates_lock);
++	err = tegra_powergate_set_gpu_clamps(pmc, true);
++	mutex_unlock(&pmc->powergates_lock);
++
++	return err;
++}
++EXPORT_SYMBOL(tegra_pmc_powergate_apply_clamping);
++
+ /**
+  * tegra_pmc_powergate_sequence_power_up() - power up partition
+  * @pmc: power management controller
+diff --git a/include/soc/tegra/pmc.h b/include/soc/tegra/pmc.h
+index ee03ff5ed49a..04a548978506 100644
+--- a/include/soc/tegra/pmc.h
++++ b/include/soc/tegra/pmc.h
+@@ -151,6 +151,7 @@ struct tegra_pmc *devm_tegra_pmc_get(struct device *dev);
+ int tegra_pmc_powergate_power_on(struct tegra_pmc *pmc, unsigned int id);
+ int tegra_pmc_powergate_power_off(struct tegra_pmc *pmc, unsigned int id);
+ int tegra_pmc_powergate_remove_clamping(struct tegra_pmc *pmc, unsigned int id);
++int tegra_pmc_powergate_apply_clamping(struct tegra_pmc *pmc, unsigned int id);
+ 
+ /* Must be called with clk disabled, and returns with clk enabled */
+ int tegra_pmc_powergate_sequence_power_up(struct tegra_pmc *pmc,
+@@ -183,6 +184,12 @@ tegra_pmc_powergate_remove_clamping(struct tegra_pmc *pmc, unsigned int id)
+ 	return -ENOSYS;
+ }
+ 
++static inline int
++tegra_pmc_powergate_apply_clamping(struct tegra_pmc *pmc, unsigned int id)
++{
++	return -ENOSYS;
++}
++
+ /* Must be called with clk disabled, and returns with clk enabled */
+ static inline int
+ tegra_pmc_powergate_sequence_power_up(struct tegra_pmc *pmc, unsigned int id,

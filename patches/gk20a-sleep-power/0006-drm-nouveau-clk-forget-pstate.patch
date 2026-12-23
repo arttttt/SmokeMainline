@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Thu, 24 Dec 2026 01:52:09 +0200
+Subject: [PATCH] drm/nouveau/clk: Forget the pstate on init
+
+Chips with an init function of their own keep the pstate from before sleep,
+although the function has just set another clock. A request for the old pstate
+then looks complete. GK20A stays at 72 MHz until devfreq asks for another one.
+
+Mark the pstate as unknown before the init function, as already done for other
+chips. The next request then programs both the clock and the voltage.
+
+Assisted-by: LLM
+---
+ drivers/gpu/drm/nouveau/nvkm/subdev/clk/base.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/base.c b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/base.c
+index 0cb4e0cf493f..a17869c45387 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/base.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/base.c
+@@ -640,12 +640,14 @@ nvkm_clk_init(struct nvkm_subdev *subdev)
+ 
+ 	nvkm_pstate_info(clk, &clk->bstate);
+ 
++	/* The hardware may have lost the previous state. */
++	clk->pstate = -1;
++
+ 	if (clk->func->init)
+ 		return clk->func->init(clk);
+ 
+ 	clk->astate = clk->state_nr - 1;
+ 	clk->dstate = 0;
+-	clk->pstate = -1;
+ 	clk->temp = 90; /* reasonable default value */
+ 	nvkm_pstate_calc(clk, true);
+ 	return 0;
