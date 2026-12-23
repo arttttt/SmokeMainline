@@ -25,7 +25,7 @@ class FirstInstall(unittest.TestCase):
             subprocess.run(['c++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-I', app,
                             '-x', 'c++', '-', '-o', exe, *shlex.split(flags), *fixtures.k0.fdt_flags()],
                            input=r'''
-#include "k0.hpp"
+#include "k0/format.hpp"
 #include <fstream>
 #include <iostream>
 #include <iterator>

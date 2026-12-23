@@ -20,12 +20,12 @@ class ManagerStatusTest(unittest.TestCase):
         flags = subprocess.check_output(["pkg-config", "--cflags", "--libs", "gio-2.0"], text=True)
         with tempfile.TemporaryDirectory() as tmp:
             catalog = Path(tmp) / 'messages.inc'
-            subprocess.run([sys.executable, 'check-messages.py', catalog], cwd=app, check=True)
+            subprocess.run([sys.executable, 'tools/check-messages.py', catalog], cwd=app, check=True)
             probe = Path(tmp) / 'status'
             record = Path(tmp) / 'manager.status'
             subprocess.run(['c++', '-std=c++17', '-I', app, '-I', tmp, '-x', 'c++', '-', '-o', probe,
                             *shlex.split(flags)], input=r'''
-#include "common.hpp"
+#include "core/status.hpp"
 #include <cassert>
 #include <iostream>
 int main(int argc, char **args) {

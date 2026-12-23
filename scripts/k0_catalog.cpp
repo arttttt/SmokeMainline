@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Inspect release-signed files using exactly the tablet's record parsers.
-#include "../rootfs/apps/mipad-manager/k0_loader.hpp"
+#include "../rootfs/apps/mipad-manager/k0/loader.hpp"
 #include <iostream>
 
 int main(int argc, char **argv) try {

@@ -25,8 +25,8 @@ class Inventory(unittest.TestCase):
         flags = subprocess.check_output(['pkg-config', '--cflags', '--libs', 'openssl'], text=True)
         subprocess.run(['c++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-I', app,
                         '-x', 'c++', '-', '-o', cls.exe, *shlex.split(flags), *test_k0.k0.fdt_flags()], check=True, text=True, input=r"""
-#include "k0_model.hpp"
-#include "k0_repair.hpp"
+#include "k0/model.hpp"
+#include "k0/repair.hpp"
 int main(int, char **args) try {
     k0::Copy store(args[1]);
     auto key = k0::read_file(store.tree.kernels.parent_path().parent_path() / "k0-public.raw", 32);

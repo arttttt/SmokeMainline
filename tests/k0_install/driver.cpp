@@ -16,7 +16,16 @@ static int fsync(int fd) {
 }
 }
 #define main manager_main
-#include "update.cpp"
+#include "helper/common.cpp"
+#include "helper/release.cpp"
+#include "helper/download.cpp"
+#include "helper/transition.cpp"
+#include "helper/loader_release.cpp"
+#include "helper/catalog.cpp"
+#include "helper/packages.cpp"
+#include "helper/stage.cpp"
+#include "helper/loader.cpp"
+#include "helper/main.cpp"
 #undef main
 
 extern "C" int uname(struct utsname *name) noexcept {
@@ -56,10 +65,10 @@ static string report(bool embedded) {
 int main(int argc, char **args) try {
     umask(0077);
     string mode = argc > 1 ? args[1] : "";
-    auto dir = data / "download";
+    auto dir = paths::data / "download";
     if (mode == "status") {
         k0::report_status();
-        std::cout << line(k0::status_file) << '\n';
+        std::cout << line(paths::k0_status) << '\n';
     } else if (mode == "report") {
         std::ofstream(k0::chosen, std::ios::binary) << report(string(args[2]) == "embedded");
     } else if (mode == "preview") {

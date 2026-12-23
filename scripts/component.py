@@ -18,7 +18,7 @@ import zipfile
 
 import bootimg
 
-PUBLIC = Path(__file__).resolve().parents[1] / 'rootfs/apps/mipad-manager/release.pub'
+PUBLIC = Path(__file__).resolve().parents[1] / 'rootfs/apps/mipad-manager/data/release.pub'
 MESA = ('libegl-mesa0', 'libgbm1', 'libgl1-mesa-dri', 'libglx-mesa0', 'mesa-libgallium')
 OWNER = 'arttttt'
 KEY = Path.home() / '.config/smokemainline/release-ed25519.pem'

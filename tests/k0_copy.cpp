@@ -17,9 +17,9 @@ static int fsync(int fd) {
     return rc;
 }
 }
-#include "k0_model.hpp"
-#include "k0_payload.hpp"
-#include "k0_inventory.hpp"
+#include "k0/model.hpp"
+#include "k0/payload.hpp"
+#include "k0/inventory.hpp"
 #include <iostream>
 
 struct Copy : k0::Copy {

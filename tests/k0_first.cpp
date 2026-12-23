@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
-#include "k0_update.hpp"
-#include "k0_reboot.hpp"
-#include "k0_gpt.hpp"
+#include "k0/replacement.hpp"
+#include "k0/reboot.hpp"
+#include "k0/gpt.hpp"
 #include <iostream>
 
 template<class Operation>

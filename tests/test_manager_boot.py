@@ -16,7 +16,7 @@ class BootLayout(unittest.TestCase):
             probe = Path(work) / 'probe'
             subprocess.run(['c++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-I', app,
                             '-x', 'c++', '-', '-o', probe, *fdt_flags()], input='''
-#include "boot.hpp"
+#include "k0/boot.hpp"
 #include <fstream>
 int main(int, char **argv) {
     std::ifstream input(argv[1], std::ios::binary);

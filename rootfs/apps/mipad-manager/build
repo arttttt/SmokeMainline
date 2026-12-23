@@ -2,51 +2,55 @@
 # SPDX-License-Identifier: GPL-2.0-only
 set -eu
 version=${MANAGER_VERSION:?Set the manager release date}
-python3 - "$version" <<'PY'
-from datetime import datetime
-import re
-import sys
-if not re.fullmatch(r"[0-9]{4}\.[0-9]{2}\.[0-9]{2}(?:\.[1-9][0-9]*)?", sys.argv[1]):
-    raise SystemExit("Expected YYYY.MM.DD or YYYY.MM.DD.N")
-datetime.strptime(sys.argv[1][:10], "%Y.%m.%d")
-PY
+day=$(echo "$version" | cut -c1-10 | tr . -)
+if ! echo "$version" | grep -Eqx '[0-9]{4}\.[0-9]{2}\.[0-9]{2}(\.[1-9][0-9]*)?' || ! date -d "$day" >/dev/null; then
+    echo "Expected YYYY.MM.DD or YYYY.MM.DD.N" >&2
+    exit 1
+fi
 app=com.github.arttttt.MiPadManager
 usr=/pkg/usr
 mkdir -p /pkg/DEBIAN "$usr/bin" "$usr/libexec" "$usr/share/applications" \
     "$usr/share/icons/hicolor/scalable/apps" \
     "$usr/share/mipad-manager" "$usr/share/polkit-1/actions" "$usr/lib/systemd/user/graphical-session.target.wants" \
     "$usr/lib/systemd/system/system-update.target.wants"
-compile() {
-    src=$1
-    dst=$2
+work=$(mktemp -d)
+trap 'rm -r "$work"' EXIT
+python3 tools/check-messages.py "$work/messages.inc"
+
+# Every program is built from the sources in its own folder.
+program() {
+    folder=$1
+    output=$2
     shift 2
+    mkdir "$work/$folder"
     # pkg-config emits multiple compiler and linker arguments.
     # shellcheck disable=SC2046
-    g++ -I"$catalog" -std=c++17 -O1 -Wall -Wextra -Wformat=2 -fstack-protector-strong \
-        -D_FILE_OFFSET_BITS=64 -D_TIME_BITS=64 "-DMANAGER_VERSION=\"$version\"" \
-        -Wl,-z,relro,-z,now -s "$src.cpp" -o "$usr/$dst" $(pkg-config --cflags --libs "$@") -l:libfdt.a
+    printf '%s\n' "$folder"/*.cpp | xargs -P "$(nproc)" -I{} sh -c 'src=$1; out=$2; shift 2
+        exec g++ -c "$src" -o "$out/$(basename "$src" .cpp).o" "$@"' sh {} "$work/$folder" \
+        -I"$work" -std=c++17 -O1 -Wall -Wextra -Wformat=2 -fstack-protector-strong \
+        -D_FILE_OFFSET_BITS=64 -D_TIME_BITS=64 "-DMANAGER_VERSION=\"$version\"" $(pkg-config --cflags "$@")
+    # shellcheck disable=SC2046
+    g++ -Wl,-z,relro,-z,now -s "$work/$folder"/*.o -o "$usr/$output" $(pkg-config --libs "$@") -l:libfdt.a
 }
-catalog=$(mktemp -d)
-trap 'rm -r "$catalog"' EXIT
-python3 check-messages.py "$catalog/messages.inc"
-compile main bin/mipad-manager libadwaita-1 openssl &
+program ui bin/mipad-manager libadwaita-1 openssl &
 ui=$!
-compile indicator libexec/mipad-indicator gio-2.0 &
-tray=$!
-compile update libexec/mipad-update gio-2.0 json-glib-1.0 libcurl openssl libarchive
+program indicator libexec/mipad-indicator gio-2.0 &
+indicator=$!
+program helper libexec/mipad-update gio-2.0 json-glib-1.0 libcurl openssl libarchive
 wait "$ui"
-wait "$tray"
-cp "$app.desktop" "$usr/share/applications/"
-cp "$app.policy" "$usr/share/polkit-1/actions/"
-install -m 0755 mipad-reboot "$usr/libexec/"
+wait "$indicator"
+
+cp "data/$app.desktop" "$usr/share/applications/"
+cp "data/$app.policy" "$usr/share/polkit-1/actions/"
+install -m 0755 data/mipad-reboot "$usr/libexec/"
 icons="$usr/share/icons/hicolor/scalable/apps"
-cp "$app.svg" "$icons/"
-sed '/<\/svg>/i\  <circle cx="38" cy="10" r="9" stroke="#fff" stroke-width="2.5" fill="#1c71d8"/>' "$app.svg" >"$icons/$app-update.svg"
-cp release.pub protect-lnx smoke-protect-lnx.service "$usr/share/mipad-manager/"
+cp "data/$app.svg" "$icons/"
+sed '/<\/svg>/i\  <circle cx="38" cy="10" r="9" stroke="#fff" stroke-width="2.5" fill="#1c71d8"/>' "data/$app.svg" >"$icons/$app-update.svg"
+cp data/release.pub data/protect-lnx data/smoke-protect-lnx.service "$usr/share/mipad-manager/"
 cp -R history "$usr/share/mipad-manager/"
 mkdir -p "$usr/lib/systemd/system/sysinit.target.wants"
 mkdir -p "$usr/lib/systemd/system/multi-user.target.wants"
-cp mipad-k0.service "$usr/lib/systemd/system/"
+cp data/mipad-k0.service "$usr/lib/systemd/system/"
 ln -s ../mipad-k0.service "$usr/lib/systemd/system/multi-user.target.wants/"
 cat >/pkg/DEBIAN/postinst <<'POSTINST'
 #!/bin/sh
@@ -56,11 +60,11 @@ if [ -d /run/systemd/system ] && [ -d /run/smoke ]; then
 fi
 POSTINST
 chmod 0755 /pkg/DEBIAN/postinst
-cp mipad-confirm.service "$usr/lib/systemd/system/"
+cp data/mipad-confirm.service "$usr/lib/systemd/system/"
 ln -s ../mipad-confirm.service "$usr/lib/systemd/system/sysinit.target.wants/"
-cp mipad-offline.service "$usr/lib/systemd/system/"
+cp data/mipad-offline.service "$usr/lib/systemd/system/"
 ln -s ../mipad-offline.service "$usr/lib/systemd/system/system-update.target.wants/"
-cp mipad-indicator.service mipad-refresh.* "$usr/lib/systemd/user/"
+cp data/mipad-indicator.service data/mipad-refresh.* "$usr/lib/systemd/user/"
 for unit in mipad-indicator.service mipad-refresh.timer; do
     ln -s "../$unit" "$usr/lib/systemd/user/graphical-session.target.wants/"
 done

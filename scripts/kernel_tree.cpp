@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-#include "../rootfs/apps/mipad-manager/kernel_tree.hpp"
+#include "../rootfs/apps/mipad-manager/k0/kernel_tree.hpp"
 #include <fstream>
 #include <vector>
 

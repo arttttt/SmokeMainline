@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-#include "k0_update.hpp"
+#include "k0/replacement.hpp"
 #include <iostream>
 
 template<class Operation>

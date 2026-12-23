@@ -144,7 +144,7 @@ Never include a root filesystem, a kernel, Mesa or the manager in this group.
   with `Contents: write`. Keep credentials out of commands and build files.
 - Keep the private Ed25519 signing key at
   `~/.config/smokemainline/release-ed25519.pem` with mode 0600.
-  It must match [the public key](rootfs/apps/mipad-manager/release.pub)
+  It must match [the public key](rootfs/apps/mipad-manager/data/release.pub)
   installed on the tablet. Only the Mac signs component manifests.
 - The SSH host defaults to `kernel-build` and can be set with
   `SMOKE_BUILD_HOST`. The two Linux checkouts live under

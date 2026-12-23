@@ -14,7 +14,7 @@ class PowerTest(unittest.TestCase):
             probe = root / "probe"
             subprocess.run(["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
                             "-I", app, "-x", "c++", "-", "-o", probe], input=r'''
-#include "power.hpp"
+#include "core/battery.hpp"
 #include <iostream>
 int main() {
     auto state = read_battery("supplies");

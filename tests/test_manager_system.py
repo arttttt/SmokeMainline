@@ -16,12 +16,12 @@ class SystemPackagesTest(unittest.TestCase):
         app = Path(__file__).resolve().parents[1] / "rootfs/apps/mipad-manager"
         flags = subprocess.check_output(["pkg-config", "--cflags", "--libs", "gio-2.0"], text=True)
         with tempfile.TemporaryDirectory() as tmp:
-            subprocess.run([sys.executable, 'check-messages.py', Path(tmp) / 'messages.inc'],
+            subprocess.run([sys.executable, 'tools/check-messages.py', Path(tmp) / 'messages.inc'],
                            cwd=app, check=True)
             exe = Path(tmp) / 'plan'
             subprocess.run(['c++', '-std=c++17', '-I', app, '-I', tmp, '-x', 'c++', '-', '-o', exe,
                             *shlex.split(flags)], check=True, text=True, input=r'''
-#include "system.hpp"
+#include "core/system.hpp"
 #include <cassert>
 int main() {
     string charge = "smokemainline-system-usb-charge", wifi = "smokemainline-system-wifi";
