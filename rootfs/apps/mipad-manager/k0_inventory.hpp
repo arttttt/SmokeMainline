@@ -41,7 +41,10 @@ inline bool single_plan(View plan, const Slot &slot, View key) {
            field(plan.substr(192, 64), slot.release) && plan.substr(256, 32) == slot.archive;
 }
 
-inline Inventory inventory(const Tree &tree, View key, const Running &boot, View embedded_hash) {
+// Hashing every kernel and module tree takes most of a minute on a tablet
+// with many kernels. Pass false when only the signed descriptions matter.
+inline Inventory inventory(const Tree &tree, View key, const Running &boot, View embedded_hash,
+                           bool contents = true) {
     directory(tree.kernels);
     Inventory result;
     result.plan = tree.plan();
@@ -74,7 +77,7 @@ inline Inventory inventory(const Tree &tree, View key, const Running &boot, View
             directory(dir);
             auto kit = read_file(dir / "kit.bin", 512);
             auto slot = inventory_slot(dir.filename().string(), kit);
-            auto sequence = tree.verify(slot, key, boot.dev);
+            auto sequence = contents ? tree.verify(slot, key, boot.dev) : tree.identify(slot, key, boot.dev);
             check(releases.insert(slot.release).second && hashes.insert(slot.hash).second,
                   "ambiguous kernel identity");
             Kernel k{slot.folder, slot.release, slot.hash, {}};
@@ -176,12 +179,22 @@ void install_working(Storage &store, const Tree &incoming, View key, const Runni
     select_working(store, list, next);
 }
 
+// The kernel is already gone, so an interruption only leaves unused files.
+inline void remove_modules(const Tree &tree, const string &release) {
+    auto retired = tree.modules / (".retired-" + release);
+    fs::remove_all(retired);
+    fs::rename(tree.modules / release, retired);
+    flush(tree.modules);
+    fs::remove_all(retired);
+    if (fs::remove(tree.proofs / release)) flush(tree.proofs);
+}
+
 // The privileged caller holds the updater lock and has revalidated the
 // installed loader, boot report, mounts and absence of an offline transition.
 template<class Storage>
 Inventory manage_kernel(Storage &store, View key, const Running &boot, View embedded_hash,
-                   View expected, View target, bool remove) {
-    auto list = inventory(store.tree, key, boot, embedded_hash);
+                   View expected, View target, bool remove, bool (*packaged)(const string &) = nullptr) {
+    auto list = inventory(store.tree, key, boot, embedded_hash, false);
     check(hex(digest(list.plan)) == expected, "selection changed");
     const auto &root = store.tree.kernels;
     auto found = std::find_if(list.items.begin(), list.items.end(),
@@ -190,6 +203,7 @@ Inventory manage_kernel(Storage &store, View key, const Running &boot, View embe
           "kernel is protected or unavailable");
     check(store.tree.plan() == list.plan, "plan changed");
     if (!remove) {
+        store.tree.verify(Slot(View(found->choice).substr(128, 192)), key, boot.dev);
         select_working(store, list, found->choice);
         list.plan = found->choice;
         for (auto &item : list.items) {
@@ -199,13 +213,26 @@ Inventory manage_kernel(Storage &store, View key, const Running &boot, View embe
         }
         return list;
     }
-    // Never recursively erase a user-supplied path, shared modules on UDA
-    // or the emergency image. Only unlink the known files of this APP kit.
+    // Never recursively erase a user-supplied path or the emergency image.
+    // Only unlink the known files of this APP kit.
     auto dir = root / found->folder;
     std::set<path> files{"kit.bin", "select.bin", sections[0], sections[1], sections[2]};
     for (auto &entry : fs::directory_iterator(dir))
         check(files.count(entry.path().filename()) && fs::is_regular_file(entry.symlink_status())
               && fs::hard_link_count(entry.path()) == 1, "unexpected kit contents");
+    // Every installed kernel has its own release, so nothing else in APP
+    // uses this module tree. Keep the one that belongs to a Debian package.
+    const auto &tree = store.tree;
+    auto modules = tree.modules / found->release;
+    bool erase = fs::exists(fs::symlink_status(modules)) && !(packaged && packaged(found->release));
+    if (erase) {
+        directory(modules);
+        if (tree.check_mount) {
+            tree.check_mount(modules);
+            for (auto &entry : fs::recursive_directory_iterator(modules))
+                if (!fs::is_symlink(entry.symlink_status())) tree.check_mount(entry.path());
+        }
+    }
     auto retired = root / (".retired-" + hex(found->hash));
     check(!fs::exists(fs::symlink_status(retired)), "unfinished deletion");
     fs::rename(dir, retired);
@@ -213,6 +240,8 @@ Inventory manage_kernel(Storage &store, View key, const Running &boot, View embe
     for (auto &file : files) fs::remove(retired / file);
     check(fs::remove(retired), "kernel directory not empty");
     flush(root);
-    return inventory(store.tree, key, boot, embedded_hash);
+    if (erase) remove_modules(tree, found->release);
+    list.items.erase(found);
+    return list;
 }
 } // namespace k0

@@ -34,7 +34,8 @@ int main(int, char **args) try {
     k0::Running boot{k0::read_file(args[2], k0::report_size), args[3], false};
     auto emergency = k0::read_file(args[4], 32);
     auto result = k0::View(args[5]) == "list" ? k0::inventory(store.tree, key, boot, emergency) :
-        k0::manage_kernel(store, key, boot, emergency, args[6], args[7], k0::View(args[5]) == "remove");
+        k0::manage_kernel(store, key, boot, emergency, args[6], args[7], k0::View(args[5]) == "remove",
+                          [](const std::string &release) { return release == "7.3.9-smoke-3"; });
     std::cout << result.describe();
 } catch (const std::exception &e) {
     std::cerr << e.what();
@@ -68,6 +69,9 @@ int main(int, char **args) try {
         self.tail = self.live / 'tail.bin'
         self.tail.write_bytes(bytes(1 << 20))
         self.emergency.write_bytes(bytes(32))
+
+    def modules(self, n):
+        return self.live / f'UDA/usr/lib/modules/7.3.9-smoke-{n}'
 
     def folder(self, n):
         return self.kernels / ('kernel-2026.12.16.' + str(n))
@@ -107,8 +111,15 @@ int main(int, char **args) try {
         self.manage('select', 2, ok=False)
         (self.folder(2) / 'select.bin').unlink()
         self.manage('select', 2, ok=False)
+        # Selection reads the chosen kernel and modules, not the others.
         (self.folder(1) / 'board.dtb').write_bytes(b'changed')
-        self.manage('select', 3, ok=False)
+        module = next((self.modules(3)).rglob('*.ko'))
+        for file in (self.folder(3) / 'board.dtb', module):
+            saved = file.read_bytes()
+            file.write_bytes(b'changed')
+            self.manage('select', 3, ok=False)
+            file.write_bytes(saved)
+        self.manage('select', 3)
 
     def test_remove(self):
         self.emergency.write_bytes((self.folder(1) / 'kit.bin').read_bytes()[344:376])
@@ -117,11 +128,32 @@ int main(int, char **args) try {
         self.manage('remove', 2, ok=False)
         extra.unlink()
         self.manage('remove', 2, stale=True, ok=False)
-        self.assertEqual(len(self.manage('remove', 2)), 4)
-        self.assertFalse(self.folder(2).exists())
-        self.assertTrue((self.live / 'UDA/usr/lib/modules/7.3.9-smoke-2').is_dir())
+        proof = self.live / 'manager/7.3.9-smoke-2'
+        self.assertTrue(self.modules(2).is_dir() and proof.is_file())
+        left = self.modules(2).with_name('.retired-7.3.9-smoke-2')  # An interrupted removal.
+        left.mkdir()
+        (left / 'old').write_text('old')
+        rows = self.manage()
+        removed = self.manage('remove', 2)
+        self.assertEqual(removed, [row for row in rows if ' 7.3.9-smoke-2 ' not in row])
+        self.assertEqual(removed, self.manage())
+        for path in (self.folder(2), self.modules(2), left, proof):
+            self.assertFalse(path.exists())
+        for n in (1, 3, 4):
+            self.assertTrue(self.modules(n).is_dir())
         self.manage('remove', 2, ok=False)
         self.manage('select', 3)
+
+    def test_remove_keeps_packaged_modules(self):
+        self.emergency.write_bytes((self.folder(1) / 'kit.bin').read_bytes()[344:376])
+        self.manage('select', 2)
+        self.boot.write_bytes(report(self.plan.read_bytes()))
+        self.release = '7.3.9-smoke-2'
+        # Damaged contents must not prevent removal.
+        (self.folder(3) / 'zImage').write_bytes(b'damaged')
+        self.manage('remove', 3)
+        self.assertFalse(self.folder(3).exists())
+        self.assertTrue(self.modules(3).is_dir())
 
     def test_bad_report_and_plan(self):
         self.boot.write_bytes(bytes(128))

@@ -1,10 +1,12 @@
 {
   "en": [
     "Added support for k0 2026.12.23, which starts the kernel faster. Install this Manager before updating k0. Older versions of Manager reject the new k0 files.",
-    "Tablets with k0 2026.12.21 can update directly. The installed kernels, the emergency kernel and your data stay in place."
+    "Tablets with k0 2026.12.21 can update directly. The installed kernels, the emergency kernel and your data stay in place.",
+    "Removing a kernel no longer rereads every installed kernel. Its modules are now removed too. Switching kernels only checks the chosen one."
   ],
   "ru": [
     "Добавлена поддержка k0 2026.12.23, который быстрее запускает ядро. Установите эту версию Manager до обновления k0. Прежние версии Manager не принимают новые файлы k0.",
-    "Планшеты с k0 2026.12.21 можно обновить сразу. Установленные ядра, аварийное ядро и ваши данные останутся на месте."
+    "Планшеты с k0 2026.12.21 можно обновить сразу. Установленные ядра, аварийное ядро и ваши данные останутся на месте.",
+    "При удалении ядра Manager больше не перечитывает все установленные ядра. Вместе с ядром теперь удаляются и его модули. При переключении проверяется только выбранное ядро."
   ]
 }

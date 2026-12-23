@@ -110,6 +110,13 @@ struct Tree {
 
     string plan() const { return read_file(kernels / "plan.bin", 576); }
 
+    // Authenticate the signed description without reading what it describes.
+    unsigned identify(const Slot &slot, View key, bool dev) const {
+        path dir = kernels / slot.folder;
+        directory(dir);
+        return validate_kit(read_file(dir / "kit.bin", 512), slot, key, dev);
+    }
+
     unsigned verify(const Slot &slot, View key, bool dev) const {
         path dir = kernels / slot.folder;
         directory(dir);

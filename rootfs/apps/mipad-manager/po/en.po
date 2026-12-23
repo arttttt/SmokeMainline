@@ -372,7 +372,7 @@ msgid "kernels.remove"
 msgstr "Remove"
 
 msgid "kernels.remove_confirm"
-msgstr "Remove this kernel, its device tree and initial ramdisk from APP? Shared modules will be kept."
+msgstr "Remove this kernel, its device tree and initial ramdisk from APP? Its modules will be removed too."
 
 msgid "kernels.select_confirm"
 msgstr "Use this kernel by default starting with the next restart? The running kernel will remain available."

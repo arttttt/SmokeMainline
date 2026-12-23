@@ -198,10 +198,20 @@ void change_working(Action action) {
     store.finish();
 }
 
+// The package manager still lists the modules of the original kernel.
+inline bool packaged_modules(const string &release) {
+    std::ifstream list("/var/lib/dpkg/info/smokemainline-kernel.list");
+    string line;
+    while (std::getline(list, line))
+        if (line == "/usr/lib/modules/" + release) return true;
+    return false;
+}
+
 inline void kernel_action(View expected, View target, bool remove) {
     Inventory list;
     change_working([&](Device &store, const Installed &installed, const Running &boot) {
-        list = manage_kernel(store, installed.key, boot, installed.emergency, expected, target, remove);
+        list = manage_kernel(store, installed.key, boot, installed.emergency, expected, target, remove,
+                             packaged_modules);
     });
     if (!remove) fs::remove(working_file);
     write_inventory(list);
