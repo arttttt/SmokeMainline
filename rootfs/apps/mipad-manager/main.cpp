@@ -815,13 +815,13 @@ static void confirm_restart(GtkButton *, gpointer data) {
     g_signal_connect(d, "response", G_CALLBACK(+[](AdwAlertDialog *, const char *id, gpointer value) {
         if (busy || !g_str_equal(id, "restart")) return;
         auto dest = static_cast<Destination>(GPOINTER_TO_INT(value));
-        const char *arg = dest == Destination::Recovery ? "--reboot-argument=recovery" :
-                          dest == Destination::Fastboot ? "--reboot-argument=bootloader" : nullptr;
+        const char *arg = dest == Destination::Recovery ? "recovery" :
+                          dest == Destination::Fastboot ? "bootloader" : nullptr;
         // systemctl writes /run/systemd/reboot-param itself for RESTART2.
         // Keep ordinary reboots on the unprivileged logind path.
         auto task = arg
             ? g_subprocess_new(G_SUBPROCESS_FLAGS_NONE, nullptr, "/usr/bin/pkexec",
-                               "/usr/bin/systemctl", "reboot", arg, nullptr)
+                               "/usr/libexec/mipad-reboot", arg, nullptr)
             : g_subprocess_new(G_SUBPROCESS_FLAGS_NONE, nullptr, "/usr/bin/systemctl",
                                "reboot", nullptr);
         if (!task) return restart_error();

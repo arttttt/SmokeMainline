@@ -14,7 +14,7 @@ app=com.github.arttttt.MiPadManager
 usr=/pkg/usr
 mkdir -p /pkg/DEBIAN "$usr/bin" "$usr/libexec" "$usr/share/applications" \
     "$usr/share/icons/hicolor/scalable/apps" \
-    "$usr/share/mipad-manager" "$usr/lib/systemd/user/graphical-session.target.wants" \
+    "$usr/share/mipad-manager" "$usr/share/polkit-1/actions" "$usr/lib/systemd/user/graphical-session.target.wants" \
     "$usr/lib/systemd/system/system-update.target.wants"
 compile() {
     src=$1
@@ -37,6 +37,8 @@ compile update libexec/mipad-update gio-2.0 json-glib-1.0 libcurl openssl libarc
 wait "$ui"
 wait "$tray"
 cp "$app.desktop" "$usr/share/applications/"
+cp "$app.policy" "$usr/share/polkit-1/actions/"
+install -m 0755 mipad-reboot "$usr/libexec/"
 icons="$usr/share/icons/hicolor/scalable/apps"
 cp "$app.svg" "$icons/"
 sed '/<\/svg>/i\  <circle cx="38" cy="10" r="9" stroke="#fff" stroke-width="2.5" fill="#1c71d8"/>' "$app.svg" >"$icons/$app-update.svg"
