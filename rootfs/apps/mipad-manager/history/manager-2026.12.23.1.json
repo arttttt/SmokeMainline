@@ -1,0 +1,12 @@
+{
+  "en": [
+    "Manager can restore k0 from any state: after reinstalling Debian, a damaged boot partition, removed kernels or an interrupted update. The Updates page offers the Restore button whenever k0 needs it. Intact kernels, Debian and your files stay in place.",
+    "Installing k0 now accepts a tablet with leftovers of an earlier installation.",
+    "The administrator password is remembered for a few minutes, so several actions in a row ask for it once."
+  ],
+  "ru": [
+    "Manager восстанавливает k0 из любого состояния: после переустановки Debian, повреждения загрузочного раздела, удаления ядер или прерванного обновления. Если k0 нужно восстановить, на странице обновлений появится кнопка «Восстановить». Целые ядра, Debian и ваши файлы останутся на месте.",
+    "Установка k0 больше не отказывается работать, если на планшете остались следы прежней установки.",
+    "Пароль администратора запоминается на несколько минут, поэтому при нескольких действиях подряд он нужен один раз. Для перезагрузки в recovery или fastboot пароль больше не нужен."
+  ]
+}
