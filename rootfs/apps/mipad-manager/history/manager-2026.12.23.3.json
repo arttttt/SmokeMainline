@@ -1,0 +1,10 @@
+{
+  "en": [
+    "The buttons on the Kernels page are disabled while a kernel is being removed or selected.",
+    "Restoring k0 now works if the power was lost while Manager was writing one of its files during an earlier installation."
+  ],
+  "ru": [
+    "Пока ядро удаляется или выбирается, кнопки на странице ядер недоступны.",
+    "Восстановление k0 теперь работает, если во время прошлой установки питание пропало в момент записи одного из файлов."
+  ]
+}
