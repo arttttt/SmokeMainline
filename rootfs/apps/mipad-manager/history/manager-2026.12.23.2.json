@@ -1,0 +1,10 @@
+{
+  "en": [
+    "Installing and restoring k0 now works with every kernel release, including 2026.12.23. Manager puts k0 together from the published bootloader and kernel instead of a separate installer for each kernel.",
+    "A first installation starts the published kernel from APP and keeps it in LNX as the emergency kernel."
+  ],
+  "ru": [
+    "Установка и восстановление k0 теперь работают с любым релизом ядра, включая 2026.12.23. Manager сам собирает k0 из опубликованных загрузчика и ядра. Отдельный установщик для каждого ядра больше не нужен.",
+    "После первой установки с APP запускается опубликованное ядро. Оно же остаётся в LNX для аварийной загрузки."
+  ]
+}

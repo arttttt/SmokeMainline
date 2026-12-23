@@ -2,13 +2,12 @@
 #pragma once
 #include "release.hpp"
 
-// Finding and downloading the k0 files that suit this tablet.
-// All installed public versions use the same signed template. An installer
-// belongs to one standalone kernel: the one in LNX for a first installation,
-// or the published one when both partitions are rebuilt.
+// Finding and downloading the k0 files that suit this tablet. All public
+// tablets use the same signed loader. An installation also needs the
+// published kernel, because it rebuilds both LNX and APP.
 struct LoaderChoice {
     bool found = false;
-    string kernel; // Manifest of the kernel release needed for a restore.
+    string kernel; // Manifest of the kernel release for an installation.
 };
 LoaderChoice select_loader(Release &release);
 void fetch_loader(Release release);

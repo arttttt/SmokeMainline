@@ -31,15 +31,13 @@ class ManagerStatusTest(unittest.TestCase):
 int main(int argc, char **args) {
     string hash(64, 'a'), pub(64, 'b');
     LoaderStatus initial("plain " + hash);
-    assert(initial.matches("kernel", pub, "kernel") && initial.asset() == hash);
-    assert(!initial.matches("other", pub, "kernel"));
+    assert(initial.matches(pub) && !initial.matches("other"));
     LoaderStatus boot("working 2026.12.19 " + hash + " " + pub);
-    assert(boot.matches("-", pub, "kernel") && boot.asset() == "loader");
-    assert(!boot.matches("-", hash, "kernel"));
+    assert(boot.matches(pub) && !boot.matches(hash));
     assert(boot.binding("kernel") != initial.binding("kernel"));
     LoaderStatus broken("restore embedded 2026.12.21");
     assert(broken.restorable() && broken.eligible() && broken.reason == "embedded");
-    assert(broken.matches("other", pub, "kernel") && !broken.installed() && !broken.initial());
+    assert(broken.matches(pub) && !broken.installed() && !broken.initial());
     assert(broken.binding("kernel") != LoaderStatus("restore damaged").binding("kernel"));
     assert(!LoaderStatus("").eligible() && !LoaderStatus("diagnostic").eligible());
     assert(!LoaderStatus("development 2026.12.20 " + hash + " " + pub).eligible());

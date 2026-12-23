@@ -89,7 +89,7 @@ inline string running_plan(const Installed &installed, const Running &boot) {
     return plan;
 }
 
-// The signed installer remains the source of the original public APP
+// The installation record remains the source of the original public APP
 // composition. Only the LNX fingerprint and loader version can advance.
 inline Installed installed_loader(const path &lnx, const File &media, const string &image) {
     Installed result;
@@ -115,7 +115,8 @@ inline Installed installed_loader(const path &lnx, const File &media, const stri
         check(!fs::exists(backup), "unexpected public installer on development tablet");
     } else {
         if (!fs::exists(backup / "installer.k0")) return result;
-        first = std::make_unique<First>(read_file(backup / "installer.k0", install_limit), release_key());
+        first = std::make_unique<First>(
+            Installation::read(read_file(backup / "installer.k0", install_limit), release_key(), image));
         check(first->key == result.key, "original APP key");
     }
     if (fs::exists(saved_loader)) {

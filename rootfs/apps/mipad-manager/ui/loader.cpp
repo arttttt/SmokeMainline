@@ -112,13 +112,9 @@ static Offer offer_replacement(const string &bytes, const string &version, const
 }
 
 static Offer offer_installation(const string &bytes, const string &version, const LoaderStatus &status) {
-    auto size = k0::First::length(bytes);
-    k0::First package(k0::View(bytes).substr(0, size), k0::release_key());
+    k0::Loader package(k0::View(bytes).substr(0, k0::Loader::length(bytes)), k0::release_key());
     bool restore = status.restorable();
-    bool fits = restore ? size < bytes.size() : // The kernel release follows.
-        status.initial() && status.image == k0::hex(package.source) &&
-        package.slot().release == line("/proc/sys/kernel/osrelease");
-    if (!fits || (!version.empty() && package.version != version)) return {UpdateIssue::k0_kernel};
+    if (package.version != version) return {UpdateIssue::k0_incompatible};
     return {UpdateIssue::none, string(restore ? _("loader.restore") : _("loader.install")) + " " + package.version,
             restore ? _("loader.restore_confirm") : _("loader.confirm"),
             restore ? _("action.restore") : _("action.install")};

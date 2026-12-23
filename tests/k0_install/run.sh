@@ -1,7 +1,8 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
 # Install and restore k0 in a disposable system. Run as root in an empty
-# directory on a tablet with: driver, initial.k0, latest.json, kernel.zip.
+# directory on a tablet with: driver, loader.k0 and the files latest.json,
+# k0-working.bin and kernel.zip of a kernel release.
 # One sparse file stands for eMMC. Real partitions are only read for GPT.
 set -euo pipefail
 [[ ${1:-} == inside ]] || exec unshare --mount --propagation private "$0" inside "$PWD"
@@ -46,8 +47,8 @@ cp "$top/driver" driver
 tools=(/usr/bin/dpkg-deb /usr/bin/tar /usr/bin/bash /usr/sbin/e2fsck /usr/sbin/mke2fs)
 copy "${tools[@]}" /etc/mke2fs.conf /etc/smokemainline-release /usr/share/mipad-manager/{protect-lnx,release.pub,smoke-protect-lnx.service}
 ldd driver "${tools[@]}" | grep -o '/[^ ]*\.so[^ ]*' | sort -u | while read -r lib; do copy "$lib"; done
-cp "$top"/{initial.k0,latest.json,kernel.zip} tmp/
-{ cat tmp/initial.k0; printf '%s\n' "$(<tmp/latest.json)"; cat tmp/kernel.zip; } > tmp/restore.k0
+cp "$top"/{loader.k0,latest.json,k0-working.bin,kernel.zip} tmp/
+{ cat tmp/loader.k0; printf '%s\n' "$(<tmp/latest.json)"; cat tmp/k0-working.bin tmp/kernel.zip; } > tmp/install.k0
 mount -t proc proc proc
 mount -t tmpfs tmpfs run && mkdir run/smoke
 mount -t tmpfs tmpfs dev
@@ -112,7 +113,7 @@ install() { # package, "ask" when APP needs consent
         fail "unfinished installation"
     echo "ok   $test ($SECONDS s)"
 }
-first=/tmp/initial.k0 full=/tmp/restore.k0
+full=/tmp/install.k0
 case_() { test=$1; SECONDS=0; }
 damage() { dd if=/dev/zero of="$1" bs=4096 count="$2" seek="$3" conv=fsync status=none; }
 unlock() { blockdev --setrw "$lnx"; }
@@ -124,11 +125,11 @@ cp -a modules/. usr/lib/modules/
 
 case_ "first installation over an Android system"
 mke2fs -q -t ext4 -L system "$app"
-plain; status plain; install "$first" ask
+plain; status plain; install "$full" ask
 
 case_ "Debian reinstalled, APP and kernels stay"
 rm -rf "$config" var/lib/mipad-manager/* etc/systemd/system/*
-plain; session; status plain; install "$first"
+plain; session; status plain; install "$full"
 
 case_ "plain kernel in LNX, k0 configuration left"
 plain; lock; session; status "restore interrupted"; install "$full"

@@ -258,7 +258,7 @@ msgid "loader.invalid"
 msgstr "Choose a valid .k0 file signed for SmokeMainline."
 
 msgid "loader.confirm"
-msgstr "Manager will back up LNX, install k0 and restart the tablet. Your current kernel will remain available as an emergency fallback. Keep power connected."
+msgstr "Manager will back up LNX, install k0 and restart the tablet. The published kernel will start from APP and stay in LNX as the emergency kernel. Keep power connected."
 
 msgid "loader.checking"
 msgstr "Checking partitions and kernel files…"
@@ -276,7 +276,7 @@ msgid "loader.readonly"
 msgstr "This k0 installation supports only the working kernel. Automatic trials are unavailable."
 
 msgid "loader.kernel"
-msgstr "This k0 file does not match the running kernel or the image in LNX. Choose an installer for the current kernel build."
+msgstr "The published kernel cannot be used to install k0."
 
 msgid "loader.layout"
 msgstr "The eMMC layout does not match the verified partition map. Recheck it or use recovery mode for diagnosis. No partition was changed."

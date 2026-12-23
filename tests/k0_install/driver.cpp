@@ -45,7 +45,7 @@ static string report(bool embedded) {
         store.finish();
     }
     if (embedded) {
-        First first(read_file(backup / "installer.k0", install_limit), release_key());
+        auto first = Installation::read(read_file(backup / "installer.k0", install_limit), release_key(), {});
         bytes.replace(5, 3, "\2\0\2", 3);
         bytes += string(8, 0) + first.kit.substr(344, 32);
         bytes.resize(128);

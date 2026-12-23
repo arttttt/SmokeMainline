@@ -39,49 +39,84 @@ int main(int argc, char **args) try {
     }
     if (argc == 3) return 0;
     auto key = read_file(root / "sign.pub", 32);
-    auto bytes = read_file(root / "initial.k0", install_limit);
-    for (auto off : {0, 40, 56, 120, 152, 728, 1240, 1376, 3424}) {
-        bytes[off] ^= 1;
-        reject([&] { First wrong(bytes, key); });
-        bytes[off] ^= 1;
-    }
-    First first(bytes, key);
-    if (bytes[6] == 1)
-        reject([&] { First wrong(read_file(root / "small.k0", install_limit), key); });
-    auto release = first.slot().release;
     auto old = read_file(root / "old", 20 << 20);
-    InitialKit working;
-    reject([&] { first.wrap(old, "unknown", working); });
-    old[2048] ^= 1;
-    reject([&] { first.wrap(old, release, working); });
-    old[2048] ^= 1;
-    auto image = first.wrap(old, release, working);
-    check(image == read_file(root / "expected", 20 << 20), "fallback differs from host");
-    auto live_image = replaced_partition(old, image);
-    auto initial = live_image;
-    for (auto n : {"1", "2"}) {
-        auto proof = read_file(root / (string("loader") + n + ".k0"), install_limit);
-        Loader loader(proof, key);
-        auto reference = read_file(root / (string("expected") + n), 20 << 20);
-        check(loader.compose(first, live_image) == reference, "changed fallback");
-        check(loader.compose(first, initial) == reference, "skip release");
-        auto result = replaced_partition(live_image, reference);
-        string fallback, emergency;
-        check(identify_loader(proof, key, result, first.key, false, &first, fallback, emergency)
-              == loader.version && fallback == first.source, "loader identity");
-        reject([&] { identify_loader(proof, key, result, first.key, true, &first, fallback, emergency); });
-        reject([&] { identify_loader(proof, key, live_image, first.key, false, &first, fallback, emergency); });
-        auto damaged = result;
-        damaged[2048 + loader.code.size()] ^= 1;
-        reject([&] { loader.compose(first, damaged); });
-        proof.back() ^= 1;
-        reject([&] { Loader invalid(proof, key); });
-        live_image = result;
+    auto file = [&](const string &name) { return read_file(root / name, 20 << 20); };
+    // Later loaders keep the emergency kernel of any first installation.
+    auto upgrade = [&](const First &first, const string &installed) {
+        auto live = installed;
+        for (string n : {"1", "2"}) {
+            auto proof = file("loader" + n + ".k0"), reference = file("expected" + n);
+            Loader loader(proof, key);
+            check(loader.compose(first, live) == reference, "changed fallback");
+            check(loader.compose(first, installed) == reference, "skip release");
+            auto result = replaced_partition(live, reference);
+            string fallback, emergency;
+            check(identify_loader(proof, key, result, first.key, false, &first, fallback, emergency)
+                  == loader.version && fallback == first.source, "loader identity");
+            reject([&] { identify_loader(proof, key, result, first.key, true, &first, fallback, emergency); });
+            reject([&] { identify_loader(proof, key, live, first.key, false, &first, fallback, emergency); });
+            auto damaged = result;
+            damaged[2048 + loader.code.size()] ^= 1;
+            reject([&] { loader.compose(first, damaged); });
+            proof.back() ^= 1;
+            reject([&] { Loader invalid(proof, key); });
+            live = result;
+        }
+        return live;
+    };
+    for (string n : {"1", "2"}) {
+        auto bytes = file("legacy" + n + ".k0");
+        for (auto off : {0, 40, 56, 120, 152, 728, 1240, 1376, 3424}) {
+            bytes[off] ^= 1;
+            reject([&] { Installation::read(bytes, key, old); });
+            bytes[off] ^= 1;
+        }
+        auto image = file("expected-legacy" + n);
+        auto first = Installation::read(bytes, key, old);
+        check(matches(image, first.target), "legacy image");
+        upgrade(first, replaced_partition(old, image));
+    }
+    auto boot = file("boot.img"), code = file("loader0.k0"), records = file("current/k0-working.bin");
+    Loader loader(code, key);
+    check(Loader::length(code) == code.size() && Loader::length(code + "kernel") == code.size() &&
+          is_update(code) && !is_update(code + "kernel"), "loader length");
+    for (auto off : {64, 580, 2048}) {
+        boot[off] ^= 1;
+        reject([&] { Installation wrong(loader, records, boot); });
+        boot[off] ^= 1;
+    }
+    for (auto off : {0, 576, 1088, 1223}) {
+        records[off] ^= 1;
+        reject([&] { Installation wrong(loader, records, boot); });
+        records[off] ^= 1;
+    }
+    check(Installation(Loader(file("loader-plain.k0"), key), records, boot).image == file("expected-plain"),
+          "image without a logo differs from host");
+    Installation setup(loader, records, boot);
+    const auto &first = setup.first;
+    const auto &working = setup.working;
+    const auto &image = setup.image;
+    check(image == file("expected0"), "image differs from host");
+    auto release = first.slot().release;
+    auto live_image = upgrade(first, replaced_partition(old, image));
+    auto bytes = Installation::record(code, records, boot);
+    for (auto &lnx : {replaced_partition(old, image), live_image}) {
+        auto saved = Installation::read(bytes, key, lnx);
+        check(saved.target == first.target && saved.source == first.source && saved.dtb == first.dtb &&
+              saved.header == first.header && saved.plan == first.plan && saved.version == first.version,
+              "installation record");
+    }
+    auto torn = replaced_partition(old, image);
+    torn[2048 + loader.code.size()] ^= 1;
+    check(Installation::read(bytes, key, torn).target.empty() &&
+          first_status(Installation::read(bytes, key, torn), torn, "", release) == "interrupted", "torn LNX");
+    for (size_t off : {size_t(0), size_t(20), code.size() + 8, bytes.size() - 1}) {
+        bytes[off] ^= 1;
+        reject([&] { Installation::read(bytes, key, live_image); });
+        bytes[off] ^= 1;
     }
     Tree stage{root / "stage/kernels", root / "current/UDA/usr/lib/modules", root / "stage/proofs"};
     stage_first(first, working, stage);
-    check(First::length(bytes) == bytes.size() && First::length(bytes + "kernel release") == bytes.size() &&
-          first.report_v2() == (bytes[6] == 2), "installer length");
     auto backup = root / "backup";
     reserve_lnx(backup, old, bytes);
     reject([&] { reserve_lnx(backup, old, bytes); });
@@ -97,7 +132,6 @@ int main(int argc, char **args) try {
     reject([&] { first_app(first, stage, live); });
     check(first_status(first, old, "", release) == "interrupted", "missing interruption");
     auto installed = image + old.substr(image.size());
-    reject([&] { first.wrap(installed, release, working); });
     check(first_status(first, installed, "", release) == "unknown", "RAM mistaken for APP");
     for (char format : {'\1', '\2'}) {
     string report("K0BR\1\1\1\0", 8);

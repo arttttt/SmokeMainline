@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Cross-check a signed first installation, without disks or root."""
+"""Cross-check an installation composed on the tablet, without disks or root."""
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -13,7 +13,6 @@ import zipfile
 import zlib
 
 import test_k0
-import k0_install
 import k0_lnx
 import k0_loader
 
@@ -57,73 +56,47 @@ class Installation(unittest.TestCase):
         (root / 'sign.pub').write_bytes(public(signer)[-32:])
         pem = root / 'public.pem'
         pem.write_bytes(public(signer, 'PEM'))
-        template = struct.pack('<I28x', 64) + key
-        loader = root / 'loader.zip'
-        with zipfile.ZipFile(loader, 'w') as archive:
-            archive.writestr('k0.template', template)
-            archive.writestr('k0.json', json.dumps(dict(
-                board='mocha', target='armv7a-none-eabi', version='2026.12.20',
-                features=['firmware', 'mocha', 'handoff', 'split', 'verify', 'ext4'],
-                size=64, size_word=0, sha256=sha256(template).hexdigest(), max_payload=1024)))
-        digest = sha256(loader.read_bytes()).hexdigest()
+        pub = root / 'app.pub'
+        pub.write_bytes(key)
         image = zipfile.ZipFile(source / 'kernel.zip').read('boot.img')
+        (root / 'boot.img').write_bytes(image)
         (root / 'old').write_bytes(image + bytes(8192))
         test_k0.k0.stage(root / 'current', f.key, 1, source)
-        # Observe the requested loader properties in the real composer.
-        real_run = subprocess.run
 
-        properties = []
+        def package(name, length, version, report=k0_lnx.REPORT, logo=True):
+            code = struct.pack('<I', length) + bytes(length - 36) + key
+            features = ['firmware', 'mocha', 'handoff', 'split', 'verify', 'ext4']
+            with zipfile.ZipFile(root / name, 'w') as archive:
+                archive.writestr('k0.template', code)
+                archive.writestr('k0.json', json.dumps(dict(
+                    board='mocha', target='armv7a-none-eabi', version=version,
+                    features=features + ['display', 'logo'] * logo, boot_report=report,
+                    size=length, size_word=0, sha256=sha256(code).hexdigest(), max_payload=65536)))
+            data = (root / name).read_bytes()
+            digest = sha256(data).hexdigest()
+            return code, digest, k0_lnx.compose(image, data, digest, key)
 
-        def run(args, **kw):
-            if args[0] == 'fdtput':
-                properties.append(args[5:])
-            return real_run(args, **kw)
-
-        old_report = patch.object(k0_lnx, 'REPORT', k0_lnx.OLD_REPORT)
-
-        with patch.object(k0_install.component, 'PUBLIC', pem), patch('subprocess.run', run):
-            k0_lnx.compose(image, loader.read_bytes(), digest, key)
-            self.assertNotIn(['k0,display', '3'], properties)
-            logo = root / 'logo.zip'
-            with zipfile.ZipFile(loader) as src, zipfile.ZipFile(logo, 'w') as dst:
-                meta = json.loads(src.read('k0.json'))
-                meta['features'].extend(['display', 'logo'])
-                dst.writestr('k0.json', json.dumps(meta))
-                dst.writestr('k0.template', template)
-            data = logo.read_bytes()
-            # Later loaders keep this tree, so use the same display request.
-            loader, digest = logo, sha256(data).hexdigest()
-            (root / 'expected').write_bytes(k0_lnx.compose(image, data, digest, key))
-            self.assertEqual(properties.count(['k0,display', '3']), 1)
-            with self.assertRaises(ValueError):
-                k0_install.build(source, loader, digest, f.key, f.key, root / 'invalid')
-            with self.assertRaisesRegex(ValueError, 'boot report'):
-                k0_install.build(source, loader, digest, f.key, signer, root / 'invalid')
-            # Tablets with k0 2026.12.21 keep its version 1 installer.
-            with old_report:
-                k0_install.build(source, loader, digest, f.key, signer, root / 'initial.k0')
-            body = bytearray((root / 'initial.k0').read_bytes()[:-64])
-            self.assertEqual(body[:8], b'K0INIT\2\0')
-            (root / 'small.k0').write_bytes((root / 'initial.k0').read_bytes())
-            body[6] = 1
-            (root / 'initial.k0').write_bytes(test_k0.k0.sign(bytes(body), signer, root))
-            pub = root / 'app.pub'
-            pub.write_bytes(key)
-            for n, length in enumerate([2560, 80], 1):
-                code = struct.pack('<I', length) + bytes(length - 36) + key
-                meta.update(size=length, version='2026.12.21.' + str(n),
-                            sha256=sha256(code).hexdigest(), max_payload=65536,
-                            boot_report=k0_lnx.REPORT)
-                package = root / 'release.zip'
-                with zipfile.ZipFile(package, 'w') as bundle:
-                    bundle.writestr('k0.template', code)
-                    bundle.writestr('k0.json', json.dumps(meta))
-                data = package.read_bytes()
-                checksum = sha256(data).hexdigest()
-                k0_loader.build(package, checksum, pub, signer, root / f'loader{n}.k0')
-                expected = k0_lnx.compose(image, data, checksum, key)
+        with patch.object(k0_loader.component, 'PUBLIC', pem):
+            for n, (length, version) in enumerate([(64, '2026.12.20'), (2560, '2026.12.21.1'),
+                                                   (80, '2026.12.21.2')]):
+                _, digest, expected = package('k0.zip', length, version)
                 (root / f'expected{n}').write_bytes(expected)
-            k0_install.build(source, package, checksum, f.key, signer, root / 'current.k0')
+                k0_loader.build(root / 'k0.zip', digest, pub, signer, root / f'loader{n}.k0')
+            _, digest, expected = package('k0.zip', 64, '2026.12.20', logo=False)
+            (root / 'expected-plain').write_bytes(expected)
+            k0_loader.build(root / 'k0.zip', digest, pub, signer, root / 'loader-plain.k0')
+
+        # Tablets that installed k0 before 2026.12.23.2 keep a signed installer.
+        records = (root / 'current/k0-working.bin').read_bytes()
+        for n, report in ((1, k0_lnx.OLD_REPORT), (2, k0_lnx.REPORT)):
+            code, _, wrapped = package('k0.zip', 64, '2026.12.20', report)
+            (root / f'expected-legacy{n}').write_bytes(wrapped)
+            size, ramdisk, tree = (struct.unpack_from('<I', wrapped, at)[0] for at in (8, 16, 40))
+            offset = 2048 + sum((part + 2047) & ~2047 for part in (size, ramdisk))
+            body = struct.pack('<8s32sIIII32s32s32s', b'K0INIT' + bytes([n, 0]), b'2026.12.20', len(code), 0,
+                               tree, len(image), sha256(image).digest(), sha256(wrapped).digest(), key)
+            body += records + wrapped[:2048 + len(code)] + wrapped[offset:offset + tree]
+            (root / f'legacy{n}.k0').write_bytes(test_k0.k0.sign(body, signer, root))
         tests = Path(__file__).parent.resolve()
         flags = subprocess.check_output(['pkg-config', '--cflags', '--libs', 'openssl'], text=True)
         subprocess.run(['c++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-I',
@@ -135,12 +108,4 @@ class Installation(unittest.TestCase):
                 gpt(root, count, mirror)
                 subprocess.run([root / 'verify', root, 'valid' if valid else 'invalid'], check=True)
         gpt(root)
-        subprocess.run([root / 'verify', root], check=True)
-        # Install the current loader directly. Its APP report uses the same rules.
-        for name in ('stage', 'backup', 'media', 'proofs', 'keep'):
-            path = root / name
-            shutil.rmtree(path) if path.is_dir() else path.unlink(missing_ok=True)
-        (root / 'current.k0').replace(root / 'initial.k0')
-        (root / 'expected2').replace(root / 'expected')
-        (root / 'expected2').write_bytes((root / 'expected').read_bytes())
         subprocess.run([root / 'verify', root], check=True)

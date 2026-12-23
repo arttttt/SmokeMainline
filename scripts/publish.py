@@ -125,29 +125,22 @@ def check_system_changes(previous, doc):
 
 
 def loader_inputs(folder):
-    """Derive all route identities from signed files, never their names."""
+    """Read the identity of the loader from the signed file, never its name."""
     import k0
-    require(folder and folder.is_dir(), 'Use --k0-dir with a directory of signed .k0 files')
-    records = {}
-    identity = None
+    require(folder and folder.is_dir(), 'Use --k0-dir with the directory of loader.k0')
+    path = folder / 'loader.k0'
     with tempfile.TemporaryDirectory() as work:
         tool = Path(work) / 'k0-catalog'
         flags = subprocess.check_output(['pkg-config', '--cflags', '--libs', 'openssl'], text=True)
         subprocess.run(['c++', '-std=c++17', ROOT / 'scripts/k0_catalog.cpp',
                         '-o', tool, *shlex.split(flags), *k0.fdt_flags()], check=True)
-        for path in sorted(folder.glob('*.k0')):
-            result = subprocess.run([tool, pkg.PUBLIC, path], capture_output=True, text=True)
-            require(result.returncode == 0, f'Invalid loader {path.name}: {result.stderr.strip()}')
-            image, kernel, version, key, template, word, digest = result.stdout.split()
-            tag = 'k0-' + version
-            pkg.calendar_version('k0', tag)
-            require(image not in records, 'Duplicate loader source')
-            current = (tag, key, template, word)
-            require(identity is None or current == identity, 'Mixed loader templates or APP keys')
-            identity = current
-            records[image] = (path, dict(kernel=kernel, key=key, size=path.stat().st_size, sha256=digest))
-    require('loader' in records, 'Include one signed public k0 loader template')
-    return tag, records
+        result = subprocess.run([tool, pkg.PUBLIC, path], capture_output=True, text=True)
+        require(result.returncode == 0, f'Invalid loader: {result.stderr.strip()}')
+    version, key, digest = result.stdout.split()
+    tag = 'k0-' + version
+    pkg.calendar_version('k0', tag)
+    # Managers before 2026.12.23.2 also read the kernel field.
+    return tag, {'loader': (path, dict(kernel='-', key=key, size=path.stat().st_size, sha256=digest))}
 
 
 def package(directory, kind, tag, commits, current, peer, manager, changes, loaders=None):
@@ -324,7 +317,7 @@ def prepare(kind, api, peer='*', notes_file=None, interactive=False, k0_dir=None
     loaders = None
     if kind == 'k0':
         if interactive and not k0_dir:
-            k0_dir = Path(input('Directory of signed .k0 files: ').strip()).expanduser()
+            k0_dir = Path(input('Directory of the signed loader.k0: ').strip()).expanduser()
         tag, loaders = loader_inputs(k0_dir)
         require(tag not in tags and not api.tag_target(tag), 'Loader version already published')
     else:
@@ -474,7 +467,7 @@ def run(argv):
     parser.add_argument('target', nargs='?', help='Component to prepare or release ID to publish')
     parser.add_argument('--peer', default='*', help='Required version of the other graphics component')
     parser.add_argument('--notes', type=Path, help='JSON release notes in English and Russian')
-    parser.add_argument('--k0-dir', type=Path, help='Directory of signed public .k0 files')
+    parser.add_argument('--k0-dir', type=Path, help='Directory of the signed public loader.k0')
     args = parser.parse_args(argv)
     token = os.environ.pop('SMOKE_GITHUB_TOKEN', '') or os.environ.get('GITHUB_TOKEN', '')
     os.environ.pop('GITHUB_TOKEN', None)

@@ -72,8 +72,9 @@ struct Replacement {
         return result;
     }
 };
+// The files of an installation follow the same loader record.
 inline bool is_update(View bytes) {
-    return Replacement::accepts(bytes) || Loader::accepts(bytes);
+    return Replacement::accepts(bytes) || (Loader::accepts(bytes) && Loader::length(bytes) == bytes.size());
 }
 
 // Only write the image prefix. Include untouched bytes in the readback check.

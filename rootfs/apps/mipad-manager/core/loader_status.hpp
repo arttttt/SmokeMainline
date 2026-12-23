@@ -36,12 +36,9 @@ struct LoaderStatus {
         if (!eligible()) return {};
         return state + reason + "/" + image + "/" + version + "/" + key + "/" + kernel;
     }
-    string asset() const { return initial() ? image : "loader"; }
-    bool matches(const string &release, const string &app_key, const string &kernel) const {
-        if (!eligible() || !fingerprint(app_key)) return false;
-        if (restorable()) return true; // A complete installation replaces all parts.
-        if (initial()) return !kernel.empty() && release == kernel;
-        return release == "-" && key == app_key;
+    // An installation replaces all parts. An update keeps the APP key.
+    bool matches(const string &app_key) const {
+        return eligible() && fingerprint(app_key) && (!installed() || key == app_key);
     }
 };
 

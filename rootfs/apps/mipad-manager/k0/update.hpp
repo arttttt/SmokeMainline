@@ -77,7 +77,7 @@ inline string replace_loader(View bytes, const path &dir, bool offline, UpdateIs
         Loader change(bytes, trusted);
         check(!boot.dev && boot.version != change.version && boot.key == change.key,
               "incompatible public loader");
-        First first(read_file(backup / "installer.k0", install_limit), trusted);
+        auto first = Installation::read(read_file(backup / "installer.k0", install_limit), trusted, original);
         image = change.compose(first, original);
     } else {
         Replacement change(bytes, trusted);

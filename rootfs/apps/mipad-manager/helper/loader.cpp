@@ -2,6 +2,7 @@
 #include "loader.hpp"
 #include "../k0/install.hpp"
 #include "packages.hpp"
+#include "transition.hpp"
 #include <gio/gio.h>
 #include <gio/gunixfdlist.h>
 #include <sys/file.h>
@@ -38,22 +39,27 @@ static void start_loader(const fs::path &dir, int lock) {
     throw Failure(UpdateIssue::package, "cannot start loader service");
 }
 
-// Lay out the files of one installation. A first installation takes the
-// kernel from LNX. A restore brings its own signed kernel release.
+// Lay out the files of one installation. The signed manifest binds the
+// kernel release and the APP key in the loader binds its boot records.
 void unpack_loader(const string &bytes, const fs::path &dir) {
-    auto size = k0::First::length(bytes);
-    require(size <= bytes.size(), "k0 installer size");
-    k0::publish(dir / "initial.k0", k0::View(bytes).substr(0, size));
-    if (size == bytes.size()) {
-        k0::File media(k0::device(k0::partition("LNX")), O_RDONLY | O_EXCL);
-        auto image = k0::read_lnx(media);
-        k0::publish(dir / "boot.img", k0::View(image).substr(0, k0::original_size(image)));
-        return;
-    }
-    auto end = bytes.find('\n', size);
-    require(end != string::npos, "kernel manifest");
-    auto release = verify(bytes.substr(size, end - size), "kernel");
-    k0::publish(dir / component("kernel").asset, k0::View(bytes).substr(end + 1));
+    k0::View input(bytes);
+    auto take = [&](size_t size) {
+        require(size <= input.size(), "k0 installation size");
+        auto part = input.substr(0, size);
+        input.remove_prefix(size);
+        return part;
+    };
+    auto file = take(k0::Loader::length(input));
+    k0::Loader loader(file, k0::release_key());
+    auto end = input.find('\n');
+    require(end != k0::View::npos, "kernel manifest");
+    auto release = verify(string(take(end)), "kernel");
+    take(1);
+    auto records = take(k0::working_size);
+    check_records(release, records, loader.key);
+    k0::publish(dir / "loader.k0", file);
+    k0::publish(dir / records_name, records);
+    k0::publish(dir / component("kernel").asset, input);
     verify_asset(release, dir);
     unpack(release, dir);
     command({"/usr/bin/dpkg-deb", "--extract", dir / "smokemainline-kernel.deb", dir / "package"});
@@ -61,7 +67,7 @@ void unpack_loader(const string &bytes, const fs::path &dir) {
 
 void stage_loader(const string &consent, int lock) {
     device_ready();
-    const size_t limit = k0::install_limit + 8192 + max_asset;
+    const size_t limit = k0::install_limit + 8192 + k0::working_size + max_asset;
     string bytes, block(1 << 20, 0);
     while (auto n = fread(block.data(), 1, block.size(), stdin)) {
         require(bytes.size() + n <= limit, "k0 file size");

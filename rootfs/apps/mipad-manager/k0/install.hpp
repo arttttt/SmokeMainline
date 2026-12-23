@@ -6,18 +6,18 @@
 
 namespace k0 {
 // One path installs, reinstalls and restores k0. It does not depend on how
-// the tablet started. The signed installer and the boot image it belongs to
-// are enough to rebuild LNX and APP. Intact kernels stay as long as the
+// the tablet started. The signed loader and a kernel release are enough to
+// rebuild LNX and APP. Intact kernels stay as long as the
 // filesystem can hold them. Otherwise the user confirms formatting APP.
 struct InstallSource {
-    string bundle, boot;
+    string loader, records, boot;
     path modules;
 
-    // The unpacked kernel package is present only for a restore.
     explicit InstallSource(const path &dir)
-        : bundle(read_file(dir / "initial.k0", install_limit)), boot(read_file(dir / "boot.img", 20 << 20)),
-          modules(fs::exists(dir / "package") ? dir / "package/usr/lib/modules" : path("/usr/lib/modules")) {}
-    string id() const { return hex(digest(digest(bundle) + digest(boot))); }
+        : loader(read_file(dir / "loader.k0", install_limit)), records(read_file(dir / "k0-working.bin", working_size)),
+          boot(read_file(dir / "boot.img", 20 << 20)), modules(dir / "package/usr/lib/modules") {}
+    string id() const { return hex(digest(digest(loader) + digest(records) + digest(boot))); }
+    string record() const { return Installation::record(loader, records, boot); }
 };
 
 // The modules may be missing or changed. Replace them only then.
@@ -125,8 +125,9 @@ inline string prepare_app(const path &app, uint64_t bytes, const Tree &staged, c
 inline void install_loader(const path &dir, const path &work, bool apply, UpdateIssue &issue, string consent = {}) {
     issue = UpdateIssue::integrity;
     InstallSource source(dir);
-    First package(source.bundle, release_key());
-    check(package.report_v2() && matches(source.boot, package.source), "installer and kernel do not match");
+    Installation setup(Loader(source.loader, release_key()), source.records, source.boot);
+    const auto &package = setup.first;
+    const auto &image = setup.image;
     check_update_links();
     auto lnx = partition("LNX"), app = partition("APP");
     if (!apply) release_app(app);
@@ -137,12 +138,11 @@ inline void install_loader(const path &dir, const path &work, bool apply, Update
     issue = UpdateIssue::k0_kernel;
     File media(device(lnx), O_RDONLY | O_EXCL);
     auto current = read_lnx(media), original = replaced_partition(current, source.boot);
-    InitialKit working;
-    auto image = package.wrap(original, package.slot().release, working);
+    check(image.size() <= current.size(), "LNX size");
     issue = UpdateIssue::k0_modules;
     Tree staged{work / "kernels", source.modules, work / "proofs", check_uda_path};
     check_uda_path(staged.modules);
-    stage_first(package, working, staged);
+    stage_first(package, setup.working, staged);
     issue = UpdateIssue::k0_layout;
     auto layout = app_layout(lnx, media);
 
@@ -173,7 +173,7 @@ inline void install_loader(const path &dir, const path &work, bool apply, Update
     place_modules(staged, package);
     issue = UpdateIssue::k0_backup;
     // Save the standalone kernel for recovery. LNX itself may be damaged.
-    reserve_lnx(work / "reserve", original, source.bundle);
+    reserve_lnx(work / "reserve", original, source.record());
     retire_records();
     fs::rename(work / "reserve", backup);
     flush(paths::data);

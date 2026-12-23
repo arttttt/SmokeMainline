@@ -52,44 +52,39 @@ inline string report_tree(View dtb) {
     return tree;
 }
 
-// Version 2 of the signed files carries a loader with K0BR version 2. A
-// Manager without report_tree() must reject them. Version 1 of the first
-// installer is still the origin of APP on tablets with k0 2026.12.21.
-// The Manager key authorizes this exact template, fallback, APP key and
-// working-only plan. A loader archive alone is never sufficient.
-// One working kernel with everything needed to select it from APP.
+// One kernel with the signed records needed to start it from APP.
 struct SignedKernel {
     string key, plan, kit, proof;
     Slot slot() const { return Slot(View(plan).substr(128, 192)); }
+    // Size and SHA-256 of the kernel, ramdisk or device tree.
+    View section(size_t index) const { return View(kit).substr(340 + 36 * index, 36); }
+
+    void verify() const {
+        check(!validate_plan(plan, key) && signed_record(proof, key) &&
+              proof.substr(0, 40) == string("K0MOD\1\0\0", 8) + digest(kit), "k0 kernel records");
+        validate_kit(kit, slot(), key, false);
+    }
 };
 
+// The emergency kernel and the first image of LNX. Every later loader
+// keeps this kernel, ramdisk and device tree.
 struct First : SignedKernel {
-    string version, header, loader, dtb, source, target;
-    unsigned size, word;
-    char format;
+    string version, header, dtb, source, target;
 
+    First() = default;
+
+    // Managers before 2026.12.23.2 stored one signed installer per kernel.
+    // Tablets that installed k0 with them still hold this file.
     static bool accepts(View bytes) {
         return bytes.substr(0, 8) == View("K0INIT\1\0", 8) || bytes.substr(0, 8) == View("K0INIT\2\0", 8);
     }
-
-    // An installer may be followed by the kernel release it belongs to.
-    static size_t length(View bytes) {
-        check(accepts(bytes) && bytes.size() > 3424 + 64, "k0 installer header");
-        return 3424 + size_t(le32(bytes.substr(40, 4))) + le32(bytes.substr(48, 4)) + 64;
-    }
-
     First(View file, View trusted) {
         check(file.size() > 3424 + 64 && file.size() <= install_limit &&
-              accepts(file) && signed_record(file, trusted),
-              "untrusted k0 installer");
-        format = file[6];
+              accepts(file) && signed_record(file, trusted), "untrusted k0 installer");
         version = identifier(file.substr(8, 32));
         unsigned length = le32(file.substr(40, 4)), tree = le32(file.substr(48, 4));
-        word = le32(file.substr(44, 4));
-        size = le32(file.substr(52, 4));
-        check(length >= 32 && length <= install_limit && !(length % 8) && !(word % 4) &&
-              word <= length - 4 && tree >= 40 && tree <= 2 << 20 &&
-              file.size() == 3424 + length + tree + 64 && size <= 20 << 20, "k0 record bounds");
+        check(length >= 32 && length <= install_limit && tree >= 40 && tree <= 2 << 20 &&
+              file.size() == 3424 + length + tree + 64, "k0 record bounds");
         source = file.substr(56, 32);
         target = file.substr(88, 32);
         key = file.substr(120, 32);
@@ -97,38 +92,21 @@ struct First : SignedKernel {
         kit = file.substr(728, 512);
         proof = file.substr(1240, 136);
         header = file.substr(1376, 2048);
-        loader = file.substr(3424, length);
         dtb = file.substr(3424 + length, tree);
-        check(!validate_plan(plan, key) && signed_record(proof, key) &&
-              proof.substr(0, 40) == string("K0MOD\1\0\0", 8) + digest(kit) &&
-              loader.find(key) != string::npos && loader.find(key) == loader.rfind(key) &&
-              le32(View(loader).substr(word, 4)) == le32(View(header).substr(8, 4)) &&
-              le32(View(header).substr(40, 4)) == tree &&
-              dtb.substr(0, 4) == string("\xd0\x0d\xfe\xed", 4), "k0 installer layout");
-        check(!report_v2() || dtb == report_tree(dtb), "boot report reservation");
-        validate_kit(kit, slot(), key, false);
+        verify();
     }
-    bool report_v2() const { return format == 2; }
 
-    string wrap(const string &lnx, View release, InitialKit &working) const {
-        std::istringstream input(lnx);
-        check(size == original_size(lnx) && size <= lnx.size() &&
-              initial_kit(input, release, hex(source), key, plan, kit, working), "unexpected original LNX");
-        auto &kernel = working.sections[0];
-        auto &ramdisk = working.sections[1];
-        auto expected = lnx.substr(0, 2048);
-        for (auto off : {8, 40, 576}) expected.replace(off, off == 576 ? 32 : 4, header, off, off == 576 ? 32 : 4);
-        check(expected == header && le32(View(header).substr(8, 4)) == loader.size() + kernel.size(),
-              "changed fallback header");
-        string result = header + loader + kernel;
-        result.resize(aligned(result.size()));
-        result += ramdisk;
-        result.resize(aligned(result.size()));
-        result += dtb;
-        result.resize(aligned(result.size()));
-        check(result.size() <= lnx.size() && result.size() == original_size(header) &&
-              matches(result, target), "wrong emergency image");
-        return result;
+    // Find the kernel and ramdisk in LNX, whatever loader precedes them.
+    std::pair<View, View> payload(View image) const {
+        auto size = original_size(image);
+        auto length = le32(image.substr(8, 4)), kernel = le32(section(0)), ramdisk = le32(section(1));
+        check(size <= image.size() && kernel >= 48 && length > kernel &&
+              le32(image.substr(16, 4)) == ramdisk, "emergency kernel bounds");
+        auto code = image.substr(2048 + length - kernel, kernel);
+        auto files = image.substr(2048 + aligned(length), ramdisk);
+        check(matches(code, section(0).substr(4)) && matches(files, section(1).substr(4)),
+              "changed emergency kernel or ramdisk");
+        return {code, files};
     }
 };
 
@@ -149,6 +127,7 @@ inline void stage_first(const First &package, const InitialKit &working, const T
     for (size_t i = 0; i < working.sections.size(); ++i)
         publish(dest / sections[i], working.sections[i]);
     publish(dest / "kit.bin", package.kit);
+    publish(dest / "select.bin", package.plan);
     publish(stage.proofs / slot.release, package.proof);
     publish(stage.kernels / "plan.bin", package.plan);
     stage.verify(slot, package.key, false);
@@ -161,13 +140,13 @@ inline void first_app(const First &package, const Tree &stage, const Tree &live)
     live.verify(package.slot(), package.key, false);
 }
 
-inline void reserve_lnx(const path &backup, View bytes, View bundle) {
+inline void reserve_lnx(const path &backup, View bytes, View record) {
     check(fs::create_directory(backup), "existing k0 backup");
     flush(backup.parent_path());
     bytes = bytes.substr(0, original_size(bytes));
     publish(backup / "LNX.img", bytes);
     publish(backup / "LNX.sha256", hex(digest(bytes)) + "  LNX.img\n");
-    publish(backup / "installer.k0", bundle);
+    publish(backup / "installer.k0", record);
     check(read_file(backup / "LNX.img", bytes.size()) == bytes, "LNX backup verification");
 }
 

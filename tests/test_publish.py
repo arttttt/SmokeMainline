@@ -189,7 +189,7 @@ class ReleaseTest(unittest.TestCase):
         import zipfile
         from hashlib import sha256
         import test_k0
-        import k0_install
+        import k0_lnx
         import k0_loader
 
         folder = self.notes.parent / 'loaders'
@@ -209,32 +209,24 @@ class ReleaseTest(unittest.TestCase):
                     board='mocha', target='armv7a-none-eabi', version='2026.12.21.1',
                     features=['firmware', 'mocha', 'handoff', 'split', 'verify', 'ext4'],
                     size=64, size_word=0, sha256=sha256(template).hexdigest(), max_payload=65536,
-                    boot_report=k0_install.k0_lnx.REPORT)))
+                    boot_report=k0_lnx.REPORT)))
             digest = pkg.digest(loader)
-            source = f.source(1)
-            with zipfile.ZipFile(source / 'kernel.zip') as archive:
-                image = sha256(archive.read('boot.img')).hexdigest()
-            k0_install.build(source, loader, digest, f.key, pkg.KEY, folder / 'first.k0')
-            k0_loader.build(loader, digest, pub, pkg.KEY, folder / 'update.k0')
+            k0_loader.build(loader, digest, pub, pkg.KEY, folder / 'loader.k0')
         finally:
             f.doCleanups()
         prepare = ['prepare', 'k0', '--k0-dir', str(folder)]
-        duplicate = folder / 'duplicate.k0'
-        duplicate.write_bytes((folder / 'first.k0').read_bytes())
-        with self.assertRaisesRegex(ValueError, 'Duplicate'):
-            publish.run(prepare)
-        duplicate.write_bytes(b'bad')
+        signed = (folder / 'loader.k0').read_bytes()
+        (folder / 'loader.k0').write_bytes(b'bad')
         with self.assertRaisesRegex(ValueError, 'Invalid loader'):
             publish.run(prepare)
-        duplicate.unlink()
+        (folder / 'loader.k0').write_bytes(signed)
         plan = publish.run(prepare)
         self.assertEqual(plan['id'], 'k0-2026.12.21.1')
         self.assertEqual(plan, publish.run(['prepare', 'k0']))
         directory = publish.STATE / plan['id']
         index = json.loads((directory / 'k0.json').read_text())
-        self.assertEqual(set(index), {'loader', image})
-        for name in index:
-            self.assertEqual(pkg.digest(directory / (name + '.k0')), index[name]['sha256'])
+        self.assertEqual(set(index), {'loader'})
+        self.assertEqual(pkg.digest(directory / 'loader.k0'), index['loader']['sha256'])
         self.assertEqual(publish.run(['publish', plan['id']])['status'], 'published')
         _, doc = publish.channel_info(self.api, 'k0')
         self.assertEqual(doc['sha256'], pkg.digest(directory / 'k0.json'))
