@@ -165,8 +165,9 @@ status "restore"; install "$full"
 
 total=$(sed -n 's/^syncs //p' run/last)
 echo "syncs in one installation: $total"
-step=$(((total + 9) / 10))
-for ((cut = 1; cut <= total; cut += step)); do
+# The last files are each written in place, so stop after every one of them.
+last=$((total - 11))
+for cut in $(seq 1 9 "$((last - 1))") $(seq "$last" "$total"); do
     case_ "power lost after sync $cut"
     session embedded
     run preview "$full" || fail preview

@@ -61,6 +61,6 @@ inline void expect_boot(bool update, View partition, View identity, View pin, Vi
     check_update_links();
     check(!fs::exists(fs::symlink_status(awaiting)), "pending loader boot");
     BootReceipt record{boot_id(), hex(digest(partition)), BootReceipt::bind(identity, pin, plan), update};
-    publish(awaiting, record.encode());
+    republish(awaiting, record.encode());
 }
 } // namespace k0

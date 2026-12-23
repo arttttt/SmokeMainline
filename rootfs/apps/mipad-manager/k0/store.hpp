@@ -49,6 +49,13 @@ inline void publish(const path &dest, View bytes, bool retry = false) {
     flush(dest.parent_path());
 }
 
+// Write a file again after an interruption. Its old temporary copy may be
+// incomplete or belong to another installation.
+inline void republish(const path &dest, View bytes) {
+    fs::remove(dest.string() + ".new");
+    publish(dest, bytes);
+}
+
 inline void directory(const path &dir) {
     check(fs::is_directory(fs::symlink_status(dir)), "expected k0 directory");
 }
