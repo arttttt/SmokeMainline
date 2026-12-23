@@ -21,8 +21,7 @@ void confirm_restart(Destination destination) {
     if (app::busy()) return;
     auto title = destination == Destination::Recovery ? _("reboot.recovery") :
                  destination == Destination::Fastboot ? _("reboot.fastboot") : _("reboot.system");
-    auto text = destination == Destination::System ? _("reboot.confirm") : _("reboot.confirm_mode");
-    app::ask(title, text, _("reboot.action"), ADW_RESPONSE_SUGGESTED, [destination] { restart(destination); });
+    app::ask(title, _("reboot.confirm"), _("reboot.action"), ADW_RESPONSE_SUGGESTED, [destination] { restart(destination); });
 }
 
 GtkWidget *restart_button() {

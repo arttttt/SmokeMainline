@@ -218,9 +218,6 @@ msgstr "Перейти в fastboot"
 msgid "reboot.confirm"
 msgstr "Перед перезагрузкой планшета сохраните открытые документы."
 
-msgid "reboot.confirm_mode"
-msgstr "Сохраните открытые документы. Для смены режима загрузки GNOME запросит подтверждение прав администратора."
-
 msgid "reboot.failed"
 msgstr "Не удалось перезагрузить планшет"
 
