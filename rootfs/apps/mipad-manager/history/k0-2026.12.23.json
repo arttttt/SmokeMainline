@@ -1,0 +1,12 @@
+{
+  "en": [
+    "Update MiPad Manager to 2026.12.23 first. Then open Updates and select Update next to k0. Tablets with k0 2026.12.21 can update directly.",
+    "Startup is about 13 seconds faster on our test tablet. k0 now reads eMMC at a higher speed and checks the kernel with the processor caches enabled.",
+    "Your installed kernels, the emergency kernel and your data stay in place. Keep power connected during the update."
+  ],
+  "ru": [
+    "Сначала обновите MiPad Manager до 2026.12.23. Затем откройте «Обновления» и нажмите «Обновить» рядом с k0. Планшеты с k0 2026.12.21 можно обновить сразу.",
+    "Наш тестовый планшет включается примерно на 13 секунд быстрее. Теперь k0 быстрее читает eMMC и использует кэши процессора при проверке ядра.",
+    "Установленные ядра, аварийное ядро и ваши данные останутся на месте. Во время обновления оставьте питание подключённым."
+  ]
+}
