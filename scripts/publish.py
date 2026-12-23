@@ -269,9 +269,14 @@ def display_version(name, version):
     return version
 
 
+def release_version(kind, tag, versions):
+    # The same form as in MiPad Manager, for example 7.3.9-2026.12.16.1.
+    date = pkg.calendar_version(kind, tag)
+    return f'{display_version(kind, versions[kind])}-{date}' if kind in ('kernel', 'mesa') else date
+
+
 def release_title(kind, tag, versions):
-    version = pkg.calendar_version(kind, tag) if kind == 'debian' else display_version(kind, versions[kind])
-    return f'{TITLES[kind]} {version}'
+    return f'{TITLES[kind]} {release_version(kind, tag, versions)}'
 
 
 def release_text(changes):
@@ -344,7 +349,8 @@ def prepare(kind, api, peer='*', notes_file=None, interactive=False, k0_dir=None
         metadata = files(directory)
         require(all(0 < f['size'] < 2**31 for f in metadata.values()), 'Invalid GitHub asset size')
         notes = release_text(changes) + '\n'.join(
-            f'- {n} `{display_version(n, v)}`' for n, v in versions.items())
+            f'- {n} `{release_version(kind, tag, versions) if n == kind else display_version(n, v)}`'
+            for n, v in versions.items())
         notes += '\n\n' + '\n'.join(f'- [{n} source](https://github.com/{pkg.OWNER}/{n}/tree/{sha})'
                                     for n, sha in commits.items())
         plan = dict(id=tag, component=kind, tag=tag, repo=api.repo, commit=commit, sources=commits,
