@@ -4,6 +4,11 @@
 #include "app.hpp"
 
 static GtkWidget *page, *note;
+static std::vector<GtkWidget *> actions; // The buttons of every kernel.
+
+static void refresh_actions() {
+    for (auto item : actions) gtk_widget_set_sensitive(item, !app::busy());
+}
 
 // One line of the list published by the helper, see k0::Inventory.
 struct InstalledKernel {
@@ -53,14 +58,15 @@ static GtkWidget *kernel_card(const string &plan, const InstalledKernel &kernel)
     add(item, caption(kernel.version(), "heading"));
     add(item, caption(kernel.description(), "dim-label"));
     if (!kernel.selectable && !kernel.removable) return item;
-    auto actions = box(GTK_ORIENTATION_HORIZONTAL, 8);
-    if (kernel.selectable) add(actions, button(_("kernels.select"), [=] { change(plan, kernel, false); }));
+    auto buttons = box(GTK_ORIENTATION_HORIZONTAL, 8);
+    if (kernel.selectable) add(buttons, button(_("kernels.select"), [=] { change(plan, kernel, false); }));
     if (kernel.removable) {
         auto remove = button(_("kernels.remove"), [=] { change(plan, kernel, true); });
         gtk_widget_add_css_class(remove, "error");
-        add(actions, remove);
+        add(buttons, remove);
     }
-    add(item, actions);
+    actions.push_back(buttons);
+    add(item, buttons);
     return item;
 }
 
@@ -72,6 +78,7 @@ static const char *explain_missing_list() {
 }
 
 void list_kernels() {
+    actions.clear();
     clear(page);
     add(page, caption(_("tab.kernels"), "title-1"));
     note = caption({}, "dim-label");
@@ -89,9 +96,11 @@ void list_kernels() {
         changed |= kernel.running != kernel.selected;
         add(page, kernel_card(plan, kernel));
     }
+    refresh_actions();
     set(note, invalid ? _("kernels.invalid") : changed ? _("kernels.restart") : _("kernels.description"));
 }
 
 GtkWidget *kernels_page() {
+    app::on_change(refresh_actions);
     return page = box(GTK_ORIENTATION_VERTICAL, 12);
 }
