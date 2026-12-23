@@ -1,0 +1,100 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] ARM: tegra124: Allow the G cluster rail to be switched off
+
+A wake event for a CPU of the G cluster makes the flow controller raise the
+rail on its own. Refuse to switch it off unless all four CPUs are parked
+without such an event.
+
+With this check and the temperature limits for the LP CPU in place, let the
+command be sent. On the Mi Pad the rail went down and came back in every
+trip, also under load, with requests during the power down and after LP0. A
+restart and the hardware watchdog both work while it is off.
+
+Assisted-by: LLM
+---
+ arch/arm/mach-tegra/Kconfig          |  9 ++++-----
+ arch/arm/mach-tegra/crail-tegra124.c | 38 ++++++++++++++++++++++++++++++++++++
+ 2 files changed, 42 insertions(+), 5 deletions(-)
+
+diff --git a/arch/arm/mach-tegra/Kconfig b/arch/arm/mach-tegra/Kconfig
+index 07ad542..4bf8f40 100644
+--- a/arch/arm/mach-tegra/Kconfig
++++ b/arch/arm/mach-tegra/Kconfig
+@@ -20,10 +20,9 @@ menuconfig ARCH_TEGRA
+ 
+ config TEGRA124_CRAIL_OFF
+ 	bool "Power the Tegra124 G cluster rail down from LP"
+-	depends on ARCH_TEGRA_124_SOC && BROKEN
++	depends on ARCH_TEGRA_124_SOC
+ 	help
+ 	  Allow the kernel to send the PMC command that turns the CPU rail
+-	  off while Linux runs on the LP CPU. The CPU temperature sensors
+-	  lose power with the rail and no independent limit protects the LP
+-	  CPU yet. Without this option the sequence stops right before the
+-	  command and restores the registers it has borrowed.
++	  off while Linux runs on the LP CPU. Without this option the sequence
++	  stops right before the command and restores the registers it has
++	  borrowed.
+diff --git a/arch/arm/mach-tegra/crail-tegra124.c b/arch/arm/mach-tegra/crail-tegra124.c
+index 26efd92..dae816d 100644
+--- a/arch/arm/mach-tegra/crail-tegra124.c
++++ b/arch/arm/mach-tegra/crail-tegra124.c
+@@ -51,6 +51,17 @@
+ #define PMC_CPUPWROFF_TIMER	0xcc
+ 
+ #define FLOW(x)			(IO_ADDRESS(TEGRA_FLOW_CTRL_BASE) + (x))
++#define FLOW_HALT_CPU(n)	((n) ? 0x0c + (n) * 8 : 0x00)
++#define  HALT_WAITEVENT		0x40000000	/* and no event selected */
++#define FLOW_CPU_CSR(n)		((n) ? 0x10 + (n) * 8 : 0x08)
++#define  CSR_PWRUP		BIT(20)
++#define  CSR_REQ		BIT(19)
++#define  CSR_PWR_OFF		BIT(16)
++#define  CSR_ENABLE_EXT		GENMASK(13, 12)
++#define  CSR_IMMEDIATE_WAKE	BIT(3)
++#define  CSR_SWITCH_CLUSTER	BIT(2)
++#define  CSR_EVENT_ENABLE	BIT(1)
++#define  CSR_ENABLE		BIT(0)
+ #define FLOW_CLUSTER_CONTROL	0x2c
+ #define  CLUSTER_LP		BIT(0)
+ #define FLOW_CPU_PWR_CSR	0x38
+@@ -155,6 +166,30 @@ static bool crail_idle(void)
+ 	       !(readl(PMC(PMC_REMOVE_CLAMPING)) & CRAIL);
+ }
+ 
++/*
++ * A wake event for a G CPU makes the flow controller raise the rail on its own.
++ * TLK leaves CSR_ENABLE set in the CPUs it has powered off. That is harmless as
++ * long as they wait for no event.
++ */
++static bool crail_g_parked(void)
++{
++	unsigned int i;
++	u32 v;
++
++	if (readl(FLOW(FLOW_HALT_CPU(0))) ||
++	    (readl(FLOW(FLOW_CPU_CSR(0))) & (CSR_ENABLE_EXT | CSR_IMMEDIATE_WAKE |
++					     CSR_SWITCH_CLUSTER | CSR_EVENT_ENABLE | CSR_ENABLE)))
++		return false;
++	for (i = 1; i < 4; i++) {
++		v = readl(FLOW(FLOW_CPU_CSR(i)));
++		if (readl(FLOW(FLOW_HALT_CPU(i))) != HALT_WAITEVENT ||
++		    (v & (CSR_PWRUP | CSR_REQ | CSR_PWR_OFF | CSR_ENABLE_EXT |
++			  CSR_IMMEDIATE_WAKE | CSR_SWITCH_CLUSTER)) != CSR_PWR_OFF)
++			return false;
++	}
++	return true;
++}
++
+ /* Everything that must hold on LP before either command may be sent. */
+ static int crail_admit(bool on)
+ {
+@@ -171,6 +206,9 @@ static int crail_admit(bool on)
+ 	/* A request that hardware may still be serving forbids a new one. */
+ 	if (!crail_idle() || !crail_settled(!on))
+ 		return -EBUSY;
++	/* Never a reason to leave the rail off. */
++	if (!on && !crail_g_parked())
++		return -EBUSY;
+ 	return 0;
+ }
+ 

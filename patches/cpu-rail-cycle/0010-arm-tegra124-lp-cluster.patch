@@ -1,0 +1,834 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] ARM: tegra124: Run from the LP CPU when the system is idle
+
+The four fast CPUs keep their rail powered even when only one of them does
+some background work. Tegra124 has a fifth, slow CPU for that on the rail
+of the SoC core.
+
+Add a thread that moves Linux there while the screen is dark and there is
+little to do, and switches the rail of the G cluster off. A frequency
+request, system sleep, load, heat or a lit screen bring G back. If that
+fails, restart, since G must not run from a rail or a clock in doubt.
+
+It is off by default, set cluster_tegra124.mode=1 to use it.
+
+Assisted-by: LLM
+---
+ arch/arm/configs/mocha_defconfig       |   2 +
+ arch/arm/mach-tegra/Kconfig            |  11 +
+ arch/arm/mach-tegra/Makefile           |   1 +
+ arch/arm/mach-tegra/cluster-tegra124.c | 602 +++++++++++++++++++++++++++++++++
+ arch/arm/mach-tegra/pm.c               | 122 +++++++
+ arch/arm/mach-tegra/pm.h               |   2 +
+ 6 files changed, 740 insertions(+)
+
+diff --git a/arch/arm/configs/mocha_defconfig b/arch/arm/configs/mocha_defconfig
+index f5320f5..6988731 100644
+--- a/arch/arm/configs/mocha_defconfig
++++ b/arch/arm/configs/mocha_defconfig
+@@ -17,6 +17,8 @@ CONFIG_EXPERT=y
+ CONFIG_PERF_EVENTS=y
+ CONFIG_KEXEC=y
+ CONFIG_ARCH_TEGRA=y
++CONFIG_TEGRA124_CRAIL_OFF=y
++CONFIG_TEGRA124_LP_CLUSTER=y
+ CONFIG_ARM_PSCI=y
+ CONFIG_ARM_ERRATA_798181=y
+ CONFIG_SMP=y
+diff --git a/arch/arm/mach-tegra/Kconfig b/arch/arm/mach-tegra/Kconfig
+index 4bf8f40..7003dcb 100644
+--- a/arch/arm/mach-tegra/Kconfig
++++ b/arch/arm/mach-tegra/Kconfig
+@@ -26,3 +26,14 @@ config TEGRA124_CRAIL_OFF
+ 	  off while Linux runs on the LP CPU. Without this option the sequence
+ 	  stops right before the command and restores the registers it has
+ 	  borrowed.
++
++config TEGRA124_LP_CLUSTER
++	bool "Use the Tegra124 LP CPU when the system is idle"
++	depends on TEGRA124_CRAIL_OFF && SMP && HOTPLUG_CPU && PM_SLEEP
++	depends on ARM_TEGRA124_CPUFREQ=y && TEGRA_SOCTHERM=y
++	depends on BACKLIGHT_CLASS_DEVICE=y && ARM_PSCI_CPUIDLE
++	depends on TEGRA_CLK_DFLL && TEGRA_TIMER && !THUMB2_KERNEL
++	help
++	  Move Linux to the LP CPU and switch the four fast ones off while
++	  the screen is dark and there is little to do. It has to be enabled
++	  with cluster_tegra124.mode=1 as well. Needs TLK firmware.
+diff --git a/arch/arm/mach-tegra/Makefile b/arch/arm/mach-tegra/Makefile
+index 05ef3e2..e165be9 100644
+--- a/arch/arm/mach-tegra/Makefile
++++ b/arch/arm/mach-tegra/Makefile
+@@ -17,6 +17,7 @@ obj-$(CONFIG_ARCH_TEGRA_114_SOC)	+= pm-tegra30.o
+ obj-$(CONFIG_ARCH_TEGRA_124_SOC)	+= pm-tegra30.o
+ 
+ obj-$(CONFIG_ARCH_TEGRA_124_SOC)	+= cclk-tegra124.o crail-tegra124.o
++obj-$(CONFIG_TEGRA124_LP_CLUSTER)	+= cluster-tegra124.o
+ 
+ ifdef CONFIG_ARCH_TEGRA_124_SOC
+ obj-$(CONFIG_PM_SLEEP)			+= wb0.o
+diff --git a/arch/arm/mach-tegra/cluster-tegra124.c b/arch/arm/mach-tegra/cluster-tegra124.c
+new file mode 100644
+index 0000000..f684ab1
+--- /dev/null
++++ b/arch/arm/mach-tegra/cluster-tegra124.c
+@@ -0,0 +1,602 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Run Linux from the LP CPU while there is little to do, with the rail of the
++ * G cluster switched off.
++ *
++ * One thread owns the whole round trip. It takes CPU1-3 offline, parks
++ * CPUFreq, moves CPU0 to LP and removes the power of G. A frequency request,
++ * system sleep, heat, load or a lit screen bring everything back in the
++ * opposite order. If G cannot be brought back in a proven state only a restart
++ * is left.
++ */
++#define pr_fmt(fmt) "tegra-lp: " fmt
++
++#include <linux/backlight.h>
++#include <linux/cpu.h>
++#include <linux/cpufreq.h>
++#include <linux/delay.h>
++#include <linux/hrtimer.h>
++#include <linux/init.h>
++#include <linux/kthread.h>
++#include <linux/math64.h>
++#include <linux/moduleparam.h>
++#include <linux/of.h>
++#include <linux/of_platform.h>
++#include <linux/platform_device.h>
++#include <linux/pm_qos.h>
++#include <linux/reboot.h>
++#include <linux/suspend.h>
++#include <linux/syscalls.h>
++#include <linux/thermal.h>
++#include <linux/wait.h>
++
++#include <soc/tegra/cpufreq.h>
++#include <soc/tegra/cpuidle.h>
++#include <soc/tegra/fuse.h>
++#include <soc/tegra/thermal.h>
++
++#include "cclk-tegra124.h"
++#include "crail-tegra124.h"
++#include "pm.h"
++
++#define LP_KHZ			102000
++#define LP_GPU_MAX_KHZ		708000	/* the LP temperature limits assume it */
++
++/*
++ * The G frequency changes too often to turn its busy time into kHz, so entry
++ * looks at the time alone: 5% of one CPU. LP runs at a fixed rate.
++ */
++#define LP_ENTER_BUSY_MS	50	/* per second, all CPUs together */
++#define LP_LEAVE_LOAD		60000	/* kHz */
++#define LP_ENTER_WINDOWS	10
++#define LP_LEAVE_WINDOWS	2
++
++#define LP_G_POLL		HZ
++#define LP_POLL			msecs_to_jiffies(150)	/* TEGRA124_LP_CHECK_MS */
++#define LP_PAUSE_MAX		(60 * HZ)
++#define LP_ERRORS_MAX		3
++
++/* Longest single step, tegra124_soctherm_cpu_on() included. */
++#define LP_STEP_MS		2000
++#define LP_RESTART_MS		10000
++
++enum lp_mode { LP_MODE_OFF, LP_MODE_AUTO, LP_MODE_ALWAYS };
++
++/* Reasons to stay on G or to return to it. */
++enum { LP_STOP_LEAVE, LP_STOP_SLEEP, LP_STOP_REBOOT };
++
++static unsigned int lp_mode;
++static unsigned long lp_stop;
++static bool lp_busy;
++static DECLARE_WAIT_QUEUE_HEAD(lp_wait);
++
++static struct tegra124_crail lp_rail;
++static struct pm_qos_request lp_idle_qos;
++static struct dev_pm_qos_request lp_gpu_qos;
++static struct hrtimer lp_dog_timer;
++
++static struct {
++	unsigned int trips, aborted;
++	u64 off_ns;
++	ktime_t asked;
++	unsigned int back_ms, back_max_ms;
++	int error;
++} lp_stats;
++
++/* Until G runs again a stuck thread leaves nobody to restore it. */
++static enum hrtimer_restart lp_dog_expired(struct hrtimer *timer)
++{
++	pr_emerg("no progress, restarting\n");
++	emergency_restart();
++	return HRTIMER_NORESTART;
++}
++
++static void lp_dog(unsigned int ms)
++{
++	hrtimer_start(&lp_dog_timer, ms_to_ktime(ms), HRTIMER_MODE_REL_HARD);
++}
++
++static void __noreturn lp_fatal(const char *what, int err)
++{
++	lp_dog(LP_RESTART_MS);
++	pr_emerg("%s failed with %d, restarting\n", what, err);
++	ksys_sync();
++	emergency_restart();
++	for (;;)
++		cpu_relax();
++}
++
++static bool lp_must_stop(void *unused)
++{
++	return READ_ONCE(lp_stop);
++}
++
++static void lp_ask(unsigned int reason)
++{
++	if (!READ_ONCE(lp_stop))
++		WRITE_ONCE(lp_stats.asked, ktime_get());
++	set_bit(reason, &lp_stop);
++	wake_up_all(&lp_wait);
++}
++
++/* Called with the CPUFreq policy locked, must not wait. */
++static void lp_leave(void *unused)
++{
++	lp_ask(LP_STOP_LEAVE);
++}
++
++/* Busy share of all CPUs since the last call, @scale for one busy CPU. */
++static unsigned int lp_load(unsigned int scale)
++{
++	static struct { u64 idle, wall; } seen[NR_CPUS];
++	unsigned int cpu, load = 0;
++
++	for_each_online_cpu(cpu) {
++		u64 wall, idle = get_cpu_idle_time(cpu, &wall, 0);
++		u64 dwall = wall - seen[cpu].wall, didle = idle - seen[cpu].idle;
++
++		seen[cpu].idle = idle;
++		seen[cpu].wall = wall;
++		if (dwall > didle)
++			load += div64_u64((dwall - didle) * scale, dwall);
++	}
++
++	return load;
++}
++
++static bool lp_screen_off(void)
++{
++	struct backlight_device *bl = backlight_device_get_by_type(BACKLIGHT_PLATFORM);
++
++	return bl && backlight_is_blank(bl);
++}
++
++static bool lp_cool(void)
++{
++	struct thermal_zone_device *tz = thermal_zone_get_zone_by_name("cpu-thermal");
++	int temp;
++
++	return !IS_ERR(tz) && !thermal_zone_get_temp(tz, &temp) &&
++	       temp <= TEGRA124_LP_ENTER_MAX;
++}
++
++/* The pending interrupt or timer is served as soon as interrupts are enabled. */
++static int lp_switch(bool lp)
++{
++	unsigned int i;
++	int err;
++
++	for (i = 0; i < (lp ? 20 : 1000); i++) {
++		err = tegra124_switch_cluster(lp);
++		if (err != -EAGAIN)
++			return err;
++		if (lp && lp_must_stop(NULL))
++			return -ECANCELED;
++		usleep_range(200, 500);
++	}
++
++	return -EBUSY;
++}
++
++static int lp_dfll_stop(void)
++{
++	int err;
++
++	local_irq_disable();
++	err = tegra124_dfll_idle_enter();
++	local_irq_enable();
++
++	return err ?: tegra124_dfll_stop();
++}
++
++/* Put G back on the DFLL. In open loop its rate would have no limit. */
++static void lp_dfll_start(void)
++{
++	bool locked;
++	int err;
++
++	if (tegra124_dfll_is_stopped()) {
++		err = tegra124_dfll_start();
++		if (err)
++			err = tegra124_dfll_start();
++		if (err)
++			lp_fatal("DFLL start", err);
++	}
++	local_irq_disable();
++	locked = tegra124_dfll_idle_exit();
++	local_irq_enable();
++	if (!locked)
++		lp_fatal("DFLL lock", -EIO);
++	err = tegra124_cclk_leave();
++	if (err)
++		lp_fatal("G clock", err);
++}
++
++static int lp_stay(void)
++{
++	unsigned int busy = 0;
++	int err;
++
++	lp_load(LP_KHZ);
++	for (;;) {
++		err = tegra124_soctherm_lp_check();
++		if (err || lp_must_stop(NULL))
++			break;
++		lp_dog(LP_STEP_MS);
++		wait_event_idle_timeout(lp_wait, lp_must_stop(NULL), LP_POLL);
++		if (READ_ONCE(lp_mode) == LP_MODE_OFF)
++			break;
++		if (READ_ONCE(lp_mode) == LP_MODE_ALWAYS)
++			continue;
++		busy = lp_load(LP_KHZ) > LP_LEAVE_LOAD ? busy + 1 : 0;
++		if (busy == LP_LEAVE_WINDOWS || !lp_screen_off())
++			break;
++	}
++	if (!lp_must_stop(NULL))
++		WRITE_ONCE(lp_stats.asked, ktime_get());
++
++	return err;
++}
++
++static int lp_power_off(void)
++{
++	unsigned int i = 0;
++	ktime_t start;
++	int err, on;
++
++	err = tegra124_crail_off(&lp_rail, lp_must_stop, NULL);
++	start = ktime_get();
++	if (!err) {
++		lp_stats.trips++;
++		err = lp_stay();
++	}
++	lp_dog(LP_STEP_MS);
++	/* This sends one command. Further calls only look for its result. */
++	while ((on = tegra124_crail_on(&lp_rail))) {
++		if (i++ == 100)
++			lp_fatal("G power", on);
++		usleep_range(1000, 1500);
++	}
++	if (!tegra124_crail_ready(&lp_rail))
++		lp_fatal("G RAM repair", -EIO);
++	lp_stats.off_ns += ktime_to_ns(ktime_sub(ktime_get(), start));
++
++	return err;
++}
++
++static void lp_sensors_on(void)
++{
++	unsigned int i;
++	int err;
++
++	for (i = 0; i < 3; i++) {
++		lp_dog(LP_STEP_MS);
++		err = tegra124_soctherm_cpu_on();
++		if (!err)
++			return;
++		if (err != -EAGAIN)
++			break;
++		/* Too warm is no reason to give up, G has to come back. */
++		err = tegra124_soctherm_lp_check();
++		if (err && err != -ERANGE)
++			break;
++		usleep_range(10000, 11000);
++	}
++	lp_fatal("CPU temperature sensors", err);
++}
++
++/* G runs from the common clock, before and after. */
++static int lp_run(void)
++{
++	int err, back;
++
++	err = lp_dfll_stop();
++	if (err)
++		return err;
++	err = lp_switch(true);
++	if (err)
++		return err;
++
++	lp_dog(LP_STEP_MS);
++	err = tegra124_soctherm_cpu_off();
++	if (!err) {
++		err = lp_power_off();
++		lp_sensors_on();
++	}
++	lp_dog(LP_STEP_MS);
++	back = lp_switch(false);
++	if (back)
++		lp_fatal("return to G", back);
++	hrtimer_cancel(&lp_dog_timer);
++
++	return err;
++}
++
++static int lp_with_clocks(void)
++{
++	int err, put;
++
++	err = tegra124_crail_get(&lp_rail);
++	if (err)
++		return err;
++	err = tegra124_cclk_get();
++	if (err)
++		goto rail;
++	err = tegra124_cclk_enter();
++	if (!err)
++		err = lp_run();
++	lp_dfll_start();
++	put = tegra124_cclk_put();
++	if (put == -EBUSY)
++		lp_fatal("clock release", put);
++	err = err ?: put;
++rail:
++	put = tegra124_crail_put(&lp_rail);
++
++	return err ?: put;
++}
++
++static int lp_alone(void)
++{
++	int err, put;
++
++	if (num_online_cpus() != 1)
++		return -EBUSY;
++	/* Only a hold can ask to leave, so this one is from the last trip. */
++	clear_bit(LP_STOP_LEAVE, &lp_stop);
++	err = tegra124_cpufreq_lp_hold(lp_leave, NULL);
++	if (err)
++		return err;
++	/* Deeper idle states belong to G and its clock. */
++	cpu_latency_qos_update_request(&lp_idle_qos, 0);
++	err = lp_with_clocks();
++	cpu_latency_qos_update_request(&lp_idle_qos, PM_QOS_DEFAULT_VALUE);
++	put = tegra124_cpufreq_lp_release();
++
++	return err ?: put;
++}
++
++static void lp_add_cpus(const struct cpumask *cpus)
++{
++	unsigned int cpu, i;
++
++	for_each_cpu(cpu, cpus) {
++		for (i = 0; i < 100 && !cpu_online(cpu); i++) {
++			if (add_cpu(cpu))
++				msleep(20);
++		}
++		if (!cpu_online(cpu))
++			pr_err("CPU%u did not come back\n", cpu);
++	}
++}
++
++static int lp_trip(void)
++{
++	static struct cpumask removed;
++	unsigned int cpu;
++	int err = 0;
++
++	if (!lp_cool())
++		return -ERANGE;
++	cpumask_clear(&removed);
++	dev_pm_qos_update_request(&lp_gpu_qos, LP_GPU_MAX_KHZ);
++	for_each_present_cpu(cpu) {
++		if (!cpu || !cpu_online(cpu))
++			continue;
++		err = remove_cpu(cpu);
++		if (err < 0)
++			break;
++		cpumask_set_cpu(cpu, &removed);
++		err = 0;
++	}
++	if (!err) {
++		cpu_hotplug_disable();
++		err = lp_alone();
++		cpu_hotplug_enable();
++	}
++	lp_stats.back_ms = ktime_ms_delta(ktime_get(), READ_ONCE(lp_stats.asked));
++	lp_add_cpus(&removed);
++	dev_pm_qos_update_request(&lp_gpu_qos, PM_QOS_MAX_FREQUENCY_DEFAULT_VALUE);
++
++	return err;
++}
++
++/* Little work on average while the screen was dark for LP_ENTER_WINDOWS. */
++static bool lp_quiet(void)
++{
++	static unsigned int windows;
++	bool quiet;
++
++	if (!lp_screen_off())
++		windows = 0;
++	if (windows && windows < LP_ENTER_WINDOWS) {
++		windows++;
++		return false;
++	}
++
++	/* This also starts the next measurement. */
++	quiet = lp_load(MSEC_PER_SEC) <= LP_ENTER_BUSY_MS && windows;
++	windows = !quiet;
++
++	return quiet;
++}
++
++/* Nothing is broken, the moment was wrong. */
++static bool lp_retry(int err)
++{
++	return err == -EBUSY || err == -EAGAIN || err == -ERANGE || err == -ECANCELED;
++}
++
++static int lp_thread(void *unused)
++{
++	unsigned long pause = LP_G_POLL;
++	unsigned int errors = 0, mode;
++	int err;
++
++	/* Under load a normal thread gets the CPU too late for the time limits. */
++	sched_set_fifo_low(current);
++	for (;;) {
++		wait_event_idle(lp_wait, READ_ONCE(lp_mode) != LP_MODE_OFF);
++		schedule_timeout_idle(pause);
++		mode = READ_ONCE(lp_mode);
++		if (mode == LP_MODE_OFF)
++			continue;
++		if (mode == LP_MODE_AUTO && !lp_quiet()) {
++			pause = LP_G_POLL;
++			continue;
++		}
++
++		/* Pairs with lp_wait_idle(). */
++		smp_store_mb(lp_busy, true);
++		err = -ECANCELED;
++		if (!(READ_ONCE(lp_stop) & (BIT(LP_STOP_SLEEP) | BIT(LP_STOP_REBOOT))))
++			err = lp_trip();
++		smp_store_release(&lp_busy, false);
++		wake_up_all(&lp_wait);
++
++		lp_stats.error = err;
++		if (!err) {
++			lp_stats.back_max_ms = max(lp_stats.back_max_ms, lp_stats.back_ms);
++			errors = 0;
++			pause = LP_G_POLL;
++			continue;
++		}
++		lp_stats.aborted++;
++		pause = min(2 * pause, LP_PAUSE_MAX);
++		if (lp_retry(err))
++			continue;
++		pr_err("trip ended with %d\n", err);
++		if (++errors == LP_ERRORS_MAX) {
++			pr_err("too many errors, switched off\n");
++			WRITE_ONCE(lp_mode, LP_MODE_OFF);
++			errors = 0;
++		}
++	}
++
++	return 0;
++}
++
++static bool lp_wait_idle(unsigned int reason, unsigned long timeout)
++{
++	lp_ask(reason);
++	/* Pairs with the store of lp_busy in lp_thread(). */
++	smp_mb();
++
++	return wait_event_timeout(lp_wait, !smp_load_acquire(&lp_busy), timeout);
++}
++
++/* Before tasks are frozen and while CPUs can still be added. */
++static int lp_pm_event(struct notifier_block *nb, unsigned long event, void *data)
++{
++	switch (event) {
++	case PM_HIBERNATION_PREPARE:
++	case PM_SUSPEND_PREPARE:
++	case PM_RESTORE_PREPARE:
++		if (lp_wait_idle(LP_STOP_SLEEP, 10 * HZ))
++			break;
++		clear_bit(LP_STOP_SLEEP, &lp_stop);
++		return notifier_from_errno(-EBUSY);
++	case PM_POST_HIBERNATION:
++	case PM_POST_SUSPEND:
++	case PM_POST_RESTORE:
++		clear_bit(LP_STOP_SLEEP, &lp_stop);
++		break;
++	}
++
++	return NOTIFY_OK;
++}
++
++static struct notifier_block lp_pm_nb = {
++	.notifier_call = lp_pm_event,
++	.priority = 1,
++};
++
++static int lp_reboot_event(struct notifier_block *nb, unsigned long event, void *data)
++{
++	if (!lp_wait_idle(LP_STOP_REBOOT, 5 * HZ))
++		pr_err("still on LP at shutdown\n");
++
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block lp_reboot_nb = {
++	.notifier_call = lp_reboot_event,
++	.priority = 1,
++};
++
++static int lp_mode_set(const char *val, const struct kernel_param *kp)
++{
++	int err = param_set_uint_minmax(val, kp, LP_MODE_OFF, LP_MODE_ALWAYS);
++
++	if (!err)
++		lp_ask(LP_STOP_LEAVE);
++
++	return err;
++}
++
++static const struct kernel_param_ops lp_mode_ops = {
++	.set = lp_mode_set,
++	.get = param_get_uint,
++};
++module_param_cb(mode, &lp_mode_ops, &lp_mode, 0644);
++MODULE_PARM_DESC(mode, "0 never use LP, 1 when idle with the screen off, 2 always (for tests)");
++
++static int lp_stats_get(char *buf, const struct kernel_param *kp)
++{
++	return sysfs_emit(buf, "active %d\ntrips %u\naborted %u\nerror %d\noff_ms %llu\nback_ms %u\nback_max_ms %u\n",
++			  READ_ONCE(lp_busy), lp_stats.trips, lp_stats.aborted, lp_stats.error,
++			  div_u64(lp_stats.off_ns, NSEC_PER_MSEC), lp_stats.back_ms,
++			  lp_stats.back_max_ms);
++}
++
++static const struct kernel_param_ops lp_stats_ops = {
++	.get = lp_stats_get,
++};
++module_param_cb(stats, &lp_stats_ops, NULL, 0444);
++
++static int __init lp_limit_gpu(void)
++{
++	struct device_node *np = of_find_compatible_node(NULL, NULL, "nvidia,gk20a");
++	struct platform_device *pdev = np ? of_find_device_by_node(np) : NULL;
++	int err;
++
++	of_node_put(np);
++	if (!pdev)
++		return -ENODEV;
++	/* The reference to the device is kept for the request. */
++	err = dev_pm_qos_add_request(&pdev->dev, &lp_gpu_qos, DEV_PM_QOS_MAX_FREQUENCY,
++				     PM_QOS_MAX_FREQUENCY_DEFAULT_VALUE);
++
++	return min(err, 0);
++}
++
++static int __init tegra124_lp_init(void)
++{
++	struct task_struct *task;
++	int err;
++
++	if (tegra_get_chip_id() != TEGRA124 || !of_machine_is_compatible("nvidia,tegra124"))
++		return 0;
++	err = lp_limit_gpu();
++	if (err)
++		return err;
++	cpu_latency_qos_add_request(&lp_idle_qos, PM_QOS_DEFAULT_VALUE);
++	hrtimer_setup(&lp_dog_timer, lp_dog_expired, CLOCK_MONOTONIC, HRTIMER_MODE_REL_HARD);
++	err = register_pm_notifier(&lp_pm_nb);
++	if (err)
++		return err;
++	err = register_reboot_notifier(&lp_reboot_nb);
++	if (err)
++		goto pm;
++	task = kthread_run(lp_thread, NULL, "tegra-lp");
++	if (!IS_ERR(task))
++		return 0;
++
++	err = PTR_ERR(task);
++	unregister_reboot_notifier(&lp_reboot_nb);
++pm:
++	unregister_pm_notifier(&lp_pm_nb);
++
++	return err;
++}
++late_initcall(tegra124_lp_init);
+diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
+index 57bf9df..535ce41 100644
+--- a/arch/arm/mach-tegra/pm.c
++++ b/arch/arm/mach-tegra/pm.c
+@@ -29,6 +29,7 @@
+ #include <linux/firmware/trusted_foundations.h>
+ 
+ #include <soc/tegra/flowctrl.h>
++#include <soc/tegra/irq.h>
+ #include <soc/tegra/fuse.h>
+ #include <soc/tegra/pm.h>
+ #include <soc/tegra/mc.h>
+@@ -42,6 +43,8 @@
+ #include <asm/suspend.h>
+ #include <asm/tlbflush.h>
+ 
++#include "cclk-tegra124.h"
++#include "crail-tegra124.h"
+ #include "iomap.h"
+ #include "pm.h"
+ #include "reset.h"
+@@ -1253,6 +1256,125 @@ shallow:
+ 	return 0;
+ }
+ 
++#ifdef CONFIG_TEGRA124_LP_CLUSTER
++static bool tegra124_on_cluster(bool lp)
++{
++	u32 mpidr;
++
++	/* read_cpuid_mpidr() counts as a constant and survives the switch. */
++	asm volatile("mrc p15, 0, %0, c0, c0, 5" : "=r" (mpidr) : : "memory");
++
++	return MPIDR_AFFINITY_LEVEL(mpidr, 1) == lp &&
++	       (readl(T124_FLOW + T124_CLUSTER_CONTROL) & BIT(0)) == lp;
++}
++
++/* Firmware does not return an error once it has started, so check it all here. */
++static int tegra124_switch_finisher(unsigned long lp)
++{
++	struct arm_smccc_res res;
++	int ret;
++
++	if (!tegra124_on_cluster(!lp) || !tegra124_cclk_ready() ||
++	    tegra124_crail_state() != TEGRA124_CRAIL_ON)
++		return -EINVAL;
++	/* An SGI does not move to the other cluster. */
++	if (tegra_pending_sgi() || !tegra124_wake_timer_ready(lp ? 200 : 100))
++		return -EAGAIN;
++
++	arm_smccc_smc(TEGRA_TLK_REGISTER_VECTORS, tlk_mc_stop, tlk_core_stop,
++		      0, 0, 0, 0, 0, &res);
++	dsb(sy);
++	ret = psci_ops.cpu_suspend(T124_TLK_CLUSTER, tlk_resume);
++	return ret < 0 && ret != -EAGAIN ? ret : -EIO;
++}
++
++/**
++ * tegra124_switch_cluster() - continue on the LP or on the G cluster
++ * @lp: target cluster
++ *
++ * Call on CPU0 with all others offline and both clusters on the common clock,
++ * see tegra124_cclk_enter(). The G cluster has to be powered in either
++ * direction, and the DFLL must not be in closed loop.
++ *
++ * Returns: 0 on the other cluster. -EAGAIN if an interrupt is pending or a timer
++ * expires too soon, enable interrupts and try again. On any error the CPU is
++ * where it was.
++ */
++int tegra124_switch_cluster(bool lp)
++{
++	void __iomem *entry = tegra_reset_word(TEGRA_RESET_STARTUP_LP2);
++	u32 csr, halt, old_entry, value;
++	unsigned long flags;
++	int ret = -EINVAL;
++	bool taken;
++
++	if (!tegra_tlk_present() || !tlk_mc_stop || !tlk_core_stop || !tlk_resume)
++		return -ENODEV;
++
++	local_irq_save(flags);
++	local_fiq_disable();
++	csr = flowctrl_read_cpu_csr(0);
++	if (num_online_cpus() != 1 || smp_processor_id() || !tegra124_on_cluster(!lp) ||
++	    !tegra124_cclk_ready() || tegra124_crail_state() != TEGRA124_CRAIL_ON ||
++	    readl(tegra_cpu_lp1_mask) || readl(tegra_cpu_lp2_mask) ||
++	    (csr & (T124_FLOW_SWITCH | T124_FLOW_IMMEDIATE | FLOW_CTRL_CSR_ENABLE)))
++		goto out;
++
++	ret = -EAGAIN;
++	if (tegra124_irq_pending() || !tegra124_wake_timer_enter(lp ? 400000 : 20000))
++		goto out;
++	if (cpu_pm_enter())
++		goto timer;
++	if (cpu_cluster_pm_enter())
++		goto cpu;
++
++	halt = readl(T124_FLOW + FLOW_CTRL_HALT_CPU0_EVENTS);
++	old_entry = readl(entry);
++	writel(__pa_symbol(tegra124_tlk_c0nc_resume), entry);
++	writel(BIT(0), tegra_cpu_lp2_mask);
++	dsb(sy);
++
++	tegra_cpu_clock_suspend();
++	value = csr & ~(FLOW_CTRL_CSR_ENABLE_EXT_MASK |
++			TEGRA30_FLOW_CTRL_CSR_WFI_BITMAP |
++			TEGRA30_FLOW_CTRL_CSR_WFE_BITMAP);
++	value |= FLOW_CTRL_CSR_ENABLE_EXT_NCPU | TEGRA30_FLOW_CTRL_CSR_WFI_CPU0 |
++		 T124_FLOW_SWITCH | T124_FLOW_IMMEDIATE | FLOW_CTRL_CSR_ENABLE |
++		 T124_EVENT_FLAGS;
++	flowctrl_write_cpu_csr(0, value);
++	/* Distributor context is saved by CPU_CLUSTER_PM_ENTER. */
++	writel(0, T124_DIST + GIC_DIST_CTRL);
++	dsb(sy);
++
++	ret = cpu_suspend(lp, tegra124_switch_finisher);
++
++	/* The resume path takes this token if the context was lost. */
++	taken = !readl(tegra_cpu_lp2_mask);
++	writel(0, tegra_cpu_lp2_mask);
++	writel(old_entry, entry);
++	flowctrl_write_cpu_halt(0, halt);
++	/* Event and interrupt flags are write-one-to-clear. */
++	flowctrl_write_cpu_csr(0, csr | T124_EVENT_FLAGS);
++	tegra_cpu_clock_resume();
++	cpu_cluster_pm_exit();
++
++	/* Do not let interrupts run on a CPU or a clock that is not the expected one. */
++	if ((!ret && !taken) || !tegra124_on_cluster(ret ? !lp : lp) ||
++	    !tegra124_cclk_ready()) {
++		pr_emerg("Tegra: unknown state after a switch to %s, ret %d\n",
++			 lp ? "LP" : "G", ret);
++		emergency_restart();
++	}
++cpu:
++	cpu_pm_exit();
++timer:
++	tegra124_wake_timer_exit();
++out:
++	local_irq_restore(flags);
++	return ret;
++}
++#endif
++
+ /* Block the state before CPU bring-up and until the last peer is dead. */
+ static struct cpuidle_driver *c0nc_driver;
+ static cpumask_t c0nc_peers;
+diff --git a/arch/arm/mach-tegra/pm.h b/arch/arm/mach-tegra/pm.h
+index df9ba8c..eab4714 100644
+--- a/arch/arm/mach-tegra/pm.h
++++ b/arch/arm/mach-tegra/pm.h
+@@ -34,4 +34,6 @@ void tegra30_sleep_core_init(void);
+ 
+ extern void (*tegra_tear_down_cpu)(void);
+ 
++int tegra124_switch_cluster(bool lp);
++
+ #endif /* _MACH_TEGRA_PM_H_ */

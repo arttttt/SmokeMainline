@@ -261,3 +261,5 @@ patches/cpu-rail-cycle/0005-cpufreq-tegra124-park-g-during-lp.patch
 patches/cpu-rail-cycle/0006-thermal-tegra124-lp-without-cpu-sensors.patch
 patches/cpu-rail-cycle/0007-arm-tegra124-return-g-in-closed-loop.patch
 patches/cpu-rail-cycle/0008-cpufreq-tegra124-leave-lp-on-policy-exit.patch
+patches/cpu-rail-cycle/0009-arm-tegra124-allow-crail-off.patch
+patches/cpu-rail-cycle/0010-arm-tegra124-lp-cluster.patch
