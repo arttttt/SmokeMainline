@@ -27,6 +27,7 @@ declare -A loop start size node
 attach() { # name, first sector, sectors
     loop[$1]=$(losetup --find --show --offset "$(($2 * 512))" --sizelimit "$(($3 * 512))" disk)
     loops+=("${loop[$1]}")
+    blockdev --setrw "${loop[$1]}" # An earlier run may have left it read-only.
 }
 attach DISK 0 "$sectors"
 for path in "$real"/mmcblk0p*; do

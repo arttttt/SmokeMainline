@@ -190,11 +190,20 @@ int main(int, char **args) try {
     def test_mend_damaged_kernels(self):
         (self.folder(2) / 'zImage').write_bytes(b'damaged')
         shutil.rmtree(self.modules(3))
-        shutil.rmtree(self.folder(1))
         self.mend(4, {1, 4})
         # The selected kernel is damaged, so the emergency kernel starts.
         (self.folder(4) / 'board.dtb').unlink()
         self.mend(1, {1})
+
+    def test_mend_selects_a_new_kernel(self):
+        old = self.plan.read_bytes()
+        shutil.rmtree(self.folder(1))
+        self.mend(1, {1, 2, 3, 4})
+        self.assertEqual((self.kernels / 'previous.bin').read_bytes(), old)
+        # The replaced kernel can be selected again and then stays.
+        self.manage('select', 4)
+        self.assertEqual(self.plan.read_bytes(), old)
+        self.mend(4, {1, 2, 3, 4})
 
     def test_mend_damaged_plan(self):
         for damage in (lambda: self.plan.unlink(), lambda: self.plan.write_bytes(bytes(576))):
