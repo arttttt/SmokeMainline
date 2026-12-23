@@ -1,0 +1,127 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] ARM: tegra124: Power down the LP cluster when it is idle
+
+On LP the CPU only waited for interrupts, so it and its L2 cache stayed
+powered all the time. Tegra K1 TRM 15.1.2.5 lets the flow controller gate
+both, with the same firmware call that is used for the G cluster.
+
+Allow the idle state on LP while the rail of G is known to be off. The PMC
+is then not busy with it, and there is no DFLL to take care of.
+
+Assisted-by: LLM
+---
+ arch/arm/mach-tegra/cluster-tegra124.c |  5 ++++-
+ arch/arm/mach-tegra/pm.c               | 25 +++++++++++++++++++------
+ 2 files changed, 23 insertions(+), 7 deletions(-)
+
+diff --git a/arch/arm/mach-tegra/cluster-tegra124.c b/arch/arm/mach-tegra/cluster-tegra124.c
+index f684ab1..f9209e8 100644
+--- a/arch/arm/mach-tegra/cluster-tegra124.c
++++ b/arch/arm/mach-tegra/cluster-tegra124.c
+@@ -218,6 +218,8 @@ static int lp_stay(void)
+ 	int err;
+ 
+ 	lp_load(LP_KHZ);
++	/* Nothing but this CPU is powered now, let it go down as well. */
++	cpu_latency_qos_update_request(&lp_idle_qos, PM_QOS_DEFAULT_VALUE);
+ 	for (;;) {
+ 		err = tegra124_soctherm_lp_check();
+ 		if (err || lp_must_stop(NULL))
+@@ -232,6 +234,7 @@ static int lp_stay(void)
+ 		if (busy == LP_LEAVE_WINDOWS || !lp_screen_off())
+ 			break;
+ 	}
++	cpu_latency_qos_update_request(&lp_idle_qos, 0);
+ 	if (!lp_must_stop(NULL))
+ 		WRITE_ONCE(lp_stats.asked, ktime_get());
+ 
+@@ -347,7 +350,7 @@ static int lp_alone(void)
+ 	err = tegra124_cpufreq_lp_hold(lp_leave, NULL);
+ 	if (err)
+ 		return err;
+-	/* Deeper idle states belong to G and its clock. */
++	/* No deeper idle states while clocks and power domains change. */
+ 	cpu_latency_qos_update_request(&lp_idle_qos, 0);
+ 	err = lp_with_clocks();
+ 	cpu_latency_qos_update_request(&lp_idle_qos, PM_QOS_DEFAULT_VALUE);
+diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
+index 535ce41..d3175ff 100644
+--- a/arch/arm/mach-tegra/pm.c
++++ b/arch/arm/mach-tegra/pm.c
+@@ -1093,17 +1093,25 @@ extern void tegra124_tlk_c0nc_resume(void);
+ static bool c0nc_allowed;
+ static bool c0nc_failed;
+ 
++static __always_inline bool tegra124_is_lp(void)
++{
++	return readl(T124_FLOW + T124_CLUSTER_CONTROL) & BIT(0);
++}
++
+ static __always_inline bool tegra124_last_cpu(void)
+ {
+-	u32 status, policy;
++	bool lp = tegra124_is_lp();
++	u32 status, policy, on;
+ 
+ 	if (!READ_ONCE(c0nc_allowed) || num_online_cpus() != 1 ||
+ 	    smp_processor_id() || cpu_logical_map(0) ||
+ 	    pm_suspend_target_state != PM_SUSPEND_ON || need_resched())
+ 		return false;
+ 
++	/* The PMC must not be busy with the rail of G when LP goes down. */
+ 	if (!readl(IO_ADDRESS(TEGRA_PMC_BASE + T124_CPU_PWR_OFF_TIMER)) ||
+-	    (readl(T124_FLOW + T124_CLUSTER_CONTROL) & BIT(0)))
++	    (lp && (!IS_ENABLED(CONFIG_TEGRA124_LP_CLUSTER) ||
++		    tegra124_crail_state() != TEGRA124_CRAIL_OFF)))
+ 		return false;
+ 	if ((readl(T124_CAR + T124_CPU_STATUS) & GENMASK(3, 1)) != GENMASK(3, 1))
+ 		return false;
+@@ -1114,8 +1122,11 @@ static __always_inline bool tegra124_last_cpu(void)
+ 	    (T124_CPU_PWR_REQ_OE | T124_CORE_PWR_REQ_OE))
+ 		return false;
+ 	status = readl(IO_ADDRESS(TEGRA_PMC_BASE + T124_PG_STATUS));
+-	if ((status & (T124_CPU_POWER | T124_CPU_PEERS)) != T124_CPU_POWER)
++	on = lp ? BIT(TEGRA_POWERGATE_C1NC) : T124_CPU_POWER;
++	if ((status & (on | T124_CPU_PEERS)) != on)
+ 		return false;
++	if (lp)
++		return true;
+ 
+ 	/* G cluster, RUN policy, DFLL source. */
+ 	policy = readl(T124_CAR + T124_CCLKG_POLICY);
+@@ -1175,6 +1186,7 @@ static int __cpuidle tegra124_enter_c0nc(struct cpuidle_device *dev,
+ 	void __iomem *entry = tegra_reset_word(TEGRA_RESET_STARTUP_LP2);
+ 	unsigned long flags;
+ 	u32 csr, halt, old_entry, value;
++	bool lp = tegra124_is_lp();
+ 	int ret = -EBUSY;
+ 
+ 	if (c0nc_failed || !tegra124_last_cpu() || readl(tegra_cpu_lp2_mask) ||
+@@ -1192,7 +1204,8 @@ static int __cpuidle tegra124_enter_c0nc(struct cpuidle_device *dev,
+ 	local_fiq_disable();
+ 	if (cpu_pm_enter())
+ 		goto restore_timer;
+-	ret = tegra124_dfll_idle_enter();
++	/* On LP the DFLL is stopped already. */
++	ret = lp ? 0 : tegra124_dfll_idle_enter();
+ 	if (ret)
+ 		goto restore_cpu;
+ 	ret = -EBUSY;
+@@ -1234,7 +1247,7 @@ static int __cpuidle tegra124_enter_c0nc(struct cpuidle_device *dev,
+ 	tegra_cpu_clock_resume();
+ 	cpu_cluster_pm_exit();
+ restore_dfll:
+-	if (WARN_ON_ONCE(!tegra124_dfll_idle_exit()))
++	if (!lp && WARN_ON_ONCE(!tegra124_dfll_idle_exit()))
+ 		ret = -EIO;
+ restore_cpu:
+ 	cpu_pm_exit();
+@@ -1436,7 +1449,7 @@ void tegra124_tlk_add_c0nc(struct cpuidle_driver *drv, u32 cpu_state)
+ 	 */
+ 	drv->states[drv->state_count++] = (struct cpuidle_state) {
+ 		.name = "C0NC",
+-		.desc = "G cluster non-CPU power down",
++		.desc = "Cluster non-CPU power down",
+ 		.enter = tegra124_enter_c0nc,
+ 		.flags = CPUIDLE_FLAG_RCU_IDLE | CPUIDLE_FLAG_UNUSABLE,
+ 		/* Conservative initial budget, minimum residency from R24.1. */
