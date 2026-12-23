@@ -265,3 +265,4 @@ patches/cpu-rail-cycle/0009-arm-tegra124-allow-crail-off.patch
 patches/cpu-rail-cycle/0010-arm-tegra124-lp-cluster.patch
 patches/cpu-rail-cycle/0011-arm-tegra124-lp-cluster-idle.patch
 patches/cpu-rail-cycle/0012-arm-tegra124-lp-rate.patch
+patches/cpu-rail-cycle/0013-arm-tegra124-lp-keys.patch

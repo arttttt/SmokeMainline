@@ -1,0 +1,183 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] ARM: tegra124: Return from the LP CPU on a key press
+
+Waking the display takes 1.7 seconds on G and more than 4 on LP, since only
+the lit backlight brings G back and LP has to do all the work up to there.
+
+Watch keys and switches, and go back to G at the first event.
+
+Assisted-by: LLM
+---
+ arch/arm/mach-tegra/Kconfig            |  2 +-
+ arch/arm/mach-tegra/cluster-tegra124.c | 80 +++++++++++++++++++++++++++++++---
+ 2 files changed, 75 insertions(+), 7 deletions(-)
+
+diff --git a/arch/arm/mach-tegra/Kconfig b/arch/arm/mach-tegra/Kconfig
+index 7003dcb..5136b13 100644
+--- a/arch/arm/mach-tegra/Kconfig
++++ b/arch/arm/mach-tegra/Kconfig
+@@ -31,7 +31,7 @@ config TEGRA124_LP_CLUSTER
+ 	bool "Use the Tegra124 LP CPU when the system is idle"
+ 	depends on TEGRA124_CRAIL_OFF && SMP && HOTPLUG_CPU && PM_SLEEP
+ 	depends on ARM_TEGRA124_CPUFREQ=y && TEGRA_SOCTHERM=y
+-	depends on BACKLIGHT_CLASS_DEVICE=y && ARM_PSCI_CPUIDLE
++	depends on BACKLIGHT_CLASS_DEVICE=y && INPUT=y && ARM_PSCI_CPUIDLE
+ 	depends on TEGRA_CLK_DFLL && TEGRA_TIMER && !THUMB2_KERNEL
+ 	help
+ 	  Move Linux to the LP CPU and switch the four fast ones off while
+diff --git a/arch/arm/mach-tegra/cluster-tegra124.c b/arch/arm/mach-tegra/cluster-tegra124.c
+index b930ad3..3d0b079 100644
+--- a/arch/arm/mach-tegra/cluster-tegra124.c
++++ b/arch/arm/mach-tegra/cluster-tegra124.c
+@@ -5,7 +5,7 @@
+  *
+  * One thread owns the whole round trip. It takes CPU1-3 offline, parks
+  * CPUFreq, moves CPU0 to LP and removes the power of G. A frequency request,
+- * system sleep, heat, load or a lit screen bring everything back in the
++ * system sleep, heat, load, a key or a lit screen bring everything back in the
+  * opposite order. If G cannot be brought back in a proven state only a restart
+  * is left.
+  */
+@@ -17,6 +17,7 @@
+ #include <linux/delay.h>
+ #include <linux/hrtimer.h>
+ #include <linux/init.h>
++#include <linux/input.h>
+ #include <linux/kthread.h>
+ #include <linux/math64.h>
+ #include <linux/moduleparam.h>
+@@ -25,6 +26,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/pm_qos.h>
+ #include <linux/reboot.h>
++#include <linux/slab.h>
+ #include <linux/suspend.h>
+ #include <linux/syscalls.h>
+ #include <linux/thermal.h>
+@@ -126,6 +128,66 @@ static void lp_leave(void *unused)
+ 	lp_ask(LP_STOP_LEAVE);
+ }
+ 
++/* A key most likely lights the screen, and LP takes seconds for that. */
++static void lp_input_event(struct input_handle *handle, unsigned int type,
++			   unsigned int code, int value)
++{
++	if (type == EV_KEY || type == EV_SW)
++		lp_ask(LP_STOP_LEAVE);
++}
++
++static int lp_input_connect(struct input_handler *handler, struct input_dev *dev,
++			    const struct input_device_id *id)
++{
++	struct input_handle *handle = kzalloc(sizeof(*handle), GFP_KERNEL);
++	int err;
++
++	if (!handle)
++		return -ENOMEM;
++	handle->dev = dev;
++	handle->handler = handler;
++	handle->name = "tegra-lp";
++	err = input_register_handle(handle);
++	if (err)
++		goto free;
++	err = input_open_device(handle);
++	if (!err)
++		return 0;
++	input_unregister_handle(handle);
++free:
++	kfree(handle);
++
++	return err;
++}
++
++static void lp_input_disconnect(struct input_handle *handle)
++{
++	input_close_device(handle);
++	input_unregister_handle(handle);
++	kfree(handle);
++}
++
++/* Not touchscreens, opening one would keep it powered. */
++static bool lp_input_match(struct input_handler *handler, struct input_dev *dev)
++{
++	return !test_bit(EV_ABS, dev->evbit);
++}
++
++static const struct input_device_id lp_input_ids[] = {
++	{ .flags = INPUT_DEVICE_ID_MATCH_EVBIT, .evbit = { BIT_MASK(EV_KEY) } },
++	{ .flags = INPUT_DEVICE_ID_MATCH_EVBIT, .evbit = { BIT_MASK(EV_SW) } },
++	{ }
++};
++
++static struct input_handler lp_input = {
++	.name = "tegra-lp",
++	.id_table = lp_input_ids,
++	.match = lp_input_match,
++	.event = lp_input_event,
++	.connect = lp_input_connect,
++	.disconnect = lp_input_disconnect,
++};
++
+ /* Busy share of all CPUs since the last call, @scale for one busy CPU. */
+ static unsigned int lp_load(unsigned int scale)
+ {
+@@ -353,8 +415,6 @@ static int lp_alone(void)
+ 
+ 	if (num_online_cpus() != 1)
+ 		return -EBUSY;
+-	/* Only a hold can ask to leave, so this one is from the last trip. */
+-	clear_bit(LP_STOP_LEAVE, &lp_stop);
+ 	err = tegra124_cpufreq_lp_hold(lp_leave, NULL);
+ 	if (err)
+ 		return err;
+@@ -413,12 +473,12 @@ static int lp_trip(void)
+ }
+ 
+ /* Little work on average while the screen was dark for LP_ENTER_WINDOWS. */
+-static bool lp_quiet(void)
++static bool lp_quiet(bool disturbed)
+ {
+ 	static unsigned int windows;
+ 	bool quiet;
+ 
+-	if (!lp_screen_off())
++	if (disturbed || !lp_screen_off())
+ 		windows = 0;
+ 	if (windows && windows < LP_ENTER_WINDOWS) {
+ 		windows++;
+@@ -442,6 +502,7 @@ static int lp_thread(void *unused)
+ {
+ 	unsigned long pause = LP_G_POLL;
+ 	unsigned int errors = 0, mode;
++	bool disturbed;
+ 	int err;
+ 
+ 	/* Under load a normal thread gets the CPU too late for the time limits. */
+@@ -452,7 +513,9 @@ static int lp_thread(void *unused)
+ 		mode = READ_ONCE(lp_mode);
+ 		if (mode == LP_MODE_OFF)
+ 			continue;
+-		if (mode == LP_MODE_AUTO && !lp_quiet()) {
++		/* Meant for the last trip or a sign that the next has to wait. */
++		disturbed = test_and_clear_bit(LP_STOP_LEAVE, &lp_stop);
++		if (mode == LP_MODE_AUTO && !lp_quiet(disturbed)) {
+ 			pause = LP_G_POLL;
+ 			continue;
+ 		}
+@@ -599,11 +662,16 @@ static int __init tegra124_lp_init(void)
+ 	err = register_reboot_notifier(&lp_reboot_nb);
+ 	if (err)
+ 		goto pm;
++	err = input_register_handler(&lp_input);
++	if (err)
++		goto reboot;
+ 	task = kthread_run(lp_thread, NULL, "tegra-lp");
+ 	if (!IS_ERR(task))
+ 		return 0;
+ 
+ 	err = PTR_ERR(task);
++	input_unregister_handler(&lp_input);
++reboot:
+ 	unregister_reboot_notifier(&lp_reboot_nb);
+ pm:
+ 	unregister_pm_notifier(&lp_pm_nb);
