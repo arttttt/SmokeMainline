@@ -195,6 +195,8 @@ The [FUSE clock](patches/gk20a-fuse/0001-arm-tegra124-gpu-fuse-clock.patch) stay
 The [GPU supply patch](patches/gk20a-power/0001-arm-tegra-mocha-gpu-supply.patch)
 requests SMPS45 at boot and allows 600 µs to settle on each enable. Linux
 can still turn the unused supply off about 30 seconds after late init.
+Nouveau [turns it off in LP0](patches/gk20a-sleep-power/0007-drm-nouveau-gk20a-lp0-supply.patch)
+and keeps it on in LP1 and suspend to idle.
 The [channel progress patch](patches/nouveau-channel-sync/0001-drm-nouveau-coherent-channel-progress.patch)
 requests coherent storage for the word the CPU polls as the GPU consumes
 commands.
