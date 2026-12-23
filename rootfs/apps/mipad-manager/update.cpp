@@ -5,7 +5,7 @@
 #include "k0_model.hpp"
 #include "k0_payload.hpp"
 #include "k0_health.hpp"
-#include "k0_replace.hpp"
+#include "k0_install.hpp"
 #include <archive.h>
 #include <archive_entry.h>
 #include <curl/curl.h>
@@ -231,7 +231,11 @@ static bool later_version(const string &candidate, const string &current) {
     return WEXITSTATUS(rc) == 0;
 }
 static bool newer(const Release &r) {
-    if (r.id == "k0" && !LoaderStatus().eligible()) return false;
+    if (r.id == "k0") {
+        LoaderStatus boot;
+        if (!boot.eligible()) return false;
+        if (boot.restorable()) return true;
+    }
     require(!kernel_restriction(r.id), "k0 trials unavailable", UpdateIssue::k0_readonly);
     if (working_kernel(r.id) && r.sequence <= std::stol(line(k0::working_file))) return false;
     auto previous = line(data / (r.id + ".sequence"));
@@ -297,11 +301,29 @@ static long request(const string &url, FILE *file, long limit, long seconds, lon
     require(code == 404 || (rc == CURLE_OK && code == 200), "download failed", UpdateIssue::download);
     return code;
 }
-// Only the first installation depends on a specific standalone LNX.
-// All installed public versions use the same signed template.
-static bool select_loader(Release &release) {
+static string channel_manifest(const string &id) {
+    FileStream file(tmpfile());
+    require(bool(file), "cache");
+    if (request(downloads(id) + id + "-channel/latest.json", file.get(), 8191, 15) == 404) return {};
+    rewind(file.get());
+    char buf[8192];
+    string text(buf, fread(buf, 1, sizeof(buf), file.get()));
+    if (!text.empty() && text.back() == '\n') text.pop_back();
+    require(!text.empty(), "empty manifest", UpdateIssue::download);
+    return text;
+}
+
+// All installed public versions use the same signed template. An installer
+// belongs to one standalone kernel: the one in LNX for a first installation,
+// or the published one when both partitions are rebuilt.
+struct LoaderChoice {
+    bool found = false;
+    string kernel; // Manifest of the kernel release needed for a restore.
+};
+static LoaderChoice select_loader(Release &release) {
     LoaderStatus boot;
-    if (!boot.eligible()) return false;
+    LoaderChoice choice;
+    if (!boot.eligible()) return choice;
     require(release.size <= 65536 && release.checksum.size() == 64, "loader index size");
     FileStream file(tmpfile());
     require(file && request(release.url("k0.json"), file.get(), release.size, 15) == 200,
@@ -312,17 +334,33 @@ static bool select_loader(Release &release) {
             k0::hex(k0::digest(bytes)) == release.checksum, "loader index");
     g_autoptr(JsonParser) json = json_parser_new();
     auto root = parse(json, bytes);
-    if (!json_object_has_member(root, boot.asset().c_str())) return false;
-    auto node = json_object_get_member(root, boot.asset().c_str());
-    require(JSON_NODE_HOLDS_OBJECT(node), "loader entry");
-    auto item = json_node_get_object(node);
+    auto entry = [&](const string &name) {
+        auto node = json_object_get_member(root, name.c_str());
+        require(node && JSON_NODE_HOLDS_OBJECT(node), "loader entry");
+        return json_node_get_object(node);
+    };
+    string name = boot.asset();
+    if (boot.restorable()) {
+        choice.kernel = channel_manifest("kernel");
+        require(!choice.kernel.empty(), "kernel channel unavailable", UpdateIssue::download);
+        auto version = verify(choice.kernel, "kernel").version;
+        name.clear();
+        g_autoptr(GList) names = json_object_get_members(root);
+        for (auto item = names; item; item = item->next) {
+            string candidate = static_cast<const char *>(item->data);
+            if (field(entry(candidate), "kernel") == version) name = candidate;
+        }
+    }
+    if (name.empty() || !json_object_has_member(root, name.c_str())) return choice;
+    auto item = entry(name);
     if (!boot.matches(field(item, "kernel"), field(item, "key"),
-                      line("/proc/sys/kernel/osrelease"))) return false;
+                      line("/proc/sys/kernel/osrelease"))) return choice;
     auto size = json_object_get_int_member_with_default(item, "size", 0);
     auto hash = field(item, "sha256");
     require(size > 0 && size <= long(k0::install_limit) && LoaderStatus::fingerprint(hash), "loader limits");
-    release.files = {{boot.asset() + ".k0", hash, release.version, long(size)}};
-    return true;
+    release.files = {{name + ".k0", hash, release.version, long(size)}};
+    choice.found = true;
+    return choice;
 }
 
 static bool save_status(const string &id, const char *state, const Release *release = nullptr) {
@@ -355,17 +393,12 @@ static int check(const string &id) {
             require(save_status(id, restriction), "status");
             return 0;
         }
-        FileStream file(tmpfile());
-        require(bool(file), "cache");
-        if (request(downloads(id) + id + "-channel/latest.json", file.get(), 8191, 15) == 404) {
+        auto text = channel_manifest(id);
+        if (text.empty()) {
             // An unpublished channel has no release. Do not lose a known one.
             require(!fs::exists(catalog), "channel unavailable", UpdateIssue::download);
             require(save_status(id, id == "k0" ? "no-loader" : "current"), "status");
         } else {
-            rewind(file.get());
-            char buf[8192];
-            string text(buf, fread(buf, 1, sizeof(buf), file.get()));
-            if (!text.empty() && text.back() == '\n') text.pop_back();
             auto r = verify(text, id);
             if (id == "k0" && fs::exists(catalog)) {
                 // A damaged user cache cannot establish a release order.
@@ -377,7 +410,7 @@ static int check(const string &id) {
                         r.tag == prior->tag && r.checksum == prior->checksum), "older loader catalog");
             }
             auto state = newer(r) ? "available" : "current";
-            if (id == "k0" && string(state) == "available" && !select_loader(r))
+            if (id == "k0" && string(state) == "available" && !select_loader(r).found)
                 state = "no-loader";
             if (working_kernel(id) && string(state) == "available") {
                 FileStream sidecar(tmpfile());
@@ -414,6 +447,31 @@ static void validate_file(FILE *file, const Asset &r) {
     require(!ferror(file) && r.checksum == g_checksum_get_string(sum),
             "asset size or checksum");
 }
+// The unprivileged UI supplies an anonymous file. Return the original
+// signed bytes for confirmation. A restore also needs the kernel release.
+static void fetch_loader(Release r) {
+    auto choice = select_loader(r);
+    require(choice.found, "no matching loader", UpdateIssue::k0_incompatible);
+    FileStream output(fdopen(3, "r+b"));
+    require(bool(output), "loader file");
+    std::vector<Release> parts{r};
+    if (!choice.kernel.empty()) parts.push_back(verify(choice.kernel, "kernel"));
+    long total = 0;
+    for (auto &part : parts) total += part.files.front().size;
+    auto remaining = total;
+    for (auto &part : parts) {
+        const auto &file = part.files.front();
+        if (part.id == "kernel")
+            require(fprintf(output.get(), "%s\n", choice.kernel.c_str()) > 0, "kernel manifest");
+        auto start = ftell(output.get());
+        remaining -= file.size;
+        require(request(part.url(file.filename), output.get(), file.size, 300, total, remaining) == 200,
+                "loader download", UpdateIssue::download);
+        require(!fseek(output.get(), start, SEEK_SET), "seek");
+        validate_file(output.get(), file);
+        require(fgetc(output.get()) == EOF && !ferror(output.get()), "extra loader data");
+    }
+}
 static void fetch(const string &id, long expected) {
     require(!kernel_restriction(id), "k0 trials unavailable", UpdateIssue::k0_readonly);
     check_ready();
@@ -421,19 +479,7 @@ static void fetch(const string &id, long expected) {
     require(!text.empty(), "missing cached manifest", UpdateIssue::changed);
     auto r = verify(text, id);
     require(r.sequence == expected && newer(r), "release changed", UpdateIssue::changed);
-    if (id == "k0") {
-        require(select_loader(r), "no matching loader", UpdateIssue::k0_incompatible);
-        const auto &part = r.files.front();
-        // The unprivileged UI supplies an anonymous file. Return the original
-        // signed bytes to its normal k0 confirmation and APP repair flow.
-        FileStream output(fdopen(3, "r+b"));
-        require(output && request(r.url(part.filename), output.get(), part.size, 300, part.size) == 200,
-                "loader download", UpdateIssue::download);
-        rewind(output.get());
-        validate_file(output.get(), part);
-        require(fgetc(output.get()) == EOF && !ferror(output.get()), "extra loader data");
-        return;
-    }
+    if (id == "k0") return fetch_loader(r);
     FILE *file = tmpfile();
     require(file && fprintf(file, "%s\n", text.c_str()) > 0, "temporary file");
     auto offset = ftell(file);
@@ -618,10 +664,10 @@ static void install(const Release &r, const fs::path &dir) {
     }
     require(save(data / (r.id + ".sequence"), std::to_string(r.sequence)), "installed release");
 }
-static void migrate_first(const string &bytes, const fs::path &dir, bool offline, const string &consent = {}) {
+static void install_loader(const fs::path &dir, bool apply, const string &consent = {}) {
     auto issue = UpdateIssue::integrity;
     try {
-        k0::migrate(bytes, dir / (offline ? "offline" : "preview"), offline, issue, consent);
+        k0::install_loader(dir, dir / (apply ? "work" : "preview"), apply, issue, consent);
     } catch (const std::exception &e) {
         throw Failure(issue, e.what());
     }
@@ -649,52 +695,58 @@ static void start_loader(const fs::path &dir, int lock) {
     throw Failure(UpdateIssue::package, "cannot start loader service");
 }
 
+// Lay out the files of one installation. A first installation takes the
+// kernel from LNX. A restore brings its own signed kernel release.
+static void unpack_loader(const string &bytes, const fs::path &dir) {
+    auto size = k0::First::length(bytes);
+    require(size <= bytes.size(), "k0 installer size");
+    k0::publish(dir / "initial.k0", k0::View(bytes).substr(0, size));
+    if (size == bytes.size()) {
+        k0::File media(k0::device(k0::partition("LNX")), O_RDONLY | O_EXCL);
+        auto image = k0::read_lnx(media);
+        k0::publish(dir / "boot.img", k0::View(image).substr(0, k0::original_size(image)));
+        return;
+    }
+    auto end = bytes.find('\n', size);
+    require(end != string::npos, "kernel manifest");
+    auto release = verify(bytes.substr(size, end - size), "kernel");
+    k0::publish(dir / asset("kernel"), k0::View(bytes).substr(end + 1));
+    verify_asset(release, dir);
+    unpack(release, dir);
+    command({"/usr/bin/dpkg-deb", "--extract", dir / "smokemainline-kernel.deb", dir / "package"});
+}
+
 static void stage_loader(const string &consent, int lock) {
     device_ready();
-    string bytes(k0::install_limit + 1, 0);
-    bytes.resize(fread(bytes.data(), 1, bytes.size(), stdin));
-    require(feof(stdin) && !ferror(stdin) && bytes.size() <= k0::install_limit, "k0 file");
-    bool retry = fs::exists(fs::symlink_status(pending));
-    bool update = k0::is_update(bytes);
-    if (update)
-        require(!retry && consent.empty(), "pending installation", UpdateIssue::pending);
-    if (retry) {
-        try {
-            auto lnx = k0::partition("LNX");
-            k0::File media(k0::device(lnx), O_RDONLY | O_EXCL);
-            k0::restartable(pending, bytes, lnx, media, k0::read_lnx(media));
-        } catch (const std::exception &e) {
-            throw Failure(UpdateIssue::k0_interrupted, e.what());
-        }
+    const size_t limit = k0::install_limit + 8192 + max_asset;
+    string bytes, block(1 << 20, 0);
+    while (auto n = fread(block.data(), 1, block.size(), stdin)) {
+        require(bytes.size() + n <= limit, "k0 file size");
+        bytes.append(block, 0, n);
     }
+    require(feof(stdin) && !ferror(stdin), "k0 file");
+    // Without its link an unfinished offline update can never start.
+    fs::remove_all(pending);
     auto dir = data / "download";
     fs::remove_all(dir);
     fs::create_directory(dir);
     try {
-        if (update) {
+        if (k0::is_update(bytes)) {
+            require(consent.empty() && !fs::exists(fs::symlink_status(k0::awaiting)),
+                    "loader boot pending", UpdateIssue::pending);
             replace_loader_checked(bytes, dir, false);
             k0::publish(dir / "update.k0", bytes);
             k0::publish(dir / "component", "k0-update");
         } else {
-            migrate_first(bytes, dir, false, consent);
+            unpack_loader(bytes, dir);
+            install_loader(dir, false, consent);
             fs::remove_all(dir / "preview");
-            k0::publish(dir / "initial.k0", bytes);
             k0::publish(dir / "component", "k0");
         }
-        if (!retry && consent.rfind("retry-", 0) != 0)
-            return start_loader(dir, lock);
-        if (retry) {
-            require(!renameat2(AT_FDCWD, dir.c_str(), AT_FDCWD, pending.c_str(), RENAME_EXCHANGE),
-                    "pending replacement", UpdateIssue::k0_interrupted);
-            k0::flush(data);
-            fs::remove_all(dir);
-        } else fs::rename(dir, pending);
-        k0::flush(data);
-        fs::create_symlink(pending, "/system-update");
-        sync();
-        command({"/usr/bin/systemctl", "--no-block", "reboot"});
+        start_loader(dir, lock);
     } catch (...) {
         fs::remove_all(dir);
+        k0::report_status();
         throw;
     }
 }
@@ -787,7 +839,6 @@ static void lock_packages(const k0::File &file) {
     require(!fcntl(file.fd, F_OFD_SETLK, &lock), "package installation active", UpdateIssue::busy);
 }
 
-// Shared by the live service and the pre-login path for a busy APP.
 static void apply_loader(const fs::path &dir, const string &component) {
     device_ready();
     if (component == "k0-update") {
@@ -796,7 +847,7 @@ static void apply_loader(const fs::path &dir, const string &component) {
         save(data / "result", "k0-update written " + target);
     } else {
         require(component == "k0", "loader component");
-        migrate_first(k0::read_file(dir / "initial.k0", k0::install_limit), dir, true);
+        install_loader(dir, true);
         save(data / "result", "k0 installed");
     }
 }
@@ -871,24 +922,8 @@ static void offline() {
     fs::remove("/system-update");
     sync();
     auto component = line(pending / "component");
-    if (component == "k0-update" || component == "k0") {
-        bool recovery = false;
-        try {
-            apply_loader(pending, component);
-        } catch (const std::exception &e) {
-            std::cerr << "k0 installation failed: " << e.what() << '\n';
-            auto failure = dynamic_cast<const Failure *>(&e);
-            save(data / "result", component + " error " + std::to_string(failure ? int(failure->issue) : 1));
-            recovery = failure && failure->issue == UpdateIssue::k0_write;
-        }
-        fs::remove_all(pending);
-        sync();
-        if (recovery)
-            command({"/usr/bin/systemctl", "--no-block", "--reboot-argument=recovery", "reboot"});
-        else command({"/usr/bin/systemctl", "--no-block", "reboot"});
-        return;
-    } else try {
-        string id = line(pending / "component");
+    try {
+        string id = component;
         require(id == "kernel" || id == "mesa" || id == "system", "component");
         auto r = verify(line(pending / "latest.json"), id);
         device_ready();
@@ -997,7 +1032,9 @@ int main(int argc, char **argv) try {
         protect_loader();
         return 0;
     }
-    if (!scan)
+    // An interrupted installation may leave this record. The loader
+    // commands check it themselves, since they can repair that state.
+    if (!scan && mode != "stage-k0" && mode != "apply-k0")
         require(!fs::exists(fs::symlink_status(k0::awaiting)), "loader boot pending", UpdateIssue::pending);
     if (worker && mode == "apply-k0" && argc == 3) {
         live_loader(id);

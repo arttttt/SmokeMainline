@@ -26,11 +26,18 @@ class Inventory(unittest.TestCase):
         subprocess.run(['c++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-I', app,
                         '-x', 'c++', '-', '-o', cls.exe, *shlex.split(flags), *test_k0.k0.fdt_flags()], check=True, text=True, input=r"""
 #include "k0_model.hpp"
-#include "k0_inventory.hpp"
-#include <iostream>
+#include "k0_repair.hpp"
 int main(int, char **args) try {
     k0::Copy store(args[1]);
     auto key = k0::read_file(store.tree.kernels.parent_path().parent_path() / "k0-public.raw", 32);
+    if (k0::View(args[2]) == "mend") {
+        auto staged = k0::staged(args[3]);
+        k0::SignedKernel spare{key, staged.plan(), {}, {}};
+        spare.kit = k0::read_file(staged.kernels / spare.slot().folder / "kit.bin", 512);
+        spare.proof = k0::read_file(staged.proofs / spare.slot().release, 136);
+        k0::mend_app(store.tree, staged, spare);
+        return 0;
+    }
     k0::Running boot{k0::read_file(args[2], k0::report_size), args[3], false};
     auto emergency = k0::read_file(args[4], 32);
     auto result = k0::View(args[5]) == "list" ? k0::inventory(store.tree, key, boot, emergency) :
@@ -154,6 +161,45 @@ int main(int, char **args) try {
         self.manage('remove', 3)
         self.assertFalse(self.folder(3).exists())
         self.assertTrue(self.modules(3).is_dir())
+
+    def mend(self, selected, kernels):
+        """Every result must be a complete layout that Manager can use."""
+        subprocess.run([self.exe, self.live, 'mend', self.live.parent / 'stage1'], check=True, capture_output=True)
+        self.boot.write_bytes(report(self.plan.read_bytes()))
+        self.release = f'7.3.9-smoke-{selected}'
+        self.emergency.write_bytes((self.folder(1) / 'kit.bin').read_bytes()[344:376])
+        rows = self.manage()
+        self.assertTrue(rows[0].endswith(' 0'), rows)
+        self.assertEqual({int(row.split()[1][-1]) for row in rows[1:]}, set(kernels))
+        self.assertEqual(rows[1].split()[1], self.release)
+
+    def test_mend_keeps_intact_kernels(self):
+        old = self.plan.read_bytes()
+        for name in ('.retired-x', '.k0-kernel-2026.12.16.9.new', 'foreign'):
+            (self.kernels / name).mkdir()
+        (self.kernels / 'note').write_text('foreign')
+        for name in ('plan.bin.new', 'previous.bin', 'previous.bin.new'):
+            (self.kernels / name).write_bytes(b'cut')
+        (self.folder(2) / 'select.bin').write_bytes(b'cut')
+        shutil.copytree(self.folder(3), self.kernels / 'kernel-2026.12.16.8')
+        self.mend(4, {1, 2, 3, 4})
+        self.assertEqual(self.plan.read_bytes(), old)
+        self.assertEqual((self.folder(4) / 'select.bin').read_bytes(), old)
+        self.mend(4, {1, 2, 3, 4})
+
+    def test_mend_damaged_kernels(self):
+        (self.folder(2) / 'zImage').write_bytes(b'damaged')
+        shutil.rmtree(self.modules(3))
+        shutil.rmtree(self.folder(1))
+        self.mend(4, {1, 4})
+        # The selected kernel is damaged, so the emergency kernel starts.
+        (self.folder(4) / 'board.dtb').unlink()
+        self.mend(1, {1})
+
+    def test_mend_damaged_plan(self):
+        for damage in (lambda: self.plan.unlink(), lambda: self.plan.write_bytes(bytes(576))):
+            damage()
+            self.mend(1, {1, 2, 3, 4})
 
     def test_bad_report_and_plan(self):
         self.boot.write_bytes(bytes(128))

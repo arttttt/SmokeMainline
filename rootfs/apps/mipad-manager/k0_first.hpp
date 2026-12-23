@@ -57,18 +57,32 @@ inline string report_tree(View dtb) {
 // installer is still the origin of APP on tablets with k0 2026.12.21.
 // The Manager key authorizes this exact template, fallback, APP key and
 // working-only plan. A loader archive alone is never sufficient.
-struct First {
-    string version, key, plan, kit, proof, header, loader, dtb, source, target;
+// One working kernel with everything needed to select it from APP.
+struct SignedKernel {
+    string key, plan, kit, proof;
+    Slot slot() const { return Slot(View(plan).substr(128, 192)); }
+};
+
+struct First : SignedKernel {
+    string version, header, loader, dtb, source, target;
     unsigned size, word;
+    char format;
 
     static bool accepts(View bytes) {
         return bytes.substr(0, 8) == View("K0INIT\1\0", 8) || bytes.substr(0, 8) == View("K0INIT\2\0", 8);
+    }
+
+    // An installer may be followed by the kernel release it belongs to.
+    static size_t length(View bytes) {
+        check(accepts(bytes) && bytes.size() > 3424 + 64, "k0 installer header");
+        return 3424 + size_t(le32(bytes.substr(40, 4))) + le32(bytes.substr(48, 4)) + 64;
     }
 
     First(View file, View trusted) {
         check(file.size() > 3424 + 64 && file.size() <= install_limit &&
               accepts(file) && signed_record(file, trusted),
               "untrusted k0 installer");
+        format = file[6];
         version = identifier(file.substr(8, 32));
         unsigned length = le32(file.substr(40, 4)), tree = le32(file.substr(48, 4));
         word = le32(file.substr(44, 4));
@@ -91,10 +105,10 @@ struct First {
               le32(View(loader).substr(word, 4)) == le32(View(header).substr(8, 4)) &&
               le32(View(header).substr(40, 4)) == tree &&
               dtb.substr(0, 4) == string("\xd0\x0d\xfe\xed", 4), "k0 installer layout");
-        check(file[6] == 1 || dtb == report_tree(dtb), "boot report reservation");
+        check(!report_v2() || dtb == report_tree(dtb), "boot report reservation");
         validate_kit(kit, slot(), key, false);
     }
-    Slot slot() const { return Slot(View(plan).substr(128, 192)); }
+    bool report_v2() const { return format == 2; }
 
     string wrap(const string &lnx, View release, InitialKit &working) const {
         std::istringstream input(lnx);
@@ -155,40 +169,6 @@ inline void reserve_lnx(const path &backup, View bytes, View bundle) {
     publish(backup / "LNX.sha256", hex(digest(bytes)) + "  LNX.img\n");
     publish(backup / "installer.k0", bundle);
     check(read_file(backup / "LNX.img", bytes.size()) == bytes, "LNX backup verification");
-}
-
-// A pending directory may belong to another component. Accept only the
-// exact bundle and files produced by this version, including interrupted
-// offline staging. The caller also checks that no persistent work began.
-inline void check_pending(const path &dir, const First &package, View bytes, View original,
-                          View identity, void (*check_mount)(const path &) = nullptr) {
-    directory(dir);
-    auto slot = package.slot();
-    std::set<path> dirs{"offline", "offline/reserve", "offline/inspect", "offline/kernels", "offline/proofs",
-                        path("offline/kernels") / slot.folder};
-    std::set<path> files{"component", "consent", "snapshot", "initial.k0", "offline/prepared.img"};
-    for (auto file : {"LNX.img", "LNX.sha256", "installer.k0", "preparing", "APP.img"})
-        files.insert(path("offline/reserve") / file);
-    for (auto file : {"zImage", "initramfs.cpio.gz", "board.dtb", "kit.bin"})
-        files.insert(path("offline/kernels") / slot.folder / file);
-    files.insert("offline/kernels/plan.bin");
-    files.insert(path("offline/proofs") / slot.release);
-    for (auto &entry : fs::recursive_directory_iterator(dir)) {
-        auto name = entry.path().lexically_relative(dir);
-        if (check_mount) check_mount(entry.path());
-        if (fs::is_directory(entry.symlink_status())) check(dirs.count(name), "foreign pending directory");
-        else {
-            check(fs::is_regular_file(entry.symlink_status()) && fs::hard_link_count(entry.path()) == 1,
-                  "foreign pending link");
-            if (name.extension() == ".new" && *name.begin() == "offline") name.replace_extension();
-            check(files.count(name), "foreign pending file");
-        }
-    }
-    auto snapshot = read_file(dir / "snapshot", 1024);
-    check(read_file(dir / "component", 2) == "k0" &&
-          read_file(dir / "initial.k0", install_limit) == bytes &&
-          snapshot.rfind(hex(digest(original)) + hex(digest(bytes)) + string(identity), 0) == 0 &&
-          read_file(dir / "consent", 128).size() <= 128, "unrelated pending operation");
 }
 
 inline string first_status(const First &package, View lnx, View report, View running) {

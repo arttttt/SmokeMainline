@@ -252,13 +252,10 @@ msgid "loader.working"
 msgstr "Running from APP"
 
 msgid "loader.embedded"
-msgstr "Emergency kernel running from LNX. Check APP."
+msgstr "The emergency kernel is running because k0 could not start a kernel from APP. Manager can restore it."
 
 msgid "loader.unknown"
-msgstr "Could not verify the boot partition. Installation is disabled."
-
-msgid "loader.interrupted"
-msgstr "Check APP and LNX in recovery mode. If present, verify LNX.img against LNX.sha256 in /var/lib/mipad-manager/k0-original on Debian before restoring."
+msgstr "Could not check the boot partition."
 
 msgid "loader.invalid"
 msgstr "Choose a valid .k0 file signed for SmokeMainline."
@@ -270,7 +267,7 @@ msgid "loader.checking"
 msgstr "Checking partitions and kernel files…"
 
 msgid "loader.app"
-msgstr "APP is unavailable, contains data or needs preparation. Check the partition layout and filesystem."
+msgstr "Could not prepare APP. LNX is unchanged. Check the partition again or restart to recovery for diagnosis."
 
 msgid "loader.modules"
 msgstr "Installed kernel modules do not match this installer."
@@ -288,31 +285,13 @@ msgid "loader.layout"
 msgstr "The eMMC layout does not match the verified partition map. Recheck it or use recovery mode for diagnosis. No partition was changed."
 
 msgid "loader.erase"
-msgstr "A quick format removes all files from APP, including any old Android system. Data may remain in free space. Debian on UDA stays intact. Manager will format APP, install k0 and restart the tablet. Cancel to leave APP unchanged."
+msgstr "APP has no intact installed kernel. If it belongs to k0, Manager will try to repair its file system. If that fails, or APP holds other data, Manager will erase the whole partition, including an earlier Android system, and write the emergency kernel. Debian and your files on UDA will stay."
 
 msgid "loader.erase_action"
-msgstr "Erase APP and continue"
-
-msgid "loader.repair"
-msgstr "Manager will check and repair a copy of APP before writing it back. Repair can change files. Installation requires an empty APP. Cancel to leave it untouched."
-
-msgid "loader.repair_action"
-msgstr "Check and repair APP"
-
-msgid "loader.retry"
-msgstr "APP is in use. Restart to check it before login. Installation will proceed only if APP is empty and ready. This does not authorize formatting."
-
-msgid "loader.retry_action"
-msgstr "Check APP on restart"
+msgstr "Prepare APP and continue"
 
 msgid "loader.recheck"
 msgstr "Check again"
-
-msgid "loader.resume"
-msgstr "Setup stopped before writing APP or LNX. Select the same .k0 file to repeat all checks and confirm any changes again."
-
-msgid "loader.resume_action"
-msgstr "Resume setup"
 
 msgid "loader.dev"
 msgstr "Development kernel running from APP"
@@ -324,13 +303,13 @@ msgid "status.no_working_kit"
 msgstr "This release has no compatible k0 kernel package."
 
 msgid "status.restricted"
-msgstr "Kernel updates disabled by k0 configuration"
+msgstr "Kernel updates are not available now. See the k0 status below."
 
 msgid "loader.incompatible"
 msgstr "Choose a .k0 file for the installed loader, APP profile and emergency kernel. First installation and update files are different."
 
 msgid "loader.write"
-msgstr "LNX verification failed. Use recovery to verify LNX.img against LNX.sha256 in the k0-original or k0-previous directory under /var/lib/mipad-manager before restoring."
+msgstr "Could not verify the LNX write. The tablet will restart to recovery. A copy of the kernel is in /var/lib/mipad-manager: LNX.img and LNX.sha256 in k0-original or k0-previous."
 
 msgid "loader.update_confirm"
 msgstr "Manager will verify the emergency kernel, update k0 and restart the tablet. Your kernels and APP will stay unchanged. Keep power connected."
@@ -403,3 +382,18 @@ msgstr "No matching k0 package for this installation."
 
 msgid "loader.reboot_required"
 msgstr "Restart the tablet to finish installing k0."
+
+msgid "loader.damaged"
+msgstr "k0 is incomplete or damaged. Manager can restore it."
+
+msgid "loader.restore"
+msgstr "Restore k0"
+
+msgid "loader.restore_confirm"
+msgstr "Manager will write k0 and the emergency kernel again, then restart the tablet. Intact kernels in APP will stay. Debian and your files will not change. Keep the power connected."
+
+msgid "action.restore"
+msgstr "Restore"
+
+msgid "status.restore_first"
+msgstr "Restore k0 first. Kernel updates will then be available again."

@@ -37,7 +37,11 @@ int main(int argc, char **args) {
     assert(boot.matches("-", pub, "kernel") && boot.asset() == "loader");
     assert(!boot.matches("-", hash, "kernel"));
     assert(boot.binding("kernel") != initial.binding("kernel"));
-    assert(!LoaderStatus("retry " + hash).eligible());
+    LoaderStatus broken("restore embedded 2026.12.21");
+    assert(broken.restorable() && broken.eligible() && broken.reason == "embedded");
+    assert(broken.matches("other", pub, "kernel") && !broken.installed() && !broken.initial());
+    assert(broken.binding("kernel") != LoaderStatus("restore damaged").binding("kernel"));
+    assert(!LoaderStatus("").eligible() && !LoaderStatus("diagnostic").eligible());
     assert(!LoaderStatus("development 2026.12.20 " + hash + " " + pub).eligible());
     assert(!LoaderStatus("plain " + string(64, '/')).eligible());
     if (argc > 1 && string(args[1]) == "--messages") {

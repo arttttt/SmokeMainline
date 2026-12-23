@@ -80,36 +80,8 @@ int main(int argc, char **args) try {
     }
     Tree stage{root / "stage/kernels", root / "current/UDA/usr/lib/modules", root / "stage/proofs"};
     stage_first(first, working, stage);
-    auto pending = root / "pending";
-    fs::create_directory(pending);
-    auto retry = [&] { check_pending(pending, first, bytes, old, "device"); };
-    auto snapshot = hex(digest(old)) + hex(digest(bytes)) + "device";
-    for (auto &item : std::map<string,string>{{"component","k0"}, {"snapshot",snapshot},
-                                              {"consent",""}, {"initial.k0",bytes}}) {
-        reject(retry);
-        publish(pending / item.first, item.second);
-    }
-    retry();
-    reject([&] { check_pending(pending, first, bytes, old, "other"); });
-    reject([&] { check_pending(pending, first, bytes, old + "changed", "device"); });
-    fs::create_directories(pending / "offline/kernels" / first.slot().folder);
-    publish(pending / "offline/kernels" / first.slot().folder / "zImage.new", "cut");
-    retry();
-    auto reserve = pending / "offline/reserve";
-    fs::create_directory(reserve);
-    for (auto name : {"LNX.img.new", "LNX.sha256", "installer.k0", "APP.img", "preparing.new"}) {
-        publish(reserve / name, "cut");
-        retry();
-    }
-    publish(reserve / "unrelated", "do not replace");
-    reject(retry);
-    fs::remove(reserve / "unrelated");
-    publish(pending / "unrelated", "do not replace");
-    reject(retry);
-    fs::remove(pending / "unrelated");
-    fs::create_symlink(root / "old", pending / "offline/prepared.img");
-    reject(retry);
-    check(read_file(root / "old", old.size()) == old, "foreign pending target");
+    check(First::length(bytes) == bytes.size() && First::length(bytes + "kernel release") == bytes.size() &&
+          first.report_v2() == (bytes[6] == 2), "installer length");
     auto backup = root / "backup";
     reserve_lnx(backup, old, bytes);
     reject([&] { reserve_lnx(backup, old, bytes); });

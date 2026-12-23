@@ -66,6 +66,7 @@ inline Inventory inventory(const Tree &tree, View key, const Running &boot, View
         // A staged copy is outside the signed slot namespace. Only
         // fill_stage may resume it, after checking every existing file.
         auto name = dir.filename().string();
+        if (name.rfind(".retired-", 0) == 0) continue; // An interrupted removal.
         if ((name.rfind(".k0-kernel-", 0) == 0 || (boot.dev && name.rfind(".k0-dev-", 0) == 0)) &&
             name.compare(name.size() - 4, 4, ".new") == 0)
             continue;
@@ -234,7 +235,7 @@ Inventory manage_kernel(Storage &store, View key, const Running &boot, View embe
         }
     }
     auto retired = root / (".retired-" + hex(found->hash));
-    check(!fs::exists(fs::symlink_status(retired)), "unfinished deletion");
+    fs::remove_all(retired);
     fs::rename(dir, retired);
     flush(root);
     for (auto &file : files) fs::remove(retired / file);

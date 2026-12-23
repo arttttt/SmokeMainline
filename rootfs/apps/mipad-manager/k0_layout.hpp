@@ -33,23 +33,8 @@ inline bool usable_superblock(View sb, uint64_t bytes, bool allow_full = false) 
            (word(0) - 1) / per <= (blocks - 1) / groups;
 }
 
-enum class Preparation { Ready, Repair, Erase, Recovery };
-constexpr uint64_t attempt_offsets[] = {0, app_reserve / 2};
-
-inline Preparation classify_app(View sb, View tail, uint64_t bytes) {
-    check(sb.size() >= 340 && tail.size() == app_reserve, "short APP inspection");
-    for (auto i : attempt_offsets)
-        if (tail.substr(i, 5) == "K0TRY") return Preparation::Recovery;
-    if (!zero(tail)) return Preparation::Erase;
-    if (usable_superblock(sb, bytes)) return Preparation::Ready;
-    string clean(sb);
-    clean[58] = 1;
-    clean[59] = 0;
-    return usable_superblock(clean, bytes) ? Preparation::Repair : Preparation::Erase;
-}
-
-inline string approval(View operation, View identity, View state, View installer) {
-    check(operation == "erase" || operation == "repair" || operation == "retry", "APP action");
-    return string(operation) + "-" + hex(digest(digest(identity) + digest(state) + digest(installer)));
+// Confirms formatting one APP in one state with one installer.
+inline string erase_token(View identity, View state, View source) {
+    return "erase-" + hex(digest(digest(identity) + digest(state) + digest(source)));
 }
 } // namespace k0

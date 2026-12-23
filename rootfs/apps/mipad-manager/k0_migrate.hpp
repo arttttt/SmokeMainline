@@ -28,26 +28,6 @@ inline bool unmanaged() {
            !fs::exists(chosen.parent_path() / "k0,signed-plan");
 }
 
-inline bool untouched() {
-    if (diagnostic_boot()) return false;
-    for (const auto &file : {config, config.parent_path() / "k0.new", backup, saved_loader, chosen, proofs,
-                             chosen.parent_path() / "k0,signed-plan",
-                             path("/etc/systemd/system/smoke-protect-lnx.service"),
-                             path("/etc/systemd/system/sysinit.target.wants/smoke-protect-lnx.service"),
-                             path("/etc/systemd/system/mipad-offline.service.d/10-protect-lnx.conf")})
-        if (fs::symlink_status(file).type() != fs::file_type::not_found) return false;
-    return true;
-}
-
-inline void restartable(const path &dir, const string &bytes, const path &lnx, const File &media,
-                        const string &original) {
-    check(untouched() && read_text(lnx / "ro") == "0", "first install already started");
-    check_uda_path(dir);
-    First package(bytes, release_key());
-    check_pending(dir, package, bytes, original, app_identity(lnx, media), check_uda_path);
-    check(matches(View(original).substr(0, original_size(original)), package.source), "wrong pending kernel");
-}
-
 struct Installed {
     string state, version, image_hash, key, plan, identity, pin, fallback;
     string emergency, proof;
@@ -244,7 +224,7 @@ inline void finish_loader(const Installed &installed, View image) {
     }
 }
 
-inline string inspect_boot() {
+inline string boot_state() {
     if (diagnostic_boot()) return "diagnostic";
     auto lnx = partition("LNX");
     File media(device(lnx), O_RDONLY | O_EXCL);
@@ -257,18 +237,11 @@ inline string inspect_boot() {
             return receipt->update ? "update-interrupted" : "interrupted";
         if (phase == BootReceipt::Phase::Restart) return "reboot";
     }
-    auto pending = backup.parent_path() / "pending";
     if (unmanaged()) {
         std::istringstream input(image);
         check(standalone_boot(input) && read_text(lnx / "ro") == "0", "ambiguous boot");
         auto hash = hex(digest(View(image).substr(0, original_size(image))));
-        if (fs::exists(pending / "initial.k0")) {
-            try {
-                restartable(pending, read_file(pending / "initial.k0", install_limit), lnx, media, image);
-                return "retry " + hash;
-            } catch (const std::exception &) { return "interrupted"; }
-        }
-        std::ifstream result("/var/lib/mipad-manager/result");
+        std::ifstream result(backup.parent_path() / "result");
         string component, state;
         int code;
         if (result >> component >> state >> code && component == "k0" && state == "error")
@@ -279,14 +252,18 @@ inline string inspect_boot() {
     if (result.state == "working" || result.state == "development") {
         if (receipt && !receipt->matches_boot(result.replaced, result.identity, result.pin, result.plan))
             return receipt->update ? "update-interrupted" : "interrupted";
+        bool managed = false;
         try {
             Device store(result.pin, false);
-            auto list = inventory(store.tree, result.key, running(), result.emergency);
+            // The running kernel was verified above. Hashing the others here
+            // would hold up the login screen, so selection checks its target.
+            auto list = inventory(store.tree, result.key, running(), result.emergency, false);
             bool restricted = kernels_busy() || !manual_layout(store, result.pin);
             store.finish();
             if (restricted)
                 for (auto &item : list.items) item.selectable = item.removable = false;
             write_inventory(list);
+            managed = restricted && kernels_busy();
             if (!restricted && !list.invalid) {
                 finish_loader(result, image);
                 if (receipt) {
@@ -311,10 +288,12 @@ inline string inspect_boot() {
                 if (highest > prior) publish(sequence, std::to_string(highest), true);
                 publish(working_file, std::to_string(highest));
                 fs::permissions(working_file, fs::perms(0644));
+                managed = true;
             }
         } catch (const std::exception &error) {
             std::cerr << "kernel inventory: " << error.what() << '\n';
         }
+        if (!managed && !result.dev) return "damaged";
     }
     if (receipt && fs::exists(awaiting) && result.state != "embedded")
         return receipt->update ? "update-interrupted" : "interrupted";
@@ -331,18 +310,36 @@ inline string inspect_boot() {
     return status;
 }
 
-inline void report_status() {
-    string state;
-    try {
-        fs::remove(list_file);
-        fs::remove(working_file);
-        state = inspect_boot();
-    } catch (const std::exception &error) {
+// Any state without a working installation has one remedy on a public
+// tablet. Development loaders use another key and are repaired by hand.
+inline string restorable(const string &state) {
+    std::ifstream file(config / "profile");
+    string profile;
+    std::getline(file, profile);
+    auto name = state.substr(0, state.find(' '));
+    for (auto broken : {"unknown", "embedded", "damaged", "interrupted", "update-interrupted"})
+        if (name == broken && profile != "dev") return "restore " + state;
+    return state;
+}
+
+inline string inspect_boot() {
+    try { return restorable(boot_state()); }
+    catch (const std::exception &error) {
         std::cerr << "k0 status check failed: " << error.what() << '\n';
-        state = "unknown";
+        return restorable("unknown");
     }
-    publish(status_file, state + "\n");
-    fs::permissions(status_file, fs::perms(0644));
+}
+
+inline void report_status() {
+    fs::remove(list_file);
+    fs::remove(working_file);
+    auto write = [](const string &state) {
+        publish(status_file, state + "\n");
+        fs::permissions(status_file, fs::perms(0644));
+    };
+    // The service has a time limit. Leave a usable answer if it expires.
+    write(restorable("unknown"));
+    write(inspect_boot());
 }
 
 // Keep the guard outside the dpkg-owned Manager files. Even an old
@@ -364,12 +361,19 @@ inline void install_guard(const path &system, const path &files) {
     flush(system);
 }
 
+inline void remove_guard(const path &system) {
+    for (auto name : {"smoke-protect-lnx.service", "sysinit.target.wants/smoke-protect-lnx.service",
+                      "mipad-offline.service.d/10-protect-lnx.conf"})
+        fs::remove(system / name);
+}
+
 inline void write_config(const First &package, const string &pin) {
     auto dir = config.parent_path();
     if (fs::create_directories(dir)) fs::permissions(dir, fs::perms(0755));
     directory(dir);
     check_uda_path(dir);
     auto next = dir / "k0.new";
+    fs::remove_all(next);
     check(fs::create_directory(next), "unfinished k0 config");
     auto write = [&](const char *name, View bytes) {
         publish(next / name, bytes);
@@ -389,188 +393,4 @@ inline void write_config(const First &package, const string &pin) {
     install_guard("/etc/systemd/system", files);
 }
 
-// The service repeats the preview under the Manager lock. The "offline"
-// phase uses staged files only, either live or before login on busy APP.
-inline void migrate(const string &bundle, const path &work, bool offline, UpdateIssue &issue, string consent) {
-    issue = UpdateIssue::integrity;
-    First package(bundle, release_key());
-    issue = UpdateIssue::boot_layout;
-    check(untouched(), "k0 already present or incomplete");
-    auto lnx = partition("LNX");
-    check(read_text(lnx / "ro") == "0", "LNX is protected");
-    File media(device(lnx), O_EXCL | (offline ? O_RDWR : O_RDONLY));
-    issue = UpdateIssue::k0_kernel;
-    auto original = read_lnx(media);
-    struct utsname name{};
-    check(!uname(&name) && read_text("/usr/share/smokemainline/kernel-release") == name.release,
-          "unknown kernel release");
-    InitialKit working;
-    auto image = package.wrap(original, name.release, working);
-    issue = UpdateIssue::k0_modules;
-    Tree staged{work / "kernels", "/usr/lib/modules", work / "proofs", check_uda_path};
-    check_uda_path(staged.modules);
-    stage_first(package, working, staged);
-    auto before = assess(lnx, media, issue);
-    const auto app_bytes = before.bytes;
-    auto source = hex(digest(original)) + hex(digest(bundle));
-    auto dir = work.parent_path();
-    string saved;
-    if (offline) {
-        issue = UpdateIssue::changed;
-        consent = read_file(dir / "consent", 128);
-        saved = read_file(dir / "snapshot", 1024);
-    }
-    auto app = partition("APP");
-    bind_app_state(before, source, offline, saved, consent, [&] {
-        issue = UpdateIssue::k0_app;
-        File src(device(app), O_RDONLY | O_EXCL);
-        check_node(app, src);
-        return app_state(src, app_bytes, issue);
-    });
-    auto snapshot = source + before.identity + before.state;
-    if (offline) {
-        issue = UpdateIssue::changed;
-        if (consent == approval("retry", before.identity, "", source)) {
-            // The desktop could not inspect a mounted APP. This authorizes
-            // only a second inspection and a normal install on an empty APP.
-            check(saved == source + before.identity, "changed before retry");
-            if (!before.action.empty()) {
-                issue = UpdateIssue::k0_retry;
-                check(false, "APP needs explicit preparation");
-            }
-            consent.clear();
-        } else check(saved == snapshot, "changed before migration");
-    }
-    auto scratch = work / "prepared.img";
-    if (before.action == "repair") {
-        // A dirty superblock says nothing about occupancy. Inspect the
-        // repaired copy before offering a repair, including lost+found.
-        if (consent == approval("erase", before.identity, before.state, source)) {
-            before.action = "erase";
-        } else if (offline || consent.empty()) {
-            issue = UpdateIssue::space;
-            check(fs::space(dir).available >= app_bytes + (128 << 20), "APP repair space");
-            issue = UpdateIssue::k0_app;
-            File src(device(app), O_RDONLY | O_EXCL);
-            check_node(app, src);
-            repair_image(scratch, src, before);
-            if (!empty_image(scratch, issue)) before.action = "erase";
-        }
-    }
-    if (!before.action.empty()) {
-        auto proof = before.token(source);
-        if (!offline && consent.empty()) {
-            issue = before.action == "repair" ? UpdateIssue::k0_repair :
-                    before.action == "erase" ? UpdateIssue::k0_erase : UpdateIssue::k0_retry;
-            std::cout << proof << std::flush;
-            check(false, "APP needs confirmation");
-        }
-        issue = UpdateIssue::changed;
-        check(consent == proof, "APP confirmation expired");
-    } else {
-        issue = UpdateIssue::changed;
-        check(consent.empty(), "unexpected APP confirmation");
-    }
-    if (!offline) {
-        publish(dir / "snapshot", snapshot);
-        publish(dir / "consent", consent);
-        return;
-    }
-    auto pin = before.pin;
-    issue = UpdateIssue::k0_backup;
-    check_uda_path(backup.parent_path());
-    auto reserve = work / "reserve";
-    reserve_lnx(reserve, original, bundle);
-    auto commit = [&](const File &target) {
-        issue = UpdateIssue::changed;
-        check_update_links();
-        check(app_identity(lnx, media) == before.identity && read_lnx(media) == original &&
-              untouched(), "layout or LNX changed");
-        check_node(partition("APP"), target);
-        check_attempts(target, app_bytes, issue);
-        issue = UpdateIssue::k0_backup;
-        commit_reserve(work, backup, issue, [] { return read_battery(); });
-    };
-    issue = UpdateIssue::k0_app;
-    if (!before.action.empty()) {
-        File target(device(app), O_RDWR | O_EXCL);
-        check_node(app, target);
-        issue = UpdateIssue::changed;
-        check(app_state(target, app_bytes, issue) == before.state, "APP changed");
-        issue = UpdateIssue::k0_backup;
-        auto record = consent + "\n" + before.identity + "\n";
-        if (before.action == "erase") {
-            publish(reserve / "preparing", record + "format");
-            commit(target);
-            format_app(target, app_bytes);
-        } else {
-            check(before.action == "repair", "unexpected APP action");
-            File prepared(scratch, O_RDONLY);
-            auto expected = app_hash(prepared, app_bytes);
-            flush(scratch);
-            fs::rename(scratch, reserve / "APP.img");
-            publish(reserve / "preparing", record + expected);
-            commit(target);
-            check(app_hash(prepared, app_bytes, &target) == expected &&
-                  app_hash(target, app_bytes) == expected, "APP readback");
-        }
-        pin = app_pin(app, target);
-        publish(backup / "prepared", pin);
-    }
-    {
-        Device inspect(pin, false);
-        empty_app(mountpoint);
-        check(fs::space(mountpoint).available >= app_free, "APP space");
-        inspect.finish();
-    }
-    if (before.action.empty()) {
-        File target(device(app), O_RDWR | O_EXCL);
-        check_node(app, target);
-        issue = UpdateIssue::changed;
-        check(app_pin(app, target) == pin && zero(target.read(app_bytes - app_reserve, app_reserve)),
-              "APP layout or attempt records changed");
-        commit(target);
-    }
-    copy_tree(staged.proofs, proofs);
-    {
-        Device target(pin, true);
-        first_app(package, staged, target.tree);
-        target.finish();
-    }
-    {
-        Device verify(pin, false);
-        check(verify.tree.plan() == package.plan, "APP plan changed");
-        verify.tree.verify(package.slot(), package.key, false);
-        verify.finish();
-    }
-    File verified(device(app), O_RDONLY | O_EXCL);
-    check_node(app, verified);
-    write_config(package, pin);
-    sync();
-    issue = UpdateIssue::changed;
-    check(app_identity(lnx, media) == before.identity && app_pin(app, verified) == pin &&
-          zero(verified.read(app_bytes - app_reserve, app_reserve)) &&
-          read_lnx(media) == original, "layout changed");
-    auto expected = replaced_partition(original, image);
-    issue = read_battery().readiness();
-    check(issue == UpdateIssue::none, "power changed");
-    issue = UpdateIssue::k0_backup;
-    expect_boot(false, expected, before.identity, pin, package.plan);
-    issue = UpdateIssue::k0_write;
-    // All persistent metadata is durable. LNX is the final write.
-    auto written = pwrite(media.fd, image.data(), image.size(), 0);
-    int synced = fsync(media.fd);
-    // The persistent guard first runs on the next boot. Protect this
-    // session as well, even after a short write or a failed flush.
-    int ro = 1, actual = 0;
-    check(!ioctl(media.fd, BLKROSET, &ro) && !ioctl(media.fd, BLKROGET, &actual) &&
-          actual == 1 && read_text(lnx / "ro") == "1", "LNX protection");
-    check(written == ssize_t(image.size()) && !synced && !ioctl(media.fd, BLKFLSBUF) &&
-          read_lnx(media) == expected, "LNX installation");
-    issue = UpdateIssue::k0_backup;
-    if (before.action == "repair") {
-        fs::remove(backup / "APP.img");
-        flush(backup);
-    }
-}
 } // namespace k0

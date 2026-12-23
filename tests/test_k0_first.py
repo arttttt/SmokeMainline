@@ -137,7 +137,7 @@ class Installation(unittest.TestCase):
         gpt(root)
         subprocess.run([root / 'verify', root], check=True)
         # Install the current loader directly. Its APP report uses the same rules.
-        for name in ('stage', 'pending', 'backup', 'media', 'proofs', 'keep'):
+        for name in ('stage', 'backup', 'media', 'proofs', 'keep'):
             path = root / name
             shutil.rmtree(path) if path.is_dir() else path.unlink(missing_ok=True)
         (root / 'current.k0').replace(root / 'initial.k0')

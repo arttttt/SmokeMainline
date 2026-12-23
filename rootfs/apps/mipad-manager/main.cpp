@@ -196,7 +196,7 @@ static void display_status() {
             s.state == "no-loader" ? _("loader.no_package") :
             s.state == "current" ? _("status.current") :
             s.state == "development" ? _("status.development") :
-            s.state == "restricted" ? _("status.restricted") :
+            s.state == "restricted" ? (LoaderStatus().restorable() ? _("status.restore_first") : _("status.restricted")) :
             s.state == "no-working-kit" ? _("status.no_working_kit") :
             s.state == "error" ? _("status.failed") : _("status.unknown");
         auto version = s.local.empty() ? string(_("common.unavailable")) : s.display(components[i], s.local);
@@ -214,8 +214,7 @@ static void display_status() {
             current = loader_description();
             auto boot = LoaderStatus();
             gtk_widget_set_visible(loader_button, boot.initial() || boot.installed());
-            gtk_button_set_label(GTK_BUTTON(loader_button), boot.retry() ?
-                                 _("loader.resume_action") : _("loader.file"));
+            if (boot.restorable()) gtk_button_set_label(GTK_BUTTON(buttons[i]), _("action.restore"));
             gtk_widget_set_visible(states[i], boot.eligible());
         }
         set(local[i], current);
@@ -229,7 +228,9 @@ static void display_status() {
         gtk_expander_set_label(GTK_EXPANDER(details[i]), title.c_str());
         auto body = s.actions.empty() ? s.changes : s.actions + "\n\n" + s.changes;
         set(notes[i], body);
-        gtk_widget_set_visible(buttons[i], s.available());
+        // A broken loader always has a remedy, even before the first check.
+        bool restore = string(components[i]) == "k0" && LoaderStatus().restorable();
+        gtk_widget_set_visible(buttons[i], s.available() || restore);
         gtk_widget_set_sensitive(buttons[i], !busy);
     }
     set(headline, available ? _("updates.available") : failed ? _("updates.failed")
@@ -261,12 +262,9 @@ static string install_error(UpdateIssue issue, const Battery &battery) {
     case UpdateIssue::k0_kernel: return _("loader.kernel");
     case UpdateIssue::k0_layout: return _("loader.layout");
     case UpdateIssue::k0_erase: return _("loader.erase");
-    case UpdateIssue::k0_repair: return _("loader.repair");
-    case UpdateIssue::k0_retry: return _("loader.retry");
     case UpdateIssue::k0_app: return _("loader.app");
     case UpdateIssue::k0_modules: return _("loader.modules");
     case UpdateIssue::k0_backup: return _("loader.backup");
-    case UpdateIssue::k0_interrupted: return _("loader.interrupted");
     case UpdateIssue::k0_readonly: return _("loader.readonly");
     case UpdateIssue::boot_layout: return _("updates.boot_layout");
     case UpdateIssue::busy: return _("updates.busy");
@@ -329,10 +327,10 @@ static void finished(GObject *source, GAsyncResult *result, gpointer data) {
             return;
         }
         try {
+            k0::check(!fseek(download.get(), 0, SEEK_END), "loader size");
+            string bytes(ftell(download.get()), 0);
             rewind(download.get());
-            string bytes(k0::install_limit + 1, 0);
-            bytes.resize(fread(bytes.data(), 1, bytes.size(), download.get()));
-            k0::check(feof(download.get()) && !ferror(download.get()), "loader size");
+            k0::check(fread(bytes.data(), 1, bytes.size(), download.get()) == bytes.size(), "loader read");
             offer_loader(bytes, release.version);
         } catch (const std::exception &) {
             set(note, _("loader.invalid"));
@@ -385,7 +383,7 @@ static void run(int index) {
 static void confirm(GtkButton *, gpointer data) {
     int i = GPOINTER_TO_INT(data);
     auto s = status(components[i]);
-    if (!s.available()) return;
+    if (!s.available()) { run(-1); return; }
     auto battery = read_battery();
     auto issue = readiness(battery);
     if (issue != UpdateIssue::none) {
@@ -426,24 +424,19 @@ static void loader_action(UpdateIssue issue, GBytes *bytes, GBytes *out) {
     adw_alert_dialog_add_response(prompt, "cancel", _("action.cancel"));
     adw_alert_dialog_set_default_response(prompt, "cancel");
     adw_alert_dialog_set_close_response(prompt, "cancel");
-    if (issue == UpdateIssue::k0_layout || issue == UpdateIssue::k0_interrupted ||
-        issue == UpdateIssue::k0_app) {
-        adw_alert_dialog_add_response(prompt, "recovery", _("reboot.recovery"));
-        adw_alert_dialog_add_response(prompt, "retry", _("loader.recheck"));
-    } else {
-        const char *prefix = issue == UpdateIssue::k0_erase ? "erase-" :
-                             issue == UpdateIssue::k0_repair ? "repair-" : "retry-";
+    if (issue == UpdateIssue::k0_erase) {
+        const string prefix = "erase-";
         gsize length = 0;
         auto raw = out ? static_cast<const char *>(g_bytes_get_data(out, &length)) : nullptr;
-        if (raw && length == strlen(prefix) + 64 && !memcmp(raw, prefix, strlen(prefix)) &&
-            std::all_of(raw + strlen(prefix), raw + length, [](char c) { return g_ascii_isxdigit(c); })) {
-            g_object_set_data_full(G_OBJECT(prompt), "approval", g_strndup(raw, length), g_free);
-            auto action = issue == UpdateIssue::k0_erase ? _("loader.erase_action") :
-                          issue == UpdateIssue::k0_repair ? _("loader.repair_action") : _("loader.retry_action");
-            adw_alert_dialog_add_response(prompt, "prepare", action);
-            if (issue != UpdateIssue::k0_retry)
-                adw_alert_dialog_set_response_appearance(prompt, "prepare", ADW_RESPONSE_DESTRUCTIVE);
+        string token(raw ? raw : "", raw ? length : 0);
+        if (token.compare(0, prefix.size(), prefix) == 0 && LoaderStatus::fingerprint(token.substr(prefix.size()))) {
+            g_object_set_data_full(G_OBJECT(prompt), "approval", g_strdup(token.c_str()), g_free);
+            adw_alert_dialog_add_response(prompt, "prepare", _("loader.erase_action"));
+            adw_alert_dialog_set_response_appearance(prompt, "prepare", ADW_RESPONSE_DESTRUCTIVE);
         }
+    } else {
+        adw_alert_dialog_add_response(prompt, "recovery", _("reboot.recovery"));
+        adw_alert_dialog_add_response(prompt, "retry", _("loader.recheck"));
     }
     g_object_set_data_full(G_OBJECT(prompt), "package", g_bytes_ref(bytes),
                            +[](gpointer data) { g_bytes_unref(static_cast<GBytes *>(data)); });
@@ -494,9 +487,7 @@ static void submit_loader(GBytes *bytes, const char *approval) {
             else if (k0::is_update(k0::View(
                          static_cast<const char *>(g_bytes_get_data(file, nullptr)), g_bytes_get_size(file))))
                 show_issue(issue, read_battery());
-            else if (issue == UpdateIssue::k0_layout || issue == UpdateIssue::k0_interrupted ||
-                     issue == UpdateIssue::k0_app || issue == UpdateIssue::k0_erase ||
-                     issue == UpdateIssue::k0_repair || issue == UpdateIssue::k0_retry)
+            else if (issue == UpdateIssue::k0_layout || issue == UpdateIssue::k0_app || issue == UpdateIssue::k0_erase)
                 loader_action(issue, file, out);
             else show_issue(issue, read_battery());
         }, g_bytes_ref(bytes));
@@ -528,20 +519,24 @@ static void offer_loader(const string &bytes, const string &expected) {
         }
         title = package.from + " → " + package.to;
     } else {
-        k0::First package(bytes, k0::release_key());
-        if ((!expected.empty() && package.version != expected) || !status.initial() || status.image != k0::hex(package.source) ||
-            package.slot().release != running_kernel) {
+        auto size = k0::First::length(bytes);
+        k0::First package(k0::View(bytes).substr(0, size), k0::release_key());
+        bool fits = status.restorable() ? size < bytes.size() :
+            status.initial() && status.image == k0::hex(package.source) && package.slot().release == running_kernel;
+        if (!fits || (!expected.empty() && package.version != expected)) {
             show_issue(UpdateIssue::k0_kernel, read_battery());
             return;
         }
-        title = string(_("loader.install")) + " " + package.version;
+        title = string(status.restorable() ? _("loader.restore") : _("loader.install")) + " " + package.version;
     }
     auto issue = readiness(read_battery());
     if (issue != UpdateIssue::none) { show_issue(issue, read_battery()); return; }
-    auto body = update ? _("loader.update_confirm") : _("loader.confirm");
+    bool restore = status.restorable();
+    auto body = update ? _("loader.update_confirm") : restore ? _("loader.restore_confirm") : _("loader.confirm");
+    auto action = update ? _("action.update") : restore ? _("action.restore") : _("action.install");
     auto prompt = ADW_ALERT_DIALOG(adw_alert_dialog_new(title.c_str(), body));
     adw_alert_dialog_add_responses(prompt, "cancel", _("action.cancel"),
-                                   "install", update ? _("action.update") : _("action.install"), nullptr);
+                                   "install", action, nullptr);
     adw_alert_dialog_set_close_response(prompt, "cancel");
     adw_alert_dialog_set_default_response(prompt, "cancel");
     g_object_set_data_full(G_OBJECT(prompt), "package", g_bytes_new(bytes.data(), bytes.size()),
@@ -695,7 +690,6 @@ static string loader_description() {
     LoaderStatus status;
     const auto &state = status.state;
     string message = _("loader.unknown");
-    if (state == "retry") message = _("loader.resume");
     if (state == "plain") message = _("loader.plain");
     if (state == "reboot") message = _("loader.reboot_required");
     if (status.installed()) {
@@ -705,10 +699,9 @@ static string loader_description() {
         if (status.result == "failed")
             message += string(" · ") + install_error(static_cast<UpdateIssue>(status.error), read_battery());
     }
-    if (state == "embedded") message = status.version + " · " + _("loader.embedded");
+    if (status.restorable())
+        message = status.reason == "embedded" ? _("loader.embedded") : _("loader.damaged");
     if (state == "diagnostic") message = _("loader.diagnostic");
-    if (state == "interrupted") message = _("loader.interrupted");
-    if (state == "update-interrupted") message = _("loader.write");
     if (state == "error") message = install_error(static_cast<UpdateIssue>(status.error), read_battery());
     return message;
 }

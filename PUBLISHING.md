@@ -81,7 +81,7 @@ python3 scripts/k0_loader.py "$K0_PACKAGE" "$K0_PUBLIC_RAW" "$K0_DIR/loader.k0" 
 ```
 
 One signed template updates every compatible public installation. To offer
-first installation as well, run the following for each supported standalone
+first installation and restore as well, run the following for each supported standalone
 kernel release, using a distinct output name in the same directory.
 
 ```sh
@@ -104,7 +104,9 @@ standalone image digest and includes their sizes and hashes in `k0.json`.
 The signed manifest binds the index to the versioned release. Publication
 verifies the downloads before switching `k0-channel/latest.json`. Include
 all supported first-install files in each release. The Manager only checks
-the latest index. See [installation and updates](Documentation/k0.md#installing-k0-on-an-existing-debian-system).
+the latest index. A restore uses the latest kernel release, so publish k0
+with an installer for that release after every new kernel. See
+[installation and restore](Documentation/k0.md#installing-and-restoring-k0).
 
 ## System packages
 

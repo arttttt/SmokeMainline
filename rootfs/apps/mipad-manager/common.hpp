@@ -131,36 +131,39 @@ inline const char *kernel_restriction(const string &id,
 
 struct LoaderStatus {
     string state, version, image, key, result;
+    string reason; // Why the installation needs to be restored.
     int error = 1;
     explicit LoaderStatus(const string &report = line("/run/smoke/k0-status")) {
         std::istringstream input(report);
         input >> state;
-        if (state == "plain" || state == "retry") input >> image;
+        if (state == "plain") input >> image;
+        else if (state == "restore") input >> reason >> version;
         else if (state == "error") input >> error >> image;
         else input >> version >> image >> key >> result >> error;
     }
     static bool fingerprint(const string &value) {
         return value.size() == 64 && value.find_first_not_of("0123456789abcdef") == string::npos;
     }
-    bool retry() const { return state == "retry"; }
+    bool restorable() const { return state == "restore"; }
     bool installed() const {
         return (state == "development" || state == "working") && fingerprint(image) && fingerprint(key);
     }
     bool initial() const {
-        return (state == "plain" || state == "error" || state == "retry") && fingerprint(image);
+        return (state == "plain" || state == "error") && fingerprint(image);
     }
 
     bool eligible() const {
-        return (initial() && state != "retry") ||
+        return initial() || restorable() ||
                (installed() && state == "working" && !version.empty() && version != "-");
     }
     string binding(const string &kernel) const {
         if (!eligible()) return {};
-        return state + "/" + image + "/" + version + "/" + key + "/" + kernel;
+        return state + reason + "/" + image + "/" + version + "/" + key + "/" + kernel;
     }
     string asset() const { return initial() ? image : "loader"; }
     bool matches(const string &release, const string &app_key, const string &kernel) const {
         if (!eligible() || !fingerprint(app_key)) return false;
+        if (restorable()) return true; // A complete installation replaces all parts.
         if (initial()) return !kernel.empty() && release == kernel;
         return release == "-" && key == app_key;
     }
@@ -173,7 +176,7 @@ inline string loader_binding() {
 inline string installed(const string &id) {
     if (id == "k0") {
         LoaderStatus boot;
-        if (boot.initial()) return absent;
+        if (boot.initial() || boot.restorable()) return absent;
         return boot.version == "-" ? string() : boot.version;
     }
     if (id == "kernel" && fs::exists("/etc/smokemainline/k0"))
