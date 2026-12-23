@@ -125,6 +125,9 @@ RUN set -eu; mkdir -p /out; \
     cp /target/usr/share/smokemesa/revision mesa-revision; \
     truncate -s 4096M /disk.raw; \
     mkfs.ext4 -q -F -b 4096 -m 1 -L SmokeDebian -d /target /disk.raw; \
+    e2fsck -fp /disk.raw; resize2fs -M /disk.raw; \
+    blocks=$(dumpe2fs -h /disk.raw 2>/dev/null | sed -n 's/^Block count: *//p'); \
+    mib=$(((blocks + 255) / 256)); truncate -s "${mib}M" /disk.raw; resize2fs /disk.raw; \
     img2simg /disk.raw debian-armhf.img 4096; rm /disk.raw; \
     simg2img debian-armhf.img /check.raw; e2fsck -fn /check.raw; \
     debugfs -R 'cat /etc/smokemainline-release' /check.raw | grep -qx smokemainline-armhf-v1; \

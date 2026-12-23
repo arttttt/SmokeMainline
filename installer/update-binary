@@ -102,10 +102,13 @@ part TOS "$(( (tos_size + 511) / 512 ))"
 idle
 part USP "$(( (blob_size + 511) / 512 ))"
 idle
-[ "$(prefix USP 4096)" = "$(head -c 4096 /dev/zero | sha256_stream)" ] || fail "USP busy"
 extract firmware-update/tos-psci-0.2.img TOS "$tos_sha"
 extract firmware-update/bootloader-miui-V9.2.4.0.blob USP "$blob_sha"
 extract boot.img LNX "$boot_sha"
+# An installation that stopped later leaves this blob, possibly incomplete.
+usp=$(prefix USP 4096) || fail "Read USP"
+[ "$usp" = "$(head -c 4096 /dev/zero | sha256_stream)" ] ||
+    [ "$usp" = "$(head -c 4096 "$tmp/USP" | sha256_stream)" ] || fail "USP busy"
 
 # Same decisions as Android FullOTA_InstallBegin. Always inspect the backups.
 installed_tos=$(prefix TOS "$tos_size") || fail "Read TOS"

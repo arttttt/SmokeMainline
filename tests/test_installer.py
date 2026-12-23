@@ -46,6 +46,19 @@ class InstallerTest(unittest.TestCase):
         # changing one digest, including cases where only a backup is stale.
         loop = script[script.index('stage=0'):script.index('actual=$(rootfs')]
         subprocess.run(['sh', '-n'], text=True, input=script, check=True)
+        usp = script[script.index('usp=$('):script.index('# Same decisions as Android')]
+        blob = pack.firmware()[pack.BLOB]
+        for content, busy in ((bytes(8192), 0), (blob, 0), (blob[:5000] + bytes(5000), 0), (b'other' * 1000, 1)):
+            with self.subTest(usp=content[:8]), tempfile.TemporaryDirectory() as tmp:
+                (Path(tmp) / 'USP').write_bytes(blob)
+                (Path(tmp) / 'media').write_bytes(content)
+                result = subprocess.run(['sh', '-s', tmp], text=True, input='''set -eu
+tmp=$1
+sha256_stream() { shasum -a 256 | cut -d ' ' -f 1; }
+prefix() { head -c "$2" "$tmp/media" | sha256_stream; }
+fail() { exit 1; }
+''' + usp)
+                self.assertEqual(result.returncode, busy)
         for part in ('none', 'EBT', 'RBL', 'NVC', 'RMB', 'WB0', 'DFI'):
             with self.subTest(part=part):
                 result = subprocess.check_output(
