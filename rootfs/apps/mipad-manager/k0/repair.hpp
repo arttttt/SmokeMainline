@@ -18,7 +18,7 @@ bool succeeds(Test test) {
 
 // Keep every intact kernel, remove what would block kernel management and
 // make sure that the emergency kernel is present. Select that kernel if
-// the current one is damaged.
+// it is new to this tablet or the current one is damaged.
 inline void mend_app(const Tree &live, const Tree &staged, const SignedKernel &package) {
     auto plan = package.plan;
     succeeds([&] {
@@ -61,6 +61,11 @@ inline void mend_app(const Tree &live, const Tree &staged, const SignedKernel &p
         auto spare = package.slot();
         republish(live.proofs / spare.release, package.proof);
         copy_tree(staged.kernels / spare.folder, live.kernels / spare.folder);
+        if (plan != package.plan) {
+            republish(live.kernels / active.folder / "select.bin", plan);
+            republish(previous, plan);
+            plan = package.plan;
+        }
     }
     republish(live.kernels / "plan.bin", plan);
     if (plan != package.plan) republish(live.kernels / active.folder / "select.bin", plan);

@@ -1,0 +1,8 @@
+{
+  "en": [
+    "Restoring k0 now also selects the new kernel that it installs. Previously the older kernel stayed selected and Updates showed Up to date. If this happened on your tablet, select the new kernel on the Kernels page and restart."
+  ],
+  "ru": [
+    "При восстановлении k0 новое ядро теперь не только устанавливается, но и выбирается. Раньше выбранным оставалось старое, а на странице обновлений было написано «Нет обновлений». Если так произошло на вашем планшете, выберите новое ядро на странице ядер и перезагрузите планшет."
+  ]
+}
