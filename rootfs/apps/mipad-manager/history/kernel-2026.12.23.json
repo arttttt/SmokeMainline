@@ -1,0 +1,20 @@
+{
+  "en": [
+    "Suspend now uses deep sleep. The processor and most of the chip are powered down while memory keeps its contents. Press Power to wake the tablet.",
+    "Idle processor cores are powered down instead of only pausing, which reduces consumption while the system is running.",
+    "The GPU gates unused clocks, requests memory bandwidth by load and uses its L2 cache for shared memory. Several graphics memory errors are fixed.",
+    "Temperature limits now follow the original Mi Pad firmware, and hardware overheating protection is checked at startup and after sleep.",
+    "Wi-Fi and Bluetooth start and wake more reliably. Battery level recovers after a failed reading, and dedicated chargers are detected correctly.",
+    "Optional: with the screen off, Linux can move to the low-power fifth core. Enable it with: echo 1 | sudo tee /sys/module/cluster_tegra124/parameters/mode. It is off by default because the saving is small and the screen takes about 0.3 seconds longer to turn on.",
+    "Known issues: a USB connection can stop responding if the screen turns off during a transfer. If the processor has reached 94 °C, the tablet does not sleep again until a restart."
+  ],
+  "ru": [
+    "Спящий режим стал глубоким: процессор и большая часть чипа обесточены, память сохраняет данные. Планшет просыпается по кнопке питания.",
+    "Простаивающие ядра процессора теперь отключаются, а не просто ждут. Это снижает расход во время работы.",
+    "GPU отключает неиспользуемые такты, запрашивает скорость памяти по нагрузке и использует кэш L2 для общей памяти. Исправлено несколько ошибок графической памяти.",
+    "Температурные пределы соответствуют заводской прошивке Mi Pad. Аппаратная защита от перегрева проверяется при запуске и после сна.",
+    "Wi-Fi и Bluetooth надёжнее включаются и просыпаются. Заряд батареи восстанавливается после сбоя чтения, сетевая зарядка определяется правильно.",
+    "По желанию: с погашенным экраном Linux может работать на пятом, экономичном ядре. Включить: echo 1 | sudo tee /sys/module/cluster_tegra124/parameters/mode. По умолчанию выключено: экономия небольшая, а экран включается примерно на 0,3 с дольше.",
+    "Известные ошибки: USB-соединение может зависнуть, если экран погаснет во время передачи. Если процессор нагрелся до 94 °C, планшет не засыпает до перезагрузки."
+  ]
+}
