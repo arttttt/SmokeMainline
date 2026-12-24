@@ -1,0 +1,16 @@
+{
+  "en": [
+    "An update interrupted by a power cut now repeats on the next start. If it is interrupted again, the Updates page offers to finish it. It no longer blocks other updates.",
+    "Without k0, a kernel update keeps the modules of the kernel that starts, so Wi-Fi stays available after an interruption.",
+    "With k0, a kernel whose copying was interrupted can be installed again.",
+    "A component that was left half-installed can be installed again from the Updates page.",
+    "If this update fails with a message about a pending restart and restarting does not help, download mipad-manager.deb from the release page on GitHub and run: sudo dpkg --refuse-unsafe-io -i mipad-manager.deb. Then choose Finish on the Updates page."
+  ],
+  "ru": [
+    "Обновление, прерванное отключением питания, теперь повторяется при следующем включении. Если оно прервётся ещё раз, его можно завершить на странице обновлений. Другие обновления оно больше не блокирует.",
+    "Без k0 при обновлении сохраняются модули того ядра, которое запустится, поэтому Wi-Fi остаётся и после обрыва.",
+    "С k0 ядро, копирование которого прервалось, можно установить снова.",
+    "Компонент, установленный не до конца, можно поставить заново на странице обновлений.",
+    "Если это обновление не ставится из-за ожидания перезагрузки и перезагрузка не помогает, скачайте mipad-manager.deb со страницы выпуска на GitHub и выполните: sudo dpkg --refuse-unsafe-io -i mipad-manager.deb. Затем нажмите «Завершить» на странице обновлений."
+  ]
+}
