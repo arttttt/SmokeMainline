@@ -59,15 +59,15 @@ inline void mend_app(const Tree &live, const Tree &staged, const SignedKernel &p
     }
     if (!emergency) {
         auto spare = package.slot();
-        republish(live.proofs / spare.release, package.proof);
+        publish(live.proofs / spare.release, package.proof);
         copy_tree(staged.kernels / spare.folder, live.kernels / spare.folder);
         if (plan != package.plan) {
-            republish(live.kernels / active.folder / "select.bin", plan);
-            republish(previous, plan);
+            publish(live.kernels / active.folder / "select.bin", plan);
+            publish(previous, plan);
             plan = package.plan;
         }
     }
-    republish(live.kernels / "plan.bin", plan);
-    if (plan != package.plan) republish(live.kernels / active.folder / "select.bin", plan);
+    publish(live.kernels / "plan.bin", plan);
+    if (plan != package.plan) publish(live.kernels / active.folder / "select.bin", plan);
 }
 } // namespace k0

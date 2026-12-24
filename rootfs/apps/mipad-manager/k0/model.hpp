@@ -40,6 +40,6 @@ public:
               pwrite(fd, bytes.data(), 512, index * 524288) == 512 && !fsync(fd), "k0 sector");
         return read_pair();
     }
-    void plan(View bytes) { publish(tree.kernels / "plan.bin", bytes, true); }
+    void plan(View bytes) { publish(tree.kernels / "plan.bin", bytes); }
 };
 } // namespace k0

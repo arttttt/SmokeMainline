@@ -129,8 +129,8 @@ inline Inventory inventory(const Tree &tree, View key, const Running &boot, View
 template<class Storage>
 void select_working(Storage &store, const Inventory &list, View choice) {
     const auto &root = store.tree.kernels;
-    publish(root / list.items.front().folder / "select.bin", list.plan, true);
-    publish(root / "previous.bin", list.plan, true);
+    publish(root / list.items.front().folder / "select.bin", list.plan);
+    publish(root / "previous.bin", list.plan);
     check(store.tree.plan() == list.plan, "changed working plan");
     store.plan(choice);
     check(store.tree.plan() == choice, "selection readback");

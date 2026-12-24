@@ -15,8 +15,8 @@ inline void install_guard(const path &system, const path &files) {
         check(fs::symlink_status(file).type() == fs::file_type::not_found, "existing LNX policy");
     fs::create_directories(dropin.parent_path());
     fs::create_directories(link.parent_path());
-    republish(unit, read_file(files / unit.filename(), 4096));
-    republish(dropin, "[Unit]\nRequires=smoke-protect-lnx.service\nAfter=smoke-protect-lnx.service\n");
+    publish(unit, read_file(files / unit.filename(), 4096));
+    publish(dropin, "[Unit]\nRequires=smoke-protect-lnx.service\nAfter=smoke-protect-lnx.service\n");
     fs::permissions(unit, fs::perms(0644));
     fs::permissions(dropin, fs::perms(0644));
     fs::create_symlink("../smoke-protect-lnx.service", link);

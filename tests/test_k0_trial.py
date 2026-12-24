@@ -317,28 +317,16 @@ class Trial(CopyTests):
             else:
                 self.fail('missing end of sync sequence')
 
-    def test_foreign_staging(self):
-        old = self.plan.read_bytes()
+    def test_unfinished_copies(self):
         temp = self.plan.parent / '.k0-kernel-2026.12.16.2.new'
         temp.mkdir()
-        foreign = temp / 'other'
-        foreign.write_bytes(b'preserve')
-        self.run_copy(ok=False)
-        self.assertEqual(foreign.read_bytes(), b'preserve')
-        foreign.unlink()
-        (temp / 'zImage').symlink_to(self.plan)
-        self.run_copy(ok=False)
-        (temp / 'zImage').unlink()
         (temp / 'zImage').write_bytes(b'truncated')
-        self.run_copy(ok=False)
-        self.assertEqual((temp / 'zImage').read_bytes(), b'truncated')
-        shutil.rmtree(temp)
-        conflict = self.plan.with_name('plan.bin.new')
-        conflict.write_bytes(b'unrelated')
-        self.run_copy(ok=False)
-        self.assertEqual(conflict.read_bytes(), b'unrelated')
-        self.assertEqual(self.plan.read_bytes(), old)
-        self.assertEqual(self.tail.read_bytes(), bytes(1 << 20))
+        (temp / 'other').symlink_to(self.plan)
+        self.plan.with_name('plan.bin.new').write_bytes(b'unrelated')
+        self.run_copy()
+        self.assertEqual(self.plan.read_bytes(), (self.next / 'APP/kernels/plan.bin').read_bytes())
+        self.assertFalse(temp.exists())
+        self.assertFalse(self.plan.with_name('plan.bin.new').exists())
 
     def test_dirty_initial_sectors(self):
         old = self.plan.read_bytes()

@@ -173,7 +173,7 @@ inline bool manual_layout(Device &store, const string &pin) {
 inline void finish_loader(const Installed &installed, View image) {
     if (installed.replaced) {
         if (!fs::exists(saved_loader / "after.sha256"))
-            publish(saved_loader / "after.sha256", hex(digest(image)), true);
+            publish(saved_loader / "after.sha256", hex(digest(image)));
         flush(saved_loader);
         for (auto name : {"LNX.img", "LNX.sha256", "prior.k0", "before.sha256"})
             fs::remove(saved_loader / name);
@@ -211,7 +211,7 @@ inline void record_sequence(unsigned highest) {
         check(value && value <= INT32_MAX && std::to_string(value) == text, "invalid kernel sequence");
         prior = unsigned(value);
     }
-    if (highest > prior) publish(file, std::to_string(highest), true);
+    if (highest > prior) publish(file, std::to_string(highest));
     publish(paths::k0_working, std::to_string(std::max(highest, prior)));
     fs::permissions(paths::k0_working, fs::perms(0644));
 }
