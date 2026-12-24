@@ -1,0 +1,150 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Fri, 25 Dec 2026 01:00:00 +0200
+Subject: [PATCH] drm/nouveau/clk/gk20a: Accept the SOC_THERM slowdown request
+
+At its hot trip point SOC_THERM asks the CPU and the GPU to slow down. The
+GPU ignores this. After reset all external events are masked in NV_THERM
+and their slowdown factors are one. So nothing in hardware slows it down
+between passive cooling and the thermal shutdown.
+
+Enable the three external events and set their slowdown factors, as the
+downstream driver does on every power-on. Use the corrected factors from
+the later L4T release, as the first ones did not match the extended format.
+Change the clock gradually. At the high level the GPU now runs at an eighth
+of its clock.
+
+NVIDIA found on GM20B that the output divider can become unstable if the
+clock enters or leaves bypass during a slowdown. GK20A may be affected too,
+so mask the events around the switch.
+
+Do it in the clock driver. There is no therm subdevice on Tegra, and GM20B
+also sets up the NV_THERM clock slowdown here. This runs again after the GPU
+has lost power.
+
+Link: https://github.com/arttttt/SmokeR24.1-kernel/blob/SmokeR24.1-stable/drivers/gpu/nvgpu/gk20a/therm_gk20a.c
+Assisted-by: LLM
+---
+ drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a.c |  71 ++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 68 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a.c b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a.c
+index 94cd2c8a2ef3..bb4f4af0eb26 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a.c
+@@ -29,6 +29,28 @@
+ #include <core/tegra.h>
+ #include <subdev/timer.h>
+ 
++#define THERM_CONFIG2			0x020130
++#define THERM_CONFIG2_EXT_FACTOR	BIT(24)
++#define THERM_CONFIG2_GRAD		BIT(31)
++#define THERM_GRAD_STEPPING0		0x0202c0
++#define THERM_GRAD_STEPPING0_EN		BIT(0)
++#define THERM_GRAD_STEPPING1		0x0202c4
++#define THERM_GRAD_TABLE(i)		(0x0202c8 + (i) * 4)
++#define THERM_GRAD(a, b, c, d, e)	\
++	((a) | (b) << 6 | (c) << 12 | (d) << 18 | (e) << 24)
++#define THERM_CLK_TIMING		0x0203c0
++#define THERM_CLK_TIMING_GRAD		BIT(16)
++#define THERM_EVT_EXT(i)		(0x020700 + (i) * 4)
++#define THERM_EVT(prio, div)		((prio) << 24 | (div) << 8)
++#define THERM_USE_A			0x020798
++#define THERM_USE_A_EXT_MASK		GENMASK(2, 0)
++
++/* Extended slowdown factors, the clock is divided by 1 + n / 2 */
++#define THERM_DIV1P5			1
++#define THERM_DIV2			2
++#define THERM_DIV4			6
++#define THERM_DIV8			14
++
+ static const u8 _pl_to_div[] = {
+ /* PL:   0, 1, 2, 3, 4, 5, 6,  7,  8,  9, 10, 11, 12, 13, 14 */
+ /* p: */ 1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 12, 16, 20, 24, 32,
+@@ -253,6 +275,20 @@ gk20a_pllg_slide(struct gk20a_clk *clk, u32 n)
+ 	return ret;
+ }
+ 
++/*
++ * The output divider can become unstable if the clock source changes while
++ * a thermal slowdown is active. So ignore the requests during the switch.
++ */
++static void
++gk20a_pllg_select_vco(struct nvkm_device *device, bool vco)
++{
++	u32 events = nvkm_mask(device, THERM_USE_A, ~0, 0);
++
++	nvkm_mask(device, SEL_VCO, BIT(SEL_VCO_GPC2CLK_OUT_SHIFT),
++		  vco ? BIT(SEL_VCO_GPC2CLK_OUT_SHIFT) : 0);
++	nvkm_wr32(device, THERM_USE_A, events);
++}
++
+ static int
+ gk20a_pllg_enable(struct gk20a_clk *clk)
+ {
+@@ -275,8 +311,7 @@ gk20a_pllg_enable(struct gk20a_clk *clk)
+ 		return -ETIMEDOUT;
+ 
+ 	/* switch to VCO mode */
+-	nvkm_mask(device, SEL_VCO, BIT(SEL_VCO_GPC2CLK_OUT_SHIFT),
+-		BIT(SEL_VCO_GPC2CLK_OUT_SHIFT));
++	gk20a_pllg_select_vco(device, true);
+ 
+ 	return 0;
+ }
+@@ -287,7 +322,7 @@ gk20a_pllg_disable(struct gk20a_clk *clk)
+ 	struct nvkm_device *device = clk->base.subdev.device;
+ 
+ 	/* put PLL in bypass before disabling it */
+-	nvkm_mask(device, SEL_VCO, BIT(SEL_VCO_GPC2CLK_OUT_SHIFT), 0);
++	gk20a_pllg_select_vco(device, false);
+ 
+ 	nvkm_mask(device, GPCPLL_CFG, GPCPLL_CFG_ENABLE, 0);
+ 	nvkm_rd32(device, GPCPLL_CFG);
+@@ -565,6 +600,34 @@ gk20a_clk_fini(struct nvkm_clk *base)
+ 	nvkm_mask(device, GPCPLL_CFG, GPCPLL_CFG_IDDQ, GPCPLL_CFG_IDDQ);
+ }
+ 
++/*
++ * SOC_THERM slows the GPU down in hardware when it gets too hot. It raises one
++ * request for a low, two for a medium and three for a high throttle level.
++ * They have no effect until the GPU enables them and sets a factor for each.
++ */
++static void
++gk20a_clk_init_slowdown(struct nvkm_device *device)
++{
++	/* Priority and factor of each request */
++	nvkm_wr32(device, THERM_EVT_EXT(0), THERM_EVT(3, THERM_DIV2));
++	nvkm_wr32(device, THERM_EVT_EXT(1), THERM_EVT(2, THERM_DIV4));
++	nvkm_wr32(device, THERM_EVT_EXT(2), THERM_EVT(1, THERM_DIV8));
++
++	/* Change the clock in steps, 32 cycles each */
++	nvkm_wr32(device, THERM_GRAD_TABLE(0),
++		  THERM_GRAD(THERM_DIV1P5, THERM_DIV2, THERM_DIV4, THERM_DIV8, THERM_DIV8));
++	nvkm_wr32(device, THERM_GRAD_TABLE(1),
++		  THERM_GRAD(THERM_DIV8, THERM_DIV8, THERM_DIV8, THERM_DIV8, THERM_DIV8));
++	nvkm_mask(device, THERM_CLK_TIMING, THERM_CLK_TIMING_GRAD, THERM_CLK_TIMING_GRAD);
++	nvkm_mask(device, THERM_CONFIG2,
++		  THERM_CONFIG2_GRAD | THERM_CONFIG2_EXT_FACTOR,
++		  THERM_CONFIG2_GRAD | THERM_CONFIG2_EXT_FACTOR);
++	nvkm_wr32(device, THERM_GRAD_STEPPING1, 32);
++	nvkm_mask(device, THERM_GRAD_STEPPING0, THERM_GRAD_STEPPING0_EN, THERM_GRAD_STEPPING0_EN);
++
++	nvkm_wr32(device, THERM_USE_A, THERM_USE_A_EXT_MASK);
++}
++
+ static int
+ gk20a_clk_init(struct nvkm_clk *base)
+ {
+@@ -593,6 +656,8 @@ gk20a_clk_init(struct nvkm_clk *base)
+ 		return ret;
+ 	}
+ 
++	gk20a_clk_init_slowdown(device);
++
+ 	ret = gk20a_devfreq_init(base, &clk->devfreq);
+ 	if (ret)
+ 		return ret;
+-- 
+2.51.0
+

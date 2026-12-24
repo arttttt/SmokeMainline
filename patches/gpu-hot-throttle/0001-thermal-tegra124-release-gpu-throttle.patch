@@ -1,0 +1,182 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Fri, 25 Dec 2026 01:00:00 +0200
+Subject: [PATCH] thermal: tegra124: Release the GPU after hardware throttling
+
+Once the temperature falls below the hot trip point, SOC_THERM lets the CPU
+return to full speed, but keeps the throttle request to the GPU until the next
+reset. This went unnoticed, as Nouveau ignores the request.
+
+The request only changes when another throttle vector is selected. Use the
+workaround of the downstream driver: keep the reserved OC5 alarm active at the
+lowest priority and without any throttling. It takes over once all others end.
+It has to cover the CPU too, or that one stays throttled instead.
+
+OC5 keeps the sequencer busy, so its state no longer tells whether anything
+is throttled. Look at the ratio of the CPU skipper instead. Heavy throttling
+always covers the CPU along with the GPU. Check OC5 after a restore too.
+
+Tegra132 and Tegra210 likely need the same, but are not tested.
+
+Link: https://github.com/arttttt/SmokeR24.1-kernel/commit/755980ba7d52
+Assisted-by: LLM
+---
+ drivers/thermal/tegra/soctherm.c          |  72 ++++++++++++++++++++++++++++++++++++++++-------
+ drivers/thermal/tegra/soctherm.h          |   2 ++
+ drivers/thermal/tegra/tegra124-soctherm.c |   1 +
+ 3 files changed, 68 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/thermal/tegra/soctherm.c b/drivers/thermal/tegra/soctherm.c
+index 85bc3eeb44a9..50a47e91ef7b 100644
+--- a/drivers/thermal/tegra/soctherm.c
++++ b/drivers/thermal/tegra/soctherm.c
+@@ -2066,6 +2066,14 @@ static int throt_get_cdev_max_state(struct thermal_cooling_device *cdev,
+ 	return 0;
+ }
+ 
++static bool soctherm_cpu_throttled(struct tegra_soctherm *ts)
++{
++	u32 r = readl(ts->regs + CPU_PSKIP_STATUS);
++
++	return REG_GET_MASK(r, XPU_PSKIP_STATUS_M_MASK) !=
++	       REG_GET_MASK(r, XPU_PSKIP_STATUS_N_MASK);
++}
++
+ static int throt_get_cdev_cur_state(struct thermal_cooling_device *cdev,
+ 				    unsigned long *cur_state)
+ {
+@@ -2076,6 +2084,12 @@ static int throt_get_cdev_cur_state(struct thermal_cooling_device *cdev,
+ 	if (!soctherm_accessible(ts))
+ 		return -EAGAIN;
+ 
++	/* The sequencer is always busy with OC5, see soctherm_program_oc5(). */
++	if (ts->soc->latched_gpu_throttle) {
++		*cur_state = soctherm_cpu_throttled(ts);
++		return 0;
++	}
++
+ 	r = readl(ts->regs + THROT_STATUS);
+ 	if (REG_GET_MASK(r, THROT_STATUS_STATE_MASK))
+ 		*cur_state = 1;
+@@ -2496,6 +2510,33 @@ static void soctherm_throttle_program(struct tegra_soctherm *ts,
+ 	writel(r, ts->regs + THROT_PRIORITY_LOCK);
+ }
+ 
++/*
++ * Tegra124 only updates the throttle request to the GPU when it selects a
++ * vector. After the last one ends, the GPU would stay slow. So keep the
++ * reserved OC5 alarm active at the lowest priority, with no throttling. It is
++ * selected when the others end, and releases the GPU.
++ */
++static void soctherm_program_oc5(struct tegra_soctherm *ts)
++{
++	u32 r;
++
++	r = REG_SET_MASK(0, OC1_CFG_THROTTLE_MODE_MASK, OC_THROTTLE_MODE_BRIEF);
++	r = REG_SET_MASK(r, OC1_CFG_EN_THROTTLE_MASK, 1);
++	writel(r, ts->regs + ALARM_CFG(THROTTLE_OC5));
++	/* Raise the alarm with an edge on its unused input. */
++	writel(r | OC1_CFG_ALARM_POLARITY_MASK, ts->regs + ALARM_CFG(THROTTLE_OC5));
++	writel(r, ts->regs + ALARM_CFG(THROTTLE_OC5));
++
++	writel(THROT_PSKIP_CTRL_ENABLE_MASK,
++	       ts->regs + THROT_PSKIP_CTRL(THROTTLE_OC5, THROTTLE_DEV_CPU));
++	r = REG_SET_MASK(0, THROT_PSKIP_RAMP_DURATION_MASK, 0xff);
++	r = REG_SET_MASK(r, THROT_PSKIP_RAMP_STEP_MASK, 0xf);
++	writel(r, ts->regs + THROT_PSKIP_RAMP(THROTTLE_OC5, THROTTLE_DEV_CPU));
++	writel(THROT_PSKIP_CTRL_ENABLE_MASK,
++	       ts->regs + THROT_PSKIP_CTRL(THROTTLE_OC5, THROTTLE_DEV_GPU));
++	writel(1, ts->regs + THROT_PRIORITY_CTRL(THROTTLE_OC5));
++}
++
+ static void tegra_soctherm_throttle(struct device *dev)
+ {
+ 	struct tegra_soctherm *ts = dev_get_drvdata(dev);
+@@ -2512,6 +2553,8 @@ static void tegra_soctherm_throttle(struct device *dev)
+ 	/* Thermal HW throttle programming */
+ 	for (i = 0; i < THROTTLE_SIZE; i++)
+ 		soctherm_throttle_program(ts, i);
++	if (ts->soc->latched_gpu_throttle)
++		soctherm_program_oc5(ts);
+ 
+ 	/* On resume the hardware trips must be valid before the handoff. */
+ 	if (ts->throttle_held)
+@@ -2947,16 +2990,13 @@ static void soctherm_resume_irqs(struct tegra_soctherm *tegra)
+ }
+ 
+ /*
+- * The enable status of a skipper stays set after its first use, so look at
+- * the CPU ratio. Heavy throttling always covers the CPU along with the GPU.
++ * The enable status of a skipper stays set after its first use, and OC5 keeps
++ * the sequencer busy. So look at the CPU ratio. Heavy throttling always covers
++ * the CPU along with the GPU.
+  */
+ static bool soctherm_throttling(struct tegra_soctherm *ts)
+ {
+-	u32 cpu = readl(ts->regs + CPU_PSKIP_STATUS);
+-
+-	return (readl(ts->regs + THROT_STATUS) & THROT_STATUS_STATE_MASK) ||
+-	       REG_GET_MASK(cpu, XPU_PSKIP_STATUS_M_MASK) !=
+-	       REG_GET_MASK(cpu, XPU_PSKIP_STATUS_N_MASK) ||
++	return soctherm_cpu_throttled(ts) ||
+ 	       (readl(ts->regs + OC_INTR_STATUS) & readl(ts->regs + OC_INTR_ENABLE) &
+ 		GENMASK(3, 0));
+ }
+@@ -3198,6 +3238,21 @@ static bool soctherm_verify_throttle(struct device *dev, struct soctherm_throt_c
+ 	return true;
+ }
+ 
++static bool soctherm_verify_oc5(struct device *dev)
++{
++	const u32 ctrl = THROT_PSKIP_CTRL_ENABLE_MASK;
++
++	return soctherm_matches(dev, ALARM_CFG(THROTTLE_OC5), OC1_CFG_EN_THROTTLE_MASK,
++				OC1_CFG_EN_THROTTLE_MASK) &&
++	       soctherm_matches(dev, THROT_PSKIP_CTRL(THROTTLE_OC5, THROTTLE_DEV_CPU),
++				ctrl | THROT_PSKIP_CTRL_DIVIDEND_MASK |
++				THROT_PSKIP_CTRL_DIVISOR_MASK, ctrl) &&
++	       soctherm_matches(dev, THROT_PSKIP_CTRL(THROTTLE_OC5, THROTTLE_DEV_GPU),
++				ctrl | THROT_PSKIP_CTRL_VECT_GPU_MASK, ctrl) &&
++	       soctherm_matches(dev, THROT_PRIORITY_CTRL(THROTTLE_OC5),
++				THROT_PRIORITY_LITE_PRIO_MASK, 1);
++}
++
+ static bool soctherm_verify_hot(struct device *dev, const struct tegra_tsensor_group *sg,
+ 				struct thermal_zone_device *tz, u32 *checked)
+ {
+@@ -3302,6 +3357,9 @@ static bool soctherm_verify_config(struct device *dev)
+ 			return false;
+ 	}
+ 
++	if (ts->soc->latched_gpu_throttle && !soctherm_verify_oc5(dev))
++		return false;
++
+ 	/* Do not release an inherited OC vector absent from the DT. */
+ 	for (i = THROTTLE_OC1; i < THROTTLE_OC5; i++)
+ 		if (!ts->throt_cfgs[i].init &&
+diff --git a/drivers/thermal/tegra/soctherm.h b/drivers/thermal/tegra/soctherm.h
+index 1f854c9d0bed..31d9d60e5c9b 100644
+--- a/drivers/thermal/tegra/soctherm.h
++++ b/drivers/thermal/tegra/soctherm.h
+@@ -145,6 +145,8 @@ struct tegra_soctherm_soc {
+ 	bool (*cpu_therm_held)(void);
+ 	const unsigned int bptt;
+ 	const bool use_ccroc;
++	/* The GPU keeps a throttle request until another vector is selected. */
++	const bool latched_gpu_throttle;
+ 	struct tsensor_group_thermtrips *thermtrips;
+ };
+ 
+diff --git a/drivers/thermal/tegra/tegra124-soctherm.c b/drivers/thermal/tegra/tegra124-soctherm.c
+index 458ec5ad6dac..c48be52db492 100644
+--- a/drivers/thermal/tegra/tegra124-soctherm.c
++++ b/drivers/thermal/tegra/tegra124-soctherm.c
+@@ -230,4 +230,5 @@ const struct tegra_soctherm_soc tegra124_soctherm = {
+ #endif
+ 	.bptt = TEGRA124_BPTT,
+ 	.use_ccroc = false,
++	.latched_gpu_throttle = true,
+ };
+-- 
+2.51.0
+

@@ -266,3 +266,6 @@ patches/gk20a-runtime-pm/0007-drm-nouveau-gk20a-bypass-divider.patch
 patches/gk20a-runtime-pm/0008-drm-nouveau-gk20a-pll-iddq.patch
 
 patches/nouveau-removal/0001-drm-nouveau-mmu-page-table-cache.patch
+
+patches/gpu-hot-throttle/0001-thermal-tegra124-release-gpu-throttle.patch
+patches/gpu-hot-throttle/0002-drm-nouveau-gk20a-thermal-slowdown.patch
