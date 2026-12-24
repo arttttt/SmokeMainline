@@ -36,6 +36,7 @@ patches/prime-import/0001-drm-tegra-prime-reservation.patch
 
 patches/gpu-devfreq/0001-drm-nouveau-gk20a-pmu-devfreq.patch
 patches/gpu-devfreq/0002-drm-nouveau-devfreq-shared-request.patch
+patches/gpu-devfreq/0003-drm-nouveau-devfreq-stop-on-removal.patch
 
 patches/nouveau-ttm-move/0001-drm-nouveau-wait-before-changing-placement.patch
 

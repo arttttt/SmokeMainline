@@ -1,21 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Thu, 24 Dec 2026 03:14:58 +0200
 Subject: [PATCH] drm/nouveau/clk: expose Tegra devfreq cooling to thermal zones
 
 Use the existing devfreq OPP table and frequency QoS when the GPU
 is named as a cooling device. Keep the same cooling device when
 the clock block is reinitialised. No voltage or governor changes.
 
+Unregister the cooling device right before its devfreq device, as it
+changes the frequency limit while it goes.
+---
+ .../devicetree/bindings/gpu/nvidia,gk20a.yaml      |  3 ++
+ .../drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c    | 44 ++++++++++++++++++++--
+ 2 files changed, 44 insertions(+), 3 deletions(-)
+
+diff --git a/Documentation/devicetree/bindings/gpu/nvidia,gk20a.yaml b/Documentation/devicetree/bindings/gpu/nvidia,gk20a.yaml
+index 4d856a8b674c..13c3a3b2ac3f 100644
 --- a/Documentation/devicetree/bindings/gpu/nvidia,gk20a.yaml
 +++ b/Documentation/devicetree/bindings/gpu/nvidia,gk20a.yaml
-@@ -33,6 +33,9 @@
-     items:
+@@ -34,6 +34,9 @@ properties:
        - const: stall
        - const: nonstall
-+
+ 
 +  "#cooling-cells":
 +    const: 2
- 
++
    vdd-supply:
      description:
+       Regulator for GPU supply voltage
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c
+index 4da6f4430f68..d10f92e7c29c 100644
 --- a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c
 +++ b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c
 @@ -1,6 +1,8 @@
@@ -27,16 +41,21 @@ the clock block is reinitialised. No voltage or governor changes.
  #include <linux/platform_device.h>
  #include <linux/pm_opp.h>
  
-@@ -257,6 +259,27 @@
+@@ -56,6 +58,9 @@ struct gk20a_devfreq {
+ 	/** @devfreq: devfreq device. */
+ 	struct devfreq *devfreq;
+ 
++	/** @cooling: Cooling device, NULL if not used. */
++	struct thermal_cooling_device *cooling;
++
+ 	/** @regs: Device registers. */
+ 	void __iomem *regs;
+ 
+@@ -257,6 +262,22 @@ static struct devfreq_dev_profile gk20a_devfreq_profile = {
  	.get_dev_status = gk20a_devfreq_get_dev_status,
  };
  
-+static void gk20a_cooling_release(void *data)
-+{
-+	devfreq_cooling_unregister(data);
-+}
-+
-+static int gk20a_cooling_init(struct device *dev, struct devfreq *df)
++static int gk20a_cooling_init(struct device *dev, struct gk20a_devfreq *df)
 +{
 +	struct thermal_cooling_device *cdev;
 +
@@ -44,18 +63,18 @@ the clock block is reinitialised. No voltage or governor changes.
 +	    !of_property_present(dev->of_node, "#cooling-cells"))
 +		return 0;
 +
-+	cdev = of_devfreq_cooling_register(dev->of_node, df);
++	cdev = of_devfreq_cooling_register(dev->of_node, df->devfreq);
 +	if (IS_ERR(cdev))
 +		return PTR_ERR(cdev);
 +
-+	/* Drop the cooling device before devres releases its devfreq. */
-+	return devm_add_action_or_reset(dev, gk20a_cooling_release, cdev);
++	df->cooling = cdev;
++	return 0;
 +}
 +
  int gk20a_devfreq_init(struct nvkm_clk *base, struct gk20a_devfreq **gdevfreq)
  {
  	struct nvkm_device *device = base->subdev.device;
-@@ -265,7 +288,13 @@
+@@ -265,7 +286,13 @@ int gk20a_devfreq_init(struct nvkm_clk *base, struct gk20a_devfreq **gdevfreq)
  	struct nvkm_pstate *pstates = base->func->pstates;
  	int nr_pstates = base->func->nr_pstates;
  	struct gk20a_devfreq *new_gdevfreq;
@@ -70,11 +89,11 @@ the clock block is reinitialised. No voltage or governor changes.
  
  	new_gdevfreq = drmm_kzalloc(drm->dev, sizeof(struct gk20a_devfreq), GFP_KERNEL);
  	if (!new_gdevfreq)
-@@ -295,6 +324,13 @@
+@@ -295,6 +322,13 @@ int gk20a_devfreq_init(struct nvkm_clk *base, struct gk20a_devfreq **gdevfreq)
  
  	*gdevfreq = new_gdevfreq;
  
-+	ret = gk20a_cooling_init(device->dev, new_gdevfreq->devfreq);
++	ret = gk20a_cooling_init(device->dev, new_gdevfreq);
 +	if (ret) {
 +		devm_devfreq_remove_device(device->dev, new_gdevfreq->devfreq);
 +		*gdevfreq = NULL;
@@ -84,5 +103,18 @@ the clock block is reinitialised. No voltage or governor changes.
  	return 0;
  }
  
--- 
-2.51.0
+@@ -309,8 +343,12 @@ void gk20a_devfreq_fini(struct device *dev)
+ 		return;
+ 
+ 	gdevfreq = dev_to_gk20a_devfreq(dev);
+-	if (gdevfreq)
+-		devm_devfreq_remove_device(dev, gdevfreq->devfreq);
++	if (!gdevfreq)
++		return;
++
++	/* The cooling device uses devfreq, so it goes first. */
++	devfreq_cooling_unregister(gdevfreq->cooling);
++	devm_devfreq_remove_device(dev, gdevfreq->devfreq);
+ }
+ 
+ int gk20a_devfreq_resume(struct device *dev)

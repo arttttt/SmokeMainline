@@ -11,10 +11,10 @@ end above 70 C. The shutdown limits stay armed and are not changed. If all
 CPU sensors are stopped, the hardware derives the CPU temperature from PLLX.
 
 VALID does not prove that a sensor still converts, so every check wants a
-new code from each sensor since the last one. A conversion takes 41 ms, but equal codes in a
-row are common. Up to 331 ms without a change were seen on Mi Pad, so allow
-500 ms. The GPU sensor is required too. Nouveau keeps the GPU rail on
-as long as it is loaded.
+new code from each sensor since the last one. A conversion takes 41 ms, but
+equal codes in a row are common. Up to 331 ms without a change were seen on
+Mi Pad, so allow 500 ms. The GPU sensor is required too. On Mi Pad it still
+converts with the GPU supply off and the clamps applied.
 
 On the way back wait for a new sample of each CPU sensor. If one does not
 deliver, stop all four again and let the caller retry. A wrong setting or
@@ -37,12 +37,12 @@ See Tegra K1 TRM sections 37.4.32 and 37.4.81-86.
 
 Assisted-by: LLM
 ---
- drivers/thermal/tegra/soctherm.c | 423 ++++++++++++++++++++++++++++++++++++++-
+ drivers/thermal/tegra/soctherm.c | 422 ++++++++++++++++++++++++++++++++++++++-
  include/soc/tegra/thermal.h      |  18 ++
- 2 files changed, 439 insertions(+), 2 deletions(-)
+ 2 files changed, 438 insertions(+), 2 deletions(-)
 
 diff --git a/drivers/thermal/tegra/soctherm.c b/drivers/thermal/tegra/soctherm.c
-index fb2ba18c0beacf82db9505b0ac67d11f9621536d..871971d3b4e6d940df77c6007581a61497b08084 100644
+index fb2ba18c0bea..949e2eedb375 100644
 --- a/drivers/thermal/tegra/soctherm.c
 +++ b/drivers/thermal/tegra/soctherm.c
 @@ -34,6 +34,8 @@
@@ -103,7 +103,7 @@ index fb2ba18c0beacf82db9505b0ac67d11f9621536d..871971d3b4e6d940df77c6007581a614
  	return !ts->soc->set_cpu_therm_control ||
  	       !(soctherm_unready_groups(ts) & BIT(sg->id));
  }
-@@ -661,6 +682,95 @@ defer:
+@@ -661,6 +682,94 @@ defer:
  	return false;
  }
  
@@ -166,9 +166,8 @@ index fb2ba18c0beacf82db9505b0ac67d11f9621536d..871971d3b4e6d940df77c6007581a614
 +}
 +
 +/*
-+ * Hottest sensor outside of the G cluster. All of them have to work. Nouveau
-+ * keeps the GPU rail on while it is loaded, so a GPU sensor without a sample
-+ * is a fault. Without nouveau LP is not available.
++ * Hottest sensor outside of the G cluster. All of them have to work. The GPU
++ * sensor does not need the GPU supply, so it is no exception.
 + */
 +static int soctherm_lp_temp(struct tegra_soctherm *ts, int *out_temp)
 +{
@@ -199,7 +198,7 @@ index fb2ba18c0beacf82db9505b0ac67d11f9621536d..871971d3b4e6d940df77c6007581a614
  static int tegra_thermctl_get_temp(struct thermal_zone_device *tz, int *out_temp)
  {
  	struct tegra_thermctl_zone *zone = thermal_zone_device_priv(tz);
-@@ -672,6 +782,24 @@ static int tegra_thermctl_get_temp(struct thermal_zone_device *tz, int *out_temp
+@@ -672,6 +781,24 @@ static int tegra_thermctl_get_temp(struct thermal_zone_device *tz, int *out_temp
  	if (!soctherm_accessible(zone->ts) || zone->ts->tsensors_pending)
  		return -EAGAIN;
  
@@ -224,7 +223,7 @@ index fb2ba18c0beacf82db9505b0ac67d11f9621536d..871971d3b4e6d940df77c6007581a614
  	/* A group can lose a channel even after a successful handoff. */
  	if (zone->ts->soc->set_cpu_therm_control)
  		zone->ts->missing_samples = soctherm_unready_groups(zone->ts);
-@@ -2650,6 +2778,7 @@ static int tegra_soctherm_probe(struct platform_device *pdev)
+@@ -2650,6 +2777,7 @@ static int tegra_soctherm_probe(struct platform_device *pdev)
  	mutex_init(&tegra->thermctl_lock);
  	INIT_DELAYED_WORK(&tegra->l0_work, soctherm_l0_recheck);
  	dev_set_drvdata(&pdev->dev, tegra);
@@ -232,7 +231,7 @@ index fb2ba18c0beacf82db9505b0ac67d11f9621536d..871971d3b4e6d940df77c6007581a614
  
  	tegra->soc = soc;
  	if (soc->set_cpu_therm_pending)
-@@ -2788,6 +2917,10 @@ static int tegra_soctherm_probe(struct platform_device *pdev)
+@@ -2788,6 +2916,10 @@ static int tegra_soctherm_probe(struct platform_device *pdev)
  
  	soctherm_debug_init(pdev);
  
@@ -243,7 +242,7 @@ index fb2ba18c0beacf82db9505b0ac67d11f9621536d..871971d3b4e6d940df77c6007581a614
  	return 0;
  }
  
-@@ -3314,6 +3447,7 @@ static int soctherm_suspend(struct device *dev)
+@@ -3314,6 +3446,7 @@ static int soctherm_suspend(struct device *dev)
  {
  	struct tegra_soctherm *ts = dev_get_drvdata(dev);
  	int err, ret;
@@ -251,7 +250,7 @@ index fb2ba18c0beacf82db9505b0ac67d11f9621536d..871971d3b4e6d940df77c6007581a614
  
  	/* Do not release the CPUFreq fallback after a failed handoff. */
  	if (ts->throttle_held)
-@@ -3335,8 +3469,19 @@ static int soctherm_suspend(struct device *dev)
+@@ -3335,8 +3468,19 @@ static int soctherm_suspend(struct device *dev)
  		if (ts->edp_irq)
  			disable_irq(ts->edp_irq);
  
@@ -273,7 +272,7 @@ index fb2ba18c0beacf82db9505b0ac67d11f9621536d..871971d3b4e6d940df77c6007581a614
  	}
  
  	/* CPUs can still execute in s2idle. Leave both clocks and trips live. */
-@@ -3404,6 +3549,278 @@ static int __maybe_unused soctherm_resume(struct device *dev)
+@@ -3404,6 +3548,278 @@ static int __maybe_unused soctherm_resume(struct device *dev)
  	return 0;
  }
  
@@ -552,7 +551,7 @@ index fb2ba18c0beacf82db9505b0ac67d11f9621536d..871971d3b4e6d940df77c6007581a614
  /* CPUFreq switches to PLLP in suspend and back to DFLL in resume. */
  static bool soctherm_late_pm(struct device *dev)
  {
-@@ -3445,6 +3862,8 @@ static struct platform_driver tegra_soctherm_driver = {
+@@ -3445,6 +3861,8 @@ static struct platform_driver tegra_soctherm_driver = {
  		.name = "tegra_soctherm",
  		.pm = &tegra_soctherm_pm,
  		.of_match_table = tegra_soctherm_of_match,
@@ -563,7 +562,7 @@ index fb2ba18c0beacf82db9505b0ac67d11f9621536d..871971d3b4e6d940df77c6007581a614
  module_platform_driver(tegra_soctherm_driver);
 diff --git a/include/soc/tegra/thermal.h b/include/soc/tegra/thermal.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..d0611c36fe6435d35dde7d8ee081c04e688a54d5
+index 000000000000..d0611c36fe64
 --- /dev/null
 +++ b/include/soc/tegra/thermal.h
 @@ -0,0 +1,18 @@
