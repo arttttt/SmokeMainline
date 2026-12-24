@@ -9,7 +9,7 @@ These results cover the [development branch](series) on the Xiaomi Mi Pad
 | --- | --- | --- |
 | Display and backlight | ✅ Working | The Sharp panel displays 1536 × 2048 at 60 Hz across both halves. Brightness is adjustable. |
 | 3D graphics · GK20A | ✅ Working | Nouveau and [SmokeMesa](https://github.com/arttttt/SmokeMesa) accelerate GNOME on Wayland and OpenGL ES apps. The GPU supply turns off in LP0. |
-| Touch · Atmel mXT1664T | ✅ Working | Gestures work on the `no_dummy` variant (firmware `1.0.AA`, user ID `0x00`). See LP0 below. |
+| Touch · Atmel mXT1664T | ✅ Working | Gestures work on the `no_dummy` variant (firmware `1.0.AA`, user ID `0x00`). Touch stopped responding once after two LP0 cycles. |
 | CPU and memory | ✅ Working | All four fast Cortex-A15 cores run. CPU and memory clocks scale with load. |
 | Voltage scaling | 🟡 Partial | The CPU and GPU supplies follow their clocks. The SoC supply, which also feeds the memory controller, stays at its boot voltage. |
 | Low-power CPU core | ✅ Working | Background work moves to the fifth core while the screen is off. Disabled by default. To enable it, write `1` to `/sys/module/cluster_tegra124/parameters/mode`. |
@@ -20,9 +20,9 @@ These results cover the [development branch](series) on the Xiaomi Mi Pad
 | USB device mode | ✅ Working | The public image uses USB for charging only. The [development image](DEBIAN.md#connect-over-usb) also provides Ethernet and SSH. |
 | Reboot | ✅ Working | Debian can restart normally or reboot into OrangeFox or fastboot. |
 | Power button and RTC alarms | ✅ Working | A short press wakes the tablet. Both the Tegra and Palmas alarms can wake it from LP0 and LP1. |
-| LP1 and suspend to idle | ✅ Working | Both resume into GNOME. The kernel selects LP1 if the warm boot image is missing at startup. |
-| Deep sleep · LP0 | 🟡 Partial | GNOME resumes from the default deep sleep mode. Wi-Fi can stay offline. Touch stopped responding once after two cycles. |
-| Wi-Fi · BCM4354 | 🟡 Partial | Scanning and data transfer work. Connecting can time out at startup or after wake. |
+| LP1 and suspend to idle | ✅ Working | The tablet enters both modes and wakes from them. The kernel selects LP1 if the warm boot image is missing at startup. |
+| Deep sleep · LP0 | ✅ Working | This is the default sleep mode. The CPU and most of the SoC lose power while memory keeps its contents. See [battery drain](#estimated-battery-drain). |
+| Wi-Fi · BCM4354 | 🟡 Partial | Scanning and data transfer work. Connecting can time out at startup. Wi-Fi can stay offline after wake. |
 | Bluetooth · BCM4354 | 🟡 Partial | GNOME detects the controller and BLE scans work. Pairing and reconnecting accessories still need testing. |
 | Charging from a computer | 🟡 Partial | The battery can drain with the screen on, even when the USB port supplies power. |
 | Audio · RT5671 and TFA9890 | ❌ Unsupported | Speakers, headphones and microphone are unavailable. |
