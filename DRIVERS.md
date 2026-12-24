@@ -11,10 +11,10 @@ These results cover the [development branch](series) on the Xiaomi Mi Pad
 | --- | --- | --- |
 | Display | ✅ Working | Full resolution at 60 Hz with adjustable brightness. |
 | 3D graphics | ✅ Working | OpenGL ES acceleration through Nouveau and SmokeMesa. |
-| Touchscreen | ✅ Working | Works on the tested Atmel variant. |
 | CPU and memory | ✅ Working | Four fast cores and an optional low-power core. |
 | Storage | ✅ Working | The internal eMMC works. microSD is untested. |
 | Sleep | ✅ Working | LP0, LP1 and suspend to idle. |
+| Touchscreen | 🟡 Partial | Tablets came with one of four touchscreens. One Atmel variant works, two are untested and Synaptics is unsupported. |
 | Wi-Fi | 🟡 Partial | Works, but can fail to connect at startup or after wake. |
 | Bluetooth | 🟡 Partial | Scanning works. Pairing is untested. |
 | Battery and charging | 🟡 Partial | Charges, but slowly from a computer. The percentage can be wrong. |
