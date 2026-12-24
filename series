@@ -244,3 +244,4 @@ patches/gk20a-runtime-pm/0004-drm-nouveau-job-references.patch
 patches/gk20a-runtime-pm/0005-drm-nouveau-tiled-mmap.patch
 patches/gk20a-runtime-pm/0006-drm-nouveau-gk20a-runtime-pm.patch
 patches/gk20a-runtime-pm/0007-drm-nouveau-gk20a-bypass-divider.patch
+patches/gk20a-runtime-pm/0008-drm-nouveau-gk20a-pll-iddq.patch
