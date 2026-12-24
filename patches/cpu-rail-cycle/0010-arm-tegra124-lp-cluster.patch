@@ -6,9 +6,10 @@ some background work. Tegra124 has a fifth, slow CPU for that on the rail
 of the SoC core.
 
 Add a thread that moves Linux there while the screen is dark and there is
-little to do, and switches the rail of the G cluster off. A frequency
-request, system sleep, load, heat or a lit screen bring G back. If that
-fails, restart, since G must not run from a rail or a clock in doubt.
+little to do, and switches the rail of the G cluster off. It returns to G
+for a load that lasts 1.5 seconds. A frequency request, system sleep, heat or
+a lit screen bring G back at once. If that fails, restart, since G must not
+run from a rail or a clock in doubt.
 
 It is off by default, set cluster_tegra124.mode=1 to use it.
 
@@ -17,13 +18,13 @@ Assisted-by: LLM
  arch/arm/configs/mocha_defconfig       |   2 +
  arch/arm/mach-tegra/Kconfig            |  11 +
  arch/arm/mach-tegra/Makefile           |   1 +
- arch/arm/mach-tegra/cluster-tegra124.c | 602 +++++++++++++++++++++++++++++++++
+ arch/arm/mach-tegra/cluster-tegra124.c | 610 +++++++++++++++++++++++++++++++++
  arch/arm/mach-tegra/pm.c               | 122 +++++++
  arch/arm/mach-tegra/pm.h               |   2 +
- 6 files changed, 740 insertions(+)
+ 6 files changed, 748 insertions(+)
 
 diff --git a/arch/arm/configs/mocha_defconfig b/arch/arm/configs/mocha_defconfig
-index f5320f5..6988731 100644
+index f5320f571db0..69887310fe5b 100644
 --- a/arch/arm/configs/mocha_defconfig
 +++ b/arch/arm/configs/mocha_defconfig
 @@ -17,6 +17,8 @@ CONFIG_EXPERT=y
@@ -36,7 +37,7 @@ index f5320f5..6988731 100644
  CONFIG_ARM_ERRATA_798181=y
  CONFIG_SMP=y
 diff --git a/arch/arm/mach-tegra/Kconfig b/arch/arm/mach-tegra/Kconfig
-index 4bf8f40..7003dcb 100644
+index 4bf8f40bceb8..7003dcbf30fc 100644
 --- a/arch/arm/mach-tegra/Kconfig
 +++ b/arch/arm/mach-tegra/Kconfig
 @@ -26,3 +26,14 @@ config TEGRA124_CRAIL_OFF
@@ -55,7 +56,7 @@ index 4bf8f40..7003dcb 100644
 +	  the screen is dark and there is little to do. It has to be enabled
 +	  with cluster_tegra124.mode=1 as well. Needs TLK firmware.
 diff --git a/arch/arm/mach-tegra/Makefile b/arch/arm/mach-tegra/Makefile
-index 05ef3e2..e165be9 100644
+index 05ef3e2b0f26..e165be91ca74 100644
 --- a/arch/arm/mach-tegra/Makefile
 +++ b/arch/arm/mach-tegra/Makefile
 @@ -17,6 +17,7 @@ obj-$(CONFIG_ARCH_TEGRA_114_SOC)	+= pm-tegra30.o
@@ -68,10 +69,10 @@ index 05ef3e2..e165be9 100644
  obj-$(CONFIG_PM_SLEEP)			+= wb0.o
 diff --git a/arch/arm/mach-tegra/cluster-tegra124.c b/arch/arm/mach-tegra/cluster-tegra124.c
 new file mode 100644
-index 0000000..f684ab1
+index 000000000000..1391474346b4
 --- /dev/null
 +++ b/arch/arm/mach-tegra/cluster-tegra124.c
-@@ -0,0 +1,602 @@
+@@ -0,0 +1,610 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Run Linux from the LP CPU while there is little to do, with the rail of the
@@ -113,17 +114,18 @@ index 0000000..f684ab1
 +#include "crail-tegra124.h"
 +#include "pm.h"
 +
-+#define LP_KHZ			102000
++#define LP_KHZ			408000
 +#define LP_GPU_MAX_KHZ		708000	/* the LP temperature limits assume it */
 +
 +/*
 + * The G frequency changes too often to turn its busy time into kHz, so entry
-+ * looks at the time alone: 5% of one CPU. LP runs at a fixed rate.
++ * looks at the time alone: 10% of one CPU. LP stays at one rate. Nobody waits
++ * for work that is done in the dark, so only a long load is worth a return to G.
 + */
-+#define LP_ENTER_BUSY_MS	50	/* per second, all CPUs together */
-+#define LP_LEAVE_LOAD		60000	/* kHz */
-+#define LP_ENTER_WINDOWS	10
-+#define LP_LEAVE_WINDOWS	2
++#define LP_ENTER_BUSY_MS	100	/* per second, all CPUs together */
++#define LP_LEAVE_LOAD		240000	/* kHz */
++#define LP_ENTER_WINDOWS	5
++#define LP_LEAVE_WINDOWS	10
 +
 +#define LP_G_POLL		HZ
 +#define LP_POLL			msecs_to_jiffies(150)	/* TEGRA124_LP_CHECK_MS */
@@ -291,6 +293,9 @@ index 0000000..f684ab1
 +	unsigned int busy = 0;
 +	int err;
 +
++	err = tegra124_cclk_lp_fast(true);
++	if (err)
++		goto slow;
 +	lp_load(LP_KHZ);
 +	for (;;) {
 +		err = tegra124_soctherm_lp_check();
@@ -308,6 +313,10 @@ index 0000000..f684ab1
 +	}
 +	if (!lp_must_stop(NULL))
 +		WRITE_ONCE(lp_stats.asked, ktime_get());
++slow:
++	/* G can only take over on the common clock. */
++	if (tegra124_cclk_lp_fast(false))
++		lp_fatal("LP clock", -EIO);
 +
 +	return err;
 +}
@@ -675,7 +684,7 @@ index 0000000..f684ab1
 +}
 +late_initcall(tegra124_lp_init);
 diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
-index 57bf9df..535ce41 100644
+index 57bf9dffec8c..535ce4159df2 100644
 --- a/arch/arm/mach-tegra/pm.c
 +++ b/arch/arm/mach-tegra/pm.c
 @@ -29,6 +29,7 @@
@@ -822,7 +831,7 @@ index 57bf9df..535ce41 100644
  static struct cpuidle_driver *c0nc_driver;
  static cpumask_t c0nc_peers;
 diff --git a/arch/arm/mach-tegra/pm.h b/arch/arm/mach-tegra/pm.h
-index df9ba8c..eab4714 100644
+index df9ba8caa0a5..eab471420e5f 100644
 --- a/arch/arm/mach-tegra/pm.h
 +++ b/arch/arm/mach-tegra/pm.h
 @@ -34,4 +34,6 @@ void tegra30_sleep_core_init(void);

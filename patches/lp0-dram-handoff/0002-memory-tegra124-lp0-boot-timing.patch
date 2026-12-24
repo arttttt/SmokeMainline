@@ -1,8 +1,7 @@
 From 847dead3ca208a597589643ed96be7db226f0ad3 Mon Sep 17 00:00:00 2001
 From: arttttt <artem-bambalov@yandex.ru>
 Date: Thu, 17 Dec 2026 03:01:37 +0200
-Subject: [PATCH] memory: tegra124: Match the warm boot timing before quiescing
- EMC
+Subject: [PATCH] memory: tegra124: Match the warm boot timing before quiescing EMC
 
 Record the clock handed to the driver before the first OPP request.
 Use the normal request aggregator while regulators are available. Let
@@ -10,8 +9,9 @@ the final CPU reject a changed source, divider, rank or DRAM command
 instead of adjusting a running memory clock with interrupts masked.
 
 Use a separate suspend request to release only our own constraint,
-including on the abort path. No assumption about a board frequency
-is needed.
+including on the abort path. If that release failed, submit the request
+again in the same slot on the next attempt and check the resulting clock
+and DRAM state. No assumption about a board frequency is needed.
 
 On return, check the selected clock and effective PMC dividers. WB0
 can leave unused CAR PLLM dividers at reset and re-enable dynamic
@@ -21,12 +21,12 @@ geometry and burst timings before restoring MC and SMMU state.
 Assisted-by: LLM
 ---
  drivers/memory/tegra/tegra-emc-common.h |   2 +
- drivers/memory/tegra/tegra124-emc.c     | 135 +++++++++++++++++++++++-
+ drivers/memory/tegra/tegra124-emc.c     | 138 +++++++++++++++++++++++++++++++-
  include/soc/tegra/mc.h                  |   2 +
- 3 files changed, 137 insertions(+), 2 deletions(-)
+ 3 files changed, 140 insertions(+), 2 deletions(-)
 
 diff --git a/drivers/memory/tegra/tegra-emc-common.h b/drivers/memory/tegra/tegra-emc-common.h
-index 157e27024342bfa4c2a97b523310bb0b8f628d7f..9b8add05e7c4da1fecec06aa7059583754522212 100644
+index 157e27024342..9b8add05e7c4 100644
 --- a/drivers/memory/tegra/tegra-emc-common.h
 +++ b/drivers/memory/tegra/tegra-emc-common.h
 @@ -11,12 +11,14 @@
@@ -45,10 +45,10 @@ index 157e27024342bfa4c2a97b523310bb0b8f628d7f..9b8add05e7c4da1fecec06aa70595837
  };
  
 diff --git a/drivers/memory/tegra/tegra124-emc.c b/drivers/memory/tegra/tegra124-emc.c
-index b1c60b6dba0e045fb5f2b960b0fde18a27414fa2..8f23f3cafb55885b5a2d3c6b39ca3f79b869f98d 100644
+index 2519fa1153e1..25d25a8b2844 100644
 --- a/drivers/memory/tegra/tegra124-emc.c
 +++ b/drivers/memory/tegra/tegra124-emc.c
-@@ -26,6 +26,7 @@
+@@ -28,6 +28,7 @@
  
  #include <soc/tegra/fuse.h>
  #include <soc/tegra/mc.h>
@@ -56,7 +56,7 @@ index b1c60b6dba0e045fb5f2b960b0fde18a27414fa2..8f23f3cafb55885b5a2d3c6b39ca3f79
  
  #include "mc.h"
  #include "tegra-emc-common.h"
-@@ -507,9 +508,93 @@ struct tegra_emc {
+@@ -517,9 +518,96 @@ struct tegra_emc {
   * driver. The platform serializes these operations on the last CPU.
   */
  static struct tegra_emc *lp0_emc;
@@ -125,9 +125,12 @@ index b1c60b6dba0e045fb5f2b960b0fde18a27414fa2..8f23f3cafb55885b5a2d3c6b39ca3f79
 +
 +	if (!emc || !lp0_boot.timing)
 +		return -ENODEV;
-+	if (lp0_boot.held)
-+		return -EBUSY;
 +
++	/*
++	 * A failed .end leaves our request in the suspend slot. Submit
++	 * it again against the current limits and recheck the boot timing
++	 * even if the previous request is still in effect.
++	 */
 +	err = tegra_emc_set_min_rate(&emc->reqs, lp0_boot.rate, TEGRA_EMC_RATE_SUSPEND);
 +	if (err)
 +		return err;
@@ -150,7 +153,7 @@ index b1c60b6dba0e045fb5f2b960b0fde18a27414fa2..8f23f3cafb55885b5a2d3c6b39ca3f79
  	u32 cfg, cfg2;
  	bool valid;
  } emc_context;
-@@ -571,11 +656,21 @@ int tegra124_emc_save_context(void)
+@@ -581,11 +669,21 @@ int tegra124_emc_save_context(void)
  	if (err)
  		return err;
  
@@ -172,7 +175,7 @@ index b1c60b6dba0e045fb5f2b960b0fde18a27414fa2..8f23f3cafb55885b5a2d3c6b39ca3f79
  	emc_context.cfg = readl(emc->regs + EMC_CFG);
  	err = tegra124_emc_set_dsr(emc, 0);
  	if (err)
-@@ -620,10 +715,36 @@ static int tegra124_emc_validate_context(struct tegra_emc *emc)
+@@ -630,10 +728,36 @@ static int tegra124_emc_validate_context(struct tegra_emc *emc)
  	if (err)
  		return err;
  
@@ -211,7 +214,7 @@ index b1c60b6dba0e045fb5f2b960b0fde18a27414fa2..8f23f3cafb55885b5a2d3c6b39ca3f79
  	err = tegra124_emc_check_state(emc);
  	if (err)
  		return err;
-@@ -1555,6 +1676,16 @@ static int tegra124_emc_probe(struct platform_device *pdev)
+@@ -1796,6 +1920,16 @@ static int tegra124_emc_probe(struct platform_device *pdev)
  		return dev_err_probe(&pdev->dev, PTR_ERR(emc->clk),
  				     "failed to get EMC clock\n");
  
@@ -229,7 +232,7 @@ index b1c60b6dba0e045fb5f2b960b0fde18a27414fa2..8f23f3cafb55885b5a2d3c6b39ca3f79
  	if (err)
  		return err;
 diff --git a/include/soc/tegra/mc.h b/include/soc/tegra/mc.h
-index e30a9efc280d77d0ec9743c0cba3ed1e570ea8fc..ba7384c8fe273cbc1799dfe54da67894884bb328 100644
+index e30a9efc280d..ba7384c8fe27 100644
 --- a/include/soc/tegra/mc.h
 +++ b/include/soc/tegra/mc.h
 @@ -121,6 +121,8 @@ static inline void tegra_smmu_remove(struct tegra_smmu *smmu)

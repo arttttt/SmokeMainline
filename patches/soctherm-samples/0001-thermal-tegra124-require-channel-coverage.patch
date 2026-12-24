@@ -8,22 +8,38 @@ the power state of the GPU.
 
 While the CPU skipper is held, wait for both raw and translated
 samples on every channel within the existing startup timeout.
-Reject overflow and software override. Check the samples again
-after verifying the restored registers and before releasing the
-CPU. Fail through the existing PLLP fallback if coverage is lost.
+Reject overflow, software override and a stopped or disabled converter.
+Check the samples again after verifying the restored registers and before
+releasing the CPU. If the wait timed out, accept samples that arrived
+during that check, but do not wait any longer. Fail through the existing
+PLLP fallback if coverage is lost.
+
+After LP1 and a platform suspend test all valid bits and raw codes can
+still be those from before suspend. Snapshot the four CPU captures at the
+end of sensor setup and require two valid reads that differ from it. If
+some channels were valid from the start, one of these has to change. A
+cold channel becoming valid must not hide a stopped set of retained ones.
+In a fully cold bank the first valid sample is enough. Identical
+temperatures are fine, and individual channels need not change.
+
+Give retained readings the usual 1 ms settling margin inside the
+existing 10 ms timeout. Two LP0 cycles acquired all channels in
+510 and 516 us. These observations are not a silicon timing bound.
+Keep the progress check active on recovery so that plain VALID does
+not reopen the CPU window after a timeout.
 
 Keep the probe policy and the retained suspend-to-idle path intact.
-Valid flags alone cannot establish the age of a retained sample.
 
 Assisted-by: LLM
 ---
+ drivers/thermal/tegra/soctherm.c | 149 +++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 144 insertions(+), 5 deletions(-)
+
 diff --git a/drivers/thermal/tegra/soctherm.c b/drivers/thermal/tegra/soctherm.c
-index 8b8aa2a..6c84cfa 100644
+index f536ec7b242f..79b441cc594f 100644
 --- a/drivers/thermal/tegra/soctherm.c
 +++ b/drivers/thermal/tegra/soctherm.c
-@@ -60,10 +60,13 @@
- /*
-  * SENSOR_CONFIG2 is defined in soctherm.h
+@@ -62,6 +62,9 @@
   * because, it will be used by tegra_soctherm_fuse.c
   */
  
@@ -33,11 +49,18 @@ index 8b8aa2a..6c84cfa 100644
  #define SENSOR_STATUS0				0xc
  #define SENSOR_STATUS0_VALID_MASK		BIT(31)
  #define SENSOR_STATUS0_CAPTURE_MASK		0xffff
+@@ -349,6 +352,10 @@ struct tegra_soctherm {
+ 	bool tsensors_pending;
+ 	u32 missing_samples;
+ 	bool throttle_held;
++	/* CPU captures at restart, also used during partial recovery. */
++	u32 cpu_capture[4];
++	bool cpu_capture_pending;
++	ktime_t cpu_capture_after;
+ 	/* Groups with a hardware cooling device at initial setup. */
+ 	u32 bound_hot;
  
- #define SENSOR_STATUS1				0x10
-@@ -454,16 +457,44 @@ static int translate_temp(u16 val)
- 		t *= -1;
- 
+@@ -457,12 +464,79 @@ static int translate_temp(u16 val)
  	return t;
  }
  
@@ -48,19 +71,58 @@ index 8b8aa2a..6c84cfa 100644
 + */
 +static u32 soctherm_unready_groups(struct tegra_soctherm *ts)
 +{
++	bool check_cpu = ts->cpu_capture_pending &&
++			 !ktime_before(ktime_get(), ts->cpu_capture_after);
++	bool changed = false, retained = false, newly_valid = false;
++	unsigned int i, cpu = 0;
 +	u32 missing = 0;
-+	unsigned int i;
 +
 +	for (i = 0; i < ts->soc->num_tsensors; i++) {
 +		const struct tegra_tsensor *sensor = &ts->soc->tsensors[i];
 +		void __iomem *base = ts->regs + sensor->base;
++		u32 raw = readl(base + SENSOR_STATUS0);
 +
-+		if (!(readl(base + SENSOR_STATUS0) & SENSOR_STATUS0_VALID_MASK) ||
++		if (check_cpu && sensor->group->id == TEGRA124_SOCTHERM_SENSOR_CPU &&
++		    cpu < ARRAY_SIZE(ts->cpu_capture)) {
++			u32 mask = SENSOR_STATUS0_VALID_MASK | SENSOR_STATUS0_CAPTURE_MASK;
++			u32 before = ts->cpu_capture[cpu++];
++
++			if (before & SENSOR_STATUS0_VALID_MASK)
++				retained = true;
++			if ((raw & mask) != before) {
++				u32 next = readl(base + SENSOR_STATUS0);
++
++				if ((next & SENSOR_STATUS0_VALID_MASK) && (next & mask) != before) {
++					if (before & SENSOR_STATUS0_VALID_MASK)
++						changed = true;
++					else
++						newly_valid = true;
++				}
++			}
++		}
++
++		if (!(raw & SENSOR_STATUS0_VALID_MASK) ||
 +		    !(readl(base + SENSOR_STATUS1) & SENSOR_STATUS1_TEMP_VALID_MASK) ||
-+		    (readl(base + SENSOR_CONFIG0) & (SENSOR_CONFIG0_CPTR_OVER |
++		    !(readl(base + SENSOR_CONFIG1) & SENSOR_CONFIG1_TEMP_ENABLE) ||
++		    (readl(base + SENSOR_CONFIG0) & (SENSOR_CONFIG0_STOP |
++						    SENSOR_CONFIG0_CPTR_OVER |
 +						    SENSOR_CONFIG0_OVER |
 +						    SENSOR_CONFIG0_TCALC_OVER)))
 +			missing |= BIT(sensor->group->id);
++	}
++
++	/* A software temperature cannot qualify a hardware conversion. */
++	if (readl(ts->regs + SENSOR_TEMP_SW_OVERRIDE) & SENSOR_TEMP_SW_OVERRIDE_EN)
++		return GENMASK(TEGRA124_SOCTHERM_SENSOR_NUM - 1, 0);
++
++	/* Keep an unconfirmed CPU group unavailable on the retry path too. */
++	if (ts->cpu_capture_pending) {
++		/* A newly live sibling cannot qualify a retained CPU bank. */
++		if ((retained ? changed : newly_valid) &&
++		    !(missing & BIT(TEGRA124_SOCTHERM_SENSOR_CPU)))
++			ts->cpu_capture_pending = false;
++		else
++			missing |= BIT(TEGRA124_SOCTHERM_SENSOR_CPU);
 +	}
 +
 +	return missing;
@@ -79,13 +141,65 @@ index 8b8aa2a..6c84cfa 100644
  	for (i = 0; i < ts->soc->num_tsensors; i++) {
  		const struct tegra_tsensor *sensor = &ts->soc->tsensors[i];
  
- 		if (readl(ts->regs + sensor->base + SENSOR_STATUS1) &
- 		    SENSOR_STATUS1_TEMP_VALID_MASK)
-@@ -2712,11 +2743,12 @@ static bool soctherm_verify_restore(struct device *dev)
+@@ -2247,12 +2321,55 @@ static void soctherm_enable_tsensors(struct tegra_soctherm *ts)
+ 		enable_tsensor(ts, i);
+ }
  
- 		if (!soctherm_verify_hot(dev, sg, tz, &checked))
++/*
++ * LP1 and cancelled suspend can retain all VALID bits. Snapshot the
++ * four Tegra124 CPU captures after the last enable. A change in one
++ * raw code shows progress, not a common timestamp for every channel.
++ * A newly valid capture suffices only for a fully cold CPU bank.
++ */
++static void soctherm_capture_baseline(struct tegra_soctherm *ts)
++{
++	unsigned int i, cpu = 0;
++	bool retained = false;
++
++	for (i = 0; i < ts->soc->num_tsensors; i++) {
++		const struct tegra_tsensor *sensor = &ts->soc->tsensors[i];
++		void __iomem *base = ts->regs + sensor->base;
++		u32 raw = readl(base + SENSOR_STATUS0);
++		u32 again = readl(base + SENSOR_STATUS0);
++
++		if (((raw | again) & SENSOR_STATUS0_VALID_MASK) ||
++		    (readl(base + SENSOR_STATUS1) & SENSOR_STATUS1_TEMP_VALID_MASK) ||
++		    (readl(base + SENSOR_STATUS1) & SENSOR_STATUS1_TEMP_VALID_MASK))
++			retained = true;
++		if (sensor->group->id == TEGRA124_SOCTHERM_SENSOR_CPU &&
++		    cpu < ARRAY_SIZE(ts->cpu_capture)) {
++			u32 mask = SENSOR_STATUS0_VALID_MASK | SENSOR_STATUS0_CAPTURE_MASK;
++
++			/* Resolve a torn or transient first sample before comparing. */
++			if ((raw ^ again) & mask)
++				raw = readl(base + SENSOR_STATUS0);
++			ts->cpu_capture[cpu++] = raw & mask;
++		}
++	}
++
++	/*
++	 * Retained channels need the usual startup margin too. This is
++	 * not a hardware guarantee of conversion latency. Keep the wait
++	 * inside the existing timeout and skip it on a cold bank.
++	 */
++	ts->cpu_capture_after = retained ? ktime_add_us(ktime_get(), 1000) : 0;
++	ts->cpu_capture_pending = true;
++}
++
+ static int soctherm_start_tsensors(struct tegra_soctherm *ts)
+ {
+ 	u32 missing;
+ 	int err;
+ 
+ 	soctherm_enable_tsensors(ts);
++	if (ts->throttle_held)
++		soctherm_capture_baseline(ts);
+ 
+ 	/*
+ 	 * Typically ready within 1 ms. Bound the wait and let thermal
+@@ -2840,7 +2957,8 @@ static bool soctherm_verify_restore(struct device *dev)
+ 		     !soctherm_matches(dev, OC_INTR_ENABLE, BIT(i - THROTTLE_OC1), 0)))
  			return false;
- 	}
  
 -	return soctherm_matches(dev, THERMCTL_THERMTRIP_CTL, mask, trip);
 +	return soctherm_matches(dev, THERMCTL_THERMTRIP_CTL, mask, trip) &&
@@ -93,13 +207,20 @@ index 8b8aa2a..6c84cfa 100644
  }
  
  static int soctherm_restore(struct device *dev)
- {
- 	struct platform_device *pdev = to_platform_device(dev);
-@@ -2752,17 +2784,28 @@ static int soctherm_restore(struct device *dev)
- 	}
+@@ -2879,14 +2997,35 @@ static int soctherm_restore(struct device *dev)
  
  	if (soc->defer_tsensors) {
  		err = soctherm_start_tsensors(tegra);
++		/*
++		 * A conversion can finish while the configuration is being
++		 * read back. Accept it only within this handoff, before
++		 * CPUFreq resume. Run the normal full checks again.
++		 */
++		if (err == -ETIMEDOUT && tegra->throttle_held &&
++		    soctherm_verify_restore(dev) && !soctherm_unready_groups(tegra)) {
++			tegra->missing_samples = 0;
++			err = 0;
++		}
  		if (err) {
 -			dev_err(dev, "Resume failed: TSENSOR startup failed\n");
 +			dev_err(dev, "TSENSOR not ready, group mask %#x\n",
@@ -125,5 +246,3 @@ index 8b8aa2a..6c84cfa 100644
  
  	return soctherm_release_throttle(tegra);
  }
- 
- static bool soctherm_keep_running(struct tegra_soctherm *ts)

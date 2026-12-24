@@ -10,72 +10,225 @@ them only after the hardware trips have been restored. Save each IRQ
 number after a successful request so a partial setup cannot disable
 an unrelated interrupt.
 
-Keep the driver's IRQ disable depth and clock references balanced
-across a failed resume and the next suspend. Report unavailable
-temperature samples when the clocks could not be restarted.
+A clock or reset failure can leave the block inaccessible when the
+thermal core restarts monitoring. Check both reset operations and unwind
+only acquired clock references. Keep the thermal core, sysfs and debugfs
+out under thermctl_lock until the restore has succeeded. A failed suspend
+needs its own rollback because the PM core skips the matching resume
+callback. Keep the IRQ disable depth and clock references balanced across
+a failed resume and the next suspend.
 
 Assisted-by: LLM
 ---
+ drivers/thermal/tegra/soctherm.c | 213 ++++++++++++++++++++++++++++++---------
+ 1 file changed, 164 insertions(+), 49 deletions(-)
+
 diff --git a/drivers/thermal/tegra/soctherm.c b/drivers/thermal/tegra/soctherm.c
-index 34de434..0ab21cf 100644
+index 34de43497645..f018d2ff7df1 100644
 --- a/drivers/thermal/tegra/soctherm.c
 +++ b/drivers/thermal/tegra/soctherm.c
-@@ -338,6 +338,8 @@ struct tegra_soctherm {
+@@ -338,6 +338,9 @@ struct tegra_soctherm {
  
  	int thermal_irq;
  	int edp_irq;
++	/* Keep callbacks out until the entire restore has succeeded. */
 +	bool irqs_suspended;
 +	bool clocks_enabled;
  
  	u32 *calib;
  	struct thermal_zone_device **thermctl_tzs;
-@@ -437,6 +439,11 @@ static int tegra_thermctl_get_temp(struct thermal_zone_device *tz, int *out_temp
+@@ -432,11 +435,23 @@ static int translate_temp(u16 val)
+ 	return t;
+ }
+ 
++static bool soctherm_accessible(struct tegra_soctherm *ts)
++{
++	lockdep_assert_held(&ts->thermctl_lock);
++
++	return !ts->irqs_suspended && ts->clocks_enabled;
++}
++
+ static int tegra_thermctl_get_temp(struct thermal_zone_device *tz, int *out_temp)
+ {
  	struct tegra_thermctl_zone *zone = thermal_zone_device_priv(tz);
  	u32 val;
  
 +	/* Thermal polling resumes even if the device failed to resume. */
 +	guard(mutex)(&zone->ts->thermctl_lock);
-+	if (!zone->ts->clocks_enabled)
++	if (!soctherm_accessible(zone->ts))
 +		return -EAGAIN;
 +
  	val = readl(zone->reg);
  	val = REG_GET_MASK(val, zone->sg->sensor_temp_mask);
  	*out_temp = translate_temp(val);
-@@ -687,6 +694,9 @@ static int tegra_thermctl_set_trips(struct thermal_zone_device *tz, int lo, int
+@@ -610,11 +625,15 @@ static int tegra_thermctl_set_trip_temp(struct thermal_zone_device *tz,
+ 		 * doesn't need to program critical type trip to HW,
+ 		 * if not, program critical trip to HW.
+ 		 */
+-		if (min_low_temp == tsensor_group_thermtrip_get(ts, sg->id))
+-			return thermtrip_program(dev, sg, temp);
+-		else
++		if (min_low_temp != tsensor_group_thermtrip_get(ts, sg->id))
+ 			return 0;
+ 
++		guard(mutex)(&ts->thermctl_lock);
++		if (!soctherm_accessible(ts))
++			return -EAGAIN;
++
++		return thermtrip_program(dev, sg, temp);
++
+ 	} else if (trip->type == THERMAL_TRIP_HOT) {
+ 		int i;
+ 
+@@ -631,6 +650,10 @@ static int tegra_thermctl_set_trip_temp(struct thermal_zone_device *tz,
+ 			else
+ 				continue;
+ 
++			guard(mutex)(&ts->thermctl_lock);
++			if (!soctherm_accessible(ts))
++				return -EAGAIN;
++
+ 			return throttrip_program(dev, sg, stc, temp);
+ 		}
+ 	}
+@@ -687,6 +710,9 @@ static int tegra_thermctl_set_trips(struct thermal_zone_device *tz, int lo, int
  	dev_dbg(zone->dev, "%s hi:%d, lo:%d\n", __func__, hi, lo);
  
  	guard(mutex)(&ts->thermctl_lock);
-+	if (!ts->clocks_enabled)
++	if (!soctherm_accessible(ts))
 +		return -EAGAIN;
 +
  	ts->l0_pending &= ~sg->thermctl_isr_mask;
  	thermal_irq_set_bits(ts, THERMCTL_INTR_DISABLE, sg->thermctl_isr_mask);
  
-@@ -1552,6 +1562,11 @@ static int soctherm_clk_enable(struct platform_device *pdev, bool enable)
+@@ -1338,6 +1364,10 @@ static int regs_show(struct seq_file *s, void *data)
+ 	u32 r, state;
+ 	int i, level;
  
- 	/* No acknowledged event or retry can survive a controller reset. */
- 	scoped_guard(mutex, &tegra->thermctl_lock) {
-+		/* Avoid a second disable after a failed clock restore. */
-+		if (tegra->clocks_enabled == enable)
-+			return 0;
++	guard(mutex)(&ts->thermctl_lock);
++	if (!soctherm_accessible(ts))
++		return -EAGAIN;
 +
-+		tegra->clocks_enabled = false;
- 		tegra->l0_pending = 0;
- 		tegra->l0_retry = 0;
- 	}
-@@ -1578,6 +1593,11 @@ static int soctherm_clk_enable(struct platform_device *pdev, bool enable)
+ 	seq_puts(s, "-----TSENSE (convert HW)-----\n");
  
- 	reset_control_deassert(tegra->reset);
+ 	for (i = 0; i < ts->soc->num_tsensors; i++) {
+@@ -1542,50 +1572,75 @@ static void soctherm_debug_init(struct platform_device *pdev)
+ static inline void soctherm_debug_init(struct platform_device *pdev) {}
+ #endif
  
-+	if (enable) {
-+		guard(mutex)(&tegra->thermctl_lock);
-+		tegra->clocks_enabled = true;
-+	}
-+
+-static int soctherm_clk_enable(struct platform_device *pdev, bool enable)
++static int soctherm_enable_clocks(struct tegra_soctherm *ts)
+ {
+-	struct tegra_soctherm *tegra = platform_get_drvdata(pdev);
+ 	int err;
+ 
+-	if (!tegra->clock_soctherm || !tegra->clock_tsensor)
+-		return -EINVAL;
++	/* A failed suspend may have left both references in place. */
++	if (ts->clocks_enabled)
++		return reset_control_deassert(ts->reset);
+ 
+-	/* No acknowledged event or retry can survive a controller reset. */
+-	scoped_guard(mutex, &tegra->thermctl_lock) {
+-		tegra->l0_pending = 0;
+-		tegra->l0_retry = 0;
+-	}
+-
+-	reset_control_assert(tegra->reset);
++	err = reset_control_assert(ts->reset);
++	if (err)
++		return err;
+ 
+-	if (enable) {
+-		err = clk_prepare_enable(tegra->clock_soctherm);
+-		if (err) {
+-			reset_control_deassert(tegra->reset);
+-			return err;
+-		}
++	err = clk_prepare_enable(ts->clock_soctherm);
++	if (err)
++		return err;
+ 
+-		err = clk_prepare_enable(tegra->clock_tsensor);
+-		if (err) {
+-			clk_disable_unprepare(tegra->clock_soctherm);
+-			reset_control_deassert(tegra->reset);
+-			return err;
+-		}
+-	} else {
+-		clk_disable_unprepare(tegra->clock_tsensor);
+-		clk_disable_unprepare(tegra->clock_soctherm);
+-	}
++	err = clk_prepare_enable(ts->clock_tsensor);
++	if (err)
++		goto disable_soctherm;
+ 
+-	reset_control_deassert(tegra->reset);
++	err = reset_control_deassert(ts->reset);
++	if (err)
++		goto disable_tsensor;
+ 
++	ts->clocks_enabled = true;
  	return 0;
++
++disable_tsensor:
++	clk_disable_unprepare(ts->clock_tsensor);
++disable_soctherm:
++	clk_disable_unprepare(ts->clock_soctherm);
++	return err;
++}
++
++static void soctherm_gate_clocks(struct tegra_soctherm *ts)
++{
++	clk_disable_unprepare(ts->clock_tsensor);
++	clk_disable_unprepare(ts->clock_soctherm);
++	ts->clocks_enabled = false;
++}
++
++static int soctherm_disable_clocks(struct tegra_soctherm *ts)
++{
++	int err;
++
++	if (!ts->clocks_enabled)
++		return 0;
++
++	err = reset_control_assert(ts->reset);
++	if (err)
++		return err;
++
++	soctherm_gate_clocks(ts);
++	return reset_control_deassert(ts->reset);
  }
  
-@@ -2062,7 +2082,7 @@ static void tegra_soctherm_throttle(struct device *dev)
+ static void soctherm_clk_disable(void *data)
+ {
+ 	struct platform_device *pdev = data;
++	struct tegra_soctherm *ts = platform_get_drvdata(pdev);
++	int err;
+ 
+-	soctherm_clk_enable(pdev, false);
++	/* IRQs and external users have already been removed by devres. */
++	err = soctherm_disable_clocks(ts);
++	if (err) {
++		dev_err(&pdev->dev, "Failed to reset SoCTHERM on removal: %d\n", err);
++		if (ts->clocks_enabled)
++			soctherm_gate_clocks(ts);
++	}
+ }
+ 
+ static int throt_get_cdev_max_state(struct thermal_cooling_device *cdev,
+@@ -1601,6 +1656,10 @@ static int throt_get_cdev_cur_state(struct thermal_cooling_device *cdev,
+ 	struct tegra_soctherm *ts = cdev->devdata;
+ 	u32 r;
+ 
++	guard(mutex)(&ts->thermctl_lock);
++	if (!soctherm_accessible(ts))
++		return -EAGAIN;
++
+ 	r = readl(ts->regs + THROT_STATUS);
+ 	if (REG_GET_MASK(r, THROT_STATUS_STATE_MASK))
+ 		*cur_state = 1;
+@@ -2062,7 +2121,7 @@ static void tegra_soctherm_throttle(struct device *dev)
  static int soctherm_interrupts_init(struct platform_device *pdev,
  				    struct tegra_soctherm *tegra)
  {
@@ -84,7 +237,7 @@ index 34de434..0ab21cf 100644
  
  	ret = soctherm_oc_int_init(dev_fwnode(&pdev->dev), TEGRA_SOC_OC_IRQ_MAX);
  	if (ret < 0) {
-@@ -2070,14 +2090,14 @@ static int soctherm_interrupts_init(struct platform_device *pdev,
+@@ -2070,14 +2129,14 @@ static int soctherm_interrupts_init(struct platform_device *pdev,
  		return ret;
  	}
  
@@ -103,7 +256,7 @@ index 34de434..0ab21cf 100644
  		dev_dbg(&pdev->dev, "get 'edp_irq' failed.\n");
  		return 0;
  	}
-@@ -2088,7 +2108,7 @@ static int soctherm_interrupts_init(struct platform_device *pdev,
+@@ -2088,7 +2147,7 @@ static int soctherm_interrupts_init(struct platform_device *pdev,
  	 * do not mask individual threshold sources on interrupt entry.
  	 */
  	ret = devm_request_threaded_irq(&pdev->dev,
@@ -112,7 +265,7 @@ index 34de434..0ab21cf 100644
  					NULL,
  					soctherm_thermal_isr_thread,
  					IRQF_ONESHOT,
-@@ -2096,9 +2116,10 @@ static int soctherm_interrupts_init(struct platform_device *pdev,
+@@ -2096,9 +2155,10 @@ static int soctherm_interrupts_init(struct platform_device *pdev,
  					tegra);
  	if (ret < 0)
  		return ret;
@@ -124,7 +277,7 @@ index 34de434..0ab21cf 100644
  					soctherm_edp_isr,
  					soctherm_edp_isr_thread,
  					IRQF_ONESHOT,
-@@ -2106,6 +2127,7 @@ static int soctherm_interrupts_init(struct platform_device *pdev,
+@@ -2106,6 +2166,7 @@ static int soctherm_interrupts_init(struct platform_device *pdev,
  					tegra);
  	if (ret < 0)
  		return ret;
@@ -132,56 +285,111 @@ index 34de434..0ab21cf 100644
  
  	return 0;
  }
-@@ -2319,13 +2341,40 @@ static void tegra_soctherm_remove(struct platform_device *pdev)
+@@ -2261,9 +2322,9 @@ static int tegra_soctherm_probe(struct platform_device *pdev)
+ 	if (!tegra->thermctl_tzs)
+ 		return -ENOMEM;
+ 
+-	err = soctherm_clk_enable(pdev, true);
++	err = soctherm_enable_clocks(tegra);
+ 	if (err)
+-		return err;
++		return dev_err_probe(&pdev->dev, err, "Failed to start SoCTHERM\n");
+ 
+ 	err = devm_add_action_or_reset(&pdev->dev, soctherm_clk_disable, pdev);
+ 	if (err)
+@@ -2319,26 +2380,30 @@ static void tegra_soctherm_remove(struct platform_device *pdev)
  	debugfs_remove_recursive(tegra->debugfs_dir);
  }
  
+-static int __maybe_unused soctherm_suspend(struct device *dev)
 +static void soctherm_resume_irqs(struct tegra_soctherm *tegra)
-+{
+ {
+-	struct platform_device *pdev = to_platform_device(dev);
 +	if (!tegra->irqs_suspended)
 +		return;
-+
+ 
+-	soctherm_clk_enable(pdev, false);
++	scoped_guard(mutex, &tegra->thermctl_lock)
++		tegra->irqs_suspended = false;
+ 
+-	return 0;
 +	if (tegra->edp_irq)
 +		enable_irq(tegra->edp_irq);
 +	if (tegra->thermal_irq)
 +		enable_irq(tegra->thermal_irq);
-+	tegra->irqs_suspended = false;
-+}
-+
- static int __maybe_unused soctherm_suspend(struct device *dev)
- {
--	struct platform_device *pdev = to_platform_device(dev);
-+	struct tegra_soctherm *tegra = dev_get_drvdata(dev);
-+	int err;
- 
--	soctherm_clk_enable(pdev, false);
-+	/*
-+	 * Both handlers access registers. Drain them before reset, without
-+	 * holding thermctl_lock. A failed resume already holds the IRQs.
-+	 */
-+	if (!tegra->irqs_suspended) {
-+		if (tegra->thermal_irq)
-+			disable_irq(tegra->thermal_irq);
-+		if (tegra->edp_irq)
-+			disable_irq(tegra->edp_irq);
-+		tegra->irqs_suspended = true;
-+	}
- 
--	return 0;
-+	err = soctherm_clk_enable(to_platform_device(dev), false);
-+	if (err)
-+		soctherm_resume_irqs(tegra);
-+
-+	return err;
  }
  
- static int __maybe_unused soctherm_resume(struct device *dev)
-@@ -2356,6 +2405,8 @@ static int __maybe_unused soctherm_resume(struct device *dev)
- 		}
+-static int __maybe_unused soctherm_resume(struct device *dev)
++static int soctherm_restore(struct device *dev)
+ {
+ 	struct platform_device *pdev = to_platform_device(dev);
+ 	struct tegra_soctherm *tegra = platform_get_drvdata(pdev);
+ 	struct tegra_soctherm_soc *soc = tegra->soc;
+ 	int err, i;
+ 
+-	err = soctherm_clk_enable(pdev, true);
++	err = soctherm_enable_clocks(tegra);
+ 	if (err) {
+-		dev_err(&pdev->dev,
+-			"Resume failed: enable clocks failed\n");
++		dev_err(dev, "Failed to restore SoCTHERM clocks and reset: %d\n", err);
+ 		return err;
  	}
  
-+	soctherm_resume_irqs(tegra);
-+
+@@ -2359,6 +2424,56 @@ static int __maybe_unused soctherm_resume(struct device *dev)
  	return 0;
  }
  
++static int __maybe_unused soctherm_suspend(struct device *dev)
++{
++	struct tegra_soctherm *ts = dev_get_drvdata(dev);
++	int err, ret;
++
++	if (ts->irqs_suspended) {
++		/* A previous freeze may have failed to restore the clocks. */
++		err = soctherm_restore(dev);
++		if (err)
++			return err;
++	} else {
++		/* Drain both handlers before taking thermctl_lock. */
++		if (ts->thermal_irq)
++			disable_irq(ts->thermal_irq);
++		if (ts->edp_irq)
++			disable_irq(ts->edp_irq);
++
++		guard(mutex)(&ts->thermctl_lock);
++		ts->irqs_suspended = true;
++	}
++
++	ts->l0_pending = 0;
++	ts->l0_retry = 0;
++	err = soctherm_disable_clocks(ts);
++	if (!err)
++		return 0;
++
++	dev_err(dev, "Failed to reset SoCTHERM on suspend: %d\n", err);
++	/* PM skips resume for the device that failed to suspend. */
++	ret = soctherm_restore(dev);
++	if (ret)
++		return ret;
++
++	soctherm_resume_irqs(ts);
++	return err;
++}
++
++static int __maybe_unused soctherm_resume(struct device *dev)
++{
++	struct tegra_soctherm *ts = dev_get_drvdata(dev);
++	int err;
++
++	err = soctherm_restore(dev);
++	if (err)
++		return err;
++
++	soctherm_resume_irqs(ts);
++	return 0;
++}
++
+ static SIMPLE_DEV_PM_OPS(tegra_soctherm_pm, soctherm_suspend, soctherm_resume);
+ 
+ static struct platform_driver tegra_soctherm_driver = {

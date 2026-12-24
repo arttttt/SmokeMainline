@@ -7,8 +7,19 @@ sample then stops software monitoring of the CPU and memory.
 
 Allow the thermal core to monitor complete groups after verifying
 the sensor and trip programming. Recheck group coverage on each read
-and let the core retry incomplete groups. Do not recover through
-unverified over-current configuration or after a reset failure.
+and let the core retry incomplete groups. Do this after a successful
+handoff as well, since the hottest member of a group can disappear at any
+time. Do not recover through unverified over-current configuration or
+after a reset failure.
+
+A group can also become unavailable between reading its temperature and
+installing a new window. The thermal core has already cached the requested
+bounds when set_trips() runs, so an error leaves a retry with the same
+window without a callback. Keep the requested bounds in the masked
+comparator and request a zone update outside the register lock. Recheck
+coverage when arming it and after an interrupt. A successful read can
+restore the comparator even when the bounds have not changed. Leave the
+HOT and shutdown thresholds alone.
 
 Only retry enabling global throttling with complete samples. Preserve
 the original error and the CPUFreq interlock, including on local
@@ -16,22 +27,22 @@ suspend rollback. Do not reset the monitor or retry the CPU selector.
 
 Assisted-by: LLM
 ---
+ drivers/thermal/tegra/soctherm.c | 230 ++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 200 insertions(+), 30 deletions(-)
+
 diff --git a/drivers/thermal/tegra/soctherm.c b/drivers/thermal/tegra/soctherm.c
-index 6c84cfa..85578f9 100644
+index 79b441cc594f..2717946e7494 100644
 --- a/drivers/thermal/tegra/soctherm.c
 +++ b/drivers/thermal/tegra/soctherm.c
-@@ -142,8 +142,9 @@
- #define OC_INTR_OC5_MASK			BIT(4)
+@@ -32,6 +32,7 @@
+ #include <linux/reset.h>
+ #include <linux/suspend.h>
+ #include <linux/thermal.h>
++#include <linux/workqueue.h>
  
- #define THROT_GLOBAL_CFG			0x400
- #define THROT_GLOBAL_ENB_MASK			BIT(0)
-+#define THROT_GLOBAL_PSKIP_POLICY_MASK		GENMASK(3, 1)
- 
- #define GPU_PSKIP_STATUS			0x41c
- #define CPU_PSKIP_STATUS			0x418
- #define XPU_PSKIP_STATUS_M_MASK			(0xff << 12)
-@@ -344,9 +345,9 @@ struct tegra_soctherm {
- 	void __iomem *ccroc_regs;
+ #include <dt-bindings/thermal/tegra114-soctherm.h>
+ #include <dt-bindings/thermal/tegra124-soctherm.h>
+@@ -346,7 +347,7 @@ struct tegra_soctherm {
  
  	int thermal_irq;
  	int edp_irq;
@@ -40,41 +51,231 @@ index 6c84cfa..85578f9 100644
  	bool irqs_suspended;
  	bool clocks_enabled;
  	bool tsensors_pending;
- 	u32 missing_samples;
-@@ -524,13 +525,16 @@ static int tegra_thermctl_get_temp(struct thermal_zone_device *tz, int *out_temp
- 	/* Registration can call us before all hardware trips are set. */
+@@ -371,6 +372,8 @@ struct tegra_soctherm {
+ 	/* Level zero IRQ bits, protected by thermctl_lock. */
+ 	u32 l0_retry;
+ 	u32 l0_pending;
++	u32 l0_deferred;
++	struct delayed_work l0_work;
+ };
+ 
+ struct soctherm_oc_irq_chip_data {
+@@ -558,6 +561,103 @@ static bool soctherm_accessible(struct tegra_soctherm *ts)
+ 	return !ts->irqs_suspended && ts->clocks_enabled;
+ }
+ 
++static void thermal_irq_set_bits(struct tegra_soctherm *ts, u32 reg, u32 mask)
++{
++	u32 val;
++
++	lockdep_assert_held(&ts->thermctl_lock);
++	val = readl(ts->regs + reg);
++	writel(val | mask, ts->regs + reg);
++}
++
++/*
++ * The core caches the requested window before calling set_trips(). A
++ * failed set_trips() alone neither invalidates it nor starts polling.
++ * After a failed handoff keep that window in the disabled comparator,
++ * even when a group loses coverage after a successful get_temp().
++ */
++static void soctherm_l0_recheck(struct work_struct *work)
++{
++	struct tegra_soctherm *ts = container_of(to_delayed_work(work),
++						struct tegra_soctherm, l0_work);
++	unsigned int i;
++	u32 deferred;
++
++	scoped_guard(mutex, &ts->thermctl_lock)
++		deferred = ts->l0_deferred;
++
++	/* get_temp() returning -EAGAIN takes over subsequent retries. */
++	for (i = 0; i < ts->soc->num_ttgs; i++) {
++		const struct tegra_tsensor_group *sg = ts->soc->ttgs[i];
++
++		if (deferred & sg->thermctl_isr_mask)
++			thermal_zone_device_update(ts->thermctl_tzs[sg->id],
++						   THERMAL_EVENT_UNSPECIFIED);
++	}
++}
++
++static void soctherm_defer_l0(struct tegra_soctherm *ts,
++			      const struct tegra_tsensor_group *sg)
++{
++	void __iomem *ctrl = ts->regs + sg->thermctl_lvl0_offset;
++	u32 mask = sg->thermctl_isr_mask;
++
++	lockdep_assert_held(&ts->thermctl_lock);
++	thermal_irq_set_bits(ts, THERMCTL_INTR_DISABLE, mask);
++	writel(readl(ctrl) & ~THERMCTL_LVL0_CPU0_EN_MASK, ctrl);
++	ts->l0_deferred |= mask;
++	schedule_delayed_work(&ts->l0_work, THERMAL_RECHECK_DELAY);
++}
++
++static bool soctherm_l0_ready(struct tegra_soctherm *ts,
++			      const struct tegra_tsensor_group *sg)
++{
++	return !ts->soc->set_cpu_therm_control ||
++	       !(soctherm_unready_groups(ts) & BIT(sg->id));
++}
++
++static bool soctherm_arm_l0(struct tegra_soctherm *ts,
++			    const struct tegra_tsensor_group *sg, u32 window)
++{
++	void __iomem *ctrl = ts->regs + sg->thermctl_lvl0_offset;
++	u32 mask = sg->thermctl_isr_mask;
++
++	lockdep_assert_held(&ts->thermctl_lock);
++	if (!soctherm_l0_ready(ts, sg)) {
++		writel(window & ~THERMCTL_LVL0_CPU0_EN_MASK, ctrl);
++		goto defer;
++	}
++
++	/*
++	 * Both paths start with the comparator disabled. A stale event
++	 * must not spend the new window's single rearm opportunity.
++	 */
++	if (ts->soc->rearm_l0) {
++		u32 stale = readl(ts->regs + THERMCTL_INTR_STATUS) & mask;
++
++		if (stale)
++			writel(stale, ts->regs + THERMCTL_INTR_STATUS);
++		ts->l0_pending &= ~mask;
++		if (ts->l0_deferred & mask)
++			ts->l0_retry |= mask;
++	}
++
++	writel(window | THERMCTL_LVL0_CPU0_EN_MASK, ctrl);
++	if (!soctherm_l0_ready(ts, sg))
++		goto defer;
++
++	thermal_irq_set_bits(ts, THERMCTL_INTR_ENABLE, mask);
++	if (!soctherm_l0_ready(ts, sg))
++		goto defer;
++
++	ts->l0_deferred &= ~mask;
++	return true;
++
++defer:
++	soctherm_defer_l0(ts, sg);
++	return false;
++}
++
+ static int tegra_thermctl_get_temp(struct thermal_zone_device *tz, int *out_temp)
+ {
+ 	struct tegra_thermctl_zone *zone = thermal_zone_device_priv(tz);
+@@ -569,9 +669,22 @@ static int tegra_thermctl_get_temp(struct thermal_zone_device *tz, int *out_temp
  	if (!soctherm_accessible(zone->ts) || zone->ts->tsensors_pending)
  		return -EAGAIN;
  
 -	if (zone->ts->missing_samples & BIT(zone->sg->id)) {
-+	/* After a failed handoff, recheck every member on each access. */
-+	if (zone->ts->throttle_held)
++	/* A group can lose a channel even after a successful handoff. */
++	if (zone->ts->soc->set_cpu_therm_control)
 +		zone->ts->missing_samples = soctherm_unready_groups(zone->ts);
 +	else if (zone->ts->missing_samples & BIT(zone->sg->id))
  		zone->ts->missing_samples &= soctherm_missing_samples(zone->ts);
 -		if (zone->ts->missing_samples & BIT(zone->sg->id))
--			return -EAGAIN;
--	}
 +
-+	if (zone->ts->missing_samples & BIT(zone->sg->id))
++	if (zone->ts->missing_samples & BIT(zone->sg->id)) {
++		if (zone->ts->soc->set_cpu_therm_control &&
++		    (readl(zone->ts->regs + THERMCTL_INTR_ENABLE) & zone->sg->thermctl_isr_mask))
++			soctherm_defer_l0(zone->ts, zone->sg);
 +		return -EAGAIN;
++	}
++
++	if (zone->ts->l0_deferred & zone->sg->thermctl_isr_mask) {
++		val = readl(zone->ts->regs + zone->sg->thermctl_lvl0_offset);
++		if (!soctherm_arm_l0(zone->ts, zone->sg, val))
+ 			return -EAGAIN;
+ 	}
  
- 	val = readl(zone->reg);
- 	val = REG_GET_MASK(val, zone->sg->sensor_temp_mask);
- 	*out_temp = translate_temp(val);
-@@ -965,8 +969,10 @@ static void soctherm_rearm_l0(struct tegra_soctherm *ts,
+@@ -784,15 +897,6 @@ static int tegra_thermctl_set_trip_temp(struct thermal_zone_device *tz,
+ 	return 0;
+ }
  
+-static void thermal_irq_set_bits(struct tegra_soctherm *ts, u32 reg, u32 mask)
+-{
+-	u32 val;
+-
+-	lockdep_assert_held(&ts->thermctl_lock);
+-	val = readl(ts->regs + reg);
+-	writel(val | mask, ts->regs + reg);
+-}
+-
+ /*
+  * The core requests an IRQ at T <= low or T >= high. A strict comparator
+  * fires one sensor step beyond the programmed boundary. Round outwards
+@@ -836,29 +940,19 @@ static int tegra_thermctl_set_trips(struct thermal_zone_device *tz, int lo, int
+ 	if (!soctherm_accessible(ts) || ts->tsensors_pending)
+ 		return -EAGAIN;
+ 
+-	ts->l0_pending &= ~sg->thermctl_isr_mask;
+ 	thermal_irq_set_bits(ts, THERMCTL_INTR_DISABLE, sg->thermctl_isr_mask);
+ 
+ 	old = readl(ctrl);
+ 	writel(old & ~THERMCTL_LVL0_CPU0_EN_MASK, ctrl);
+-	if (ts->soc->rearm_l0) {
+-		/* Do not charge a stale event against the new window. */
+-		u32 stale = readl(ts->regs + THERMCTL_INTR_STATUS) & sg->thermctl_isr_mask;
+-
+-		if (stale)
+-			writel(stale, ts->regs + THERMCTL_INTR_STATUS);
+-	}
+-
+ 	r = REG_SET_MASK(old, sg->thermctl_lvl0_up_thresh_mask, hi);
+ 	r = REG_SET_MASK(r, sg->thermctl_lvl0_dn_thresh_mask, lo);
+ 	r |= THERMCTL_LVL0_CPU0_EN_MASK;
+-	writel(r, ctrl);
+ 
+ 	/* Different software trips can encode the same hardware window. */
+ 	if (ts->soc->rearm_l0 && old != r)
+ 		ts->l0_retry |= sg->thermctl_isr_mask;
+ 
+-	thermal_irq_set_bits(ts, THERMCTL_INTR_ENABLE, sg->thermctl_isr_mask);
++	soctherm_arm_l0(ts, sg, r);
+ 
+ 	return 0;
+ }
+@@ -1010,9 +1104,12 @@ static void soctherm_rearm_l0(struct tegra_soctherm *ts,
  	lockdep_assert_held(&ts->thermctl_lock);
  	if (!(ts->l0_pending & mask))
  		return;
-+	if (ts->throttle_held && (soctherm_unready_groups(ts) & BIT(sg->id)))
-+		return;
- 
+-
  	if ((readl(ts->regs + THERMCTL_INTR_ENABLE) & mask) != mask)
  		return;
++	if (!soctherm_l0_ready(ts, sg)) {
++		soctherm_defer_l0(ts, sg);
++		return;
++	}
  
-@@ -2748,8 +2754,68 @@ static bool soctherm_verify_restore(struct device *dev)
- 	return soctherm_matches(dev, THERMCTL_THERMTRIP_CTL, mask, trip) &&
+ 	r = readl(ctrl);
+ 	if (!(r & THERMCTL_LVL0_CPU0_EN_MASK))
+@@ -1036,6 +1133,8 @@ static void soctherm_rearm_l0(struct tegra_soctherm *ts,
+ 	ts->l0_pending &= ~mask;
+ 	ts->l0_retry &= ~mask;
+ 	writel(r, ctrl);
++	if (!soctherm_l0_ready(ts, sg))
++		soctherm_defer_l0(ts, sg);
+ }
+ 
+ /**
+@@ -2465,6 +2564,7 @@ static int tegra_soctherm_probe(struct platform_device *pdev)
+ 		return -ENOMEM;
+ 
+ 	mutex_init(&tegra->thermctl_lock);
++	INIT_DELAYED_WORK(&tegra->l0_work, soctherm_l0_recheck);
+ 	dev_set_drvdata(&pdev->dev, tegra);
+ 
+ 	tegra->soc = soc;
+@@ -2601,6 +2701,7 @@ static void tegra_soctherm_remove(struct platform_device *pdev)
+ {
+ 	struct tegra_soctherm *tegra = platform_get_drvdata(pdev);
+ 
++	disable_delayed_work_sync(&tegra->l0_work);
+ 	debugfs_remove_recursive(tegra->debugfs_dir);
+ }
+ 
+@@ -2961,6 +3062,66 @@ static bool soctherm_verify_restore(struct device *dev)
  	       soctherm_matches(dev, SENSOR_TEMP_SW_OVERRIDE, SENSOR_TEMP_SW_OVERRIDE_EN, 0);
  }
  
@@ -141,9 +342,7 @@ index 6c84cfa..85578f9 100644
  static int soctherm_restore(struct device *dev)
  {
  	struct platform_device *pdev = to_platform_device(dev);
- 	struct tegra_soctherm *tegra = platform_get_drvdata(pdev);
-@@ -2787,9 +2853,9 @@ static int soctherm_restore(struct device *dev)
- 		err = soctherm_start_tsensors(tegra);
+@@ -3010,7 +3171,7 @@ static int soctherm_restore(struct device *dev)
  		if (err) {
  			dev_err(dev, "TSENSOR not ready, group mask %#x\n",
  				tegra->missing_samples);
@@ -152,9 +351,7 @@ index 6c84cfa..85578f9 100644
  		}
  	}
  
- 	if (tegra->throttle_held) {
-@@ -2800,13 +2866,17 @@ static int soctherm_restore(struct device *dev)
- 
+@@ -3023,11 +3184,15 @@ static int soctherm_restore(struct device *dev)
  		missing = soctherm_unready_groups(tegra);
  		if (missing) {
  			dev_err(dev, "TSENSOR lost samples, group mask %#x\n", missing);
@@ -172,9 +369,7 @@ index 6c84cfa..85578f9 100644
  }
  
  static bool soctherm_keep_running(struct tegra_soctherm *ts)
- {
-@@ -2849,8 +2919,10 @@ static int soctherm_suspend(struct device *dev)
- 
+@@ -3072,6 +3237,8 @@ static int soctherm_suspend(struct device *dev)
  	err = soctherm_hold_throttle(ts);
  	if (err) {
  		ret = soctherm_release_throttle(ts);
@@ -183,9 +378,7 @@ index 6c84cfa..85578f9 100644
  	} else {
  		ts->l0_pending = 0;
  		ts->l0_retry = 0;
- 		err = soctherm_disable_clocks(ts);
-@@ -2859,13 +2931,12 @@ static int soctherm_suspend(struct device *dev)
- 
+@@ -3082,11 +3249,10 @@ static int soctherm_suspend(struct device *dev)
  		dev_err(dev, "Failed to reset SoCTHERM on suspend: %d\n", err);
  		/* PM skips resume for the device that failed to suspend. */
  		ret = soctherm_restore(dev);
@@ -199,9 +392,7 @@ index 6c84cfa..85578f9 100644
  	soctherm_resume_irqs(ts);
  	return err;
  }
- 
-@@ -2873,8 +2944,12 @@ static int __maybe_unused soctherm_resume(struct device *dev)
- {
+@@ -3096,6 +3262,10 @@ static int __maybe_unused soctherm_resume(struct device *dev)
  	struct tegra_soctherm *ts = dev_get_drvdata(dev);
  	int err;
  
@@ -212,4 +403,3 @@ index 6c84cfa..85578f9 100644
  	if (!soctherm_keep_running(ts)) {
  		err = soctherm_restore(dev);
  		if (err)
- 			return err;

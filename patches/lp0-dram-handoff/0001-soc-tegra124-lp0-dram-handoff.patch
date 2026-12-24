@@ -1,8 +1,7 @@
 From 1ef609db8885d440797db6cc0a16e688f3eab4b0 Mon Sep 17 00:00:00 2001
 From: arttttt <artem-bambalov@yandex.ru>
 Date: Thu, 17 Dec 2026 03:01:36 +0200
-Subject: [PATCH] soc: tegra: Validate the LPDDR3 profile and stage WB0 on
- Tegra124
+Subject: [PATCH] soc: tegra: Validate the LPDDR3 profile and stage WB0 on Tegra124
 
 Check rank geometry, PLLM, EMC and the LPDDR3 mode commands against
 the running controller and its boot profile. Check read permission
@@ -12,21 +11,29 @@ field comparisons before every entry and never change firmware locks.
 
 Require armed wake banks, the pad latch and separate power requests.
 Set the vector before its valid bit. Arm LP0 last and unwind state
-even on a direct return. Use the oscillator for the CPU timers.
+even on a direct return. Do not change the validated TLK sleep mode when
+the legacy DT vector is absent. TLK uses a separate WB0 handoff.
+
+Use the oscillator for the CPU power-off timer. The NVIDIA WB0 path starts
+CRAIL before Linux resumes and leaves the CPU power-good count intact, so
+time that count with the warm boot PCLK. Longer counts delayed the return
+from the same Tegra RTC alarm by 5 ms for 1020000 ticks and by 20 ms for
+4080000. This agrees with the 204 MHz PLLP_OUT2 rate after BootROM
+documented by NVIDIA. CLK_M would allow only about 29 us instead of 500 us.
+A WB0 implementation that scales the count itself would need a different
+handoff.
 
 Reference: SmokeR24.1 711a22f8ea5e, arch/arm/mach-tegra/pm.c
-
-Do not change the validated TLK sleep mode when the legacy DT vector
-is absent. TLK uses a separate WB0 handoff.
+Link: https://chromium.googlesource.com/chromiumos/third_party/coreboot/+/99aaf8d4c023da1c0dae5cd5ab2ec3b503eda50c
 
 Assisted-by: LLM
 ---
- drivers/soc/tegra/pmc.c | 209 ++++++++++++++++++++++++++++++++++++++--
- include/soc/tegra/pmc.h |  10 ++
- 2 files changed, 211 insertions(+), 8 deletions(-)
+ drivers/soc/tegra/pmc.c | 218 ++++++++++++++++++++++++++++++++++++++++++++++--
+ include/soc/tegra/pmc.h |  10 +++
+ 2 files changed, 220 insertions(+), 8 deletions(-)
 
 diff --git a/drivers/soc/tegra/pmc.c b/drivers/soc/tegra/pmc.c
-index 6b94f71e2b5c3913a4bfa646bd07644eec049f0d..d6712ac8d6ca8c6db299b652a8dc7ef7a3f383a8 100644
+index 6b94f71e2b5c..4129162c3c05 100644
 --- a/drivers/soc/tegra/pmc.c
 +++ b/drivers/soc/tegra/pmc.c
 @@ -1925,13 +1925,12 @@ static int tegra_pmc_parse_dt(struct tegra_pmc *pmc, struct device_node *np)
@@ -49,7 +56,7 @@ index 6b94f71e2b5c3913a4bfa646bd07644eec049f0d..d6712ac8d6ca8c6db299b652a8dc7ef7
  
  	pmc->invert_irq = of_property_read_bool(np, "nvidia,invert-interrupt");
  
-@@ -3538,10 +3537,204 @@ int tegra124_pmc_pad_restore(enum tegra124_pad_client client)
+@@ -3538,10 +3537,213 @@ int tegra124_pmc_pad_restore(enum tegra124_pad_client client)
  }
  EXPORT_SYMBOL_GPL(tegra124_pmc_pad_restore);
  
@@ -142,6 +149,9 @@ index 6b94f71e2b5c3913a4bfa646bd07644eec049f0d..d6712ac8d6ca8c6db299b652a8dc7ef7
 +#define T124_PMC_LP_CLUSTER		BIT(31)
 +#define T124_PMC_WARMBOOT		BIT(0)
 +
++/* BootROM leaves the Tegra124 warm boot path on PLLP_OUT2. */
++#define T124_WB0_PCLK_HZ		204000000ULL
++
 +static struct {
 +	struct tegra_pmc_suspend_state state;
 +	u32 scratch1;
@@ -228,7 +238,13 @@ index 6b94f71e2b5c3913a4bfa646bd07644eec049f0d..d6712ac8d6ca8c6db299b652a8dc7ef7
 +	    (scratch & (T124_PMC_WARMBOOT | PMC_SCRATCH0_MODE_MASK)))
 +		return -EBUSY;
 +
-+	good = DIV_ROUND_UP_ULL((u64)rate * pmc->cpu_good_time, USEC_PER_SEC);
++	/*
++	 * NVIDIA WB0 starts the G cluster without rescaling the timer
++	 * that Linux programmed. Account for the warm boot PCLK here,
++	 * before CPU0 stops. The entry clock still times power-off.
++	 */
++	good = DIV_ROUND_UP_ULL(T124_WB0_PCLK_HZ * pmc->cpu_good_time,
++				USEC_PER_SEC);
 +	off = DIV_ROUND_UP_ULL((u64)rate * pmc->cpu_off_time, USEC_PER_SEC);
 +	if (!good || !off || good > U32_MAX || off > U32_MAX)
 +		return -ERANGE;
@@ -256,7 +272,7 @@ index 6b94f71e2b5c3913a4bfa646bd07644eec049f0d..d6712ac8d6ca8c6db299b652a8dc7ef7
  
  bool tegra124_pmc_needs_tristate(void)
 diff --git a/include/soc/tegra/pmc.h b/include/soc/tegra/pmc.h
-index 1a4d0dffe683c3c86040983c70ae58a2e38ba3fe..cd3755ca1d8d29ec1f2ef0869da6fe7377a9932c 100644
+index 1a4d0dffe683..cd3755ca1d8d 100644
 --- a/include/soc/tegra/pmc.h
 +++ b/include/soc/tegra/pmc.h
 @@ -212,11 +212,21 @@ enum tegra124_pad_client {

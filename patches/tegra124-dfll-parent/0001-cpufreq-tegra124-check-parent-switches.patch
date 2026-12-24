@@ -6,15 +6,57 @@ After unregistering the child, return the CPU to PLLP before dropping
 the DFLL enable reference. Apply the same rule on probe unwind and
 resume failure, including when a previous suspend already disabled it.
 
+A matching clock parent can reflect the clock framework's cache alone.
+Check CCLKG RUN and the selected input before dropping our DFLL
+reference or accepting a switch back from PLLP. Limit this check to
+the Tegra124 sleep path where CAR supplies the thermal interlock.
+
 Assisted-by: LLM
 ---
+ drivers/clk/tegra/clk-tegra124.c   | 16 +++++++++
+ drivers/cpufreq/tegra124-cpufreq.c | 67 +++++++++++++++++++++++++++++---------
+ include/linux/clk/tegra.h          |  6 ++++
+ 3 files changed, 74 insertions(+), 15 deletions(-)
+
+diff --git a/drivers/clk/tegra/clk-tegra124.c b/drivers/clk/tegra/clk-tegra124.c
+index e6546cbe3c67..9ae956e7d765 100644
+--- a/drivers/clk/tegra/clk-tegra124.c
++++ b/drivers/clk/tegra/clk-tegra124.c
+@@ -1328,6 +1328,7 @@ int tegra124_emc_clk_snapshot(struct tegra124_emc_clk_state *state)
+ #define T124_BUS_MASK			0xbb
+ #define T124_CCLK_RUN_MASK		(GENMASK(31, 28) | GENMASK(7, 4))
+ #define T124_CCLK_PLLP			(BIT(29) | (4 << 4))
++#define T124_CCLK_DFLL			(BIT(29) | (15 << 4))
+ #define T124_RUN_CLKM			BIT(29)
+ #define T124_RUN_PLLP_OUT2		(BIT(29) | (4 << 4))
+ 
+@@ -1346,6 +1347,21 @@ int tegra124_emc_clk_snapshot(struct tegra124_emc_clk_state *state)
+ #define T124_PLLX_RAMP_ACTIVE		GENMASK(5, 4)
+ #define T124_PLLX_HW_THROTTLE		BIT(6)
+ 
++/* Confirm the running mux independently of the cached clock topology. */
++bool tegra124_cclkg_source_matches(bool dfll)
++{
++	u32 expected = dfll ? T124_CCLK_DFLL : T124_CCLK_PLLP;
++	void __iomem *reg;
++
++	if (!clk_base)
++		return false;
++
++	reg = clk_base + CCLKG_BURST_POLICY;
++	return (readl(reg) & T124_CCLK_RUN_MASK) == expected &&
++	       (readl(reg) & T124_CCLK_RUN_MASK) == expected;
++}
++EXPORT_SYMBOL_GPL(tegra124_cclkg_source_matches);
++
+ /* Device PM continues normal resume even if early resume failed. */
+ static bool cpu_therm_pending;
+ 
 diff --git a/drivers/cpufreq/tegra124-cpufreq.c b/drivers/cpufreq/tegra124-cpufreq.c
-index a794b65..d64b7f0 100644
+index 257c054681fb..345d1e73f0e0 100644
 --- a/drivers/cpufreq/tegra124-cpufreq.c
 +++ b/drivers/cpufreq/tegra124-cpufreq.c
-@@ -25,35 +25,60 @@ struct tegra124_cpufreq_priv {
- 	struct clk *cpu_clk;
- 	struct clk *pllp_clk;
+@@ -27,31 +27,63 @@ struct tegra124_cpufreq_priv {
  	struct clk *pllx_clk;
  	struct clk *dfll_clk;
  	bool thermal_failure;
@@ -29,7 +71,14 @@ index a794b65..d64b7f0 100644
 +	if (err)
 +		return err;
 +
-+	return clk_is_match(clk_get_parent(priv->cpu_clk), parent) ? 0 : -EIO;
++	if (!clk_is_match(clk_get_parent(priv->cpu_clk), parent))
++		return -EIO;
++
++	if (of_machine_is_compatible("nvidia,tegra124") &&
++	    !tegra124_cclkg_source_matches(parent == priv->dfll_clk))
++		return -EIO;
++
++	return 0;
 +}
 +
 +static int tegra124_cpu_leave_dfll(struct tegra124_cpufreq_priv *priv)
@@ -81,11 +130,7 @@ index a794b65..d64b7f0 100644
  
  	return ret;
  }
- 
- static int tegra124_cpufreq_probe(struct platform_device *pdev)
-@@ -101,10 +126,12 @@ static int tegra124_cpufreq_probe(struct platform_device *pdev)
- 		goto out_put_pllp_clk;
- 
+@@ -103,6 +135,8 @@ static int tegra124_cpufreq_probe(struct platform_device *pdev)
  	priv->cpufreq_dt_pdev = cpufreq_dt_pdev_register(&pdev->dev);
  	if (IS_ERR(priv->cpufreq_dt_pdev)) {
  		ret = PTR_ERR(priv->cpufreq_dt_pdev);
@@ -94,11 +139,7 @@ index a794b65..d64b7f0 100644
  		goto out_put_pllp_clk;
  	}
  
- 	platform_set_drvdata(pdev, priv);
- 
-@@ -133,18 +160,16 @@ static int __maybe_unused tegra124_cpufreq_suspend(struct device *dev)
- 	/*
- 	 * PLLP rate 408Mhz is below the CPU Fmax at Vmin and is safe to
+@@ -135,14 +169,12 @@ static int __maybe_unused tegra124_cpufreq_suspend(struct device *dev)
  	 * use during suspend and resume. So, switch the CPU clock source
  	 * to PLLP and disable DFLL.
  	 */
@@ -114,11 +155,7 @@ index a794b65..d64b7f0 100644
  	return 0;
  }
  
- static int __maybe_unused tegra124_cpufreq_resume(struct device *dev)
- {
-@@ -167,20 +192,22 @@ static int __maybe_unused tegra124_cpufreq_resume(struct device *dev)
- 	if (err < 0) {
- 		dev_err(dev, "failed to enable DFLL clock for CPU: %d\n", err);
+@@ -169,7 +201,8 @@ static int __maybe_unused tegra124_cpufreq_resume(struct device *dev)
  		goto disable_cpufreq;
  	}
  
@@ -128,8 +165,7 @@ index a794b65..d64b7f0 100644
  	if (err < 0) {
  		dev_err(dev, "failed to reparent to DFLL clock: %d\n", err);
  		goto disable_dfll;
- 	}
- 
+@@ -178,7 +211,8 @@ static int __maybe_unused tegra124_cpufreq_resume(struct device *dev)
  	return 0;
  
  disable_dfll:
@@ -139,11 +175,7 @@ index a794b65..d64b7f0 100644
  disable_cpufreq:
  	disable_cpufreq();
  
- 	return err;
- }
-@@ -192,10 +219,13 @@ static void tegra124_cpufreq_remove(struct platform_device *pdev)
- 	if (!IS_ERR(priv->cpufreq_dt_pdev)) {
- 		platform_device_unregister(priv->cpufreq_dt_pdev);
+@@ -194,6 +228,9 @@ static void tegra124_cpufreq_remove(struct platform_device *pdev)
  		priv->cpufreq_dt_pdev = ERR_PTR(-ENODEV);
  	}
  
@@ -153,5 +185,22 @@ index a794b65..d64b7f0 100644
  	clk_put(priv->pllp_clk);
  	clk_put(priv->pllx_clk);
  	clk_put(priv->dfll_clk);
- 	clk_put(priv->cpu_clk);
- }
+diff --git a/include/linux/clk/tegra.h b/include/linux/clk/tegra.h
+index 6635dde5a764..725d2b7e33a2 100644
+--- a/include/linux/clk/tegra.h
++++ b/include/linux/clk/tegra.h
+@@ -206,8 +206,14 @@ int tegra124_cpu_set_therm_control(bool enable);
+ void tegra124_set_cpu_therm_pending(bool pending);
+ bool tegra124_cpu_therm_held(void);
+ #if defined(CONFIG_ARCH_TEGRA_124_SOC) && defined(CONFIG_PM_SLEEP)
++bool tegra124_cclkg_source_matches(bool dfll);
+ bool tegra124_cpu_therm_control_pending(void);
+ #else
++static inline bool tegra124_cclkg_source_matches(bool dfll)
++{
++	return true;
++}
++
+ static inline bool tegra124_cpu_therm_control_pending(void)
+ {
+ 	return false;

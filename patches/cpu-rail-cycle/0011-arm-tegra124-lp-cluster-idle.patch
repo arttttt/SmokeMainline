@@ -15,27 +15,27 @@ Assisted-by: LLM
  2 files changed, 23 insertions(+), 7 deletions(-)
 
 diff --git a/arch/arm/mach-tegra/cluster-tegra124.c b/arch/arm/mach-tegra/cluster-tegra124.c
-index f684ab1..f9209e8 100644
+index 1391474346b4..b930ad381b09 100644
 --- a/arch/arm/mach-tegra/cluster-tegra124.c
 +++ b/arch/arm/mach-tegra/cluster-tegra124.c
-@@ -218,6 +218,8 @@ static int lp_stay(void)
- 	int err;
- 
+@@ -222,6 +222,8 @@ static int lp_stay(void)
+ 	if (err)
+ 		goto slow;
  	lp_load(LP_KHZ);
 +	/* Nothing but this CPU is powered now, let it go down as well. */
 +	cpu_latency_qos_update_request(&lp_idle_qos, PM_QOS_DEFAULT_VALUE);
  	for (;;) {
  		err = tegra124_soctherm_lp_check();
  		if (err || lp_must_stop(NULL))
-@@ -232,6 +234,7 @@ static int lp_stay(void)
+@@ -236,6 +238,7 @@ static int lp_stay(void)
  		if (busy == LP_LEAVE_WINDOWS || !lp_screen_off())
  			break;
  	}
 +	cpu_latency_qos_update_request(&lp_idle_qos, 0);
  	if (!lp_must_stop(NULL))
  		WRITE_ONCE(lp_stats.asked, ktime_get());
- 
-@@ -347,7 +350,7 @@ static int lp_alone(void)
+ slow:
+@@ -355,7 +358,7 @@ static int lp_alone(void)
  	err = tegra124_cpufreq_lp_hold(lp_leave, NULL);
  	if (err)
  		return err;
@@ -45,7 +45,7 @@ index f684ab1..f9209e8 100644
  	err = lp_with_clocks();
  	cpu_latency_qos_update_request(&lp_idle_qos, PM_QOS_DEFAULT_VALUE);
 diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
-index 535ce41..d3175ff 100644
+index 535ce4159df2..d3175ff21615 100644
 --- a/arch/arm/mach-tegra/pm.c
 +++ b/arch/arm/mach-tegra/pm.c
 @@ -1093,17 +1093,25 @@ extern void tegra124_tlk_c0nc_resume(void);

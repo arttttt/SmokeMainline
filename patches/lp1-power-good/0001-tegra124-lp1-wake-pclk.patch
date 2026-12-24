@@ -1,8 +1,7 @@
 From e222056e138dfbddcb528c2b6ae9de58e604a309 Mon Sep 17 00:00:00 2001
 From: arttttt <artem-bambalov@yandex.ru>
 Date: Sat, 19 Dec 2026 03:21:28 +0200
-Subject: [PATCH] ARM: tegra: Count the Tegra124 TLK LP1 power-good delay at
- wake PCLK
+Subject: [PATCH] ARM: tegra: Count the Tegra124 TLK LP1 power-good delay at wake PCLK
 
 An LP1 wake IRQ selects CLK_M while the HCLK and PCLK divisors
 survive. The old 32 kHz conversion gives the CPU rail 17 ticks for
@@ -15,21 +14,30 @@ TLK path. Pass this rate to the PMC only for the power-good timer.
 Leave the pre-wake power-off count, LP0 and LP2 unchanged. Reject
 an unavailable wake clock before changing suspend state.
 
+Leaving these counts in the PMC after a successful wake makes the next
+user inherit delays for different clocks. With a 6 MHz wake PCLK, they
+change from 510000 and 65535 to 3000 and 10. After restoring the CPU
+complex, return just the two borrowed counters before unmasking
+interrupts. Keep the successful wake state in PMC CNTRL. The abort path
+also restores the saved control bits as before. Reject a zero saved OFF
+count before touching FLOW or programming the timers, and a zero power-off
+interval before writing either counter.
+
 Jerome Berclaz identified the clock transition on Tegra30. Tegra124
 also needs the bus divisors to translate the requested interval.
 
 Link: https://lore.kernel.org/r/20261217-tegra-pmc-lp1-cpu-good-time-v2-1-c654a2177d71@proton.me
 Fixes: 9c65b8463f41 ("ARM: tegra: Use clk_m CPU on Tegra124 LP1 resume")
 ---
- arch/arm/mach-tegra/pm.c         | 23 ++++++++++++++++++-----
+ arch/arm/mach-tegra/pm.c         | 32 +++++++++++++++++++++++++++-----
  drivers/clk/tegra/clk-tegra124.c | 24 ++++++++++++++++++++++++
- drivers/soc/tegra/pmc.c          | 16 +++++++++++++---
+ drivers/soc/tegra/pmc.c          | 28 +++++++++++++++++++++++-----
  include/linux/clk/tegra.h        |  1 +
- include/soc/tegra/pmc.h          |  7 +++++--
- 5 files changed, 61 insertions(+), 10 deletions(-)
+ include/soc/tegra/pmc.h          | 13 +++++++++++--
+ 5 files changed, 86 insertions(+), 12 deletions(-)
 
 diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
-index 6056c6f31434..4b9ee8d6faf6 100644
+index 6056c6f31434..b738cb547223 100644
 --- a/arch/arm/mach-tegra/pm.c
 +++ b/arch/arm/mach-tegra/pm.c
 @@ -187,7 +187,7 @@ static int tegra_sleep_cpu(unsigned long v2p)
@@ -67,7 +75,7 @@ index 6056c6f31434..4b9ee8d6faf6 100644
  	unsigned long flags;
  	u32 csr;
  	int err;
-@@ -796,18 +798,28 @@ static int tegra_suspend_enter(suspend_state_t state)
+@@ -796,18 +798,34 @@ static int tegra_suspend_enter(suspend_state_t state)
  		return tegra124_lp0_enter();
  #endif
  
@@ -82,6 +90,12 @@ index 6056c6f31434..4b9ee8d6faf6 100644
  	local_fiq_disable();
  
  	tegra_pmc_save_suspend_state(&pmc);
++	/* Tegra K1 TRM 9.2.52 forbids restoring a zero power-off count. */
++	if (wake_pclk && !pmc.off_time) {
++		arch_local_irq_restore(flags);
++		return -EINVAL;
++	}
++
  	csr = flowctrl_read_cpu_csr(0);
 -	tegra_pm_set(mode);
 +	err = tegra_pm_set(mode, wake_pclk);
@@ -97,7 +111,7 @@ index 6056c6f31434..4b9ee8d6faf6 100644
  		break;
  	case TEGRA_SUSPEND_LP2:
  		tegra_pm_set_cpu_in_lp2();
-@@ -838,6 +850,7 @@ static int tegra_suspend_enter(suspend_state_t state)
+@@ -838,17 +856,21 @@ static int tegra_suspend_enter(suspend_state_t state)
  	}
  	restore_cpu_complex();
  
@@ -105,7 +119,13 @@ index 6056c6f31434..4b9ee8d6faf6 100644
  	if (err) {
  		/* Do not acknowledge additional write-one-to-clear events. */
  		csr &= ~(FLOW_CTRL_CSR_INTR_FLAG | FLOW_CTRL_CSR_EVENT_FLAG);
-@@ -848,7 +861,7 @@ static int tegra_suspend_enter(suspend_state_t state)
+ 		flowctrl_write_cpu_csr(0, csr);
+ 		tegra_pmc_restore_suspend_state(&pmc);
++	} else if (wake_pclk) {
++		/* The LP1 entry and wake clocks no longer time the CPU rail. */
++		tegra_pmc_restore_cpu_timers(&pmc);
+ 	}
+ 	arch_local_irq_restore(flags);
  
  	call_firmware_op(prepare_idle, TF_PM_MODE_NONE);
  
@@ -157,11 +177,28 @@ index f744c899ee0c..0838aef711c6 100644
  int tegra124_car_save_context(void)
  {
 diff --git a/drivers/soc/tegra/pmc.c b/drivers/soc/tegra/pmc.c
-index 516640905a9e..c9ea43e79871 100644
+index 2ce4d27612ba..08ebdc580fe9 100644
 --- a/drivers/soc/tegra/pmc.c
 +++ b/drivers/soc/tegra/pmc.c
-@@ -5700,7 +5700,8 @@ void tegra_pmc_restore_suspend_state(const struct tegra_pmc_suspend_state *state
- 	tegra_pmc_writel(early_pmc, state->off_time, PMC_CPUPWROFF_TIMER);
+@@ -5699,17 +5699,23 @@ void tegra_pmc_save_suspend_state(struct tegra_pmc_suspend_state *state)
+ 	state->off_time = tegra_pmc_readl(early_pmc, PMC_CPUPWROFF_TIMER);
+ }
+ 
++void tegra_pmc_restore_cpu_timers(const struct tegra_pmc_suspend_state *state)
++{
++	tegra_pmc_writel(early_pmc, state->good_time, PMC_CPUPWRGOOD_TIMER);
++	tegra_pmc_writel(early_pmc, state->off_time, PMC_CPUPWROFF_TIMER);
++}
++
+ void tegra_pmc_restore_suspend_state(const struct tegra_pmc_suspend_state *state)
+ {
+ 	u32 mask = PMC_CNTRL_SIDE_EFFECT_LP0 | PMC_CNTRL_CPU_PWRREQ_OE;
+ 	u32 value = tegra_pmc_readl(early_pmc, PMC_CNTRL);
+ 
+ 	tegra_pmc_writel(early_pmc, (value & ~mask) | (state->ctrl & mask), PMC_CNTRL);
+-	tegra_pmc_writel(early_pmc, state->good_time, PMC_CPUPWRGOOD_TIMER);
+-	tegra_pmc_writel(early_pmc, state->off_time, PMC_CPUPWROFF_TIMER);
++	tegra_pmc_restore_cpu_timers(state);
  }
  
 -void tegra_pmc_enter_suspend_mode(enum tegra_suspend_mode mode)
@@ -170,7 +207,7 @@ index 516640905a9e..c9ea43e79871 100644
  {
  	unsigned long long rate = 0;
  	u64 ticks;
-@@ -5722,8 +5723,15 @@ void tegra_pmc_enter_suspend_mode(enum tegra_suspend_mode mode)
+@@ -5731,8 +5737,18 @@ void tegra_pmc_enter_suspend_mode(enum tegra_suspend_mode mode)
  	if (WARN_ON_ONCE(rate == 0))
  		rate = 100000000;
  
@@ -178,6 +215,9 @@ index 516640905a9e..c9ea43e79871 100644
 -	do_div(ticks, USEC_PER_SEC);
 +	/* An LP1 wake IRQ can change PCLK before the power-good wait. */
 +	if (mode == TEGRA_SUSPEND_LP1 && wake_pclk) {
++		if (!early_pmc->cpu_off_time)
++			return -EINVAL;
++
 +		ticks = DIV_ROUND_UP_ULL((u64)early_pmc->cpu_good_time * wake_pclk,
 +					 USEC_PER_SEC);
 +		if (!ticks || ticks > U32_MAX)
@@ -188,7 +228,7 @@ index 516640905a9e..c9ea43e79871 100644
  	tegra_pmc_writel(early_pmc, ticks, PMC_CPUPWRGOOD_TIMER);
  
  	ticks = early_pmc->cpu_off_time * rate + USEC_PER_SEC - 1;
-@@ -5734,6 +5742,8 @@ void tegra_pmc_enter_suspend_mode(enum tegra_suspend_mode mode)
+@@ -5743,6 +5759,8 @@ void tegra_pmc_enter_suspend_mode(enum tegra_suspend_mode mode)
  	value &= ~PMC_CNTRL_SIDE_EFFECT_LP0;
  	value |= PMC_CNTRL_CPU_PWRREQ_OE;
  	tegra_pmc_writel(early_pmc, value, PMC_CNTRL);
@@ -210,10 +250,14 @@ index 2ca2b41bb4a7..a68a9b0ab444 100644
  void tegra124_car_discard_context(void);
  int tegra124_car_restore_context(void);
 diff --git a/include/soc/tegra/pmc.h b/include/soc/tegra/pmc.h
-index fdae40d8820c..5a313afd3e9b 100644
+index fdae40d8820c..173ff0d36a02 100644
 --- a/include/soc/tegra/pmc.h
 +++ b/include/soc/tegra/pmc.h
-@@ -263,7 +263,8 @@ void tegra_pmc_save_suspend_state(struct tegra_pmc_suspend_state *state);
+@@ -260,16 +260,23 @@ struct tegra_pmc_suspend_state {
+ 
+ #if defined(CONFIG_SOC_TEGRA_PMC) && defined(CONFIG_PM_SLEEP)
+ void tegra_pmc_save_suspend_state(struct tegra_pmc_suspend_state *state);
++void tegra_pmc_restore_cpu_timers(const struct tegra_pmc_suspend_state *state);
  void tegra_pmc_restore_suspend_state(const struct tegra_pmc_suspend_state *state);
  enum tegra_suspend_mode tegra_pmc_get_suspend_mode(void);
  void tegra_pmc_set_suspend_mode(enum tegra_suspend_mode mode);
@@ -223,7 +267,18 @@ index fdae40d8820c..5a313afd3e9b 100644
  #else
  static inline void
  tegra_pmc_save_suspend_state(struct tegra_pmc_suspend_state *state)
-@@ -284,8 +285,10 @@ static inline void tegra_pmc_set_suspend_mode(enum tegra_suspend_mode mode)
+ {
+ }
+ 
++static inline void
++tegra_pmc_restore_cpu_timers(const struct tegra_pmc_suspend_state *state)
++{
++}
++
+ static inline void
+ tegra_pmc_restore_suspend_state(const struct tegra_pmc_suspend_state *state)
+ {
+@@ -284,8 +291,10 @@ static inline void tegra_pmc_set_suspend_mode(enum tegra_suspend_mode mode)
  {
  }
  

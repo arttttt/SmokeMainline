@@ -18,7 +18,7 @@ Leave the startup sequence on other SoCs unchanged.
 Assisted-by: LLM
 ---
 diff --git a/drivers/thermal/tegra/soctherm.c b/drivers/thermal/tegra/soctherm.c
-index 1157dd1..13cac96 100644
+index 56799d01f8bf..5599f7125bd4 100644
 --- a/drivers/thermal/tegra/soctherm.c
 +++ b/drivers/thermal/tegra/soctherm.c
 @@ -23,6 +23,7 @@
@@ -29,8 +29,8 @@ index 1157dd1..13cac96 100644
  #include <linux/irq.h>
  #include <linux/irqdomain.h>
  #include <linux/module.h>
-@@ -342,6 +343,8 @@ struct tegra_soctherm {
- 	int edp_irq;
+@@ -344,6 +345,8 @@ struct tegra_soctherm {
+ 	/* Keep callbacks out until the entire restore has succeeded. */
  	bool irqs_suspended;
  	bool clocks_enabled;
 +	bool tsensors_pending;
@@ -38,7 +38,7 @@ index 1157dd1..13cac96 100644
  	bool throttle_held;
  
  	u32 *calib;
-@@ -404,6 +407,9 @@ static void enable_tsensor(struct tegra_soctherm *tegra, unsigned int i)
+@@ -406,6 +409,9 @@ static void enable_tsensor(struct tegra_soctherm *tegra, unsigned int i)
  	void __iomem *base = tegra->regs + sensor->base;
  	unsigned int val;
  
@@ -48,7 +48,7 @@ index 1157dd1..13cac96 100644
  	val = sensor->config->tall << SENSOR_CONFIG0_TALL_SHIFT;
  	writel(val, base + SENSOR_CONFIG0);
  
-@@ -413,7 +419,8 @@ static void enable_tsensor(struct tegra_soctherm *tegra, unsigned int i)
+@@ -415,7 +421,8 @@ static void enable_tsensor(struct tegra_soctherm *tegra, unsigned int i)
  	val |= SENSOR_CONFIG1_TEMP_ENABLE;
  	writel(val, base + SENSOR_CONFIG1);
  
@@ -58,7 +58,7 @@ index 1157dd1..13cac96 100644
  }
  
  /*
-@@ -437,6 +444,26 @@ static int translate_temp(u16 val)
+@@ -439,6 +446,26 @@ static int translate_temp(u16 val)
  	return t;
  }
  
@@ -82,16 +82,16 @@ index 1157dd1..13cac96 100644
 +	return missing;
 +}
 +
- static int tegra_thermctl_get_temp(struct thermal_zone_device *tz, int *out_temp)
+ static bool soctherm_accessible(struct tegra_soctherm *ts)
  {
- 	struct tegra_thermctl_zone *zone = thermal_zone_device_priv(tz);
-@@ -444,9 +471,16 @@ static int tegra_thermctl_get_temp(struct thermal_zone_device *tz, int *out_temp
+ 	lockdep_assert_held(&ts->thermctl_lock);
+@@ -453,9 +480,16 @@ static int tegra_thermctl_get_temp(struct thermal_zone_device *tz, int *out_temp
  
  	/* Thermal polling resumes even if the device failed to resume. */
  	guard(mutex)(&zone->ts->thermctl_lock);
--	if (!zone->ts->clocks_enabled)
+-	if (!soctherm_accessible(zone->ts))
 +	/* Registration can call us before all hardware trips are set. */
-+	if (!zone->ts->clocks_enabled || zone->ts->tsensors_pending)
++	if (!soctherm_accessible(zone->ts) || zone->ts->tsensors_pending)
  		return -EAGAIN;
  
 +	if (zone->ts->missing_samples & BIT(zone->sg->id)) {
@@ -103,24 +103,24 @@ index 1157dd1..13cac96 100644
  	val = readl(zone->reg);
  	val = REG_GET_MASK(val, zone->sg->sensor_temp_mask);
  	*out_temp = translate_temp(val);
-@@ -697,7 +731,7 @@ static int tegra_thermctl_set_trips(struct thermal_zone_device *tz, int lo, int
+@@ -714,7 +748,7 @@ static int tegra_thermctl_set_trips(struct thermal_zone_device *tz, int lo, int
  	dev_dbg(zone->dev, "%s hi:%d, lo:%d\n", __func__, hi, lo);
  
  	guard(mutex)(&ts->thermctl_lock);
--	if (!ts->clocks_enabled)
-+	if (!ts->clocks_enabled || ts->tsensors_pending)
+-	if (!soctherm_accessible(ts))
++	if (!soctherm_accessible(ts) || ts->tsensors_pending)
  		return -EAGAIN;
  
  	ts->l0_pending &= ~sg->thermctl_isr_mask;
-@@ -1598,6 +1632,7 @@ static int soctherm_clk_enable(struct platform_device *pdev, bool enable)
+@@ -1600,6 +1634,7 @@ static int soctherm_enable_clocks(struct tegra_soctherm *ts)
+ 	if (err)
+ 		goto disable_tsensor;
  
- 	if (enable) {
- 		guard(mutex)(&tegra->thermctl_lock);
-+		tegra->tsensors_pending = tegra->soc->defer_tsensors;
- 		tegra->clocks_enabled = true;
- 	}
++	ts->tsensors_pending = ts->soc->defer_tsensors;
+ 	ts->clocks_enabled = true;
+ 	return 0;
  
-@@ -2140,6 +2175,33 @@ static int soctherm_interrupts_init(struct platform_device *pdev,
+@@ -2180,6 +2215,33 @@ static int soctherm_interrupts_init(struct platform_device *pdev,
  	return 0;
  }
  
@@ -154,7 +154,7 @@ index 1157dd1..13cac96 100644
  static void soctherm_init(struct platform_device *pdev)
  {
  	struct tegra_soctherm *tegra = platform_get_drvdata(pdev);
-@@ -2147,9 +2209,8 @@ static void soctherm_init(struct platform_device *pdev)
+@@ -2187,9 +2249,8 @@ static void soctherm_init(struct platform_device *pdev)
  	int i;
  	u32 pdiv, hotspot;
  
@@ -166,7 +166,7 @@ index 1157dd1..13cac96 100644
  
  	/* program pdiv and hotspot offsets per THERM */
  	pdiv = readl(tegra->regs + SENSOR_PDIV);
-@@ -2336,6 +2397,19 @@ static int tegra_soctherm_probe(struct platform_device *pdev)
+@@ -2376,6 +2437,19 @@ static int tegra_soctherm_probe(struct platform_device *pdev)
  	}
  
  	err = soctherm_interrupts_init(pdev, tegra);
@@ -186,7 +186,7 @@ index 1157dd1..13cac96 100644
  
  	soctherm_debug_init(pdev);
  
-@@ -2502,6 +2576,14 @@ static int __maybe_unused soctherm_resume(struct device *dev)
+@@ -2617,6 +2691,14 @@ static int soctherm_restore(struct device *dev)
  		}
  	}
  
@@ -198,11 +198,11 @@ index 1157dd1..13cac96 100644
 +		}
 +	}
 +
- 	err = soctherm_release_throttle(tegra);
- 	if (err)
- 		return err;
+ 	return soctherm_release_throttle(tegra);
+ }
+ 
 diff --git a/drivers/thermal/tegra/soctherm.h b/drivers/thermal/tegra/soctherm.h
-index 1e8e0f6..e445f82 100644
+index b2b1edb0f8c0..be60c06f61de 100644
 --- a/drivers/thermal/tegra/soctherm.h
 +++ b/drivers/thermal/tegra/soctherm.h
 @@ -135,6 +135,8 @@ struct tegra_soctherm_soc {
@@ -213,9 +213,9 @@ index 1e8e0f6..e445f82 100644
 +	bool defer_tsensors;
  	/* Switch the CPU skipper between CAR and SoCTHERM at system sleep. */
  	int (*set_cpu_therm_control)(bool enable);
- 	const unsigned int bptt;
+ 	void (*set_cpu_therm_pending)(bool pending);
 diff --git a/drivers/thermal/tegra/tegra124-soctherm.c b/drivers/thermal/tegra/tegra124-soctherm.c
-index 5da6b72..898e792 100644
+index 4a8d2b978aba..544dea6d7274 100644
 --- a/drivers/thermal/tegra/tegra124-soctherm.c
 +++ b/drivers/thermal/tegra/tegra124-soctherm.c
 @@ -221,6 +221,7 @@ const struct tegra_soctherm_soc tegra124_soctherm = {
@@ -225,4 +225,4 @@ index 5da6b72..898e792 100644
 +	.defer_tsensors = true,
  #ifdef CONFIG_PM_SLEEP
  	.set_cpu_therm_control = tegra124_cpu_set_therm_control,
- #endif
+ 	.set_cpu_therm_pending = tegra124_set_cpu_therm_pending,

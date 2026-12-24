@@ -4,24 +4,31 @@ Subject: [PATCH] thermal: tegra124: Verify SoCTHERM configuration before CPU han
 A valid temperature and the global enable bit do not establish that
 the hardware trips and throttle vectors survived a restore. Check
 the programmed sensor settings, calibration, shutdown thresholds
-and bound HOT levels before switching the CPU back to SoCTHERM.
+and bound HOT levels before switching the CPU back to SoCTHERM. Read
+each field twice, as a false positive can hide a lost write. Ignore
+live status and reserved bits.
 
 Derive the expected fields from the active configuration. Account for
 the shared GPU and memory threshold and allow a higher priority
 ceiling. Remember which groups had hardware cooling at probe so a
 lost binding cannot pass as an intentionally unmapped HOT trip.
 
+Refuse the handoff if firmware left throttling or an interrupt enabled for
+an over-current source without a configuration in the device tree.
+
 On mismatch leave the CPU skipper under software control and the
 CPUFreq fallback in place. Only verify when a handoff is pending.
 
 Assisted-by: LLM
 ---
+ drivers/thermal/tegra/soctherm.c | 267 +++++++++++++++++++++++++++++++++------
+ 1 file changed, 228 insertions(+), 39 deletions(-)
+
 diff --git a/drivers/thermal/tegra/soctherm.c b/drivers/thermal/tegra/soctherm.c
-index 530b5d4..8b8aa2a 100644
+index 7ad7cf53adbc..f536ec7b242f 100644
 --- a/drivers/thermal/tegra/soctherm.c
 +++ b/drivers/thermal/tegra/soctherm.c
-@@ -40,8 +40,9 @@
- #include "soctherm.h"
+@@ -41,6 +41,7 @@
  
  #define SENSOR_CONFIG0				0
  #define SENSOR_CONFIG0_STOP			BIT(0)
@@ -29,9 +36,7 @@ index 530b5d4..8b8aa2a 100644
  #define SENSOR_CONFIG0_CPTR_OVER		BIT(2)
  #define SENSOR_CONFIG0_OVER			BIT(3)
  #define SENSOR_CONFIG0_TCALC_OVER		BIT(4)
- #define SENSOR_CONFIG0_TALL_MASK		(0xfffff << 8)
-@@ -346,8 +347,10 @@ struct tegra_soctherm {
- 	bool clocks_enabled;
+@@ -348,6 +349,8 @@ struct tegra_soctherm {
  	bool tsensors_pending;
  	u32 missing_samples;
  	bool throttle_held;
@@ -40,9 +45,7 @@ index 530b5d4..8b8aa2a 100644
  
  	u32 *calib;
  	struct thermal_zone_device **thermctl_tzs;
- 	struct tegra_soctherm_soc *soc;
-@@ -401,8 +404,20 @@ static inline u32 ccroc_readl(struct tegra_soctherm *ts, u32 reg)
- {
+@@ -403,6 +406,18 @@ static inline u32 ccroc_readl(struct tegra_soctherm *ts, u32 reg)
  	return readl(ts->ccroc_regs + reg);
  }
  
@@ -61,9 +64,7 @@ index 530b5d4..8b8aa2a 100644
  static void enable_tsensor(struct tegra_soctherm *tegra, unsigned int i)
  {
  	const struct tegra_tsensor *sensor = &tegra->soc->tsensors[i];
- 	void __iomem *base = tegra->regs + sensor->base;
-@@ -413,13 +428,9 @@ static void enable_tsensor(struct tegra_soctherm *tegra, unsigned int i)
- 
+@@ -415,11 +430,7 @@ static void enable_tsensor(struct tegra_soctherm *tegra, unsigned int i)
  	val = sensor->config->tall << SENSOR_CONFIG0_TALL_SHIFT;
  	writel(val, base + SENSOR_CONFIG0);
  
@@ -76,9 +77,7 @@ index 530b5d4..8b8aa2a 100644
  
  	if (!tegra->soc->defer_tsensors)
  		writel(tegra->calib[i], base + SENSOR_CONFIG2);
- }
-@@ -803,8 +814,38 @@ static const struct thermal_trip *get_hot_trip(struct thermal_zone_device *tz)
- 
+@@ -805,6 +816,36 @@ static const struct thermal_trip *get_hot_trip(struct thermal_zone_device *tz)
  	return trip;
  }
  
@@ -115,9 +114,7 @@ index 530b5d4..8b8aa2a 100644
  /**
   * tegra_soctherm_set_hwtrips() - set HW trip point from DT data
   * @dev: struct device * of the SOC_THERM instance
-  * @sg: pointer to the sensor group to set the thermtrip temperature for
-@@ -834,16 +875,11 @@ static int tegra_soctherm_set_hwtrips(struct device *dev,
- {
+@@ -836,14 +877,9 @@ static int tegra_soctherm_set_hwtrips(struct device *dev,
  	struct tegra_soctherm *ts = dev_get_drvdata(dev);
  	const struct thermal_trip *hot_trip;
  	struct soctherm_throt_cfg *stc;
@@ -134,9 +131,7 @@ index 530b5d4..8b8aa2a 100644
  	ret = thermtrip_program(dev, sg, temperature);
  	if (ret) {
  		dev_err(dev, "thermtrip: %s: error during enable\n", sg->name);
- 		return ret;
-@@ -858,38 +894,26 @@ static int tegra_soctherm_set_hwtrips(struct device *dev,
- 			 sg->name);
+@@ -860,36 +896,24 @@ static int tegra_soctherm_set_hwtrips(struct device *dev,
  		return 0;
  	}
  
@@ -188,10 +183,8 @@ index 530b5d4..8b8aa2a 100644
  
  	return 0;
  }
- 
-@@ -2547,8 +2571,153 @@ static int soctherm_hold_throttle(struct tegra_soctherm *ts)
- 
- 	return soctherm_throttling(ts) ? -EBUSY : 0;
+@@ -2657,6 +2681,168 @@ static int soctherm_hold_throttle(struct tegra_soctherm *ts)
+ 	return soctherm_handoff_busy(ts, false) ? -EBUSY : 0;
  }
  
 +/* Only compare fields owned by the driver, never live status or reserved bits. */
@@ -200,8 +193,15 @@ index 530b5d4..8b8aa2a 100644
 +	struct tegra_soctherm *ts = dev_get_drvdata(dev);
 +	u32 actual = readl(ts->regs + offset);
 +
-+	if (!((actual ^ expected) & mask))
-+		return true;
++	/*
++	 * Confirm only stable, programmed bits. Never qualify a failed
++	 * write from a single apparently matching observation.
++	 */
++	if (!((actual ^ expected) & mask)) {
++		actual = readl(ts->regs + offset);
++		if (!((actual ^ expected) & mask))
++			return true;
++	}
 +
 +	dev_err(dev, "restore mismatch at %#x: expected %#x, got %#x (mask %#x)\n",
 +		offset, expected & mask, actual & mask, mask);
@@ -236,11 +236,14 @@ index 530b5d4..8b8aa2a 100644
 +	    !soctherm_matches(dev, THROT_DELAY_CTRL(id), U32_MAX, 0))
 +		return false;
 +
-+	/* The priority ceiling is shared with the other vectors. */
-+	val = readl(ts->regs + THROT_PRIORITY_LOCK) & THROT_PRIORITY_LOCK_PRIORITY_MASK;
-+	if (val < cfg->priority) {
-+		dev_err(dev, "%s priority %u exceeds ceiling %u\n", cfg->name, cfg->priority, val);
-+		return false;
++	/* A higher shared ceiling is valid. Confirm the lower bound twice. */
++	for (unsigned int i = 0; i < 2; i++) {
++		val = readl(ts->regs + THROT_PRIORITY_LOCK) & THROT_PRIORITY_LOCK_PRIORITY_MASK;
++		if (val < cfg->priority) {
++			dev_err(dev, "%s priority %u exceeds ceiling %u\n",
++				cfg->name, cfg->priority, val);
++			return false;
++		}
 +	}
 +
 +	return true;
@@ -336,15 +339,20 @@ index 530b5d4..8b8aa2a 100644
 +			return false;
 +	}
 +
++	/* Do not release an inherited OC vector absent from the DT. */
++	for (i = THROTTLE_OC1; i < THROTTLE_OC5; i++)
++		if (!ts->throt_cfgs[i].init &&
++		    (!soctherm_matches(dev, ALARM_CFG(i), OC1_CFG_EN_THROTTLE_MASK, 0) ||
++		     !soctherm_matches(dev, OC_INTR_ENABLE, BIT(i - THROTTLE_OC1), 0)))
++			return false;
++
 +	return soctherm_matches(dev, THERMCTL_THERMTRIP_CTL, mask, trip);
 +}
 +
  static int soctherm_restore(struct device *dev)
  {
  	struct platform_device *pdev = to_platform_device(dev);
- 	struct tegra_soctherm *tegra = platform_get_drvdata(pdev);
-@@ -2589,8 +2758,11 @@ static int soctherm_restore(struct device *dev)
- 			return err;
+@@ -2699,6 +2885,9 @@ static int soctherm_restore(struct device *dev)
  		}
  	}
  
@@ -354,4 +362,3 @@ index 530b5d4..8b8aa2a 100644
  	return soctherm_release_throttle(tegra);
  }
  
- static bool soctherm_keep_running(struct tegra_soctherm *ts)

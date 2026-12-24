@@ -1,12 +1,16 @@
 From 5f85d82e71587ac329b8567c16fa13bf455eb632 Mon Sep 17 00:00:00 2001
 From: arttttt <artem-bambalov@yandex.ru>
 Date: Thu, 17 Dec 2026 03:01:35 +0200
-Subject: [PATCH] clk: tegra124: Restore bus clocks and peripheral parents
- after WB0
+Subject: [PATCH] clk: tegra124: Restore bus clocks and peripheral parents after WB0
 
 Keep the system on the oscillator during reconstruction of both PLLP
 divider pairs. Check the oscillator, the fixed PLLP and the supported
 muxes. Avoid changing the working memory parent and the CPU source.
+
+WB0 restores PLLP but leaves PLLP_OUT5, the GPU power clock, at its
+reset divider. Preserve the divider, override and gate bits in the
+upper half of PLLP_OUTC. Restore and verify them before resuming
+peripherals, even if the system clock policy needs no changes.
 
 Restore the DFLL inputs and clocks used by storage, USB, thermal,
 display, I2C and serial drivers using masked SET/CLR operations. Give
@@ -17,21 +21,23 @@ name lookup while interrupts are disabled.
 The caller must validate the memory context and translations first.
 The peripheral drivers still own their own power and reset sequences.
 
+Reference: Tegra K1 TRM section 5.7.258
 Reference: SmokeR24.1 711a22f8ea5e, drivers/platform/tegra/tegra12_clocks.c
+Original-commit: SmokeR24.1 75299292f42e39cfc2289ed395685bd2eff23a00
 
 Assisted-by: LLM
 ---
- drivers/clk/tegra/clk-pll.c      |  18 +-
- drivers/clk/tegra/clk-tegra124.c | 272 +++++++++++++++++++++++++++++++
+ drivers/clk/tegra/clk-pll.c      |  18 ++-
+ drivers/clk/tegra/clk-tegra124.c | 279 +++++++++++++++++++++++++++++++++++++++
  drivers/clk/tegra/clk.h          |   1 +
  include/linux/clk/tegra.h        |   3 +
- 4 files changed, 287 insertions(+), 7 deletions(-)
+ 4 files changed, 294 insertions(+), 7 deletions(-)
 
 diff --git a/drivers/clk/tegra/clk-pll.c b/drivers/clk/tegra/clk-pll.c
-index adfb74f111ef1afd0a997a34ee4ff8066a298aaf..f94aedd4fb322636cee0af1a60e9e03e7ec2e50b 100644
+index 2668c9ca2692..28d40fbf270d 100644
 --- a/drivers/clk/tegra/clk-pll.c
 +++ b/drivers/clk/tegra/clk-pll.c
-@@ -1750,20 +1750,24 @@ static void clk_plle_tegra114_disable(struct clk_hw *hw)
+@@ -1762,20 +1762,24 @@ static void clk_plle_tegra114_disable(struct clk_hw *hw)
  
  static int clk_pllu_tegra114_enable(struct clk_hw *hw)
  {
@@ -64,10 +70,10 @@ index adfb74f111ef1afd0a997a34ee4ff8066a298aaf..f94aedd4fb322636cee0af1a60e9e03e
  	if (pll->lock)
  		spin_lock_irqsave(pll->lock, flags);
 diff --git a/drivers/clk/tegra/clk-tegra124.c b/drivers/clk/tegra/clk-tegra124.c
-index caa082c9af705eaecd6d19f75c182cc9f427f20c..bf01cdb1724d239fe050042599be5733ea31ca3e 100644
+index e84536915628..049d82785547 100644
 --- a/drivers/clk/tegra/clk-tegra124.c
 +++ b/drivers/clk/tegra/clk-tegra124.c
-@@ -1300,6 +1300,278 @@ int tegra124_emc_clk_snapshot(struct tegra124_emc_clk_state *state)
+@@ -1302,6 +1302,285 @@ int tegra124_emc_clk_snapshot(struct tegra124_emc_clk_state *state)
  	return 0;
  }
  
@@ -78,6 +84,8 @@ index caa082c9af705eaecd6d19f75c182cc9f427f20c..bf01cdb1724d239fe050042599be5733
 +#define T124_OSC_CTRL			0x050
 +#define T124_PLLP_OUTA			0x0a4
 +#define T124_PLLP_OUTB			0x0a8
++#define T124_PLLP_OUTC			0x67c
++#define T124_PLLP_OUT5_MASK		(GENMASK(31, 24) | GENMASK(18, 16))
 +#define T124_SCLK_POLICY		0x028
 +#define T124_SCLK_DIV			0x02c
 +#define T124_SYS_RATE			0x030
@@ -138,7 +146,7 @@ index caa082c9af705eaecd6d19f75c182cc9f427f20c..bf01cdb1724d239fe050042599be5733
 +};
 +
 +static struct {
-+	u32 osc, pllp, outa, outb, policy, divider, bus;
++	u32 osc, pllp, outa, outb, out5, policy, divider, bus;
 +	bool pllu;
 +	u32 source[ARRAY_SIZE(lp0_periphs)];
 +	u32 mask[TEGRA124_CAR_BANK_COUNT];
@@ -182,6 +190,7 @@ index caa082c9af705eaecd6d19f75c182cc9f427f20c..bf01cdb1724d239fe050042599be5733
 +		return -ENODEV;
 +	lp0_car.outa = readl(clk_base + T124_PLLP_OUTA) & T124_PLLP_PAIR_MASK;
 +	lp0_car.outb = readl(clk_base + T124_PLLP_OUTB) & T124_PLLP_PAIR_MASK;
++	lp0_car.out5 = readl(clk_base + T124_PLLP_OUTC) & T124_PLLP_OUT5_MASK;
 +	lp0_car.policy = readl(clk_base + T124_SCLK_POLICY) & T124_SCLK_POLICY_MASK;
 +	lp0_car.divider = readl(clk_base + T124_SCLK_DIV) & T124_SCLK_DIV_MASK;
 +	lp0_car.bus = readl(clk_base + T124_SYS_RATE) & T124_BUS_MASK;
@@ -308,6 +317,10 @@ index caa082c9af705eaecd6d19f75c182cc9f427f20c..bf01cdb1724d239fe050042599be5733
 +	if (err)
 +		return err;
 +
++	err = tegra124_car_update(T124_PLLP_OUTC, T124_PLLP_OUT5_MASK, lp0_car.out5);
++	if (err)
++		return err;
++
 +	if (lp0_car.pllu) {
 +		struct clk_hw *hw = __clk_get_hw(clks[TEGRA124_CLK_PLL_U]);
 +
@@ -347,10 +360,10 @@ index caa082c9af705eaecd6d19f75c182cc9f427f20c..bf01cdb1724d239fe050042599be5733
  {
  	/* switch coresite to clk_m, save off original source */
 diff --git a/drivers/clk/tegra/clk.h b/drivers/clk/tegra/clk.h
-index 73efd2ff37c98b4b022e87d9fcde79f8af95243e..92a14f4e265aeea7f2ddfe76d91cc364dd69a9b5 100644
+index 88db5760a53a..dda0546b6dfa 100644
 --- a/drivers/clk/tegra/clk.h
 +++ b/drivers/clk/tegra/clk.h
-@@ -481,6 +481,7 @@ struct clk *tegra_clk_register_pllu(const char *name, const char *parent_name,
+@@ -483,6 +483,7 @@ struct clk *tegra_clk_register_pllu(const char *name, const char *parent_name,
  				struct tegra_clk_pll_params *pll_params,
  				spinlock_t *lock);
  
@@ -359,7 +372,7 @@ index 73efd2ff37c98b4b022e87d9fcde79f8af95243e..92a14f4e265aeea7f2ddfe76d91cc364
  				const char *parent_name,
  				void __iomem *clk_base, unsigned long flags,
 diff --git a/include/linux/clk/tegra.h b/include/linux/clk/tegra.h
-index baeb159bd3a37f2b4c92da09dd64ced68e22fd65..a3e6b5ce081c4795a353f241a4f072d8354d5207 100644
+index 856df6bb6663..a27a41abe1ca 100644
 --- a/include/linux/clk/tegra.h
 +++ b/include/linux/clk/tegra.h
 @@ -201,6 +201,9 @@ struct tegra124_emc_clk_state {

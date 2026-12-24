@@ -114,7 +114,6 @@ patches/rtc-alarm/0001-rtc-tegra-synchronize-alarm-writes.patch
 patches/wake-irq-trace/0001-irqchip-tegra-trace-wake-banks.patch
 
 patches/lp1-ddr-pads/0001-arm-tegra124-lp1-ddr-pads.patch
-patches/lp1-ddr-pads/0002-arm-tegra124-lp1-dpd-timing.patch
 
 patches/pmc-wake/0001-soc-tegra124-pmc-wake-irqs.patch
 patches/pmc-wake/0002-soc-tegra124-pmc-lp0-wake.patch
@@ -132,7 +131,6 @@ patches/sdio-resume/0001-mmc-tegra-sdio-context.patch
 patches/lp0-pad-isolation/0001-soc-tegra124-lp0-dpd.patch
 
 patches/lp0-car/0001-clk-tegra124-lp0-car.patch
-patches/lp0-car/0002-clk-tegra124-lp0-pllp-out5.patch
 
 patches/lp0-dram-handoff/0001-soc-tegra124-lp0-dram-handoff.patch
 patches/lp0-dram-handoff/0002-memory-tegra124-lp0-boot-timing.patch
@@ -164,16 +162,12 @@ patches/lp0-security-engine/0002-soc-tegra124-se-lp0.patch
 patches/lp0-security-engine/0003-arm-dts-tegra124-se.patch
 patches/lp0-security-engine/0004-clk-tegra124-lp0-se.patch
 
-patches/lp0-emc-vote/0001-memory-tegra124-lp0-request.patch
 patches/lp0-emc-vote/0002-memory-tegra124-emc-confirm.patch
 
 patches/lp0-policy/0001-arm-dts-mocha-default-lp0.patch
 patches/lp0-policy/0002-arm-tegra-tlk-wb0-fallback.patch
 
 patches/lp1-power-good/0001-tegra124-lp1-wake-pclk.patch
-patches/lp1-power-good/0002-tegra124-lp1-restore-cpu-timers.patch
-
-patches/lp0-power-good/0001-tegra124-wb0-pclk.patch
 
 patches/mocha-cpu-sleep/0001-arm-dts-tegra124-mocha-cpu-sleep.patch
 
@@ -191,13 +185,10 @@ patches/cpu-cluster-idle/0002-arm-tegra124-tlk-c0nc.patch
 patches/gic-cluster-switch/0001-irqchip-gic-preserve-spi-targets.patch
 
 patches/soctherm-handoff/0001-thermal-tegra124-release-cpu-skipper.patch
-patches/soctherm-handoff/0002-clk-tegra124-rollback-cpu-skipper.patch
 
 patches/soctherm-start/0001-thermal-tegra124-set-trips-before-capture.patch
 
 patches/soctherm-hot-lock/0001-thermal-tegra-reuse-zone-lock.patch
-
-patches/soctherm-reset/0001-thermal-tegra-check-reset-recovery.patch
 
 patches/soctherm-idle/0001-thermal-tegra124-retain-sensors-in-s2idle.patch
 
@@ -207,48 +198,21 @@ patches/soctherm-samples/0001-thermal-tegra124-require-channel-coverage.patch
 
 patches/soctherm-monitoring/0001-thermal-tegra124-retain-verified-zones.patch
 
-patches/soctherm-preflight/0001-thermal-tegra124-check-cpu-throttle-ownership.patch
-
-patches/soctherm-activity/0001-thermal-tegra124-recheck-throttle-before-reset.patch
-
-patches/soctherm-policy/0001-thermal-tegra124-check-global-skipper-policy.patch
-
-patches/soctherm-return/0001-thermal-tegra124-confirm-skipper-return.patch
-
-patches/soctherm-l0-recovery/0001-thermal-tegra124-defer-l0-on-lost-coverage.patch
-
-patches/soctherm-progress/0001-thermal-tegra124-confirm-cpu-capture-progress.patch
-
 patches/soctherm-shared-trip/0001-thermal-tegra-respect-shared-limits.patch
-
-patches/soctherm-capture/0001-thermal-tegra124-confirm-changed-samples.patch
-patches/soctherm-capture/0002-thermal-tegra124-check-mixed-cpu-bank.patch
-
-patches/soctherm-config/0001-thermal-tegra124-confirm-restored-fields.patch
-patches/soctherm-config/0002-thermal-tegra124-confirm-priority-ceiling.patch
-
-patches/soctherm-live/0001-thermal-tegra124-recheck-live-groups.patch
-patches/soctherm-live/0002-thermal-tegra124-reject-inactive-converters.patch
 
 patches/soctherm-retention/0001-thermal-tegra124-qualify-idle-return.patch
 
 patches/pmc-thermtrip-checksum/0001-soc-tegra-mask-thermal-checksum.patch
 
 patches/pmc-thermtrip/0001-soc-tegra124-verify-thermal-command.patch
-patches/pmc-thermtrip/0002-soc-tegra124-confirm-armed-command.patch
 
 patches/soctherm-irq-probe/0001-thermal-tegra-propagate-irq-failures.patch
 
 patches/tegra124-dfll-parent/0001-cpufreq-tegra124-check-parent-switches.patch
-patches/tegra124-dfll-parent/0002-clk-tegra124-read-cclkg-source.patch
 
 patches/soctherm-dfll/0001-thermal-tegra124-qualify-dfll-provider.patch
 
 patches/soctherm-critical/0001-thermal-tegra-validate-critical-requests.patch
-
-patches/soctherm-oc/0001-thermal-tegra124-check-oc-irq-enables.patch
-
-patches/soctherm-late-sample/0001-thermal-tegra124-recheck-late-samples.patch
 
 patches/watchdog-handoff/0001-watchdog-tegra-adopt-running-counter.patch
 patches/watchdog-handoff/0002-arm-mocha-bound-watchdog-handoff.patch
@@ -259,12 +223,9 @@ patches/cpu-rail-cycle/0003-clk-tegra124-stop-dfll-for-rail-cycle.patch
 patches/cpu-rail-cycle/0004-arm-tegra124-own-cpu-clocks.patch
 patches/cpu-rail-cycle/0005-cpufreq-tegra124-park-g-during-lp.patch
 patches/cpu-rail-cycle/0006-thermal-tegra124-lp-without-cpu-sensors.patch
-patches/cpu-rail-cycle/0007-arm-tegra124-return-g-in-closed-loop.patch
-patches/cpu-rail-cycle/0008-cpufreq-tegra124-leave-lp-on-policy-exit.patch
 patches/cpu-rail-cycle/0009-arm-tegra124-allow-crail-off.patch
 patches/cpu-rail-cycle/0010-arm-tegra124-lp-cluster.patch
 patches/cpu-rail-cycle/0011-arm-tegra124-lp-cluster-idle.patch
-patches/cpu-rail-cycle/0012-arm-tegra124-lp-rate.patch
 patches/cpu-rail-cycle/0013-arm-tegra124-lp-keys.patch
 
 patches/gk20a-sleep-power/0001-soc-tegra-pmc-gpu-clamps.patch
