@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Thu, 24 Dec 2026 04:00:00 +0200
+Subject: [PATCH] drm/nouveau/mmu: Free the cached page tables on removal
+
+Freed page tables stay in a cache. It is only emptied when an address space
+that was set up early goes away, which is BAR2. GK20A has no BAR2, so removing
+the driver warns about the cache and leaks its page tables.
+
+Empty the cache before it is destroyed.
+
+Assisted-by: LLM
+---
+ drivers/gpu/drm/nouveau/nvkm/subdev/mmu/base.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/base.c b/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/base.c
+index b3d0f0f3acca..57e853b2e7ff 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/base.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/base.c
+@@ -419,6 +419,7 @@ nvkm_mmu_dtor(struct nvkm_subdev *subdev)
+ 
+ 	nvkm_vmm_unref(&mmu->vmm);
+ 
++	nvkm_mmu_ptc_dump(mmu);
+ 	nvkm_mmu_ptc_fini(mmu);
+ 	mutex_destroy(&mmu->mutex);
+ 
