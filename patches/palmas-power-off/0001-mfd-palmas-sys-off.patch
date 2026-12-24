@@ -10,19 +10,21 @@ the device halts with the power on.
 
 Register sys-off handlers instead, ahead of the firmware call. Before the
 request, mask and clear the PMIC interrupts, since one of them would turn the
-device back on. Keep the RTC alarm. Leave VBUS unmasked, so that a cable starts
-the device: on the Mi Pad the charger may stay disabled until the system runs.
+device back on. Keep the RTC alarm. Without a cable leave VBUS unmasked, so
+that connecting one starts the device: on the Mi Pad the charger may stay
+disabled until the system runs. With a cable connected mask it, because
+unplugging raises the same interrupt.
 
 Ask the PMIC up to three times. If the power is still on, restart rather than
 fall through to a handler that may halt.
 
 Assisted-by: LLM
 ---
- drivers/mfd/palmas.c | 122 ++++++++++++++++++++++++++++++++------------------
- 1 file changed, 91 insertions(+), 31 deletions(-)
+ drivers/mfd/palmas.c | 133 ++++++++++++++++++++++++++++++++------------------
+ 1 file changed, 102 insertions(+), 31 deletions(-)
 
 diff --git a/drivers/mfd/palmas.c b/drivers/mfd/palmas.c
-index 7fc886f..b3de8bf 100644
+index 7fc886f..1002d25 100644
 --- a/drivers/mfd/palmas.c
 +++ b/drivers/mfd/palmas.c
 @@ -7,6 +7,7 @@
@@ -41,7 +43,7 @@ index 7fc886f..b3de8bf 100644
  #include <linux/regmap.h>
  #include <linux/err.h>
  #include <linux/mfd/core.h>
-@@ -421,19 +423,66 @@ static void palmas_dt_to_pdata(struct i2c_client *i2c,
+@@ -421,19 +423,77 @@ static void palmas_dt_to_pdata(struct i2c_client *i2c,
  			"ti,system-power-controller");
  }
  
@@ -57,32 +59,43 @@ index 7fc886f..b3de8bf 100644
 +		u8 mask_reg;
 +		u8 status_reg;
 +		u8 mask;
-+		u8 val;
 +	} irqs[] = {
-+		{ PALMAS_INT1_MASK, PALMAS_INT1_STATUS, 0xff, 0xff },
++		{ PALMAS_INT1_MASK, PALMAS_INT1_STATUS, 0xff },
 +		{ PALMAS_INT2_MASK, PALMAS_INT2_STATUS,
-+		  0xff & ~PALMAS_INT2_MASK_RTC_ALARM, 0xff },
-+		{ PALMAS_INT3_MASK, PALMAS_INT3_STATUS, 0xff,
-+		  0xff & ~(PALMAS_INT3_MASK_VBUS | PALMAS_INT3_MASK_VBUS_OTG) },
-+		{ PALMAS_INT4_MASK, PALMAS_INT4_STATUS, 0xff, 0xff },
++		  0xff & ~PALMAS_INT2_MASK_RTC_ALARM },
++		{ PALMAS_INT3_MASK, PALMAS_INT3_STATUS, 0xff },
++		{ PALMAS_INT4_MASK, PALMAS_INT4_STATUS, 0xff },
 +	};
 +	struct palmas *palmas = data->cb_data;
 +	unsigned int val;
 +	int i, ret;
 +
 +	/*
-+	 * An unmasked interrupt turns the PMIC back on. Leave the RTC alarm
-+	 * as it is and unmask VBUS, because charging may need a running
-+	 * system. The power button works regardless of the masks.
++	 * An unmasked interrupt turns the PMIC back on. Keep only the RTC
++	 * alarm as it is. The power button works regardless of the masks.
 +	 */
 +	for (i = 0; i < ARRAY_SIZE(irqs); i++) {
 +		ret = palmas_update_bits(palmas, PALMAS_INTERRUPT_BASE,
-+					 irqs[i].mask_reg, irqs[i].mask,
-+					 irqs[i].val);
++					 irqs[i].mask_reg, irqs[i].mask, 0xff);
 +		if (ret)
 +			dev_err(palmas->dev, "failed to mask INT%d: %d\n",
 +				i + 1, ret);
 +	}
++
++	/*
++	 * Let a cable start the device, because charging may need a running
++	 * system. VBUS reports both edges, so with a cable already connected
++	 * keep it masked, or unplugging would start the device.
++	 */
++	ret = palmas_read(palmas, PALMAS_INTERRUPT_BASE,
++			  PALMAS_INT3_LINE_STATE, &val);
++	if (!ret && !(val & PALMAS_INT3_LINE_STATE_VBUS))
++		ret = palmas_update_bits(palmas, PALMAS_INTERRUPT_BASE,
++					 PALMAS_INT3_MASK,
++					 PALMAS_INT3_MASK_VBUS |
++					 PALMAS_INT3_MASK_VBUS_OTG, 0);
++	if (ret)
++		dev_err(palmas->dev, "failed to set up VBUS: %d\n", ret);
 +
 +	/* Reading clears a status, but one more event can be queued behind it */
 +	for (i = 0; i < 2 * ARRAY_SIZE(irqs); i++) {
@@ -117,7 +130,7 @@ index 7fc886f..b3de8bf 100644
  		if (of_device_is_compatible(np, "ti,tps65917"))
  			powerhold_mask =
  				TPS65917_PRIMARY_SECONDARY_PAD2_GPIO_5_MASK;
-@@ -441,26 +490,28 @@ static void palmas_power_off(void)
+@@ -441,26 +501,28 @@ static void palmas_power_off(void)
  			powerhold_mask =
  				PALMAS_PRIMARY_SECONDARY_PAD2_GPIO_7_MASK;
  
@@ -158,7 +171,7 @@ index 7fc886f..b3de8bf 100644
  }
  
  struct palmas_driver_data {
-@@ -652,12 +703,26 @@ no_irq:
+@@ -652,12 +714,26 @@ no_irq:
  	 */
  	if (node) {
  		ret = devm_of_platform_populate(&i2c->dev);
@@ -190,7 +203,7 @@ index 7fc886f..b3de8bf 100644
  	}
  
  	return ret;
-@@ -683,11 +748,6 @@ static void palmas_i2c_remove(struct i2c_client *i2c)
+@@ -683,11 +759,6 @@ static void palmas_i2c_remove(struct i2c_client *i2c)
  		if (palmas->i2c_clients[i])
  			i2c_unregister_device(palmas->i2c_clients[i]);
  	}
