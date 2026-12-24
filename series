@@ -101,6 +101,8 @@ patches/brcmfmac-connect-status/0001-wifi-brcmfmac-log-connect-status.patch
 
 patches/hci-serdev-unregister/0001-bluetooth-hci-serdev-unregister-first.patch
 
+patches/palmas-power-off/0001-mfd-palmas-sys-off.patch
+
 patches/usb-charging/0001-power-bq24190-charge-enable.patch
 patches/usb-charging/0002-usb-tegra-utmi-charger-detection.patch
 patches/usb-charging/0003-arm-dts-mocha-usb-charger-supply.patch
