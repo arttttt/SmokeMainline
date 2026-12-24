@@ -97,6 +97,8 @@ patches/brcmfmac-wake/0001-wifi-brcmfmac-bcm4354-kso.patch
 
 patches/brcmfmac-ps-timeout/0001-wifi-brcmfmac-ps-timeout.patch
 
+patches/brcmfmac-connect-status/0001-wifi-brcmfmac-log-connect-status.patch
+
 patches/hci-serdev-unregister/0001-bluetooth-hci-serdev-unregister-first.patch
 
 patches/usb-charging/0001-power-bq24190-charge-enable.patch
