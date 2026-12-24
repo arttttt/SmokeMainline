@@ -9,34 +9,34 @@ These results cover the [development branch](series) on the Xiaomi Mi Pad
 | --- | --- | --- |
 | Display and backlight | ✅ Working | The Sharp panel displays 1536 × 2048 at 60 Hz across both halves. Brightness is adjustable. |
 | 3D graphics · GK20A | ✅ Working | Nouveau and [SmokeMesa](https://github.com/arttttt/SmokeMesa) accelerate GNOME on Wayland and OpenGL ES apps. The GPU supply turns off in LP0. |
-| Touch · Atmel mXT1664T | ✅ Working | Gestures work on the `no_dummy` variant (firmware `1.0.AA`, user ID `0x00`). Touch stopped responding once after two LP0 cycles. |
+| Touch · Atmel mXT1664T | ✅ Working | Gestures work on the `no_dummy` variant (firmware `1.0.AA`, user ID `0x00`). |
 | CPU and memory | ✅ Working | All four fast Cortex-A15 cores run. CPU and memory clocks scale with load. |
-| Voltage scaling | 🟡 Partial | The CPU and GPU supplies follow their clocks. The SoC supply, which also feeds the memory controller, stays at its boot voltage. |
 | Low-power CPU core | ✅ Working | Background work moves to the fifth core while the screen is off. Disabled by default. To enable it, write `1` to `/sys/module/cluster_tegra124/parameters/mode`. |
-| Internal storage · eMMC | ✅ Working | Debian boots from eMMC. File contents matched after repeated sleep cycles. |
+| Internal storage · eMMC | ✅ Working | Reads and writes work. File contents matched after repeated sleep cycles. |
 | Temperature and cooling | ✅ Working | Temperature readings are available. CPU and GPU clocks respond to thermal limits. |
-| Battery monitoring | ✅ Working | The BQ27520 reports charge level. The INA231 measures current into or out of the battery. |
-| Wall charging · BQ24192 | ✅ Working | The battery gained charge after switching from a computer to a wall adapter. |
+| Wall charging · BQ24192 | ✅ Working | The battery charges from a wall adapter. |
 | USB device mode | ✅ Working | The public image uses USB for charging only. The [development image](DEBIAN.md#connect-over-usb) also provides Ethernet and SSH. |
-| Reboot | ✅ Working | Debian can restart normally or reboot into OrangeFox or fastboot. |
+| Reboot | ✅ Working | The tablet restarts normally or into OrangeFox or fastboot. |
 | Power button and RTC alarms | ✅ Working | A short press wakes the tablet. Both the Tegra and Palmas alarms can wake it from LP0 and LP1. |
 | LP1 and suspend to idle | ✅ Working | The tablet enters both modes and wakes from them. The kernel selects LP1 if the warm boot image is missing at startup. |
 | Deep sleep · LP0 | ✅ Working | This is the default sleep mode. The CPU and most of the SoC lose power while memory keeps its contents. See [battery drain](#estimated-battery-drain). |
+| Voltage scaling | 🟡 Partial | The CPU and GPU supplies follow their clocks. The SoC supply, which also feeds the memory controller, stays at its boot voltage. |
+| Battery monitoring | 🟡 Partial | The BQ27520 reports charge level, but the percentage can be too high. The INA231 measures current into or out of the battery. |
 | Wi-Fi · BCM4354 | 🟡 Partial | Scanning and data transfer work. Connecting can time out at startup. Wi-Fi can stay offline after wake. |
-| Bluetooth · BCM4354 | 🟡 Partial | GNOME detects the controller and BLE scans work. Pairing and reconnecting accessories still need testing. |
-| Charging from a computer | 🟡 Partial | The battery can drain with the screen on, even when the USB port supplies power. |
+| Bluetooth · BCM4354 | 🟡 Partial | The controller starts and BLE scans work. Pairing and reconnecting accessories still need testing. |
+| Charging from a computer | 🟡 Partial | The battery charges more slowly than in OrangeFox and can drain with the screen on. |
 | Audio · RT5671 and TFA9890 | ❌ Unsupported | Speakers, headphones and microphone are unavailable. |
 | Front and rear cameras | ❌ Unsupported | No capture from the OV5693 or IMX179. |
 | Touch · Synaptics | ❌ Unsupported | The current kernel only enables the Atmel touchscreen. |
-| Motion sensors · LSM6DB0 | ❌ Unsupported | Automatic screen rotation is unavailable. |
-| Video decoding and encoding | ❌ Unsupported | Hardware video codecs are unavailable. Video playback uses the CPU. |
-| Power off via PSCI | ❌ Unsupported | The tested firmware halted on `SYSTEM_OFF` and left the tablet powered on. |
+| Motion sensors · LSM6DB0 | ❌ Unsupported | Acceleration and rotation readings are unavailable. |
+| Video decoding and encoding | ❌ Unsupported | Hardware video codecs are unavailable. |
+| Power off | ❌ Unsupported | The tablet stops but stays powered on, because the firmware only halts on PSCI `SYSTEM_OFF`. |
 | Touch · other Atmel variants | ⚪ Unverified | The mXT1664T `with_dummy` and mXT1066T still need tests on matching tablets. |
-| microSD | ⚪ Unverified | Debian detects the controller. Card access and hotplug remain untested. |
+| microSD | ⚪ Unverified | The controller is detected. Card access and hotplug remain untested. |
 | USB host · OTG | ⚪ Unverified | No test with a USB peripheral attached. |
 | Video compositor · VIC | ⚪ Unverified | The driver loads. Hardware frame processing remains untested. |
-| Ambient light · ISL29035 | ⚪ Unverified | The driver loads. Light readings and automatic brightness remain untested. |
-| Volume keys and cover sensors | ⚪ Unverified | The input drivers load. Button presses and lid events need checking in Debian. |
+| Ambient light · ISL29035 | ⚪ Unverified | The driver loads. Light readings remain untested. |
+| Volume keys and cover sensors | ⚪ Unverified | The input drivers load. Button presses and lid events still need a check. |
 | Status LED and key backlight | ⚪ Unverified | The LP5521 and PWM drivers load. The lights still need a visual check. |
 
 ## Estimated battery drain
