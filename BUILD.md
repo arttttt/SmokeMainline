@@ -364,7 +364,7 @@ Fetch and verify the upstream release tag separately. Use a local release tag
 to try a different base without editing `kernel.lock`.
 
 ```sh
-./build.sh --check --kernel v7.3.9
+./build.sh --check --kernel v7.3.11
 ```
 
 Replace the example tag with the release under test. The `--kernel` option

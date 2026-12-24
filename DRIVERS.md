@@ -14,12 +14,12 @@ These results cover the [development branch](series) on the Xiaomi Mi Pad
 | CPU and memory | ✅ Working | Four fast cores and an optional low-power core. |
 | Storage | ✅ Working | The internal eMMC works. microSD is untested. |
 | Sleep | ✅ Working | LP0, LP1 and suspend to idle. |
+| Power off and reboot | ✅ Working | Unplugging a USB cable turns the tablet back on. |
 | Touchscreen | 🟡 Partial | Tablets came with one of four touchscreens. One Atmel variant works, two are untested and Synaptics is unsupported. |
 | Wi-Fi | 🟡 Partial | Works, but can fail to connect at startup or after wake. |
 | Bluetooth | 🟡 Partial | Scanning works. Pairing is untested. |
 | Battery and charging | 🟡 Partial | Charges, but slowly from a computer. The percentage can be wrong. |
 | USB | 🟡 Partial | Works as a device. Host mode is untested. |
-| Power off | ❌ Unsupported | The tablet stays powered on. Reboot works. |
 | Audio | ❌ Unsupported | No speakers, headphones or microphone. |
 | Cameras | ❌ Unsupported | No front or rear camera. |
 | Motion sensors | ❌ Unsupported | No acceleration or rotation readings. |
@@ -58,10 +58,10 @@ These results cover the [development branch](series) on the Xiaomi Mi Pad
 | LP1 and suspend to idle | ✅ Working | The tablet enters both modes and wakes from them. The kernel selects LP1 if the warm boot image is missing at startup. |
 | Power button and RTC alarms | ✅ Working | A short press wakes the tablet. Both the Tegra and Palmas alarms can wake it from LP0 and LP1. |
 | Reboot | ✅ Working | The tablet restarts normally or into OrangeFox or fastboot. |
+| Power off | ✅ Working | The Palmas PMIC cuts the power. The power button turns the tablet on. Unplugging a USB cable does too. Connecting one should as well, but this is untested. |
 | Wall charging · BQ24192 | ✅ Working | The battery charges from a wall adapter. |
 | Battery monitoring | 🟡 Partial | The BQ27520 reports charge level, but the percentage can be too high. The INA231 measures current into or out of the battery. |
 | Charging from a computer | 🟡 Partial | The battery charges more slowly than in OrangeFox and can drain with the screen on. |
-| Power off | ❌ Unsupported | The tablet stops but stays powered on, because the firmware only halts on PSCI `SYSTEM_OFF`. |
 
 ### Connections
 
