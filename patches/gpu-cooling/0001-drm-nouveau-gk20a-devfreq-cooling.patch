@@ -11,8 +11,8 @@ Unregister the cooling device right before its devfreq device, as it
 changes the frequency limit while it goes.
 ---
  .../devicetree/bindings/gpu/nvidia,gk20a.yaml      |  3 ++
- .../drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c    | 44 ++++++++++++++++++++--
- 2 files changed, 44 insertions(+), 3 deletions(-)
+ .../drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c    | 41 ++++++++++++++++++++--
+ 2 files changed, 42 insertions(+), 2 deletions(-)
 
 diff --git a/Documentation/devicetree/bindings/gpu/nvidia,gk20a.yaml b/Documentation/devicetree/bindings/gpu/nvidia,gk20a.yaml
 index 4d856a8b674c..13c3a3b2ac3f 100644
@@ -29,7 +29,7 @@ index 4d856a8b674c..13c3a3b2ac3f 100644
      description:
        Regulator for GPU supply voltage
 diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c
-index 4da6f4430f68..d10f92e7c29c 100644
+index 5fa36d3ba78f..53117b2378b4 100644
 --- a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c
 +++ b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c
 @@ -1,6 +1,8 @@
@@ -103,18 +103,16 @@ index 4da6f4430f68..d10f92e7c29c 100644
  	return 0;
  }
  
-@@ -309,8 +343,12 @@ void gk20a_devfreq_fini(struct device *dev)
+@@ -309,8 +343,11 @@ void gk20a_devfreq_fini(struct device *dev)
  		return;
  
  	gdevfreq = dev_to_gk20a_devfreq(dev);
 -	if (gdevfreq)
--		devm_devfreq_remove_device(dev, gdevfreq->devfreq);
-+	if (!gdevfreq)
-+		return;
-+
-+	/* The cooling device uses devfreq, so it goes first. */
-+	devfreq_cooling_unregister(gdevfreq->cooling);
-+	devm_devfreq_remove_device(dev, gdevfreq->devfreq);
- }
++	if (gdevfreq) {
++		/* The cooling device uses devfreq, so it goes first. */
++		devfreq_cooling_unregister(gdevfreq->cooling);
+ 		devm_devfreq_remove_device(dev, gdevfreq->devfreq);
++	}
  
- int gk20a_devfreq_resume(struct device *dev)
+ 	/* They would still be there when the driver binds again. */
+ 	dev_pm_opp_remove_all_dynamic(dev);

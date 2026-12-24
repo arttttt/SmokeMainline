@@ -9,16 +9,17 @@ reads or programs the clock. This is not allowed while the GPU has no power.
 
 Remember that devfreq is suspended, and report the last frequency and no load
 instead. The limits are not lost, as devfreq applies them again on its next
-update. Publish the devfreq data before the device is added, because the
-callbacks need it now.
+update. Do the same for an unplugged device, where an error would only make
+devfreq complain. Publish the devfreq data before the device is added, because
+the callbacks need it now.
 
 Assisted-by: LLM
 ---
- .../drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c    | 65 +++++++++++++++++++---
- 1 file changed, 58 insertions(+), 7 deletions(-)
+ .../drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c    | 74 ++++++++++++++++++----
+ 1 file changed, 60 insertions(+), 14 deletions(-)
 
 diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c
-index 188a183baa00..87468a148fe0 100644
+index b1563f966066..d10c330d20d0 100644
 --- a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c
 +++ b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c
 @@ -3,6 +3,7 @@
@@ -45,7 +46,20 @@ index 188a183baa00..87468a148fe0 100644
  	/** @regs: Device registers. */
  	void __iomem *regs;
  
-@@ -234,12 +244,19 @@ static int gk20a_devfreq_target(struct device *dev, unsigned long *freq,
+@@ -227,6 +237,12 @@ static u32 gk20a_devfreq_update_utilization(struct gk20a_devfreq *gdevfreq)
+ 	return norm;
+ }
+ 
++/* Without power or after removal, only report what is known. */
++static bool gk20a_devfreq_is_off(struct nouveau_drm *drm, struct gk20a_devfreq *gdevfreq)
++{
++	return gdevfreq->off || drm_dev_is_unplugged(drm->dev);
++}
++
+ static int gk20a_devfreq_target(struct device *dev, unsigned long *freq,
+ 				u32 flags)
+ {
+@@ -234,11 +250,15 @@ static int gk20a_devfreq_target(struct device *dev, unsigned long *freq,
  	struct nvkm_subdev *subdev = nvkm_device_subdev(drm->nvkm, NVKM_SUBDEV_CLK, 0);
  	struct nvkm_clk *base = nvkm_clk(subdev);
  	struct nvkm_pstate *pstates = base->func->pstates;
@@ -53,19 +67,17 @@ index 188a183baa00..87468a148fe0 100644
  	int nr_pstates = base->func->nr_pstates;
  	int i, ret;
  
- 	if (drm_dev_is_unplugged(drm->dev))
- 		return -ENODEV;
- 
+-	if (drm_dev_is_unplugged(drm->dev))
+-		return -ENODEV;
 +	guard(mutex)(&gdevfreq->lock);
-+	if (gdevfreq->off) {
++	if (gk20a_devfreq_is_off(drm, gdevfreq)) {
 +		*freq = gdevfreq->cur_freq;
 +		return 0;
 +	}
-+
+ 
  	for (i = 0; i < nr_pstates - 1; i++)
  		if (pstates[i].base.domain[nv_clk_src_gpc] * GK20A_CLK_GPC_MDIV >= *freq)
- 			break;
-@@ -251,24 +268,39 @@ static int gk20a_devfreq_target(struct device *dev, unsigned long *freq,
+@@ -251,21 +271,32 @@ static int gk20a_devfreq_target(struct device *dev, unsigned long *freq,
  	}
  
  	*freq = pstates[i].base.domain[nv_clk_src_gpc] * GK20A_CLK_GPC_MDIV;
@@ -75,59 +87,54 @@ index 188a183baa00..87468a148fe0 100644
  }
  
 -static int gk20a_devfreq_get_cur_freq(struct device *dev, unsigned long *freq)
-+static int gk20a_devfreq_read_freq(struct device *dev, struct gk20a_devfreq *gdevfreq,
-+				   unsigned long *freq)
++static unsigned long gk20a_devfreq_read_freq(struct device *dev,
++					     struct gk20a_devfreq *gdevfreq)
  {
  	struct nouveau_drm *drm = dev_get_drvdata(dev);
  	struct nvkm_subdev *subdev = nvkm_device_subdev(drm->nvkm, NVKM_SUBDEV_CLK, 0);
  	struct nvkm_clk *base = nvkm_clk(subdev);
  
+-	if (drm_dev_is_unplugged(drm->dev))
+-		return -ENODEV;
 +	lockdep_assert_held(&gdevfreq->lock);
-+
- 	if (drm_dev_is_unplugged(drm->dev))
- 		return -ENODEV;
  
 -	*freq = nvkm_clk_read(base, nv_clk_src_gpc) * GK20A_CLK_GPC_MDIV;
-+	if (gdevfreq->off)
-+		*freq = gdevfreq->cur_freq;
-+	else
-+		*freq = nvkm_clk_read(base, nv_clk_src_gpc) * GK20A_CLK_GPC_MDIV;
- 
- 	return 0;
- }
++	if (gk20a_devfreq_is_off(drm, gdevfreq))
++		return gdevfreq->cur_freq;
++
++	return nvkm_clk_read(base, nv_clk_src_gpc) * GK20A_CLK_GPC_MDIV;
++}
  
 +static int gk20a_devfreq_get_cur_freq(struct device *dev, unsigned long *freq)
 +{
 +	struct gk20a_devfreq *gdevfreq = dev_to_gk20a_devfreq(dev);
 +
 +	guard(mutex)(&gdevfreq->lock);
-+	return gk20a_devfreq_read_freq(dev, gdevfreq, freq);
-+}
-+
- static void gk20a_devfreq_reset(struct gk20a_devfreq *gdevfreq)
- {
- 	gk20a_pmu_reset_idle_counter(gdevfreq, PWR_PMU_IDLE_COUNTER_BUSY);
-@@ -288,10 +320,18 @@ static int gk20a_devfreq_get_dev_status(struct device *dev,
++	*freq = gk20a_devfreq_read_freq(dev, gdevfreq);
+ 	return 0;
+ }
+ 
+@@ -286,11 +317,15 @@ static int gk20a_devfreq_get_dev_status(struct device *dev,
+ 	struct nouveau_drm *drm = dev_get_drvdata(dev);
+ 	struct gk20a_devfreq *gdevfreq = dev_to_gk20a_devfreq(dev);
  	u32 load;
- 	int ret;
+-	int ret;
  
 -	ret = gk20a_devfreq_get_cur_freq(dev, &status->current_frequency);
+-	if (ret)
+-		return ret;
 +	guard(mutex)(&gdevfreq->lock);
-+	ret = gk20a_devfreq_read_freq(dev, gdevfreq, &status->current_frequency);
- 	if (ret)
- 		return ret;
- 
-+	if (gdevfreq->off) {
++	status->current_frequency = gk20a_devfreq_read_freq(dev, gdevfreq);
++	if (gk20a_devfreq_is_off(drm, gdevfreq)) {
 +		/* No total time would ask for the highest frequency. */
 +		status->busy_time = 0;
 +		status->total_time = NSEC_PER_MSEC;
 +		return 0;
 +	}
-+
+ 
  	load = gk20a_devfreq_update_utilization(gdevfreq);
  	gk20a_emc_vote(dev, gdevfreq, status->current_frequency, load);
- 
-@@ -352,6 +392,7 @@ int gk20a_devfreq_init(struct nvkm_clk *base, struct gk20a_devfreq **gdevfreq)
+@@ -352,6 +387,7 @@ int gk20a_devfreq_init(struct nvkm_clk *base, struct gk20a_devfreq **gdevfreq)
  	if (!new_gdevfreq)
  		return -ENOMEM;
  
@@ -135,7 +142,7 @@ index 188a183baa00..87468a148fe0 100644
  	new_gdevfreq->regs = tdev->regs;
  	new_gdevfreq->emc_read = tdev->emc_read;
  	new_gdevfreq->emc_write = tdev->emc_write;
-@@ -365,18 +406,22 @@ int gk20a_devfreq_init(struct nvkm_clk *base, struct gk20a_devfreq **gdevfreq)
+@@ -365,18 +401,22 @@ int gk20a_devfreq_init(struct nvkm_clk *base, struct gk20a_devfreq **gdevfreq)
  
  	gk20a_devfreq_profile.initial_freq =
  		nvkm_clk_read(base, nv_clk_src_gpc) * GK20A_CLK_GPC_MDIV;
@@ -161,7 +168,7 @@ index 188a183baa00..87468a148fe0 100644
  
  	ret = gk20a_cooling_init(device->dev, new_gdevfreq);
  	if (ret) {
-@@ -414,6 +459,9 @@ int gk20a_devfreq_resume(struct device *dev)
+@@ -416,6 +456,9 @@ int gk20a_devfreq_resume(struct device *dev)
  	if (!gdevfreq || !gdevfreq->devfreq)
  		return 0;
  
@@ -171,7 +178,7 @@ index 188a183baa00..87468a148fe0 100644
  	return devfreq_resume_device(gdevfreq->devfreq);
  }
  
-@@ -429,7 +477,10 @@ int gk20a_devfreq_suspend(struct device *dev)
+@@ -431,7 +474,10 @@ int gk20a_devfreq_suspend(struct device *dev)
  	if (ret)
  		return ret;
  

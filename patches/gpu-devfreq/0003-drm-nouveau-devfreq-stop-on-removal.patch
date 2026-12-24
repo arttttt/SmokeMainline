@@ -9,15 +9,16 @@ callbacks use struct nouveau_drm and the clock subdev. All of these are gone
 by then, while devfreq polls the GPU every 50 ms. A failed probe has the same
 problem.
 
-Remove the devfreq device before dropping the DRM device in both cases.
+Remove the devfreq device before dropping the DRM device in both cases. Remove
+its OPPs too, or the OPP core complains when the driver binds again.
 
 Fixes: 6ca1701cecdb ("drm/nouveau: Support devfreq for Tegra")
 Assisted-by: LLM
 ---
- drivers/gpu/drm/nouveau/nouveau_drm.c                   |  7 ++++++-
- drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c | 15 +++++++++++++++
- drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.h |  2 ++
- 3 files changed, 23 insertions(+), 1 deletion(-)
+ drivers/gpu/drm/nouveau/nouveau_drm.c                  |  7 ++++++-
+ .../gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c    | 18 ++++++++++++++++++
+ .../gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.h    |  2 ++
+ 3 files changed, 26 insertions(+), 1 deletion(-)
 
 diff --git a/drivers/gpu/drm/nouveau/nouveau_drm.c b/drivers/gpu/drm/nouveau/nouveau_drm.c
 index 6424d0fa1f39..740ec3ffa9ab 100644
@@ -46,10 +47,10 @@ index 6424d0fa1f39..740ec3ffa9ab 100644
  	nvif_mmu_dtor(&drm->mmu);
  	nvif_device_dtor(&drm->device);
 diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c
-index b554b962ab02..4da6f4430f68 100644
+index b554b962ab02..5fa36d3ba78f 100644
 --- a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c
 +++ b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c
-@@ -298,6 +298,21 @@ int gk20a_devfreq_init(struct nvkm_clk *base, struct gk20a_devfreq **gdevfreq)
+@@ -298,6 +298,24 @@ int gk20a_devfreq_init(struct nvkm_clk *base, struct gk20a_devfreq **gdevfreq)
  	return 0;
  }
  
@@ -66,6 +67,9 @@ index b554b962ab02..4da6f4430f68 100644
 +	gdevfreq = dev_to_gk20a_devfreq(dev);
 +	if (gdevfreq)
 +		devm_devfreq_remove_device(dev, gdevfreq->devfreq);
++
++	/* They would still be there when the driver binds again. */
++	dev_pm_opp_remove_all_dynamic(dev);
 +}
 +
  int gk20a_devfreq_resume(struct device *dev)
