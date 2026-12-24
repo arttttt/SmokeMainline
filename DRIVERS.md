@@ -12,7 +12,7 @@ These results cover the [development branch](series) on the Xiaomi Mi Pad
 | Touch · Atmel mXT1664T | ✅ Working | Gestures work on the `no_dummy` variant (firmware `1.0.AA`, user ID `0x00`). See LP0 below. |
 | CPU and memory | ✅ Working | All four fast Cortex-A15 cores run. CPU and memory clocks scale with load. |
 | Voltage scaling | 🟡 Partial | The CPU and GPU supplies follow their clocks. The SoC supply, which also feeds the memory controller, stays at its boot voltage. |
-| Low-power CPU core | 🟡 Partial | The kernel can move background work to the fifth core while the screen is off. This is disabled by default. |
+| Low-power CPU core | ✅ Working | Background work moves to the fifth core while the screen is off. Disabled by default. To enable it, write `1` to `/sys/module/cluster_tegra124/parameters/mode`. |
 | Internal storage · eMMC | ✅ Working | Debian boots from eMMC. File contents matched after repeated sleep cycles. |
 | Temperature and cooling | ✅ Working | Temperature readings are available. CPU and GPU clocks respond to thermal limits. |
 | Battery monitoring | ✅ Working | The BQ27520 reports charge level. The INA231 measures current into or out of the battery. |
