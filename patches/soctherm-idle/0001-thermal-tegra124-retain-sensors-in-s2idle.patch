@@ -13,11 +13,11 @@ sequence for system suspend to RAM.
 Assisted-by: LLM
 ---
 diff --git a/drivers/thermal/tegra/soctherm.c b/drivers/thermal/tegra/soctherm.c
-index ac2f39d4532c..7ad7cf53adbc 100644
+index f20ba474306c..ee37b362e2f7 100644
 --- a/drivers/thermal/tegra/soctherm.c
 +++ b/drivers/thermal/tegra/soctherm.c
-@@ -2702,6 +2702,12 @@ static int soctherm_restore(struct device *dev)
- 	return soctherm_release_throttle(tegra);
+@@ -2728,6 +2728,12 @@ static int soctherm_restore(struct device *dev)
+ 	return err;
  }
  
 +static bool soctherm_keep_running(struct tegra_soctherm *ts)
@@ -29,7 +29,7 @@ index ac2f39d4532c..7ad7cf53adbc 100644
  static int soctherm_suspend(struct device *dev)
  {
  	struct tegra_soctherm *ts = dev_get_drvdata(dev);
-@@ -2712,6 +2718,10 @@ static int soctherm_suspend(struct device *dev)
+@@ -2738,6 +2744,10 @@ static int soctherm_suspend(struct device *dev)
  		return -EIO;
  
  	if (ts->irqs_suspended) {
@@ -40,7 +40,7 @@ index ac2f39d4532c..7ad7cf53adbc 100644
  		/* A previous freeze may have failed to restore the clocks. */
  		err = soctherm_restore(dev);
  		if (err)
-@@ -2727,6 +2737,10 @@ static int soctherm_suspend(struct device *dev)
+@@ -2753,6 +2763,10 @@ static int soctherm_suspend(struct device *dev)
  		ts->irqs_suspended = true;
  	}
  
@@ -51,7 +51,7 @@ index ac2f39d4532c..7ad7cf53adbc 100644
  	err = soctherm_hold_throttle(ts);
  	if (err) {
  		ret = soctherm_release_throttle(ts);
-@@ -2754,9 +2768,11 @@ static int __maybe_unused soctherm_resume(struct device *dev)
+@@ -2780,9 +2794,11 @@ static int __maybe_unused soctherm_resume(struct device *dev)
  	struct tegra_soctherm *ts = dev_get_drvdata(dev);
  	int err;
  

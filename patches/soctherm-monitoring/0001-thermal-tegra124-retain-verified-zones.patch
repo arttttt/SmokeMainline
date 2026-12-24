@@ -31,7 +31,7 @@ Assisted-by: LLM
  1 file changed, 200 insertions(+), 30 deletions(-)
 
 diff --git a/drivers/thermal/tegra/soctherm.c b/drivers/thermal/tegra/soctherm.c
-index 79b441cc594f..2717946e7494 100644
+index d114200edf4d..cfb318cd9067 100644
 --- a/drivers/thermal/tegra/soctherm.c
 +++ b/drivers/thermal/tegra/soctherm.c
 @@ -32,6 +32,7 @@
@@ -275,8 +275,8 @@ index 79b441cc594f..2717946e7494 100644
  	debugfs_remove_recursive(tegra->debugfs_dir);
  }
  
-@@ -2961,6 +3062,66 @@ static bool soctherm_verify_restore(struct device *dev)
- 	       soctherm_matches(dev, SENSOR_TEMP_SW_OVERRIDE, SENSOR_TEMP_SW_OVERRIDE_EN, 0);
+@@ -2982,6 +3083,66 @@ static bool soctherm_verify_restore(struct device *dev)
+ 	return false;
  }
  
 +/*
@@ -291,7 +291,7 @@ index 79b441cc594f..2717946e7494 100644
 +	unsigned int i;
 +	bool enabled;
 +
-+	if (!ts->throttle_held || !soctherm_verify_restore(dev))
++	if (!ts->throttle_held || !ts->clocks_enabled || !soctherm_verify_restore(dev))
 +		return err;
 +
 +	/* The thermal readback does not cover over-current programming. */
@@ -339,37 +339,19 @@ index 79b441cc594f..2717946e7494 100644
 +	return err;
 +}
 +
- static int soctherm_restore(struct device *dev)
+ static int soctherm_program(struct device *dev, unsigned int timeout_us)
  {
  	struct platform_device *pdev = to_platform_device(dev);
-@@ -3010,7 +3171,7 @@ static int soctherm_restore(struct device *dev)
- 		if (err) {
- 			dev_err(dev, "TSENSOR not ready, group mask %#x\n",
- 				tegra->missing_samples);
--			return err;
-+			return soctherm_recover_monitoring(dev, err);
- 		}
- 	}
+@@ -3068,7 +3229,7 @@ static int soctherm_restore(struct device *dev)
+ 	if (!err)
+ 		err = soctherm_release_throttle(ts);
  
-@@ -3023,11 +3184,15 @@ static int soctherm_restore(struct device *dev)
- 		missing = soctherm_unready_groups(tegra);
- 		if (missing) {
- 			dev_err(dev, "TSENSOR lost samples, group mask %#x\n", missing);
--			return -EIO;
-+			return soctherm_recover_monitoring(dev, -EIO);
- 		}
- 	}
- 
--	return soctherm_release_throttle(tegra);
-+	err = soctherm_release_throttle(tegra);
-+	if (err)
-+		return soctherm_recover_monitoring(dev, err);
-+
-+	return 0;
+-	return err;
++	return err ? soctherm_recover_monitoring(dev, err) : 0;
  }
  
  static bool soctherm_keep_running(struct tegra_soctherm *ts)
-@@ -3072,6 +3237,8 @@ static int soctherm_suspend(struct device *dev)
+@@ -3113,6 +3274,8 @@ static int soctherm_suspend(struct device *dev)
  	err = soctherm_hold_throttle(ts);
  	if (err) {
  		ret = soctherm_release_throttle(ts);
@@ -378,7 +360,7 @@ index 79b441cc594f..2717946e7494 100644
  	} else {
  		ts->l0_pending = 0;
  		ts->l0_retry = 0;
-@@ -3082,11 +3249,10 @@ static int soctherm_suspend(struct device *dev)
+@@ -3123,11 +3286,10 @@ static int soctherm_suspend(struct device *dev)
  		dev_err(dev, "Failed to reset SoCTHERM on suspend: %d\n", err);
  		/* PM skips resume for the device that failed to suspend. */
  		ret = soctherm_restore(dev);
@@ -392,7 +374,7 @@ index 79b441cc594f..2717946e7494 100644
  	soctherm_resume_irqs(ts);
  	return err;
  }
-@@ -3096,6 +3262,10 @@ static int __maybe_unused soctherm_resume(struct device *dev)
+@@ -3137,6 +3299,10 @@ static int __maybe_unused soctherm_resume(struct device *dev)
  	struct tegra_soctherm *ts = dev_get_drvdata(dev);
  	int err;
  

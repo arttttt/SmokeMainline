@@ -16,16 +16,19 @@ lost binding cannot pass as an intentionally unmapped HOT trip.
 Refuse the handoff if firmware left throttling or an interrupt enabled for
 an over-current source without a configuration in the device tree.
 
-On mismatch leave the CPU skipper under software control and the
-CPUFreq fallback in place. Only verify when a handoff is pending.
+Repeat the whole check after a pause, up to three times. If it still
+fails, the restore starts over from reset.
+
+If that does not help either, leave the CPU skipper under software control
+and the CPUFreq fallback in place. Only verify when a handoff is pending.
 
 Assisted-by: LLM
 ---
- drivers/thermal/tegra/soctherm.c | 267 +++++++++++++++++++++++++++++++++------
- 1 file changed, 228 insertions(+), 39 deletions(-)
+ drivers/thermal/tegra/soctherm.c | 282 +++++++++++++++++++++++++++++++++------
+ 1 file changed, 243 insertions(+), 39 deletions(-)
 
 diff --git a/drivers/thermal/tegra/soctherm.c b/drivers/thermal/tegra/soctherm.c
-index 7ad7cf53adbc..f536ec7b242f 100644
+index ee37b362e2f7..54a224dd512e 100644
 --- a/drivers/thermal/tegra/soctherm.c
 +++ b/drivers/thermal/tegra/soctherm.c
 @@ -41,6 +41,7 @@
@@ -183,7 +186,7 @@ index 7ad7cf53adbc..f536ec7b242f 100644
  
  	return 0;
  }
-@@ -2657,6 +2681,168 @@ static int soctherm_hold_throttle(struct tegra_soctherm *ts)
+@@ -2663,6 +2687,183 @@ static int soctherm_hold_throttle(struct tegra_soctherm *ts)
  	return soctherm_handoff_busy(ts, false) ? -EBUSY : 0;
  }
  
@@ -289,7 +292,7 @@ index 7ad7cf53adbc..f536ec7b242f 100644
 +	return soctherm_matches(dev, offset, mask, val | THERMCTL_LVL0_CPU0_EN_MASK);
 +}
 +
-+static bool soctherm_verify_restore(struct device *dev)
++static bool soctherm_verify_config(struct device *dev)
 +{
 +	struct tegra_soctherm *ts = dev_get_drvdata(dev);
 +	const struct tegra_soctherm_soc *soc = ts->soc;
@@ -349,16 +352,31 @@ index 7ad7cf53adbc..f536ec7b242f 100644
 +	return soctherm_matches(dev, THERMCTL_THERMTRIP_CTL, mask, trip);
 +}
 +
- static int soctherm_restore(struct device *dev)
++/* One bad read must not cost the hardware throttling until the next boot. */
++static bool soctherm_verify_restore(struct device *dev)
++{
++	unsigned int attempt;
++
++	for (attempt = 0; attempt < 3; attempt++) {
++		if (attempt)
++			usleep_range(1000, 2000);
++		if (soctherm_verify_config(dev))
++			return true;
++	}
++
++	return false;
++}
++
+ static int soctherm_program(struct device *dev, unsigned int timeout_us)
  {
  	struct platform_device *pdev = to_platform_device(dev);
-@@ -2699,6 +2885,9 @@ static int soctherm_restore(struct device *dev)
+@@ -2705,6 +2906,9 @@ static int soctherm_program(struct device *dev, unsigned int timeout_us)
  		}
  	}
  
 +	if (tegra->throttle_held && !soctherm_verify_restore(dev))
 +		return -EIO;
 +
- 	return soctherm_release_throttle(tegra);
+ 	return 0;
  }
  

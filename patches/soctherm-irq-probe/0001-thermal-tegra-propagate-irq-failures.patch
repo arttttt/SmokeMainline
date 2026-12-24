@@ -10,12 +10,10 @@ deferred work before the registered zones disappear.
 Assisted-by: LLM
 ---
 diff --git a/drivers/thermal/tegra/soctherm.c b/drivers/thermal/tegra/soctherm.c
-index e44926e..de6d5bf 100644
+index 0db2fa0c5567..f9e0d076cf44 100644
 --- a/drivers/thermal/tegra/soctherm.c
 +++ b/drivers/thermal/tegra/soctherm.c
-@@ -1554,28 +1554,19 @@ static int soctherm_irq_domain_xlate_twocell(struct irq_domain *d,
- static const struct irq_domain_ops soctherm_oc_domain_ops = {
- 	.map	= soctherm_oc_irq_map,
+@@ -1568,24 +1568,15 @@ static const struct irq_domain_ops soctherm_oc_domain_ops = {
  	.xlate	= soctherm_irq_domain_xlate_twocell,
  };
  
@@ -48,11 +46,7 @@ index e44926e..de6d5bf 100644
  
  	mutex_init(&soc_irq_cdata.irq_lock);
  	soc_irq_cdata.irq_enable = 0;
- 
- 	soc_irq_cdata.irq_chip.name = "soc_therm_oc";
-@@ -1585,19 +1576,12 @@ static int soctherm_oc_int_init(struct fwnode_handle *fwnode, int num_irqs)
- 	soc_irq_cdata.irq_chip.irq_disable = soctherm_oc_irq_disable;
- 	soc_irq_cdata.irq_chip.irq_enable = soctherm_oc_irq_enable;
+@@ -1599,15 +1590,8 @@ static int soctherm_oc_int_init(struct fwnode_handle *fwnode, int num_irqs)
  	soc_irq_cdata.irq_chip.irq_set_type = soctherm_oc_irq_set_type;
  	soc_irq_cdata.irq_chip.irq_set_wake = NULL;
  
@@ -70,11 +64,7 @@ index e44926e..de6d5bf 100644
  }
  
  #ifdef CONFIG_DEBUG_FS
- static int regs_show(struct seq_file *s, void *data)
- {
-@@ -2371,27 +2355,22 @@ stats:
- static int soctherm_interrupts_init(struct platform_device *pdev,
- 				    struct tegra_soctherm *tegra)
+@@ -2385,23 +2369,18 @@ static int soctherm_interrupts_init(struct platform_device *pdev,
  {
  	int thermal_irq, edp_irq, ret;
  
@@ -107,11 +97,7 @@ index e44926e..de6d5bf 100644
  
  	/*
  	 * IRQF_ONESHOT masks the level IRQ until the thread clears status.
- 	 * The core can skip set_trips() if the window did not change, so
- 	 * do not mask individual threshold sources on interrupt entry.
-@@ -2546,10 +2525,17 @@ static const struct of_device_id tegra_soctherm_of_match[] = {
- #endif
- 	{ },
+@@ -2562,6 +2541,13 @@ static const struct of_device_id tegra_soctherm_of_match[] = {
  };
  MODULE_DEVICE_TABLE(of, tegra_soctherm_of_match);
  
@@ -125,11 +111,7 @@ index e44926e..de6d5bf 100644
  static int tegra_soctherm_probe(struct platform_device *pdev)
  {
  	const struct of_device_id *match;
- 	struct tegra_soctherm *tegra;
- 	struct thermal_zone_device *z;
-@@ -2682,15 +2668,20 @@ static int tegra_soctherm_probe(struct platform_device *pdev)
- 		err = tegra_soctherm_set_hwtrips(&pdev->dev, soc->ttgs[i], z);
- 		if (err)
+@@ -2698,11 +2684,16 @@ static int tegra_soctherm_probe(struct platform_device *pdev)
  			return err;
  	}
  
@@ -146,14 +128,10 @@ index e44926e..de6d5bf 100644
 +		return dev_err_probe(&pdev->dev, err, "Failed to set up interrupts\n");
  
 +	if (soc->defer_tsensors) {
- 		err = soctherm_start_tsensors(tegra);
+ 		err = soctherm_start_tsensors(tegra, 10000);
  		if (err)
  			dev_warn(&pdev->dev, "Waiting for initial TSENSOR samples\n");
- 
- 		/* Registration deferred the first level zero window. */
-@@ -2706,11 +2697,10 @@ static int tegra_soctherm_probe(struct platform_device *pdev)
- 
- static void tegra_soctherm_remove(struct platform_device *pdev)
+@@ -2722,7 +2713,6 @@ static void tegra_soctherm_remove(struct platform_device *pdev)
  {
  	struct tegra_soctherm *tegra = platform_get_drvdata(pdev);
  
@@ -161,5 +139,3 @@ index e44926e..de6d5bf 100644
  	debugfs_remove_recursive(tegra->debugfs_dir);
  }
  
- static void soctherm_resume_irqs(struct tegra_soctherm *tegra)
- {

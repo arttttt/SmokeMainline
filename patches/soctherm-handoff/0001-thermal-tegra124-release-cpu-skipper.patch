@@ -31,8 +31,13 @@ would otherwise look like a failed write and keep the CPU on PLLP.
 Set the CPUFreq interlock before the first write to CAR. If the readback
 does not match, restore the original divider once and abort suspend. On
 resume release the interlock only after SoCTHERM has confirmed its global
-settings and the CPU selector. An uncertain write must not trigger another
-selector write.
+settings and the CPU selector. Repeat an uncertain write only with the
+value from before the first one, as M and N then belong to the controller.
+
+Until the skipper goes back nobody depends on the controller. If it cannot
+be programmed, start over from reset once before giving up. Otherwise a
+single failure costs the hardware throttling, the CPU frequency and sleep
+until reboot.
 
 Take every decision from two complete reads, so that one bad read can
 neither hide a disabled path nor report a false failure. The reads check
@@ -43,19 +48,19 @@ See Tegra K1 TRM sections 5.7.115, 37.3.2-3, 37.4.126 and 37.4.134.
 
 Assisted-by: LLM
 ---
- drivers/clk/tegra/clk-tegra124.c          | 125 ++++++++++++++
+ drivers/clk/tegra/clk-tegra124.c          | 141 +++++++++++++++
  drivers/cpufreq/tegra124-cpufreq.c        |  13 ++
- drivers/thermal/tegra/soctherm.c          | 265 ++++++++++++++++++++++++++++--
+ drivers/thermal/tegra/soctherm.c          | 289 ++++++++++++++++++++++++++++--
  drivers/thermal/tegra/soctherm.h          |   4 +
  drivers/thermal/tegra/tegra124-soctherm.c |   6 +
  include/linux/clk/tegra.h                 |  11 ++
- 6 files changed, 413 insertions(+), 11 deletions(-)
+ 6 files changed, 453 insertions(+), 11 deletions(-)
 
 diff --git a/drivers/clk/tegra/clk-tegra124.c b/drivers/clk/tegra/clk-tegra124.c
-index 0838aef711c6..7788253c5c57 100644
+index 0838aef711c6..b94f06acac9a 100644
 --- a/drivers/clk/tegra/clk-tegra124.c
 +++ b/drivers/clk/tegra/clk-tegra124.c
-@@ -1331,6 +1331,131 @@ int tegra124_emc_clk_snapshot(struct tegra124_emc_clk_state *state)
+@@ -1331,6 +1331,147 @@ int tegra124_emc_clk_snapshot(struct tegra124_emc_clk_state *state)
  #define T124_RUN_CLKM			BIT(29)
  #define T124_RUN_PLLP_OUT2		(BIT(29) | (4 << 4))
  
@@ -144,6 +149,7 @@ index 0838aef711c6..7788253c5c57 100644
 + */
 +int tegra124_cpu_set_therm_control(bool enable)
 +{
++	unsigned int i;
 +	u32 div;
 +
 +	if (!clk_base)
@@ -176,10 +182,25 @@ index 0838aef711c6..7788253c5c57 100644
 +	}
 +
 +	/* Do not copy a transient divider read into the restored value. */
-+	if ((readl(clk_base + T124_CCLKG_DIVIDER) ^ div) & T124_CDIV_CONTROL_MASK)
++	for (i = 0; i < 3; i++) {
++		u32 check = readl(clk_base + T124_CCLKG_DIVIDER);
++
++		if (!((check ^ div) & T124_CDIV_CONTROL_MASK))
++			break;
++		div = check;
++	}
++	if (i == 3)
 +		return -EIO;
 +
-+	return tegra124_write_cclkg_divider(div | T124_CDIV_THERM) ? 0 : -EIO;
++	/*
++	 * M and N no longer show the software ratio once the write has landed.
++	 * Repeat it with the value from before, never with a new read.
++	 */
++	for (i = 0; i < 3; i++)
++		if (tegra124_write_cclkg_divider(div | T124_CDIV_THERM))
++			return 0;
++
++	return -EIO;
 +}
 +EXPORT_SYMBOL_GPL(tegra124_cpu_set_therm_control);
 +#endif
@@ -233,7 +254,7 @@ index f8a76bbecef9..257c054681fb 100644
  	 * Warmboot code powers up the CPU with PLLP clock source.
  	 * Enable DFLL clock and switch CPU clock source back to DFLL.
 diff --git a/drivers/thermal/tegra/soctherm.c b/drivers/thermal/tegra/soctherm.c
-index f018d2ff7df1..c29423afde24 100644
+index f018d2ff7df1..83209df466ab 100644
 --- a/drivers/thermal/tegra/soctherm.c
 +++ b/drivers/thermal/tegra/soctherm.c
 @@ -29,6 +29,7 @@
@@ -281,10 +302,11 @@ index f018d2ff7df1..c29423afde24 100644
  	/* initialize stats collection */
  	v = STATS_CTL_CLR_DN | STATS_CTL_EN_DN |
  	    STATS_CTL_CLR_UP | STATS_CTL_EN_UP;
-@@ -2394,6 +2403,192 @@ static void soctherm_resume_irqs(struct tegra_soctherm *tegra)
+@@ -2394,7 +2403,197 @@ static void soctherm_resume_irqs(struct tegra_soctherm *tegra)
  		enable_irq(tegra->thermal_irq);
  }
  
+-static int soctherm_restore(struct device *dev)
 +/*
 + * The enable status of a skipper stays set after its first use, so look at
 + * the CPU ratio. Heavy throttling always covers the CPU along with the GPU.
@@ -357,9 +379,13 @@ index f018d2ff7df1..c29423afde24 100644
 +		if (cfg & THROT_GLOBAL_PSKIP_POLICY_MASK)
 +			return -EIO;
 +
-+		writel(cfg | THROT_GLOBAL_ENB_MASK, ts->regs + THROT_GLOBAL_CFG);
-+		if (!soctherm_global_matches(ts, true) || !soctherm_global_matches(ts, true))
-+			return -EIO;
++		for (attempt = 0; attempt < 3; attempt++) {
++			writel(cfg | THROT_GLOBAL_ENB_MASK, ts->regs + THROT_GLOBAL_CFG);
++			if (soctherm_global_matches(ts, true) &&
++			    soctherm_global_matches(ts, true))
++				return 0;
++		}
++		return -EIO;
 +	} else {
 +		/* Quiesce even an unexpected policy, but never enable it. */
 +		writel(cfg & ~THROT_GLOBAL_ENB_MASK, ts->regs + THROT_GLOBAL_CFG);
@@ -471,10 +497,11 @@ index f018d2ff7df1..c29423afde24 100644
 +	return soctherm_handoff_busy(ts, false) ? -EBUSY : 0;
 +}
 +
- static int soctherm_restore(struct device *dev)
++static int soctherm_program(struct device *dev)
  {
  	struct platform_device *pdev = to_platform_device(dev);
-@@ -2407,6 +2602,13 @@ static int soctherm_restore(struct device *dev)
+ 	struct tegra_soctherm *tegra = platform_get_drvdata(pdev);
+@@ -2407,6 +2606,13 @@ static int soctherm_restore(struct device *dev)
  		return err;
  	}
  
@@ -488,15 +515,31 @@ index f018d2ff7df1..c29423afde24 100644
  	soctherm_init(pdev);
  
  	for (i = 0; i < soc->num_ttgs; ++i) {
-@@ -2421,14 +2623,18 @@ static int soctherm_restore(struct device *dev)
- 		}
- 	}
- 
--	return 0;
-+	return soctherm_release_throttle(tegra);
+@@ -2424,11 +2630,35 @@ static int soctherm_restore(struct device *dev)
+ 	return 0;
  }
  
 -static int __maybe_unused soctherm_suspend(struct device *dev)
++/*
++ * Until the CPU skipper goes back to the controller nobody depends on it, so
++ * a failed attempt can start over from reset.
++ */
++static int soctherm_restore(struct device *dev)
++{
++	struct tegra_soctherm *ts = dev_get_drvdata(dev);
++	int err;
++
++	err = soctherm_program(dev);
++	if (err && ts->throttle_held) {
++		dev_warn(dev, "Restore failed: %d, repeating it from reset\n", err);
++		err = soctherm_disable_clocks(ts) ?: soctherm_program(dev);
++	}
++	if (!err)
++		err = soctherm_release_throttle(ts);
++
++	return err;
++}
++
 +static int soctherm_suspend(struct device *dev)
  {
  	struct tegra_soctherm *ts = dev_get_drvdata(dev);
@@ -509,7 +552,7 @@ index f018d2ff7df1..c29423afde24 100644
  	if (ts->irqs_suspended) {
  		/* A previous freeze may have failed to restore the clocks. */
  		err = soctherm_restore(dev);
-@@ -2445,15 +2651,21 @@ static int __maybe_unused soctherm_suspend(struct device *dev)
+@@ -2445,15 +2675,21 @@ static int __maybe_unused soctherm_suspend(struct device *dev)
  		ts->irqs_suspended = true;
  	}
  
@@ -539,7 +582,7 @@ index f018d2ff7df1..c29423afde24 100644
  	if (ret)
  		return ret;
  
-@@ -2474,7 +2686,38 @@ static int __maybe_unused soctherm_resume(struct device *dev)
+@@ -2474,7 +2710,38 @@ static int __maybe_unused soctherm_resume(struct device *dev)
  	return 0;
  }
  

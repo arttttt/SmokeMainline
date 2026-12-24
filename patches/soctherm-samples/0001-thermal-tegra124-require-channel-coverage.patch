@@ -36,7 +36,7 @@ Assisted-by: LLM
  1 file changed, 144 insertions(+), 5 deletions(-)
 
 diff --git a/drivers/thermal/tegra/soctherm.c b/drivers/thermal/tegra/soctherm.c
-index f536ec7b242f..79b441cc594f 100644
+index 54a224dd512e..d114200edf4d 100644
 --- a/drivers/thermal/tegra/soctherm.c
 +++ b/drivers/thermal/tegra/soctherm.c
 @@ -62,6 +62,9 @@
@@ -186,7 +186,7 @@ index f536ec7b242f..79b441cc594f 100644
 +	ts->cpu_capture_pending = true;
 +}
 +
- static int soctherm_start_tsensors(struct tegra_soctherm *ts)
+ static int soctherm_start_tsensors(struct tegra_soctherm *ts, unsigned int timeout_us)
  {
  	u32 missing;
  	int err;
@@ -197,7 +197,7 @@ index f536ec7b242f..79b441cc594f 100644
  
  	/*
  	 * Typically ready within 1 ms. Bound the wait and let thermal
-@@ -2840,7 +2957,8 @@ static bool soctherm_verify_restore(struct device *dev)
+@@ -2846,7 +2963,8 @@ static bool soctherm_verify_config(struct device *dev)
  		     !soctherm_matches(dev, OC_INTR_ENABLE, BIT(i - THROTTLE_OC1), 0)))
  			return false;
  
@@ -206,11 +206,11 @@ index f536ec7b242f..79b441cc594f 100644
 +	       soctherm_matches(dev, SENSOR_TEMP_SW_OVERRIDE, SENSOR_TEMP_SW_OVERRIDE_EN, 0);
  }
  
- static int soctherm_restore(struct device *dev)
-@@ -2879,14 +2997,35 @@ static int soctherm_restore(struct device *dev)
+ /* One bad read must not cost the hardware throttling until the next boot. */
+@@ -2900,14 +3018,35 @@ static int soctherm_program(struct device *dev, unsigned int timeout_us)
  
  	if (soc->defer_tsensors) {
- 		err = soctherm_start_tsensors(tegra);
+ 		err = soctherm_start_tsensors(tegra, timeout_us);
 +		/*
 +		 * A conversion can finish while the configuration is being
 +		 * read back. Accept it only within this handoff, before
@@ -244,5 +244,5 @@ index f536ec7b242f..79b441cc594f 100644
 +		}
 +	}
  
- 	return soctherm_release_throttle(tegra);
+ 	return 0;
  }
