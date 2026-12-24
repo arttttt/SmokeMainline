@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Thu, 24 Dec 2026 04:00:00 +0200
+Subject: [PATCH] drm/nouveau/clk/gk20a: Do not divide the bypass clock during init
+
+After a reset, GK20A divides the bypass clock by 31. The clock domain that
+serves register accesses runs from it until the PLL is on, so a single read
+takes about 200 us and most of the 60 ms resume is spent on them.
+
+The privileged ring init removes the divider, but this happens before the ring
+is reset, and the register still holds the reset value afterwards. Do it once
+the ring is up. The clock init then puts the divider back. Use a ratio of 1:1
+there, as the downstream NVIDIA driver does for GK20A and GM20B.
+
+On a Xiaomi Mi Pad, opening the device of a suspended GPU now takes 15 ms
+instead of 60 ms.
+
+Assisted-by: LLM
+---
+ drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a.h      | 4 ++--
+ drivers/gpu/drm/nouveau/nvkm/subdev/privring/gk20a.c | 4 +++-
+ 2 files changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a.h b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a.h
+index ea5b0bab4cce..03434c2c4b79 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a.h
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a.h
+@@ -88,7 +88,7 @@
+ 					GPC2CLK_OUT_VCODIV_SHIFT)
+ #define GPC2CLK_OUT_BYPDIV_WIDTH	6
+ #define GPC2CLK_OUT_BYPDIV_SHIFT	0
+-#define GPC2CLK_OUT_BYPDIV31		0x3c
++#define GPC2CLK_OUT_BYPDIV1		0
+ #define GPC2CLK_OUT_INIT_MASK	((MASK(GPC2CLK_OUT_SDIV14_INDIV4_WIDTH) << \
+ 		GPC2CLK_OUT_SDIV14_INDIV4_SHIFT)\
+ 		| (MASK(GPC2CLK_OUT_VCODIV_WIDTH) << GPC2CLK_OUT_VCODIV_SHIFT)\
+@@ -96,7 +96,7 @@
+ #define GPC2CLK_OUT_INIT_VAL	((GPC2CLK_OUT_SDIV14_INDIV4_MODE << \
+ 		GPC2CLK_OUT_SDIV14_INDIV4_SHIFT) \
+ 		| (GPC2CLK_OUT_VCODIV1 << GPC2CLK_OUT_VCODIV_SHIFT) \
+-		| (GPC2CLK_OUT_BYPDIV31 << GPC2CLK_OUT_BYPDIV_SHIFT))
++		| (GPC2CLK_OUT_BYPDIV1 << GPC2CLK_OUT_BYPDIV_SHIFT))
+ 
+ /* All frequencies in Khz */
+ struct gk20a_clk_pllg_params {
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/privring/gk20a.c b/drivers/gpu/drm/nouveau/nvkm/subdev/privring/gk20a.c
+index 55e4a60d8770..cccd2c2823bd 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/privring/gk20a.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/privring/gk20a.c
+@@ -26,7 +26,6 @@ static void
+ gk20a_privring_init_privring_ring(struct nvkm_subdev *privring)
+ {
+ 	struct nvkm_device *device = privring->device;
+-	nvkm_mask(device, 0x137250, 0x3f, 0);
+ 
+ 	nvkm_mask(device, 0x000200, 0x20, 0);
+ 	udelay(20);
+@@ -36,6 +35,9 @@ gk20a_privring_init_privring_ring(struct nvkm_subdev *privring)
+ 	nvkm_wr32(device, 0x122204, 0x2);
+ 	nvkm_rd32(device, 0x122204);
+ 
++	/* The ring reset loses this. Accesses are very slow without it. */
++	nvkm_mask(device, 0x137250, 0x3f, 0);
++
+ 	/*
+ 	 * Bug: increase clock timeout to avoid operation failure at high
+ 	 * gpcclk rate.

@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Thu, 24 Dec 2026 04:00:00 +0200
+Subject: [PATCH] drm/nouveau: Keep a Tegra GPU powered while a tiled buffer is mapped
+
+The CPU reaches a tiled buffer through a window of the GPU. An access to it
+without power can hang the CPU, and no ioctl is involved. Hold a runtime PM
+reference for each such mapping. Buffers without tiling are mapped directly.
+
+Assisted-by: LLM
+---
+ drivers/gpu/drm/nouveau/nouveau_gem.c | 48 ++++++++++++++++++++++++++++++++---
+ 1 file changed, 44 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/gpu/drm/nouveau/nouveau_gem.c b/drivers/gpu/drm/nouveau/nouveau_gem.c
+index e392e49b668f..0ea31c2fb9df 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_gem.c
++++ b/drivers/gpu/drm/nouveau/nouveau_gem.c
+@@ -75,10 +75,36 @@ error_unlock:
+ 	return ret;
+ }
+ 
++/* The device to keep powered while the CPU maps this buffer, or NULL. */
++static struct device *
++nouveau_gem_mmap_dev(struct ttm_buffer_object *bo)
++{
++	return nouveau_bo(bo)->kind ? nouveau_bdev(bo->bdev)->rpm_dev : NULL;
++}
++
++static void nouveau_ttm_vm_open(struct vm_area_struct *vma)
++{
++	struct device *dev = nouveau_gem_mmap_dev(vma->vm_private_data);
++
++	/* The mapping that is copied or split holds a reference. */
++	if (dev)
++		pm_runtime_get_noresume(dev);
++	ttm_bo_vm_open(vma);
++}
++
++static void nouveau_ttm_vm_close(struct vm_area_struct *vma)
++{
++	struct device *dev = nouveau_gem_mmap_dev(vma->vm_private_data);
++
++	ttm_bo_vm_close(vma);
++	if (dev)
++		pm_runtime_put_autosuspend(dev);
++}
++
+ static const struct vm_operations_struct nouveau_ttm_vm_ops = {
+ 	.fault = nouveau_ttm_fault,
+-	.open = ttm_bo_vm_open,
+-	.close = ttm_bo_vm_close,
++	.open = nouveau_ttm_vm_open,
++	.close = nouveau_ttm_vm_close,
+ 	.access = ttm_bo_vm_access
+ };
+ 
+@@ -233,9 +259,23 @@ nouveau_gem_object_close(struct drm_gem_object *gem, struct drm_file *file_priv)
+ static int
+ nouveau_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma)
+ {
+-	int ret = nouveau_bo_make_visible(nouveau_gem_object(obj));
++	struct nouveau_bo *nvbo = nouveau_gem_object(obj);
++	struct device *dev = nouveau_gem_mmap_dev(&nvbo->bo);
++	int ret;
+ 
+-	return ret ?: drm_gem_ttm_mmap(obj, vma);
++	if (dev) {
++		ret = pm_runtime_get_sync(dev);
++		if (ret < 0 && ret != -EACCES)
++			goto put;
++	}
++
++	ret = nouveau_bo_make_visible(nvbo) ?: drm_gem_ttm_mmap(obj, vma);
++	if (!ret)
++		return 0;
++put:
++	if (dev)
++		pm_runtime_put_autosuspend(dev);
++	return ret;
+ }
+ 
+ static int

@@ -1,0 +1,383 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Thu, 24 Dec 2026 04:00:00 +0200
+Subject: [PATCH] drm/nouveau: Remove the GK20A supply when idle
+
+The GPU of Tegra124 keeps its supply as long as the system is awake, even if
+nothing draws. Suspend it after one second without work and remove the supply,
+in the same way as already done in LP0. The next ioctl brings it back.
+
+System sleep resumes the GPU first and then uses the existing path. This also
+excludes a wakeup by a worker while the system goes to sleep.
+
+If the GPU state cannot be restored, give up the device as after LP0. This is
+done in a worker, as a caller of the resume may be inside drm_dev_enter().
+
+Use runpm=0 or the power/control file of the device to keep the GPU powered.
+Only Tegra124 is changed. The runtime PM setup for PCI is now limited to PCI
+devices, because runpm=1 would release a reference that Tegra never took.
+
+Assisted-by: LLM
+---
+ drivers/gpu/drm/nouveau/nouveau_drm.c      |  14 ++-
+ drivers/gpu/drm/nouveau/nouveau_drv.h      |   3 +
+ drivers/gpu/drm/nouveau/nouveau_platform.c | 181 +++++++++++++++++++++++++----
+ drivers/gpu/drm/nouveau/nouveau_platform.h |   1 +
+ 4 files changed, 174 insertions(+), 25 deletions(-)
+
+diff --git a/drivers/gpu/drm/nouveau/nouveau_drm.c b/drivers/gpu/drm/nouveau/nouveau_drm.c
+index 38ce8042814f..6d68c72393d5 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_drm.c
++++ b/drivers/gpu/drm/nouveau/nouveau_drm.c
+@@ -111,7 +111,7 @@ static int nouveau_atomic = 0;
+ module_param_named(atomic, nouveau_atomic, int, 0400);
+ 
+ MODULE_PARM_DESC(runpm, "disable (0), force enable (1), optimus only default (-1)");
+-static int nouveau_runtime_pm = -1;
++int nouveau_runtime_pm = -1;
+ module_param_named(runpm, nouveau_runtime_pm, int, 0400);
+ 
+ static struct drm_driver driver_stub;
+@@ -590,7 +590,7 @@ nouveau_drm_device_fini(struct nouveau_drm *drm)
+ 	struct drm_device *dev = drm->dev;
+ 	struct nouveau_cli *cli, *temp_cli;
+ 
+-	if (nouveau_pmops_runtime()) {
++	if (dev_is_pci(dev->dev) && nouveau_pmops_runtime()) {
+ 		pm_runtime_get_sync(dev->dev);
+ 		pm_runtime_forbid(dev->dev);
+ 		pm_runtime_dont_use_autosuspend(dev->dev);
+@@ -689,7 +689,7 @@ nouveau_drm_device_init(struct nouveau_drm *drm)
+ 	nouveau_dmem_init(drm);
+ 	nouveau_led_init(dev);
+ 
+-	if (nouveau_pmops_runtime()) {
++	if (dev_is_pci(dev->dev) && nouveau_pmops_runtime()) {
+ 		pm_runtime_use_autosuspend(dev->dev);
+ 		pm_runtime_set_autosuspend_delay(dev->dev, 5000);
+ 		pm_runtime_set_active(dev->dev);
+@@ -1354,7 +1354,7 @@ nouveau_drm_postclose(struct drm_device *dev, struct drm_file *fpriv)
+ {
+ 	struct nouveau_cli *cli = nouveau_cli(fpriv);
+ 	struct nouveau_drm *drm = nouveau_drm(dev);
+-	int dev_index;
++	int dev_index, ret;
+ 
+ 	/*
+ 	 * The device is gone, and as it currently stands all clients are
+@@ -1365,7 +1365,10 @@ nouveau_drm_postclose(struct drm_device *dev, struct drm_file *fpriv)
+ 	if (!drm_dev_enter(dev, &dev_index))
+ 		return;
+ 
+-	pm_runtime_get_sync(dev->dev);
++	/* Like above, leave the client alone if the GPU does not come back. */
++	ret = pm_runtime_get_sync(dev->dev);
++	if (ret < 0 && ret != -EACCES)
++		goto put;
+ 
+ 	mutex_lock(&cli->mutex);
+ 	if (cli->abi16)
+@@ -1378,6 +1381,7 @@ nouveau_drm_postclose(struct drm_device *dev, struct drm_file *fpriv)
+ 
+ 	nouveau_cli_fini(cli);
+ 	kfree(cli);
++put:
+ 	pm_runtime_mark_last_busy(dev->dev);
+ 	pm_runtime_put_autosuspend(dev->dev);
+ 	drm_dev_exit(dev_index);
+diff --git a/drivers/gpu/drm/nouveau/nouveau_drv.h b/drivers/gpu/drm/nouveau/nouveau_drv.h
+index 51dd1a3deba8..5edf587bce94 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_drv.h
++++ b/drivers/gpu/drm/nouveau/nouveau_drv.h
+@@ -308,6 +308,9 @@ struct nouveau_drm {
+ 
+ 	/* Set if the driver itself removes the GPU supply, or NULL. */
+ 	struct device *rpm_dev;
++	/* The GPU state could not be restored. */
++	bool lost;
++	struct work_struct lost_work;
+ 
+ 	struct nouveau_svm *svm;
+ 
+diff --git a/drivers/gpu/drm/nouveau/nouveau_platform.c b/drivers/gpu/drm/nouveau/nouveau_platform.c
+index 0176a6ddcceb..a9af3545ea40 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_platform.c
++++ b/drivers/gpu/drm/nouveau/nouveau_platform.c
+@@ -19,6 +19,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+  * DEALINGS IN THE SOFTWARE.
+  */
++#include <linux/pm_runtime.h>
+ #include <linux/suspend.h>
+ #include <soc/tegra/pmc.h>
+ 
+@@ -26,6 +27,34 @@
+ 
+ #include <nvkm/subdev/clk/gk20a_devfreq.h>
+ 
++#define NOUVEAU_PLATFORM_AUTOSUSPEND_MS	1000
++
++/* A caller of the failed resume can be inside drm_dev_enter(). */
++static void nouveau_platform_lost_work(struct work_struct *work)
++{
++	struct nouveau_drm *drm = container_of(work, struct nouveau_drm, lost_work);
++
++	drm_dev_unplug(drm->dev);
++}
++
++static void nouveau_platform_rpm_init(struct nouveau_drm *drm)
++{
++	struct device *dev = drm->rpm_dev;
++
++	if (!dev)
++		return;
++
++	INIT_WORK(&drm->lost_work, nouveau_platform_lost_work);
++	pm_runtime_set_active(dev);
++	pm_runtime_set_autosuspend_delay(dev, NOUVEAU_PLATFORM_AUTOSUSPEND_MS);
++	pm_runtime_use_autosuspend(dev);
++	if (!nouveau_runtime_pm)
++		pm_runtime_forbid(dev);
++	pm_runtime_mark_last_busy(dev);
++	pm_runtime_enable(dev);
++	pm_request_autosuspend(dev);
++}
++
+ static int nouveau_platform_probe(struct platform_device *pdev)
+ {
+ 	const struct nvkm_device_tegra_func *func;
+@@ -35,16 +64,119 @@ static int nouveau_platform_probe(struct platform_device *pdev)
+ 	func = of_device_get_match_data(&pdev->dev);
+ 
+ 	drm = nouveau_platform_device_create(func, pdev, &device);
+-	return PTR_ERR_OR_ZERO(drm);
++	if (IS_ERR(drm))
++		return PTR_ERR(drm);
++
++	nouveau_platform_rpm_init(nouveau_drm(drm));
++	return 0;
+ }
+ 
+ static void nouveau_platform_remove(struct platform_device *pdev)
+ {
+ 	struct nouveau_drm *drm = platform_get_drvdata(pdev);
++	struct device *dev = drm->rpm_dev;
++
++	if (dev) {
++		/* The teardown needs the GPU. */
++		pm_runtime_get_sync(dev);
++		pm_runtime_disable(dev);
++		cancel_work_sync(&drm->lost_work);
++	}
+ 
+ 	nouveau_drm_device_remove(drm);
++
++	if (dev) {
++		pm_runtime_dont_use_autosuspend(dev);
++		pm_runtime_set_suspended(dev);
++		pm_runtime_put_noidle(dev);
++	}
++}
++
++static __maybe_unused struct nvkm_device_tegra *
++nouveau_platform_tegra(struct device *dev)
++{
++	struct nouveau_drm *drm = dev_get_drvdata(dev);
++
++	return drm->nvkm->func->tegra(drm->nvkm);
++}
++
++#ifdef CONFIG_PM
++static int nouveau_platform_restore(struct device *dev)
++{
++	struct nouveau_drm *drm = dev_get_drvdata(dev);
++	int ret;
++
++	ret = nouveau_do_resume(drm, true);
++	if (ret) {
++		/* Some of it may run, so leave the supply on. */
++		dev_err(dev, "GPU is not available until reboot: %d\n", ret);
++		drm->lost = true;
++		schedule_work(&drm->lost_work);
++		return -ENODEV;
++	}
++
++	ret = gk20a_devfreq_resume(dev);
++	if (ret)
++		dev_warn(dev, "failed to resume devfreq: %d\n", ret);
++	return 0;
+ }
+ 
++/* The PM core keeps any error other than -EBUSY and -EAGAIN for good. */
++static int nouveau_platform_runtime_suspend(struct device *dev)
++{
++	struct nvkm_device_tegra *tdev = nouveau_platform_tegra(dev);
++	struct nouveau_drm *drm = dev_get_drvdata(dev);
++	int ret;
++
++	/* The user may have disabled it, or the GPU did not come back. */
++	if (!drm->rpm_dev || !nouveau_runtime_pm || drm->lost || drm_dev_is_unplugged(drm->dev))
++		return -EBUSY;
++
++	ret = gk20a_devfreq_suspend(dev);
++	if (ret)
++		goto busy;
++
++	ret = nouveau_do_suspend(drm, true);
++	if (ret) {
++		gk20a_devfreq_resume(dev);
++		goto busy;
++	}
++
++	ret = nvkm_device_tegra_power_down(tdev);
++	if (ret)
++		dev_warn(dev, "GPU supply stays on: %d\n", ret);
++	if (!tdev->off) {
++		nouveau_platform_restore(dev);
++		goto busy;
++	}
++
++	return 0;
++
++busy:
++	pm_runtime_mark_last_busy(dev);
++	return -EBUSY;
++}
++
++static int nouveau_platform_runtime_resume(struct device *dev)
++{
++	struct nvkm_device_tegra *tdev = nouveau_platform_tegra(dev);
++	struct nouveau_drm *drm = dev_get_drvdata(dev);
++	int ret;
++
++	if (drm->lost)
++		return -ENODEV;
++
++	/* The GPU stays off on failure, so the next user can try again. */
++	ret = nvkm_device_tegra_power_up(tdev);
++	if (ret) {
++		dev_err(dev, "failed to power up the GPU: %d\n", ret);
++		return ret;
++	}
++
++	return nouveau_platform_restore(dev);
++}
++#endif
++
+ #ifdef CONFIG_PM_SLEEP
+ static bool nouveau_platform_loses_context(struct device *dev)
+ {
+@@ -55,13 +187,6 @@ static bool nouveau_platform_loses_context(struct device *dev)
+ 	       tegra_pmc_get_suspend_mode() == TEGRA_SUSPEND_LP0;
+ }
+ 
+-static struct nvkm_device_tegra *nouveau_platform_tegra(struct device *dev)
+-{
+-	struct nouveau_drm *drm = dev_get_drvdata(dev);
+-
+-	return drm->nvkm->func->tegra(drm->nvkm);
+-}
+-
+ static int nouveau_platform_suspend(struct device *dev)
+ {
+ 	struct nvkm_device_tegra *tdev = nouveau_platform_tegra(dev);
+@@ -69,13 +194,18 @@ static int nouveau_platform_suspend(struct device *dev)
+ 	bool idle;
+ 	int ret;
+ 
++	/* Keep the GPU active until the end of resume. */
++	ret = pm_runtime_get_sync(dev);
++
+ 	/* An earlier resume could not restore the GPU. */
+-	if (drm_dev_is_unplugged(drm->dev))
++	if ((ret < 0 && ret != -EACCES) || drm_dev_is_unplugged(drm->dev))
+ 		return 0;
+ 
+ 	ret = gk20a_devfreq_suspend(dev);
+-	if (ret || !nouveau_platform_loses_context(dev))
+-		return ret;
++	if (ret)
++		goto put;
++	if (!nouveau_platform_loses_context(dev))
++		return 0;
+ 
+ 	/* Busy clients do not prevent sleep. The GPU just keeps its supply. */
+ 	idle = !nouveau_drm_wait_idle(drm, HZ);
+@@ -83,14 +213,17 @@ static int nouveau_platform_suspend(struct device *dev)
+ 	ret = nouveau_do_suspend(drm, false);
+ 	if (ret) {
+ 		gk20a_devfreq_resume(dev);
+-		return ret;
++		goto put;
+ 	}
+ 
+-	/* The memory controller must stop GPU requests before power goes. */
+-	tdev->idle = idle && tdev->rst_mc && tdev->vdd;
++	tdev->idle = idle && tdev->can_power_off;
+ 	tdev->suspended = true;
+ 
+ 	return 0;
++
++put:
++	pm_runtime_put_autosuspend(dev);
++	return ret;
+ }
+ 
+ static int nouveau_platform_suspend_noirq(struct device *dev)
+@@ -127,7 +260,7 @@ static int nouveau_platform_resume(struct device *dev)
+ {
+ 	struct nvkm_device_tegra *tdev = nouveau_platform_tegra(dev);
+ 	struct nouveau_drm *drm = dev_get_drvdata(dev);
+-	int ret;
++	int ret = 0;
+ 
+ 	if (tdev->suspended) {
+ 		tdev->suspended = false;
+@@ -142,16 +275,24 @@ static int nouveau_platform_resume(struct device *dev)
+ 		if (ret) {
+ 			dev_err(dev, "GPU is not available until reboot: %d\n", ret);
+ 			drm_dev_unplug(drm->dev);
+-			return 0;
++			ret = 0;
++			goto put;
+ 		}
+-	} else if (drm_dev_is_unplugged(drm->dev)) {
+-		return 0;
++	} else if (tdev->off || drm->lost || drm_dev_is_unplugged(drm->dev)) {
++		goto put;
+ 	}
+ 
+-	return gk20a_devfreq_resume(dev);
++	ret = gk20a_devfreq_resume(dev);
++put:
++	pm_runtime_put_autosuspend(dev);
++	return ret;
+ }
++#endif
+ 
++#ifdef CONFIG_PM
+ static const struct dev_pm_ops nouveau_pm_ops = {
++	RUNTIME_PM_OPS(nouveau_platform_runtime_suspend,
++		       nouveau_platform_runtime_resume, NULL)
+ 	SYSTEM_SLEEP_PM_OPS(nouveau_platform_suspend, nouveau_platform_resume)
+ 	NOIRQ_SYSTEM_SLEEP_PM_OPS(nouveau_platform_suspend_noirq,
+ 				  nouveau_platform_resume_noirq)
+@@ -200,7 +341,7 @@ struct platform_driver nouveau_platform_driver = {
+ 	.driver = {
+ 		.name = "nouveau",
+ 		.of_match_table = of_match_ptr(nouveau_platform_match),
+-#ifdef CONFIG_PM_SLEEP
++#ifdef CONFIG_PM
+ 		.pm = &nouveau_pm_ops,
+ #endif
+ 	},
+diff --git a/drivers/gpu/drm/nouveau/nouveau_platform.h b/drivers/gpu/drm/nouveau/nouveau_platform.h
+index a90d72767b8b..70ca049c2753 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_platform.h
++++ b/drivers/gpu/drm/nouveau/nouveau_platform.h
+@@ -24,4 +24,5 @@
+ #include "nouveau_drv.h"
+ 
+ extern struct platform_driver nouveau_platform_driver;
++extern int nouveau_runtime_pm;
+ #endif

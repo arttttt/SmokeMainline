@@ -1,0 +1,289 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Thu, 24 Dec 2026 04:00:00 +0200
+Subject: [PATCH] drm/nouveau: Keep a Tegra GPU powered while it has work
+
+An ioctl holds a runtime PM reference only until it returns. On PCI, runtime
+suspend asks the firmware whether the GPU is idle. Tegra has no such firmware.
+
+Hold a reference for every scheduler job and every pending fence instead, as
+other drivers for embedded GPUs do. A fence only leaves the pending list when
+somebody waits for it or a newer one is emitted, so the last one could keep the
+GPU powered for good. Enable signaling right away to avoid this. The GPU raises
+the interrupt in any case.
+
+This only applies if the driver can remove the GPU supply. Nothing changes for
+other devices.
+
+Assisted-by: LLM
+---
+ drivers/gpu/drm/nouveau/include/nvkm/core/tegra.h  |  2 +
+ drivers/gpu/drm/nouveau/nouveau_chan.c             |  2 +
+ drivers/gpu/drm/nouveau/nouveau_drm.c              |  2 +
+ drivers/gpu/drm/nouveau/nouveau_drv.h              |  3 +
+ drivers/gpu/drm/nouveau/nouveau_fence.c            | 64 ++++++++++++++++------
+ drivers/gpu/drm/nouveau/nouveau_fence.h            |  2 +
+ drivers/gpu/drm/nouveau/nouveau_sched.c            | 10 ++++
+ drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c |  4 ++
+ 8 files changed, 72 insertions(+), 17 deletions(-)
+
+diff --git a/drivers/gpu/drm/nouveau/include/nvkm/core/tegra.h b/drivers/gpu/drm/nouveau/include/nvkm/core/tegra.h
+index ba71bc902bef..befeef2b02f8 100644
+--- a/drivers/gpu/drm/nouveau/include/nvkm/core/tegra.h
++++ b/drivers/gpu/drm/nouveau/include/nvkm/core/tegra.h
+@@ -34,6 +34,8 @@ struct nvkm_device_tegra {
+ 		unsigned long pgshift;
+ 	} iommu;
+ 
++	/* The driver can remove the supply while the system runs. */
++	bool can_power_off;
+ 	/* The client tree is suspended until the system resumes. */
+ 	bool suspended;
+ 	/* No client needs the GPU, so this sleep may remove its supply. */
+diff --git a/drivers/gpu/drm/nouveau/nouveau_chan.c b/drivers/gpu/drm/nouveau/nouveau_chan.c
+index cc2ba19222a8..a8b7a9260f84 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_chan.c
++++ b/drivers/gpu/drm/nouveau/nouveau_chan.c
+@@ -94,6 +94,8 @@ nouveau_channel_idle(struct nouveau_channel *chan)
+ 			ret = nouveau_fence_wait(fence, false, false);
+ 			nouveau_fence_unref(&fence);
+ 		}
++		if (!ret)
++			nouveau_fence_context_idle(chan);
+ 
+ 		if (ret) {
+ 			NV_PRINTK(err, cli, "failed to idle channel %d [%s]\n",
+diff --git a/drivers/gpu/drm/nouveau/nouveau_drm.c b/drivers/gpu/drm/nouveau/nouveau_drm.c
+index 7d406c28e6c4..38ce8042814f 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_drm.c
++++ b/drivers/gpu/drm/nouveau/nouveau_drm.c
+@@ -757,6 +757,8 @@ nouveau_drm_device_new(const struct drm_driver *drm_driver, struct device *paren
+ 		return ERR_PTR(-ENOMEM);
+ 
+ 	drm->nvkm = device;
++	if (device->func->tegra && device->func->tegra(device)->can_power_off)
++		drm->rpm_dev = parent;
+ 
+ 	drm->dev = drm_dev_alloc(drm_driver, parent);
+ 	if (IS_ERR(drm->dev)) {
+diff --git a/drivers/gpu/drm/nouveau/nouveau_drv.h b/drivers/gpu/drm/nouveau/nouveau_drv.h
+index 940c544196e5..51dd1a3deba8 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_drv.h
++++ b/drivers/gpu/drm/nouveau/nouveau_drv.h
+@@ -306,6 +306,9 @@ struct nouveau_drm {
+ 
+ 	struct dev_pm_domain vga_pm_domain;
+ 
++	/* Set if the driver itself removes the GPU supply, or NULL. */
++	struct device *rpm_dev;
++
+ 	struct nouveau_svm *svm;
+ 
+ 	struct nouveau_dmem *dmem;
+diff --git a/drivers/gpu/drm/nouveau/nouveau_fence.c b/drivers/gpu/drm/nouveau/nouveau_fence.c
+index 11e95c37ce50..30c697e3cd53 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_fence.c
++++ b/drivers/gpu/drm/nouveau/nouveau_fence.c
+@@ -27,6 +27,7 @@
+ #include <linux/ktime.h>
+ #include <linux/hrtimer.h>
+ #include <linux/sched/signal.h>
++#include <linux/pm_runtime.h>
+ #include <trace/events/dma_fence.h>
+ 
+ #include <nvif/if0020.h>
+@@ -45,24 +46,30 @@ nouveau_fctx(struct nouveau_fence *fence)
+ 			    lock);
+ }
+ 
+-static bool
++/* A pending fence keeps the GPU powered. */
++static void
++nouveau_fence_rpm_put(struct nouveau_fence_chan *fctx)
++{
++	if (fctx->rpm_dev)
++		pm_runtime_put_autosuspend(fctx->rpm_dev);
++}
++
++static void
+ nouveau_fence_signal(struct nouveau_fence *fence)
+ {
+-	bool drop = false;
++	struct nouveau_fence_chan *fctx = nouveau_fctx(fence);
+ 
+ 	dma_fence_signal_locked(&fence->base);
+ 	list_del(&fence->head);
+ 	rcu_assign_pointer(fence->channel, NULL);
+ 
+ 	if (test_bit(DMA_FENCE_FLAG_USER_BITS, &fence->base.flags)) {
+-		struct nouveau_fence_chan *fctx = nouveau_fctx(fence);
+-
+ 		if (!--fctx->notify_ref)
+-			drop = true;
++			nvif_event_block(&fctx->event);
+ 	}
+ 
++	nouveau_fence_rpm_put(fctx);
+ 	dma_fence_put(&fence->base);
+-	return drop;
+ }
+ 
+ static struct nouveau_fence *
+@@ -86,8 +93,7 @@ nouveau_fence_context_kill(struct nouveau_fence_chan *fctx, int error)
+ 		if (error && !dma_fence_is_signaled_locked(&fence->base))
+ 			dma_fence_set_error(&fence->base, error);
+ 
+-		if (nouveau_fence_signal(fence))
+-			nvif_event_block(&fctx->event);
++		nouveau_fence_signal(fence);
+ 	}
+ 	fctx->killed = 1;
+ 	spin_unlock_irqrestore(&fctx->lock, flags);
+@@ -124,19 +130,32 @@ static void
+ nouveau_fence_update(struct nouveau_channel *chan, struct nouveau_fence_chan *fctx)
+ {
+ 	struct nouveau_fence *fence, *tmp;
+-	bool drop = false;
+ 	u32 seq = fctx->read(chan);
+ 
+ 	list_for_each_entry_safe(fence, tmp, &fctx->pending, head) {
+ 		if ((int)(seq - fence->base.seqno) < 0)
+ 			break;
+ 
+-		if (nouveau_fence_signal(fence))
+-			drop = true;
++		nouveau_fence_signal(fence);
+ 	}
++}
++
++/*
++ * A waiter can see that a fence is done before the worker takes it off the
++ * list. Suspend may stop the interrupt first, so do not rely on the worker.
++ */
++void
++nouveau_fence_context_idle(struct nouveau_channel *chan)
++{
++	struct nouveau_fence_chan *fctx = chan->fence;
++	unsigned long flags;
+ 
+-	if (drop)
+-		nvif_event_block(&fctx->event);
++	if (!fctx->rpm_dev)
++		return;
++
++	spin_lock_irqsave(&fctx->lock, flags);
++	nouveau_fence_update(chan, fctx);
++	spin_unlock_irqrestore(&fctx->lock, flags);
+ }
+ 
+ static void
+@@ -201,7 +220,8 @@ nouveau_fence_context_new(struct nouveau_channel *chan, struct nouveau_fence_cha
+ 			      nouveau_fence_wait_uevent_handler, false,
+ 			      args, __struct_size(args), &fctx->event);
+ 
+-	WARN_ON(ret);
++	if (!WARN_ON(ret))
++		fctx->rpm_dev = drm->rpm_dev;
+ }
+ 
+ int
+@@ -235,7 +255,13 @@ nouveau_fence_emit(struct nouveau_fence *fence)
+ 
+ 		nouveau_fence_update(chan, fctx);
+ 		list_add_tail(&fence->head, &fctx->pending);
++		if (fctx->rpm_dev)
++			pm_runtime_get_noresume(fctx->rpm_dev);
+ 		spin_unlock_irq(&fctx->lock);
++
++		/* Drop the reference in time even if nobody waits. */
++		if (fctx->rpm_dev)
++			dma_fence_enable_signaling(&fence->base);
+ 	}
+ 
+ 	return ret;
+@@ -524,10 +550,14 @@ static bool nouveau_fence_enable_signaling(struct dma_fence *f)
+ 		nvif_event_allow(&fctx->event);
+ 
+ 	ret = nouveau_fence_no_signaling(f);
+-	if (ret)
++	if (ret) {
+ 		set_bit(DMA_FENCE_FLAG_USER_BITS, &fence->base.flags);
+-	else if (!--fctx->notify_ref)
+-		nvif_event_block(&fctx->event);
++	} else {
++		if (!--fctx->notify_ref)
++			nvif_event_block(&fctx->event);
++		/* The fence has just left the pending list. */
++		nouveau_fence_rpm_put(fctx);
++	}
+ 
+ 	return ret;
+ }
+diff --git a/drivers/gpu/drm/nouveau/nouveau_fence.h b/drivers/gpu/drm/nouveau/nouveau_fence.h
+index 183dd43ecfff..74f400e13c42 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_fence.h
++++ b/drivers/gpu/drm/nouveau/nouveau_fence.h
+@@ -50,6 +50,7 @@ struct nouveau_fence_chan {
+ 	u32 context;
+ 	char name[32];
+ 
++	struct device *rpm_dev;
+ 	struct work_struct uevent_work;
+ 	struct nvif_event event;
+ 	int notify_ref, dead, killed;
+@@ -70,6 +71,7 @@ struct nouveau_fence_priv {
+ void nouveau_fence_context_new(struct nouveau_channel *, struct nouveau_fence_chan *);
+ void nouveau_fence_context_del(struct nouveau_fence_chan *);
+ void nouveau_fence_context_free(struct nouveau_fence_chan *);
++void nouveau_fence_context_idle(struct nouveau_channel *);
+ void nouveau_fence_context_kill(struct nouveau_fence_chan *, int error);
+ 
+ int nv04_fence_create(struct nouveau_drm *);
+diff --git a/drivers/gpu/drm/nouveau/nouveau_sched.c b/drivers/gpu/drm/nouveau/nouveau_sched.c
+index 1d95eb081d5d..7643472049ec 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_sched.c
++++ b/drivers/gpu/drm/nouveau/nouveau_sched.c
+@@ -118,11 +118,17 @@ void
+ nouveau_job_done(struct nouveau_job *job)
+ {
+ 	struct nouveau_sched *sched = job->sched;
++	bool submitted;
+ 
+ 	spin_lock(&sched->job.list.lock);
++	submitted = !list_empty(&job->entry);
+ 	list_del(&job->entry);
+ 	spin_unlock(&sched->job.list.lock);
+ 
++	/* A job that failed to submit has not taken the reference. */
++	if (submitted && job->cli->drm->rpm_dev)
++		pm_runtime_put_autosuspend(job->cli->drm->rpm_dev);
++
+ 	wake_up(&sched->job.wq);
+ }
+ 
+@@ -308,6 +314,10 @@ nouveau_job_submit(struct nouveau_job *job)
+ 	list_add(&job->entry, &sched->job.list.head);
+ 	spin_unlock(&sched->job.list.lock);
+ 
++	/* The job can outlive the ioctl, which holds a reference now. */
++	if (job->cli->drm->rpm_dev)
++		pm_runtime_get_noresume(job->cli->drm->rpm_dev);
++
+ 	drm_sched_job_arm(&job->base);
+ 	job->done_fence = dma_fence_get(&job->base.s_fence->finished);
+ 	if (job->sync)
+diff --git a/drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c b/drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c
+index 87d88e94fa67..28a57e9c2592 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c
+@@ -392,6 +392,10 @@ nvkm_device_tegra_new(const struct nvkm_device_tegra_func *func,
+ 		goto free;
+ 	}
+ 
++	/* The memory controller must stop GPU requests before power goes. */
++	tdev->can_power_off = func->loses_context_in_lp0 && !pdev->dev.pm_domain &&
++			      tdev->rst_mc && tdev->vdd;
++
+ 	tdev->clk = devm_clk_get(&pdev->dev, "gpu");
+ 	if (IS_ERR(tdev->clk)) {
+ 		ret = PTR_ERR(tdev->clk);

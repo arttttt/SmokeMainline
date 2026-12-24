@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Thu, 24 Dec 2026 04:00:00 +0200
+Subject: [PATCH] drm/nouveau: Lock the client while its objects are suspended
+
+nvif_client_suspend() and nvif_client_resume() walk all objects of the
+driver. TTM can free a buffer in a worker at the same time, and this removes
+its memory object under client_mutex. Take the same lock for the walk.
+
+Userspace is frozen during system sleep, so this is unlikely today. It gets
+more likely once the GPU can be suspended while the system runs.
+
+Assisted-by: LLM
+---
+ drivers/gpu/drm/nouveau/nouveau_drm.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/drivers/gpu/drm/nouveau/nouveau_drm.c b/drivers/gpu/drm/nouveau/nouveau_drm.c
+index 50e21ee51553..7d406c28e6c4 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_drm.c
++++ b/drivers/gpu/drm/nouveau/nouveau_drm.c
+@@ -1056,7 +1056,9 @@ nouveau_do_suspend(struct nouveau_drm *drm, bool runtime)
+ 	}
+ 
+ 	NV_DEBUG(drm, "suspending object tree...\n");
++	mutex_lock(&drm->client_mutex);
+ 	ret = nvif_client_suspend(&drm->_client, runtime);
++	mutex_unlock(&drm->client_mutex);
+ 	if (ret)
+ 		goto fail_client;
+ 
+@@ -1081,7 +1083,9 @@ nouveau_do_resume(struct nouveau_drm *drm, bool runtime)
+ 	int ret = 0;
+ 
+ 	NV_DEBUG(drm, "resuming object tree...\n");
++	mutex_lock(&drm->client_mutex);
+ 	ret = nvif_client_resume(&drm->_client);
++	mutex_unlock(&drm->client_mutex);
+ 	if (ret) {
+ 		NV_ERROR(drm, "Client resume failed with error: %d\n", ret);
+ 		return ret;
