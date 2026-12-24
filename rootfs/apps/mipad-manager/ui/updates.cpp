@@ -40,8 +40,12 @@ static const char *describe(const Status &status) {
     return status.state == "error" ? _("status.failed") : _("status.unknown");
 }
 
+// The component whose installation was interrupted. It comes first, only
+// Manager and k0 can be installed meanwhile.
+static string unfinished() { return line(paths::unfinished); }
+
 static void refresh(Card &card, const Status &status) {
-    const auto id = card.id();
+    const auto id = card.id(), waiting = unfinished();
     const bool available = status.available(), first = status.local == absent;
     auto version = status.local.empty() ? string(_("common.unavailable")) : status.display(id, status.local);
     auto installed = first ? string(_("status.not_installed")) : string(_("status.installed")) + "  " + version;
@@ -59,9 +63,13 @@ static void refresh(Card &card, const Status &status) {
         gtk_widget_set_visible(file_button, loader.initial() || loader.installed());
         gtk_widget_set_sensitive(file_button, !app::busy());
     }
+    if (id == waiting) {
+        action = _("action.finish");
+        actionable = true;
+    } else if (!waiting.empty() && id != "manager" && id != "k0") actionable = false;
     set(card.installed, installed);
-    string state = describe(status);
-    if (available) state += "  " + status.target(id);
+    string state = id == waiting ? _("status.unfinished") : describe(status);
+    if (available && id != waiting) state += "  " + status.target(id);
     set(card.state, state);
     gtk_widget_set_visible(card.state, stateful);
     if (available) gtk_widget_add_css_class(card.state, "accent");
@@ -90,7 +98,7 @@ void refresh_updates() {
         unknown |= status.state == "unknown";
         refresh(card, status);
     }
-    set(headline, available ? _("updates.available") : failed ? _("updates.failed")
+    set(headline, !unfinished().empty() ? _("status.unfinished") : available ? _("updates.available") : failed ? _("updates.failed")
         : unknown ? _("tab.updates") : _("status.current"));
     gtk_widget_set_sensitive(check_button, !app::busy());
     update_versions();
@@ -190,7 +198,26 @@ static void download(Card &card) {
     }, new Download{card, std::move(file)});
 }
 
+static void finish(const Card &card) {
+    app::ask(_(card.component->title), _("updates.confirm_finish"), _("action.finish"), ADW_RESPONSE_SUGGESTED, [] {
+        bool started = app::run({"/usr/bin/pkexec", paths::helper, "resume"}, [](int status) {
+            auto issue = static_cast<UpdateIssue>(status < 0 ? 1 : status);
+            if (issue == UpdateIssue::cancelled) show_note(_("updates.cancelled"));
+            else if (status) fail(issue);
+            else show_note(_("updates.restarting"));
+        });
+        show_note(started ? "" : _("updates.launch_error"));
+    });
+}
+
+static const char *consequences(const string &id) {
+    if (id == "manager") return _("updates.confirm_manager");
+    if (id != "kernel") return _("updates.confirm_system");
+    return working_kernel(id) ? _("updates.confirm_kernel") : _("updates.confirm_standalone");
+}
+
 static void confirm(Card &card) {
+    if (card.id() == unfinished()) return finish(card);
     auto status = card.status();
     if (!status.available()) return check();
     auto issue = readiness(read_battery());
@@ -199,8 +226,7 @@ static void confirm(Card &card) {
     // Confirm the verified k0 package after download, just like a local file.
     if (card.id() == "k0") return download(card);
     auto title = string(_(card.component->title)) + " · " + status.target(card.id());
-    string text = card.id() == "manager" ? _("updates.confirm_manager") :
-                  working_kernel(card.id()) ? _("updates.confirm_kernel") : _("updates.confirm_system");
+    string text = consequences(card.id());
     if (!status.actions.empty()) text = status.actions + "\n\n" + text;
     app::ask(title.c_str(), text.c_str(), status.local == absent ? _("action.install") : _("action.update"),
              ADW_RESPONSE_SUGGESTED, [&card] { download(card); });

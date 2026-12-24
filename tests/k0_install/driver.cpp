@@ -23,6 +23,7 @@ static int fsync(int fd) {
 #include "helper/loader_release.cpp"
 #include "helper/catalog.cpp"
 #include "helper/packages.cpp"
+#include "helper/offline.cpp"
 #include "helper/stage.cpp"
 #include "helper/loader.cpp"
 #include "helper/main.cpp"

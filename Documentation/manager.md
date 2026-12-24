@@ -93,6 +93,24 @@ These rules win over all others:
 - Report a failure with a `UpdateIssue`. Its number is the exit code and
   crosses pkexec, so never reuse or renumber one.
 
+### Installation before login
+
+Mesa, System and a kernel without k0 are installed by `helper/offline.cpp`
+after a restart. Every step can be repeated:
+
+- The files stay in `/var/lib/mipad-manager/pending` and the `/system-update`
+  link stays in place until the end. After a power cut the next boot repeats
+  the installation once. If that is cut short too, or the battery is too low
+  to write LNX, the tablet starts normally and the window offers **Finish**.
+- After an error the files are deleted and the release is offered again. A
+  package that dpkg could not finish counts as not installed.
+- A kernel adds its modules first, then writes LNX and reads it back, and
+  updates the package last. The kernel in LNX has its modules at each point.
+  The modules of the old kernel stay until the next kernel update.
+- The installed kernel is the running one. The package can differ from LNX.
+
+Without k0, power loss during the write of LNX still needs a computer.
+
 ## Text
 
 Use an ID such as `_("action.check")` and add it to both `po/en.po` and
@@ -107,11 +125,13 @@ code. A new function that shows text has to be listed in `VISIBLE` in
    headers of `core/` and `k0/` and work on ordinary files.
 2. Build the package as described in [DEBIAN.md](../DEBIAN.md). It must
    compile without warnings.
-3. After changing `k0/` or `helper/loader.cpp`, run
+3. After changing `helper/offline.cpp` or `helper/packages.cpp`, run
+   [the offline update test](../tests/offline_install/run.sh) on a tablet.
+4. After changing `k0/` or `helper/loader.cpp`, run
    [the installer test](../tests/k0_install/run.sh) on a tablet. It works on
    image files, covers damaged systems and stops the installation after
    different writes. It does not touch the real partitions.
-4. After changing `ui/`, open every page and dialog that the change affects,
+5. After changing `ui/`, open every page and dialog that the change affects,
    in Russian too, since its texts are longer.
 
 Keep moving code and changing behavior in separate commits.

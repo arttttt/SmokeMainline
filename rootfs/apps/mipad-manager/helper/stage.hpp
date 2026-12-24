@@ -5,4 +5,3 @@
 // Receive a downloaded release as root. Some components install at once,
 // others wait for the offline update before login.
 void stage(const string &id);
-void offline();

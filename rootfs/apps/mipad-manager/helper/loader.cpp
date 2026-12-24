@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "loader.hpp"
 #include "../k0/install.hpp"
+#include "offline.hpp"
 #include "packages.hpp"
 #include "transition.hpp"
 #include <gio/gio.h>
@@ -74,8 +75,6 @@ void stage_loader(const string &consent, int lock) {
         bytes.append(block, 0, n);
     }
     require(feof(stdin) && !ferror(stdin), "k0 file");
-    // Without its link an unfinished offline update can never start.
-    fs::remove_all(pending);
     auto dir = paths::data / "download";
     fs::remove_all(dir);
     fs::create_directory(dir);
@@ -91,6 +90,7 @@ void stage_loader(const string &consent, int lock) {
             install_loader(dir, false, consent);
             fs::remove_all(dir / "preview");
             k0::publish(dir / "component", "k0");
+            replace_pending_kernel();
         }
         start_loader(dir, lock);
     } catch (...) {
@@ -106,7 +106,7 @@ static GUnixFDList *inhibit_loader() {
     g_autoptr(GUnixFDList) locks = nullptr;
     g_autoptr(GVariant) result = g_dbus_connection_call_with_unix_fd_list_sync(
         bus, "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager",
-        "Inhibit", g_variant_new("(ssss)", "sleep:shutdown", "mipad-manager", "k0", "block"),
+        "Inhibit", g_variant_new("(ssss)", "sleep:shutdown:handle-lid-switch", "mipad-manager", "k0", "block"),
         G_VARIANT_TYPE("(h)"), G_DBUS_CALL_FLAGS_NONE, 5000, nullptr, &locks, nullptr, nullptr);
     require(result && locks && g_unix_fd_list_get_length(locks) == 1, "logind inhibitor", UpdateIssue::busy);
     for (auto property : {"PreparingForShutdown", "PreparingForSleep"}) {
@@ -164,8 +164,8 @@ static void reboot_loader(bool recovery) {
 void live_loader(const string &ticket) {
     auto dir = paths::data / "download";
     k0::check_uda_path(dir);
-    require(ticket.size() == 36 && k0::read_file(dir / "request", 72) == k0::boot_id() + ticket &&
-            !fs::exists(fs::symlink_status(pending)), "stale loader request", UpdateIssue::changed);
+    require(ticket.size() == 36 && k0::read_file(dir / "request", 72) == k0::boot_id() + ticket,
+            "stale loader request", UpdateIssue::changed);
     require(fs::remove(dir / "request"), "loader request consumed");
     struct Cleanup {
         fs::path path;

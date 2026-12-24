@@ -8,15 +8,18 @@ void require(bool test, const string &message, UpdateIssue issue) {
     if (!test) throw Failure(issue, message);
 }
 
-void check_ready() {
-    auto issue = readiness(read_battery());
+static void check_issue(UpdateIssue issue) {
     if (issue != UpdateIssue::none) throw Failure(issue, "update prerequisites");
 }
 
-void device_ready() {
+void check_ready() {
+    check_issue(readiness(read_battery()));
+}
+
+void device_ready(UpdateIssue issue) {
     require(line("/etc/smokemainline-release") == "smokemainline-armhf-v1" &&
             line("/proc/device-tree/compatible") == "xiaomi,mocha", "wrong device", UpdateIssue::device);
-    check_ready();
+    check_issue(issue);
 }
 
 string command(std::vector<string> args) {

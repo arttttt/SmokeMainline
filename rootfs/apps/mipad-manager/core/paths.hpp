@@ -6,6 +6,7 @@
 namespace paths {
 inline const std::filesystem::path data = "/var/lib/mipad-manager";
 inline const std::filesystem::path result = data / "result"; // Of the last installation.
+inline const std::filesystem::path unfinished = "/run/smoke/unfinished-update"; // Its component.
 inline const std::filesystem::path k0_config = "/etc/smokemainline/k0";
 inline const std::filesystem::path k0_status = "/run/smoke/k0-status";
 inline const std::filesystem::path k0_kernels = "/run/smoke/k0-kernels";

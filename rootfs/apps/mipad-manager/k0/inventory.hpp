@@ -62,19 +62,15 @@ inline Inventory inventory(const Tree &tree, View key, const Running &boot, View
     bool emergency = false, current = false;
     for (const auto &entry : fs::directory_iterator(tree.kernels)) {
         const auto dir = entry.path();
-        if (dir.filename() == "plan.bin" || dir.filename() == "previous.bin") continue;
-        // A staged copy is outside the signed slot namespace. Only
-        // fill_stage may resume it, after checking every existing file.
         auto name = dir.filename().string();
+        // Unfinished copies are outside the signed slot namespace.
+        if (name == "plan.bin" || name == "previous.bin" || name == "plan.bin.new" || name == "previous.bin.new")
+            continue;
         if (name.rfind(".retired-", 0) == 0) continue; // An interrupted removal.
         if ((name.rfind(".k0-kernel-", 0) == 0 || (boot.dev && name.rfind(".k0-dev-", 0) == 0)) &&
             name.compare(name.size() - 4, 4, ".new") == 0)
             continue;
         try {
-            if (dir.filename() == "plan.bin.new" || dir.filename() == "previous.bin.new") {
-                check(!validate_plan(read_file(dir, 576), key), "unfinished trial");
-                continue;
-            }
             directory(dir);
             auto kit = read_file(dir / "kit.bin", 512);
             auto slot = inventory_slot(dir.filename().string(), kit);

@@ -151,6 +151,12 @@ case_ "spent attempt record"
 printf K0TRY | dd of="$app" bs=512 seek="$((size[APP] - 2048))" conv=notrunc,fsync status=none
 session app; status "restore"; install "$full"
 
+case_ "Mesa update interrupted earlier"
+mkdir var/lib/mipad-manager/pending; echo mesa > var/lib/mipad-manager/pending/component
+session embedded; status "restore embedded"; install "$full"
+[[ -e var/lib/mipad-manager/pending ]] || fail "deleted another update"
+rm -r var/lib/mipad-manager/pending
+
 case_ "APP superblock lost"
 session app; app 'echo mine > marker'; damage "$app" 1 0; status "restore"; install "$full" ask
 app 'grep -q mine marker' || fail "a repairable APP was formatted"

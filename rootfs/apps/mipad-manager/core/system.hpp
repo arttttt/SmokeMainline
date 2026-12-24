@@ -55,7 +55,8 @@ inline SystemPlan plan_system(const std::vector<Asset> &packages, const Inventor
         bool present = it != local.end() && it->second.state != "config-files" &&
                        it->second.state != "not-installed";
         if (pkg.version == "remove" && (!present || !owned.count(name))) continue;
-        if (present && it->second.source != system_package)
+        // dpkg records the source only after it has unpacked the files.
+        if (present && it->second.state != "half-installed" && it->second.source != system_package)
             throw std::runtime_error("unexpected package owner");
         if (pkg.version == "remove") {
             if (owned.at(name) != it->second.version)

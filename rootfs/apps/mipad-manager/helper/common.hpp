@@ -17,6 +17,6 @@ struct Failure : std::runtime_error {
 
 void require(bool test, const string &message, UpdateIssue issue = UpdateIssue::integrity);
 void check_ready();
-void device_ready();
+void device_ready(UpdateIssue issue = readiness(read_battery()));
 string command(std::vector<string> args);
 void restart();

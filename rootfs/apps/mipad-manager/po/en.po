@@ -394,3 +394,18 @@ msgstr "Restore"
 
 msgid "status.restore_first"
 msgstr "Restore k0 first. Kernel updates will then be available again."
+
+msgid "status.unfinished"
+msgstr "Installation interrupted"
+
+msgid "action.finish"
+msgstr "Finish"
+
+msgid "updates.unfinished"
+msgstr "Finish the interrupted installation first."
+
+msgid "updates.confirm_finish"
+msgstr "Save your work. The tablet restarts and repeats the installation from the files it already has. Keep power connected."
+
+msgid "updates.confirm_standalone"
+msgstr "Save your work. The tablet restarts to install the kernel. MiPad Manager cannot return to the previous kernel. If the new one does not start, you need a computer to recover. Keep power connected."

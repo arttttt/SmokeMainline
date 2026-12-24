@@ -155,8 +155,7 @@ inline void write_inventory(const Inventory &list) {
 }
 
 inline bool kernels_busy() {
-    for (const auto &file : {path("/system-update"), path("/run/smoke/k0-trial"),
-                             paths::data / "pending", proofs / "transition.pending"})
+    for (const auto &file : {path("/system-update"), path("/run/smoke/k0-trial"), proofs / "transition.pending"})
         if (fs::exists(fs::symlink_status(file))) return true;
     return false;
 }

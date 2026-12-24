@@ -21,19 +21,26 @@ inline const char *kernel_restriction(const string &id,
     return nullptr;
 }
 
+// A package that dpkg could not finish counts as absent, so that it can be
+// installed again.
+inline string packaged(const string &id) {
+    auto &all = package_states();
+    auto found = all.find(component(id).package);
+    if (found == all.end()) return {};
+    return found->second.state == "installed" ? found->second.version : absent;
+}
+
 inline string installed(const string &id) {
     if (id == "k0") {
         LoaderStatus boot;
         if (boot.initial() || boot.restorable()) return absent;
         return boot.version == "-" ? string() : boot.version;
     }
-    if (id == "kernel" && fs::exists(paths::k0_config))
-        return line("/proc/sys/kernel/osrelease");
-    auto &all = package_states();
-    auto found = all.find(component(id).package);
-    if (found != all.end() && found->second.state == "installed") return found->second.version;
-    if (id == "system" && all.count(component("kernel").package)) return absent;
-    return {};
+    // The package may be newer than LNX after an interrupted installation.
+    if (id == "kernel") return line("/proc/sys/kernel/osrelease");
+    auto version = packaged(id);
+    if (version.empty() && id == "system" && package_states().count(component("kernel").package)) return absent;
+    return version;
 }
 
 // The first installer and earlier managers did not record the release date.

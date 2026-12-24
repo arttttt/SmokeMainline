@@ -7,6 +7,7 @@
 #include "../k0/model.hpp"
 #include "catalog.hpp"
 #include "loader.hpp"
+#include "offline.hpp"
 #include "packages.hpp"
 #include "stage.hpp"
 #include "transition.hpp"
@@ -141,13 +142,15 @@ static constexpr Command commands[] = {
     {"protect-k0", 0, 0, Caller::worker, Lock::wait, false,
      [](const Arguments &, int) { return protect_loader(), 0; }},
     {"k0-status", 0, 0, Caller::root, Lock::wait, false,
-     [](const Arguments &, int) { return k0::report_status(), 0; }},
+     [](const Arguments &, int) { return publish_unfinished(), k0::report_status(), 0; }},
     {"select-kernel", 2, 2, Caller::root, Lock::busy, true,
      [](const Arguments &a, int) { return k0::kernel_action(a[0], a[1], false), 0; }},
     {"remove-kernel", 2, 2, Caller::root, Lock::busy, true,
      [](const Arguments &a, int) { return k0::kernel_action(a[0], a[1], true), 0; }},
     {"confirm-k0", 0, 0, Caller::root, Lock::busy, true, confirm_trial},
     {"install-dev", 1, 1, Caller::developer, Lock::busy, true, install_development},
+    {"resume", 0, 0, Caller::root, Lock::busy, true,
+     [](const Arguments &, int) { return resume(), 0; }},
     {"offline", 0, 0, Caller::root, Lock::busy, true,
      [](const Arguments &, int) { return offline(), 0; }},
 };

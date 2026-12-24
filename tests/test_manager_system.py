@@ -50,6 +50,9 @@ int main() {
     reject({first, first});
     reject({first, {"libc6.deb", {}, "remove", 0}});
     reject({first, {"smokemainline-system-../a.deb", {}, "remove", 0}});
+    installed[charge] = {first.version, charge, "half-installed"};
+    assert(plan_system({first}, owns, installed).downloads.size() == 1);
+    installed[charge].state = "installed";
     installed[charge].source = "administrator";
     reject({retired});
     installed[charge] = {"2027.01.01", system_package, "installed"};

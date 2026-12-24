@@ -54,6 +54,8 @@ cp data/mipad-k0.service "$usr/lib/systemd/system/"
 ln -s ../mipad-k0.service "$usr/lib/systemd/system/multi-user.target.wants/"
 cat >/pkg/DEBIAN/postinst <<'POSTINST'
 #!/bin/sh
+# Left by the container image. It lets power loss empty installed files.
+rm -f /etc/dpkg/dpkg.cfg.d/docker-apt-speedup
 if [ -d /run/systemd/system ] && [ -d /run/smoke ]; then
     # The previous Manager holds the update lock until dpkg returns.
     systemctl daemon-reload && systemctl --no-block start mipad-k0.service || true

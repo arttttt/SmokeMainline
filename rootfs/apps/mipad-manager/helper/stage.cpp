@@ -2,6 +2,7 @@
 #include "stage.hpp"
 #include "../k0/store.hpp"
 #include "catalog.hpp"
+#include "offline.hpp"
 #include "packages.hpp"
 #include "transition.hpp"
 #include "../core/status.hpp"
@@ -29,7 +30,7 @@ static void receive(const Release &r, const fs::path &dir) {
 
 void stage(const string &id) {
     device_ready();
-    require(!fs::exists(pending), "pending installation", UpdateIssue::pending);
+    check_unfinished(id);
     char header[8192];
     require(fgets(header, sizeof(header), stdin) && strchr(header, '\n'), "manifest");
     auto r = verify(header, id);
@@ -41,57 +42,20 @@ void stage(const string &id) {
         receive(r, dir);
         require(fgetc(stdin) == EOF && !ferror(stdin), "unexpected payload");
         verify_asset(r, dir);
-        if (id == "manager") {
-            install(r, dir);
+        if (id == "mesa" || id == "kernel") unpack(r, dir);
+        auto debs = check_install(r, dir);
+        // A kernel for k0 goes to new directories. Publish the choice while
+        // the verified source kernel is running, then restart once.
+        if (id == "manager" || working_kernel(id)) {
+            install(r, dir, debs);
             fs::remove_all(dir);
+            if (id != "manager") restart();
             return;
         }
-        if (id != "system") unpack(r, dir);
-        if (working_kernel(id)) {
-            // All files go to new directories. Publish the choice while
-            // the verified source kernel is running, then restart once.
-            install(r, dir);
-            fs::remove_all(dir);
-            restart();
-            return;
-        }
-        inspect(r, dir);
-        if (id == "kernel" && !app_update(r)) boot_partition(dir / "boot.img");
         require(save(dir / "latest.json", header) && save(dir / "component", id), "pending metadata");
-        fs::rename(dir, pending);
-        sync();
-        fs::create_symlink(pending, "/system-update");
-        restart();
+        schedule(dir);
     } catch (...) {
         fs::remove_all(dir);
         throw;
     }
-}
-
-void offline() {
-    if (!fs::is_symlink("/system-update") || fs::read_symlink("/system-update") != pending) return;
-    fs::remove("/system-update");
-    sync();
-    auto component = line(pending / "component");
-    try {
-        string id = component;
-        require(id == "kernel" || id == "mesa" || id == "system", "component");
-        auto r = verify(line(pending / "latest.json"), id);
-        device_ready();
-        require(newer(r), "old release", UpdateIssue::changed);
-        verify_asset(r, pending);
-        if (id != "system") {
-            for (auto &f : fs::directory_iterator(pending))
-                if (f.path().extension() == ".deb" || f.path().filename() == "boot.img")
-                    fs::remove(f.path());
-            unpack(r, pending);
-        }
-        install(r, pending);
-        save(paths::result, app_update(r) ? "kernel pending" : id + " OK");
-    } catch (const std::exception &e) {
-        std::cerr << "Installation failed: " << e.what() << '\n';
-        save(paths::result, string("error ") + e.what());
-    }
-    fs::remove_all(pending);
-    restart();
 }

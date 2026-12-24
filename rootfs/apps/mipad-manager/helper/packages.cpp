@@ -60,7 +60,7 @@ std::vector<string> inspect(const Release &r, const fs::path &dir) {
     return debs;
 }
 
-fs::path boot_partition(const fs::path &image) {
+static fs::path boot_partition(const fs::path &image) {
     require(!k0::diagnostic_boot() && !fs::exists("/proc/device-tree/chosen/k0,boot-result") &&
             !fs::exists("/proc/device-tree/chosen/k0,signed-plan") &&
             !fs::exists(k0::config) && !fs::exists(k0::backup), "kernel layout", UpdateIssue::boot_layout);
@@ -106,25 +106,33 @@ static void install_app_kernel(const Release &r, const fs::path &dir) {
     store.finish();
 }
 
-static void dpkg(const char *op, const std::vector<string> &items, bool simulate) {
+// Debian's container images turn off fsync in the dpkg configuration.
+static void dpkg(const char *op, const std::vector<string> &items, bool simulate = false) {
     if (items.empty()) return;
-    std::vector<string> args{"/usr/bin/dpkg"};
+    std::vector<string> args{"/usr/bin/dpkg", "--refuse-unsafe-io"};
     if (simulate) args.push_back("--no-act");
     args.push_back(op);
     args.insert(args.end(), items.begin(), items.end());
     command(args);
 }
 
-static void install_packages(const Release &r, std::vector<string> debs) {
+std::vector<string> check_install(const Release &r, const fs::path &dir) {
+    auto debs = inspect(r, dir);
+    if (app_update(r)) return debs;
+    if (r.id == "kernel") boot_partition(dir / "boot.img");
     dpkg("--install", debs, true);
     dpkg("--remove", r.plan.remove, true);
-    if (r.id != "system") return dpkg("--install", debs, false);
+    return debs;
+}
+
+static void install_packages(const Release &r, std::vector<string> debs) {
+    if (r.id != "system") return dpkg("--install", debs);
     // Commit the new inventory last. A retry can skip completed packages.
     auto inventory = debs.back();
     debs.pop_back();
-    dpkg("--install", debs, false);
-    dpkg("--remove", r.plan.remove, false);
-    dpkg("--install", {inventory}, false);
+    dpkg("--install", debs);
+    dpkg("--remove", r.plan.remove);
+    dpkg("--install", {inventory});
 }
 
 // Only Manager may replace these packages.
@@ -145,22 +153,48 @@ static void hold_packages(const Release &r) {
     command(holds);
 }
 
-static void write_boot(const Release &r, const fs::path &boot, const fs::path &target) {
-    require(line("/usr/share/smokemainline/kernel-release") == r.version &&
-            fs::exists(fs::path("/usr/lib/modules") / r.version / "modules.dep"), "modules");
-    command({"/usr/bin/dd", "if=" + boot.string(), "of=" + target.string(),
-             "bs=1M", "conv=fsync", "status=none"});
-    command({"/usr/bin/cmp", "-n", std::to_string(fs::file_size(boot)), boot, target});
+// Put the old image back if the new one cannot be read back.
+static void write_boot(const fs::path &image) {
+    auto next = k0::read_file(image, 20 << 20);
+    k0::File lnx(boot_partition(image), O_RDWR | O_EXCL);
+    auto old = lnx.read(0, next.size());
+    auto write = [&](const string &bytes) {
+        return pwrite(lnx.fd, bytes.data(), bytes.size(), 0) == ssize_t(bytes.size()) && !fsync(lnx.fd) &&
+               !ioctl(lnx.fd, BLKFLSBUF) && lnx.read(0, bytes.size()) == bytes;
+    };
+    if (next == old || write(next)) return;
+    throw std::runtime_error(write(old) ? "LNX write, old kernel restored" : "LNX write");
 }
 
-void install(const Release &r, const fs::path &dir) {
-    auto debs = inspect(r, dir);
-    if (app_update(r)) return install_app_kernel(r, dir);
-    fs::path boot = dir / "boot.img", target;
-    if (r.id == "kernel") target = boot_partition(boot);
+// The kernel in LNX has its modules after every step. The old modules stay
+// until the next update, for starting the old boot image from a computer.
+static void install_kernel(const Release &r, const fs::path &dir, const std::vector<string> &debs) {
+    const fs::path modules = "/usr/lib/modules", kept = paths::data / "old-modules";
+    const auto replaced = dir / "replaced", hidden = dir / "modules";
+    auto running = installed("kernel");
+    command({"/usr/bin/dpkg-deb", "--extract", debs.back(), dir / "package"});
+    if (running != r.version) {
+        fs::remove_all(modules / r.version);
+        k0::copy_tree(dir / "package/usr/lib/modules" / r.version, modules / r.version);
+        k0::publish(replaced, running + "\n");
+    }
+    write_boot(dir / "boot.img");
+    // From here a repeated installation already runs the new kernel. Hide
+    // the old modules from dpkg, which would delete them.
+    auto old = line(replaced), older = line(kept);
+    if (!old.empty() && fs::exists(modules / old)) fs::rename(modules / old, hidden);
     install_packages(r, debs);
+    if (!fs::exists(hidden)) return;
+    if (!older.empty() && older != old && older != r.version) fs::remove_all(modules / older);
+    fs::rename(hidden, modules / old);
+    k0::publish(kept, old + "\n");
+}
+
+void install(const Release &r, const fs::path &dir, const std::vector<string> &debs) {
+    if (app_update(r)) return install_app_kernel(r, dir);
+    if (r.id == "kernel") install_kernel(r, dir, debs);
+    else install_packages(r, debs);
     if (r.id != "manager") hold_packages(r);
-    require(installed(r.id) == r.version, "version check");
-    if (r.id == "kernel") write_boot(r, boot, target);
+    require(packaged(r.id) == r.version, "version check");
     require(save(paths::data / (r.id + ".sequence"), std::to_string(r.sequence)), "installed release");
 }

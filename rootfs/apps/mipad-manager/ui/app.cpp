@@ -32,6 +32,7 @@ string explain(UpdateIssue issue) {
     case UpdateIssue::unknown_charge: return _("updates.unknown_charge");
     case UpdateIssue::space: return _("updates.space");
     case UpdateIssue::pending: return _("updates.pending");
+    case UpdateIssue::unfinished: return _("updates.unfinished");
     case UpdateIssue::device: return _("updates.device");
     case UpdateIssue::download: return _("updates.download");
     case UpdateIssue::integrity: return _("updates.integrity");
