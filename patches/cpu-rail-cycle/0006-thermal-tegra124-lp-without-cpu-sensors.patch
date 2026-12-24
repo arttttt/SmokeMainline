@@ -42,7 +42,7 @@ Assisted-by: LLM
  2 files changed, 438 insertions(+), 2 deletions(-)
 
 diff --git a/drivers/thermal/tegra/soctherm.c b/drivers/thermal/tegra/soctherm.c
-index fb2ba18c0bea..949e2eedb375 100644
+index 4dfe635f40c9..ecf1fa001402 100644
 --- a/drivers/thermal/tegra/soctherm.c
 +++ b/drivers/thermal/tegra/soctherm.c
 @@ -34,6 +34,8 @@
@@ -242,7 +242,7 @@ index fb2ba18c0bea..949e2eedb375 100644
  	return 0;
  }
  
-@@ -3314,6 +3446,7 @@ static int soctherm_suspend(struct device *dev)
+@@ -3320,6 +3452,7 @@ static int soctherm_suspend(struct device *dev)
  {
  	struct tegra_soctherm *ts = dev_get_drvdata(dev);
  	int err, ret;
@@ -250,7 +250,7 @@ index fb2ba18c0bea..949e2eedb375 100644
  
  	/* Do not release the CPUFreq fallback after a failed handoff. */
  	if (ts->throttle_held)
-@@ -3335,8 +3468,19 @@ static int soctherm_suspend(struct device *dev)
+@@ -3341,8 +3474,19 @@ static int soctherm_suspend(struct device *dev)
  		if (ts->edp_irq)
  			disable_irq(ts->edp_irq);
  
@@ -272,7 +272,7 @@ index fb2ba18c0bea..949e2eedb375 100644
  	}
  
  	/* CPUs can still execute in s2idle. Leave both clocks and trips live. */
-@@ -3404,6 +3548,278 @@ static int __maybe_unused soctherm_resume(struct device *dev)
+@@ -3410,6 +3554,278 @@ static int __maybe_unused soctherm_resume(struct device *dev)
  	return 0;
  }
  
@@ -551,7 +551,7 @@ index fb2ba18c0bea..949e2eedb375 100644
  /* CPUFreq switches to PLLP in suspend and back to DFLL in resume. */
  static bool soctherm_late_pm(struct device *dev)
  {
-@@ -3445,6 +3861,8 @@ static struct platform_driver tegra_soctherm_driver = {
+@@ -3451,6 +3867,8 @@ static struct platform_driver tegra_soctherm_driver = {
  		.name = "tegra_soctherm",
  		.pm = &tegra_soctherm_pm,
  		.of_match_table = tegra_soctherm_of_match,
