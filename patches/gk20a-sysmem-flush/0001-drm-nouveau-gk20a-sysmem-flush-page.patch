@@ -1,0 +1,28 @@
+Subject: [PATCH] drm/nouveau/fb/gk20a: Set the system memory flush page
+
+The common code allocates a page for system memory flushes and passes its
+address to the GPU if the chip has a callback for this. GK20A has none, so the
+register keeps the reset value and flushes go to address 0. On a Xiaomi Mi Pad
+0x100c10 reads as zero.
+
+The callback was lost when the page moved to common code. It has been restored
+for other chips, but not for GK20A.
+
+Fixes: 5728d064190e ("drm/nouveau/fb: handle sysmem flush page from common code")
+Assisted-by: LLM
+---
+ drivers/gpu/drm/nouveau/nvkm/subdev/fb/gk20a.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/fb/gk20a.c b/drivers/gpu/drm/nouveau/nvkm/subdev/fb/gk20a.c
+index 6bc42f89d8c4..bc1f8953059d 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/fb/gk20a.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/fb/gk20a.c
+@@ -30,6 +30,7 @@ gk20a_fb = {
+ 	.init = gf100_fb_init,
+ 	.init_page = gf100_fb_init_page,
+ 	.intr = gf100_fb_intr,
++	.sysmem.flush_page_init = gf100_fb_sysmem_flush_page_init,
+ 	.default_bigpage = 17,
+ };
+ 

@@ -1,0 +1,33 @@
+Subject: [PATCH] drm/nouveau/volt/gk20a: Do not take a read error for a low voltage
+
+The voltage is raised before a clock change and lowered after it, depending on
+the present value. An error code from the regulator is negative and looks like
+a very low voltage. When the clock goes down, the lower voltage is then set
+before the change, while the GPU still runs at the higher clock.
+
+Return an error, which stops the change before it starts.
+
+Fixes: ef1df1bc11fb ("drm/nouveau/volt: add support for GK20A")
+Assisted-by: LLM
+---
+ drivers/gpu/drm/nouveau/nvkm/subdev/volt/gk20a.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/volt/gk20a.c b/drivers/gpu/drm/nouveau/nvkm/subdev/volt/gk20a.c
+index 5aef95c9f20f..81245ab19727 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/volt/gk20a.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/volt/gk20a.c
+@@ -123,6 +123,13 @@ gk20a_volt_set_id(struct nvkm_volt *base, u8 id, int condition)
+ 	int target_uv = volt->base.vid[id].uv;
+ 	int ret;
+ 
++	/*
++	 * An error would look like a voltage below any target. The caller
++	 * ignores -ENODEV, so do not pass the original code on.
++	 */
++	if (condition && prev_uv < 0)
++		return -EIO;
++
+ 	nvkm_debug(subdev, "prev=%d, target=%d, condition=%d\n",
+ 		   prev_uv, target_uv, condition);
+ 	if (!condition ||

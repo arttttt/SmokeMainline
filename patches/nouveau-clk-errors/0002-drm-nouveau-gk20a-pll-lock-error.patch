@@ -1,0 +1,34 @@
+Subject: [PATCH] drm/nouveau/clk/gk20a: Turn off a PLL that does not lock
+
+If the PLL does not lock, it is left enabled with the new coefficients, while
+the GPU runs from the bypass clock. The next change finds an enabled PLL with
+the same M and PL, only slides N and reports success. Nothing selects the PLL
+output again, so the GPU stays in bypass, although the clock read back from the
+coefficients looks right.
+
+Turn the PLL off after such a failure. The next change then goes through the
+whole sequence.
+
+Fixes: b13a0a9e2922 ("drm/nouveau/gk20a: reclocking support")
+Assisted-by: LLM
+---
+ drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a.c b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a.c
+index b1197fa70687..639a39fdef72 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a.c
+@@ -317,8 +317,11 @@ gk20a_pllg_program_mnp(struct gk20a_clk *clk, const struct gk20a_pll *pll)
+ 	gk20a_pllg_write_mnp(clk, pll);
+ 
+ 	ret = gk20a_pllg_enable(clk);
+-	if (ret)
++	if (ret) {
++		/* An enabled PLL would get a slide and stay in bypass. */
++		gk20a_pllg_disable(clk);
+ 		return ret;
++	}
+ 
+ 	/* restore out divider 1:1 */
+ 	udelay(2);

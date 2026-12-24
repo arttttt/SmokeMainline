@@ -19,7 +19,7 @@ Assisted-by: LLM
  1 file changed, 60 insertions(+), 14 deletions(-)
 
 diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c
-index b1563f966066..d10c330d20d0 100644
+index 6767ed1ae5cf..361d33b487fc 100644
 --- a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c
 +++ b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c
 @@ -3,6 +3,7 @@

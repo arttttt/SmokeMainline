@@ -15,18 +15,21 @@ already agree. Check the existing clock state to avoid introducing a
 second copy of the last devfreq request. Leave the individual AC and
 battery controls and the devfreq polling policy alone.
 
+Wait for the change itself and report a failure. Otherwise devfreq takes the
+new frequency for granted, although the GPU still runs at another one.
+
 Assisted-by: LLM
 ---
- .../gpu/drm/nouveau/nvkm/subdev/clk/base.c    | 20 +++++++++++++++++++
- .../nouveau/nvkm/subdev/clk/gk20a_devfreq.c   |  3 +--
- .../gpu/drm/nouveau/nvkm/subdev/clk/priv.h    |  2 ++
- 3 files changed, 23 insertions(+), 2 deletions(-)
+ drivers/gpu/drm/nouveau/nvkm/subdev/clk/base.c     | 24 ++++++++++++++++++++++
+ .../drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c    |  5 ++---
+ drivers/gpu/drm/nouveau/nvkm/subdev/clk/priv.h     |  2 ++
+ 3 files changed, 28 insertions(+), 3 deletions(-)
 
 diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/base.c b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/base.c
-index 1cb83ed..0cb4e0c 100644
+index 4ad19bcf2be1..b793a9c768fc 100644
 --- a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/base.c
 +++ b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/base.c
-@@ -540,6 +540,26 @@ nvkm_clk_ustate(struct nvkm_clk *clk, int req, int pwr)
+@@ -542,6 +542,30 @@ nvkm_clk_ustate(struct nvkm_clk *clk, int req, int pwr)
  	return ret;
  }
  
@@ -47,17 +50,21 @@ index 1cb83ed..0cb4e0c 100644
 +
 +	clk->ustate_dc = state;
 +	clk->ustate_ac = state;
-+	return nvkm_pstate_calc(clk, true);
++	nvkm_pstate_calc(clk, false);
++
++	/* Waiting in nvkm_pstate_calc() ends once the work has started. */
++	flush_work(&clk->work);
++	return clk->pstate < 0 ? -EIO : 0;
 +}
 +
  int
  nvkm_clk_astate(struct nvkm_clk *clk, int req, int rel, bool wait)
  {
 diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c
-index 41003cb..b554b96 100644
+index 41003cbcdbfa..9db13aa6b62d 100644
 --- a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c
 +++ b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c
-@@ -193,8 +193,7 @@ static int gk20a_devfreq_target(struct device *dev, unsigned long *freq,
+@@ -193,10 +193,9 @@ static int gk20a_devfreq_target(struct device *dev, unsigned long *freq,
  		if (pstates[i].base.domain[nv_clk_src_gpc] * GK20A_CLK_GPC_MDIV >= *freq)
  			break;
  
@@ -65,10 +72,13 @@ index 41003cb..b554b96 100644
 -	ret |= nvkm_clk_ustate(base, pstates[i].pstate, 1);
 +	ret = nvkm_clk_ustate_both(base, pstates[i].pstate);
  	if (ret) {
- 		nvkm_error(subdev, "cannot update clock\n");
+-		nvkm_error(subdev, "cannot update clock\n");
++		nvkm_error_ratelimited(subdev, "cannot update clock\n");
  		return ret;
+ 	}
+ 
 diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/priv.h b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/priv.h
-index 810cc57..cc99103 100644
+index 810cc572cd30..cc991036dcdc 100644
 --- a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/priv.h
 +++ b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/priv.h
 @@ -21,6 +21,8 @@ int nvkm_clk_ctor(const struct nvkm_clk_func *, struct nvkm_device *, enum nvkm_

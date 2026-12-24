@@ -29,7 +29,7 @@ index 4d856a8b674c..13c3a3b2ac3f 100644
      description:
        Regulator for GPU supply voltage
 diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c
-index 5fa36d3ba78f..53117b2378b4 100644
+index a2026f56edaa..1d74699654b9 100644
 --- a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c
 +++ b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c
 @@ -1,6 +1,8 @@

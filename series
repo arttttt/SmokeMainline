@@ -34,6 +34,12 @@ patches/dsi-handoff/0001-drm-tegra-dsi-firmware-stream.patch
 
 patches/prime-import/0001-drm-tegra-prime-reservation.patch
 
+patches/nouveau-clk-errors/0001-drm-nouveau-gk20a-volt-read-error.patch
+patches/nouveau-clk-errors/0002-drm-nouveau-gk20a-pll-lock-error.patch
+patches/nouveau-clk-errors/0003-drm-nouveau-clk-forget-failed-pstate.patch
+
+patches/gk20a-sysmem-flush/0001-drm-nouveau-gk20a-sysmem-flush-page.patch
+
 patches/gpu-devfreq/0001-drm-nouveau-gk20a-pmu-devfreq.patch
 patches/gpu-devfreq/0002-drm-nouveau-devfreq-shared-request.patch
 patches/gpu-devfreq/0003-drm-nouveau-devfreq-stop-on-removal.patch

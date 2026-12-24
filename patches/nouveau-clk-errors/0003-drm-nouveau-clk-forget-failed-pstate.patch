@@ -1,0 +1,32 @@
+Subject: [PATCH] drm/nouveau/clk: Forget the pstate after a failed change
+
+nvkm_pstate_prog() records the new pstate before it changes the clock. If the
+change fails, the next request for the same pstate looks complete and nothing
+is done. The clock then stays wrong until another pstate is requested.
+
+Mark the pstate as unknown after a failure. Userspace already knows this value.
+Limit the message, as requests can now fail repeatedly.
+
+Fixes: 7c8565220697 ("drm/nouveau/clk: implement power state and engine clock control in core")
+Assisted-by: LLM
+---
+ drivers/gpu/drm/nouveau/nvkm/subdev/clk/base.c | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/base.c b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/base.c
+index 1cb83edc78dc..4ad19bcf2be1 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/base.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/base.c
+@@ -332,8 +332,10 @@ nvkm_pstate_work(struct work_struct *work)
+ 	if (pstate != clk->pstate) {
+ 		int ret = nvkm_pstate_prog(clk, pstate);
+ 		if (ret) {
+-			nvkm_error(subdev, "error setting pstate %d: %d\n",
+-				   pstate, ret);
++			nvkm_error_ratelimited(subdev, "error setting pstate %d: %d\n",
++					       pstate, ret);
++			/* Let the next request try again. */
++			clk->pstate = -1;
+ 		}
+ 	}
+ 

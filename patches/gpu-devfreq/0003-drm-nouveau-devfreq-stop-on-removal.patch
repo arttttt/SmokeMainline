@@ -47,7 +47,7 @@ index 6424d0fa1f39..740ec3ffa9ab 100644
  	nvif_mmu_dtor(&drm->mmu);
  	nvif_device_dtor(&drm->device);
 diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c
-index b554b962ab02..5fa36d3ba78f 100644
+index 9db13aa6b62d..a2026f56edaa 100644
 --- a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c
 +++ b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c
 @@ -298,6 +298,24 @@ int gk20a_devfreq_init(struct nvkm_clk *base, struct gk20a_devfreq **gdevfreq)

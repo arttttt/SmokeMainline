@@ -14,10 +14,10 @@ Assisted-by: LLM
  1 file changed, 1 insertion(+), 1 deletion(-)
 
 diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a.c b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a.c
-index b1197fa70687..0548a21b8c06 100644
+index 639a39fdef72..94cd2c8a2ef3 100644
 --- a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a.c
 +++ b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a.c
-@@ -559,7 +559,7 @@ gk20a_clk_fini(struct nvkm_clk *base)
+@@ -562,7 +562,7 @@ gk20a_clk_fini(struct nvkm_clk *base)
  	gk20a_pllg_disable(clk);
  
  	/* set IDDQ */
