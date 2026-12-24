@@ -14,7 +14,7 @@ These results cover the [development branch](series) on the Xiaomi Mi Pad
 | CPU and memory | ✅ Working | Four fast cores and an optional low-power core. |
 | Storage | ✅ Working | The internal eMMC works. microSD is untested. |
 | Sleep | ✅ Working | LP0, LP1 and suspend to idle. |
-| Power off and reboot | ✅ Working | Unplugging a USB cable turns the tablet back on. |
+| Power off and reboot | ✅ Working | The power button turns the tablet back on. |
 | Touchscreen | 🟡 Partial | Tablets came with one of four touchscreens. One Atmel variant works, two are untested and Synaptics is unsupported. |
 | Wi-Fi | 🟡 Partial | Works, but can fail to connect at startup or after wake. |
 | Bluetooth | 🟡 Partial | Scanning works. Pairing is untested. |
@@ -58,7 +58,7 @@ These results cover the [development branch](series) on the Xiaomi Mi Pad
 | LP1 and suspend to idle | ✅ Working | The tablet enters both modes and wakes from them. The kernel selects LP1 if the warm boot image is missing at startup. |
 | Power button and RTC alarms | ✅ Working | A short press wakes the tablet. Both the Tegra and Palmas alarms can wake it from LP0 and LP1. |
 | Reboot | ✅ Working | The tablet restarts normally or into OrangeFox or fastboot. |
-| Power off | ✅ Working | The Palmas PMIC cuts the power. The power button turns the tablet on. Unplugging a USB cable does too. Connecting one should as well, but this is untested. |
+| Power off | ✅ Working | The Palmas PMIC cuts the power. The power button turns the tablet on. If no USB cable was connected at power off, connecting one should too, but this is untested. |
 | Wall charging · BQ24192 | ✅ Working | The battery charges from a wall adapter. |
 | Battery monitoring | 🟡 Partial | The BQ27520 reports charge level, but the percentage can be too high. The INA231 measures current into or out of the battery. |
 | Charging from a computer | 🟡 Partial | The battery charges more slowly than in OrangeFox and can drain with the screen on. |
