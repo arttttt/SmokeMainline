@@ -33,10 +33,10 @@ These results cover the [development branch](series) on the Xiaomi Mi Pad
 | --- | --- | --- |
 | Display and backlight | ✅ Working | The Sharp panel displays 1536 × 2048 at 60 Hz across both halves. Brightness is adjustable. |
 | 3D graphics · GK20A | ✅ Working | Nouveau and [SmokeMesa](https://github.com/arttttt/SmokeMesa) accelerate GNOME on Wayland and OpenGL ES apps. The GPU supply turns off in LP0. |
-| Video compositor · VIC | ⚪ Unverified | The driver loads. Hardware frame processing remains untested. |
-| Video decoding and encoding | ❌ Unsupported | Hardware video codecs are unavailable. |
 | Touch · Atmel mXT1664T | ✅ Working | Gestures work on the `no_dummy` variant (firmware `1.0.AA`, user ID `0x00`). |
+| Video compositor · VIC | ⚪ Unverified | The driver loads. Hardware frame processing remains untested. |
 | Touch · other Atmel variants | ⚪ Unverified | The mXT1664T `with_dummy` and mXT1066T still need tests on matching tablets. |
+| Video decoding and encoding | ❌ Unsupported | Hardware video codecs are unavailable. |
 | Touch · Synaptics | ❌ Unsupported | The current kernel only enables the Atmel touchscreen. |
 
 ### Processor, memory and storage
@@ -45,9 +45,9 @@ These results cover the [development branch](series) on the Xiaomi Mi Pad
 | --- | --- | --- |
 | CPU and memory | ✅ Working | All four fast Cortex-A15 cores run. CPU and memory clocks scale with load. |
 | Low-power CPU core | ✅ Working | Background work moves to the fifth core while the screen is off. Disabled by default. To enable it, write `1` to `/sys/module/cluster_tegra124/parameters/mode`. |
-| Voltage scaling | 🟡 Partial | The CPU and GPU supplies follow their clocks. The SoC supply, which also feeds the memory controller, stays at its boot voltage. |
 | Temperature and cooling | ✅ Working | Temperature readings are available. CPU and GPU clocks respond to thermal limits. |
 | Internal storage · eMMC | ✅ Working | Reads and writes work. File contents matched after repeated sleep cycles. |
+| Voltage scaling | 🟡 Partial | The CPU and GPU supplies follow their clocks. The SoC supply, which also feeds the memory controller, stays at its boot voltage. |
 | microSD | ⚪ Unverified | The controller is detected. Card access and hotplug remain untested. |
 
 ### Power and sleep
@@ -58,30 +58,30 @@ These results cover the [development branch](series) on the Xiaomi Mi Pad
 | LP1 and suspend to idle | ✅ Working | The tablet enters both modes and wakes from them. The kernel selects LP1 if the warm boot image is missing at startup. |
 | Power button and RTC alarms | ✅ Working | A short press wakes the tablet. Both the Tegra and Palmas alarms can wake it from LP0 and LP1. |
 | Reboot | ✅ Working | The tablet restarts normally or into OrangeFox or fastboot. |
-| Power off | ❌ Unsupported | The tablet stops but stays powered on, because the firmware only halts on PSCI `SYSTEM_OFF`. |
-| Battery monitoring | 🟡 Partial | The BQ27520 reports charge level, but the percentage can be too high. The INA231 measures current into or out of the battery. |
 | Wall charging · BQ24192 | ✅ Working | The battery charges from a wall adapter. |
+| Battery monitoring | 🟡 Partial | The BQ27520 reports charge level, but the percentage can be too high. The INA231 measures current into or out of the battery. |
 | Charging from a computer | 🟡 Partial | The battery charges more slowly than in OrangeFox and can drain with the screen on. |
+| Power off | ❌ Unsupported | The tablet stops but stays powered on, because the firmware only halts on PSCI `SYSTEM_OFF`. |
 
 ### Connections
 
 | Hardware | Status | What to expect |
 | --- | --- | --- |
+| USB device mode | ✅ Working | The public image uses USB for charging only. The [development image](DEBIAN.md#connect-over-usb) also provides Ethernet and SSH. |
 | Wi-Fi · BCM4354 | 🟡 Partial | Scanning and data transfer work. Connecting can time out at startup. Wi-Fi can stay offline after wake. |
 | Bluetooth · BCM4354 | 🟡 Partial | The controller starts and BLE scans work. Pairing and reconnecting accessories still need testing. |
-| USB device mode | ✅ Working | The public image uses USB for charging only. The [development image](DEBIAN.md#connect-over-usb) also provides Ethernet and SSH. |
 | USB host · OTG | ⚪ Unverified | No test with a USB peripheral attached. |
 
 ### Audio, cameras and sensors
 
 | Hardware | Status | What to expect |
 | --- | --- | --- |
-| Audio · RT5671 and TFA9890 | ❌ Unsupported | Speakers, headphones and microphone are unavailable. |
-| Front and rear cameras | ❌ Unsupported | No capture from the OV5693 or IMX179. |
-| Motion sensors · LSM6DB0 | ❌ Unsupported | Acceleration and rotation readings are unavailable. |
 | Ambient light · ISL29035 | ⚪ Unverified | The driver loads. Light readings remain untested. |
 | Volume keys and cover sensors | ⚪ Unverified | The input drivers load. Button presses and lid events still need a check. |
 | Status LED and key backlight | ⚪ Unverified | The LP5521 and PWM drivers load. The lights still need a visual check. |
+| Audio · RT5671 and TFA9890 | ❌ Unsupported | Speakers, headphones and microphone are unavailable. |
+| Front and rear cameras | ❌ Unsupported | No capture from the OV5693 or IMX179. |
+| Motion sensors · LSM6DB0 | ❌ Unsupported | Acceleration and rotation readings are unavailable. |
 
 ## Estimated battery drain
 
