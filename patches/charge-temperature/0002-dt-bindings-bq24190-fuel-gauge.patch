@@ -1,0 +1,38 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] dt-bindings: power: supply: bq24190: Add the fuel gauge
+
+On some boards the TS pin is tied to a fixed divider and only the fuel
+gauge measures the battery temperature. Let the charger refer to it.
+
+Assisted-by: LLM
+---
+ Documentation/devicetree/bindings/power/supply/bq24190.yaml | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/power/supply/bq24190.yaml b/Documentation/devicetree/bindings/power/supply/bq24190.yaml
+index 9875028d5090..d9654b83e154 100644
+--- a/Documentation/devicetree/bindings/power/supply/bq24190.yaml
++++ b/Documentation/devicetree/bindings/power/supply/bq24190.yaml
+@@ -51,6 +51,13 @@ properties:
+       when power is connected and the battery is below minimum system voltage,
+       the system will be regulated above this setting.
+ 
++  ti,fuel-gauge:
++    $ref: /schemas/types.yaml#/definitions/phandle
++    description: |
++      Fuel gauge that measures the battery temperature, for boards where the
++      TS pin does not. Charging stops outside operating-range-celsius of the
++      monitored battery. Outside alert-celsius the charge current is lower.
++
+   omit-battery-class:
+     type: boolean
+     description: |
+@@ -69,6 +76,8 @@ properties:
+                                       above recharge threshold, and the current is below this
+                                       setting (typically 10% of battery capacity).
+ 
++      With ti,fuel-gauge, operating-range-celsius is required as well.
++
+ required:
+   - compatible
+   - reg

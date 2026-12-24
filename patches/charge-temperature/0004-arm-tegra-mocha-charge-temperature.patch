@@ -1,0 +1,42 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] ARM: tegra: mocha: Charge by the battery temperature
+
+The thermistor of the battery is connected only to the BQ27520. TS of
+the BQ24192 has a fixed divider, so it always reports a normal battery.
+Refer the charger to the gauge. Stop charging outside 0-45 C, and
+reduce the current outside 10-40 C.
+
+Assisted-by: LLM
+---
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index 4ac881fad382..7cdca6eb14ec 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -1274,7 +1274,7 @@
+ 			#io-channel-cells = <1>;
+ 		};
+ 
+-		fuel-gauge@55 {
++		fuel_gauge: fuel-gauge@55 {
+ 			compatible = "ti,bq27520g4";
+ 			reg = <0x55>;
+ 
+@@ -1297,6 +1297,7 @@
+ 
+ 			monitored-battery = <&battery>;
+ 
++			ti,fuel-gauge = <&fuel_gauge>;
+ 			omit-battery-class;
+ 			ti,system-minimum-microvolt = <3500000>;
+ 
+@@ -3516,6 +3517,7 @@
+ 		charge-term-current-microamp = <400000>;
+ 
+ 		operating-range-celsius = <0 45>;
++		alert-celsius = <10 40>;
+ 	};
+ 
+ 	clk32k_in: clock-32k {

@@ -113,6 +113,11 @@ patches/battery-gauge/0002-power-supply-bq27xxx-suspend-poll.patch
 patches/battery-ratings/0001-arm-tegra-mocha-battery-ratings.patch
 patches/battery-ratings/0002-power-supply-battery-info-temperature-units.patch
 
+patches/charge-temperature/0001-power-supply-bq24190-charge-current.patch
+patches/charge-temperature/0002-dt-bindings-bq24190-fuel-gauge.patch
+patches/charge-temperature/0003-power-supply-bq24190-battery-temperature.patch
+patches/charge-temperature/0004-arm-tegra-mocha-charge-temperature.patch
+
 patches/ina231-monitor/0001-arm-tegra-mocha-ina231.patch
 
 patches/suspend-abort/0001-arm-tegra-propagate-suspend-aborts.patch

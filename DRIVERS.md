@@ -60,6 +60,7 @@ These results cover the [development branch](series) on the Xiaomi Mi Pad
 | Reboot | ✅ Working | The tablet restarts normally or into OrangeFox or fastboot. |
 | Power off | ✅ Working | The Palmas PMIC cuts the power. The power button turns the tablet on. If no USB cable was connected at power off, connecting one should too, but this is untested. |
 | Wall charging · BQ24192 | ✅ Working | The battery charges from a wall adapter. |
+| Charging by battery temperature | ✅ Working | Charging stops when the battery is below 0 °C or above 45 °C, and is slower near these limits. The temperature is not checked while the tablet sleeps or is off. |
 | Battery monitoring | 🟡 Partial | The BQ27520 reports charge level, but the percentage can be too high. The INA231 measures current into or out of the battery. |
 | Charging from a computer | 🟡 Partial | The battery charges more slowly than in OrangeFox and can drain with the screen on. |
 

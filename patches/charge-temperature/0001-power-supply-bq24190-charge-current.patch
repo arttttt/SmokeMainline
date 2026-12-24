@@ -1,0 +1,123 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] power: supply: bq24190: Keep track of the requested charge current
+
+f_ichg writes the register directly, so the driver does not know the
+current it set, and resume programs an older one. Send it through the
+same path as constant_charge_current. Serialize the writers, as the next
+change adds one that runs periodically.
+
+Assisted-by: LLM
+---
+ drivers/power/supply/bq24190_charger.c | 64 ++++++++++++++++++++++++----------
+ 1 file changed, 46 insertions(+), 18 deletions(-)
+
+diff --git a/drivers/power/supply/bq24190_charger.c b/drivers/power/supply/bq24190_charger.c
+index 61291bd217b8..231b529f6244 100644
+--- a/drivers/power/supply/bq24190_charger.c
++++ b/drivers/power/supply/bq24190_charger.c
+@@ -397,6 +397,7 @@ static ssize_t bq24190_sysfs_show(struct device *dev,
+ 		struct device_attribute *attr, char *buf);
+ static ssize_t bq24190_sysfs_store(struct device *dev,
+ 		struct device_attribute *attr, const char *buf, size_t count);
++static int bq24190_set_ichg(struct bq24190_dev_info *bdi, int ichg);
+ 
+ struct bq24190_sysfs_field_info {
+ 	struct device_attribute	attr;
+@@ -533,7 +534,13 @@ static ssize_t bq24190_sysfs_store(struct device *dev,
+ 	if (ret < 0)
+ 		return ret;
+ 
+-	ret = bq24190_write_mask(bdi, info->reg, info->mask, info->shift, v);
++	/* Keep the requested current known, or resume brings back the old one. */
++	if (info->reg == BQ24190_REG_CCC &&
++	    info->mask == BQ24190_REG_CCC_ICHG_MASK)
++		ret = v < bdi->info->ichg_array_size ?
++			bq24190_set_ichg(bdi, bq24190_ccc_ichg_values[v]) : -EINVAL;
++	else
++		ret = bq24190_write_mask(bdi, info->reg, info->mask, info->shift, v);
+ 	if (ret)
+ 		count = ret;
+ 
+@@ -749,6 +756,40 @@ static int bq24190_register_vbus_regulator(struct bq24190_dev_info *bdi)
+ }
+ #endif
+ 
++static int bq24190_apply_ichg(struct bq24190_dev_info *bdi)
++{
++	int ichg = bdi->ichg, cur, ret;
++
++	ret = bq24190_get_field_val(bdi, BQ24190_REG_CCC,
++				    BQ24190_REG_CCC_ICHG_MASK,
++				    BQ24190_REG_CCC_ICHG_SHIFT,
++				    bq24190_ccc_ichg_values,
++				    bdi->info->ichg_array_size, &cur);
++	if (ret < 0 || cur == ichg)
++		return ret;
++
++	return bq24190_set_field_val(bdi, BQ24190_REG_CCC,
++				     BQ24190_REG_CCC_ICHG_MASK,
++				     BQ24190_REG_CCC_ICHG_SHIFT,
++				     bq24190_ccc_ichg_values,
++				     bdi->info->ichg_array_size, ichg);
++}
++
++static int bq24190_set_ichg(struct bq24190_dev_info *bdi, int ichg)
++{
++	u32 old;
++	int ret;
++
++	guard(mutex)(&bdi->status_lock);
++	old = bdi->ichg;
++	bdi->ichg = ichg;
++	ret = bq24190_apply_ichg(bdi);
++	if (ret < 0)
++		bdi->ichg = old;
++
++	return ret;
++}
++
+ static int bq24190_set_config(struct bq24190_dev_info *bdi)
+ {
+ 	int ret;
+@@ -799,12 +840,7 @@ static int bq24190_set_config(struct bq24190_dev_info *bdi)
+ 	}
+ 
+ 	if (bdi->ichg) {
+-		ret = bq24190_set_field_val(bdi, BQ24190_REG_CCC,
+-					    BQ24190_REG_CCC_ICHG_MASK,
+-					    BQ24190_REG_CCC_ICHG_SHIFT,
+-					    bq24190_ccc_ichg_values,
+-					    bdi->info->ichg_array_size,
+-					    bdi->ichg);
++		ret = bq24190_apply_ichg(bdi);
+ 		if (ret < 0)
+ 			return ret;
+ 	}
+@@ -1223,16 +1259,7 @@ static int bq24190_charger_set_current(struct bq24190_dev_info *bdi,
+ 	if (curr > bdi->ichg_max)
+ 		return -EINVAL;
+ 
+-	ret = bq24190_set_field_val(bdi, BQ24190_REG_CCC,
+-			BQ24190_REG_CCC_ICHG_MASK, BQ24190_REG_CCC_ICHG_SHIFT,
+-			bq24190_ccc_ichg_values,
+-			bdi->info->ichg_array_size, curr);
+-	if (ret < 0)
+-		return ret;
+-
+-	bdi->ichg = curr;
+-
+-	return 0;
++	return bq24190_set_ichg(bdi, curr);
+ }
+ 
+ static int bq24190_charger_get_voltage(struct bq24190_dev_info *bdi,
+@@ -2326,7 +2353,8 @@ static __maybe_unused int bq24190_pm_resume(struct device *dev)
+ 	 * Re-applying the probe-time configuration is idempotent and cheap,
+ 	 * and covers a part that did somehow fall back to default mode.
+ 	 */
+-	bq24190_set_config(bdi);
++	scoped_guard(mutex, &bdi->status_lock)
++		bq24190_set_config(bdi);
+ 	if (bq24190_refresh_input(bdi))
+ 		dev_err(bdi->dev, "Failed to refresh input after resume\n");
+ 

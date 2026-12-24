@@ -1,0 +1,432 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] power: supply: bq24190: Charge by the fuel gauge temperature
+
+With a fixed divider on TS the charger never sees a cold or hot battery
+and keeps charging it. Read the temperature from the fuel gauge named in
+the device tree every 10 seconds while input is present.
+
+Outside operating-range-celsius of the battery, stop charging through CE
+and report Cold or Overheat. Charge again after two readings at least
+5 C inside the range. CHG_CONFIG is not used for this, because boost
+and charge type changes rewrite it.
+
+Below alert-celsius lower the current to 1024 mA. Nothing watches the
+battery during system sleep or power off, so there use 512 mA on both
+sides of alert-celsius. Keep the current requested by the user and
+program the lower of the two.
+
+New input waits for a new reading. After three failed reads charge at
+512 mA, as a deeply discharged battery may not power its gauge. A failed
+read never lifts a stop.
+
+Assisted-by: LLM
+---
+ drivers/power/supply/bq24190_charger.c | 265 ++++++++++++++++++++++++++++++++-
+ 1 file changed, 260 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/power/supply/bq24190_charger.c b/drivers/power/supply/bq24190_charger.c
+index 231b529f6244..b40d5556ebd1 100644
+--- a/drivers/power/supply/bq24190_charger.c
++++ b/drivers/power/supply/bq24190_charger.c
+@@ -205,6 +205,13 @@ static const int bq24190_ictrc_treg_values[] = {
+ 	600, 800, 1000, 1200
+ };
+ 
++#define BQ24190_TEMP_POLL_MS		10000
++#define BQ24190_TEMP_ERRORS		3	/* failed reads before giving up */
++#define BQ24190_TEMP_RESTART_HYST	50	/* tenths of a degree */
++#define BQ24190_TEMP_COOL_HYST		20
++#define BQ24190_ICHG_COOL_UA		1024000
++#define BQ24190_ICHG_MIN_UA		512000
++
+ enum bq24190_chip {
+ 	BQ24190,
+ 	BQ24192,
+@@ -230,6 +237,21 @@ struct bq24190_dev_info {
+ 	struct power_supply		*charger;
+ 	struct power_supply		*battery;
+ 	struct delayed_work		input_current_limit_work;
++	/* Charging by battery temperature. The state is under status_lock. */
++	struct delayed_work		temp_work;
++	bool				temp_guard;
++	bool				temp_checked;	/* since input appeared */
++	bool				temp_unattended; /* asleep or going off */
++	bool				temp_cool;
++	bool				charge_on;
++	int				temp_health;	/* not GOOD stops charging */
++	int				temp_errors;
++	int				temp_recovered;
++	int				temp_min;	/* all in tenths of a degree */
++	int				temp_max;
++	int				temp_alert_min;
++	int				temp_alert_max;
++	u32				temp_ichg_max;	/* 0 is no limit */
+ 	char				model_name[I2C_NAME_SIZE];
+ 	bool				initialized;
+ 	bool				irq_event;
+@@ -756,9 +778,15 @@ static int bq24190_register_vbus_regulator(struct bq24190_dev_info *bdi)
+ }
+ #endif
+ 
++/* The requested charge current within the temperature limit. */
++static int bq24190_allowed_ichg(struct bq24190_dev_info *bdi)
++{
++	return bdi->temp_ichg_max ? min(bdi->ichg, bdi->temp_ichg_max) : bdi->ichg;
++}
++
+ static int bq24190_apply_ichg(struct bq24190_dev_info *bdi)
+ {
+-	int ichg = bdi->ichg, cur, ret;
++	int ichg = bq24190_allowed_ichg(bdi), cur, ret;
+ 
+ 	ret = bq24190_get_field_val(bdi, BQ24190_REG_CCC,
+ 				    BQ24190_REG_CCC_ICHG_MASK,
+@@ -839,6 +867,20 @@ static int bq24190_set_config(struct bq24190_dev_info *bdi)
+ 			return ret;
+ 	}
+ 
++	/* Without a configured current, limit the one from the chip reset. */
++	if (bdi->temp_guard && !bdi->ichg) {
++		int ichg;
++
++		ret = bq24190_get_field_val(bdi, BQ24190_REG_CCC,
++					    BQ24190_REG_CCC_ICHG_MASK,
++					    BQ24190_REG_CCC_ICHG_SHIFT,
++					    bq24190_ccc_ichg_values,
++					    bdi->info->ichg_array_size, &ichg);
++		if (ret < 0)
++			return ret;
++		bdi->ichg = ichg;
++	}
++
+ 	if (bdi->ichg) {
+ 		ret = bq24190_apply_ichg(bdi);
+ 		if (ret < 0)
+@@ -1104,7 +1146,7 @@ static int bq24190_charger_get_health(struct bq24190_dev_info *bdi,
+ 		 */
+ 		health = POWER_SUPPLY_HEALTH_OVERVOLTAGE;
+ 	} else {
+-		health = POWER_SUPPLY_HEALTH_GOOD;
++		health = READ_ONCE(bdi->temp_health);
+ 	}
+ 
+ 	val->intval = health;
+@@ -1777,10 +1819,20 @@ static const struct power_supply_desc bq24190_battery_desc = {
+ 
+ static int bq24190_update_ce(struct bq24190_dev_info *bdi, u8 status)
+ {
++	bool charge = bq24190_has_input(status);
++
++	/* New input waits for a new temperature, if someone will read it. */
++	if (!charge && !bdi->temp_unattended)
++		bdi->temp_checked = false;
++	if (bdi->temp_guard)
++		charge = charge && bdi->temp_checked &&
++			 bdi->temp_health == POWER_SUPPLY_HEALTH_GOOD;
++
++	bdi->charge_on = charge;
+ 	if (!bdi->ce)
+ 		return 0;
+ 
+-	return gpiod_set_value_cansleep(bdi->ce, bq24190_has_input(status));
++	return gpiod_set_value_cansleep(bdi->ce, charge);
+ }
+ 
+ static void bq24190_disable_ce(void *data)
+@@ -1798,6 +1850,141 @@ static int bq24190_sync_vbus(struct bq24190_dev_info *bdi, u8 status)
+ 	return extcon_set_state_sync(bdi->edev, EXTCON_USB, present);
+ }
+ 
++static int bq24190_get_battery_temp(struct bq24190_dev_info *bdi, int *temp)
++{
++	union power_supply_propval val;
++	struct power_supply *gauge;
++	int ret;
++
++	/* The gauge can bind after the charger and unbind at any time. */
++	gauge = power_supply_get_by_reference(dev_fwnode(bdi->dev),
++					      "ti,fuel-gauge");
++	if (IS_ERR(gauge))
++		return PTR_ERR(gauge);
++	if (!gauge)
++		return -ENODEV;
++
++	ret = power_supply_get_property(gauge, POWER_SUPPLY_PROP_TEMP, &val);
++	power_supply_put(gauge);
++	if (!ret)
++		*temp = val.intval;
++
++	return ret;
++}
++
++/*
++ * Outside the operating range charging stops at once. It returns after two
++ * readings well inside. Near the limits the current is lower, more so when
++ * nobody will watch the temperature. A failed read never lifts a stop.
++ */
++static void bq24190_judge_temp(struct bq24190_dev_info *bdi, int error, int temp)
++{
++	if (error) {
++		if (bdi->temp_errors < BQ24190_TEMP_ERRORS)
++			bdi->temp_errors++;
++		if (bdi->temp_errors == BQ24190_TEMP_ERRORS)
++			bdi->temp_checked = true;
++		if (bdi->temp_errors == BQ24190_TEMP_ERRORS || bdi->temp_unattended)
++			bdi->temp_ichg_max = BQ24190_ICHG_MIN_UA;
++		return;
++	}
++
++	bdi->temp_errors = 0;
++	bdi->temp_checked = true;
++
++	if (temp < bdi->temp_min || temp > bdi->temp_max) {
++		WRITE_ONCE(bdi->temp_health, temp < bdi->temp_min ?
++			   POWER_SUPPLY_HEALTH_COLD : POWER_SUPPLY_HEALTH_OVERHEAT);
++		bdi->temp_recovered = 0;
++	} else if (temp < bdi->temp_min + BQ24190_TEMP_RESTART_HYST ||
++		   temp > bdi->temp_max - BQ24190_TEMP_RESTART_HYST) {
++		bdi->temp_recovered = 0;
++	} else if (++bdi->temp_recovered >= 2) {
++		WRITE_ONCE(bdi->temp_health, POWER_SUPPLY_HEALTH_GOOD);
++	}
++
++	if (temp < bdi->temp_alert_min)
++		bdi->temp_cool = true;
++	else if (temp >= bdi->temp_alert_min + BQ24190_TEMP_COOL_HYST)
++		bdi->temp_cool = false;
++
++	if (bdi->temp_unattended && (bdi->temp_cool || temp >= bdi->temp_alert_max))
++		bdi->temp_ichg_max = BQ24190_ICHG_MIN_UA;
++	else
++		bdi->temp_ichg_max = bdi->temp_cool ? BQ24190_ICHG_COOL_UA : 0;
++}
++
++/* Returns whether input is present, so the temperature needs watching. */
++static bool bq24190_check_temp(struct bq24190_dev_info *bdi, bool unattended)
++{
++	int error, read_error, health, temp = 0, ret;
++	bool charge_on, failed;
++	u32 limit;
++	u8 status;
++
++	/* Can wait for the gauge, so read before taking the lock. */
++	error = bq24190_get_battery_temp(bdi, &temp);
++
++	guard(mutex)(&bdi->status_lock);
++	health = bdi->temp_health;
++	limit = bdi->temp_ichg_max;
++	charge_on = bdi->charge_on;
++	failed = bdi->temp_errors == BQ24190_TEMP_ERRORS;
++
++	bdi->temp_unattended = unattended;
++	bq24190_judge_temp(bdi, error, temp);
++
++	ret = bq24190_apply_ichg(bdi);
++	if (ret < 0) {
++		dev_err_ratelimited(bdi->dev, "Charge current update failed: %d\n", ret);
++		/* Better no charge than one above the limit. */
++		if (bdi->temp_ichg_max)
++			bdi->temp_checked = false;
++	}
++
++	/* Without an answer keep watching, input may well be present. */
++	read_error = bq24190_read(bdi, BQ24190_REG_SS, &status);
++	if (read_error)
++		status = bdi->ss_reg;
++	ret = bq24190_update_ce(bdi, status);
++	if (ret)
++		dev_err_ratelimited(bdi->dev, "CE update failed: %d\n", ret);
++
++	if (!failed && bdi->temp_errors == BQ24190_TEMP_ERRORS)
++		dev_warn(bdi->dev, "No battery temperature: %d\n", error);
++	if (health != bdi->temp_health || limit != bdi->temp_ichg_max)
++		dev_info(bdi->dev, "Battery at %d mC%s, charging %s, up to %d mA\n",
++			 temp * 100, error ? " (not read)" : "",
++			 bdi->temp_health == POWER_SUPPLY_HEALTH_GOOD ? "allowed" : "stopped",
++			 bq24190_allowed_ichg(bdi) / 1000);
++	if ((charge_on != bdi->charge_on || health != bdi->temp_health) && !unattended)
++		power_supply_changed(bdi->charger);
++
++	return read_error || bq24190_has_input(status);
++}
++
++static void bq24190_temp_work(struct work_struct *work)
++{
++	struct bq24190_dev_info *bdi =
++		container_of(work, struct bq24190_dev_info, temp_work.work);
++	bool watch = true;
++
++	if (pm_runtime_resume_and_get(bdi->dev) >= 0) {
++		watch = bq24190_check_temp(bdi, false);
++		pm_runtime_put_autosuspend(bdi->dev);
++	}
++
++	if (watch)
++		queue_delayed_work(system_freezable_wq, &bdi->temp_work,
++				   msecs_to_jiffies(BQ24190_TEMP_POLL_MS));
++}
++
++static void bq24190_watch_temp(struct bq24190_dev_info *bdi, u8 status)
++{
++	if (bdi->temp_guard && bq24190_has_input(status))
++		mod_delayed_work(system_freezable_wq, &bdi->temp_work, 0);
++}
++
+ /*
+  * Sample with the IRQ armed. An edge during probe can precede
+  * request_threaded_irq(), and a resume need not produce another one.
+@@ -1817,6 +2004,7 @@ static int bq24190_refresh_input(struct bq24190_dev_info *bdi)
+ 		return ret;
+ 
+ 	bdi->ss_reg = status;
++	bq24190_watch_temp(bdi, status);
+ 	return bq24190_sync_vbus(bdi, status);
+ }
+ 
+@@ -1872,6 +2060,7 @@ static void bq24190_check_status(struct bq24190_dev_info *bdi)
+ 		ret = bq24190_update_ce(bdi, ss_reg);
+ 		if (ret)
+ 			dev_err_ratelimited(bdi->dev, "CE update failed: %d\n", ret);
++		bq24190_watch_temp(bdi, ss_reg);
+ 
+ 		/*
+ 		 * The device is in host mode so when PG_STAT goes from 1->0
+@@ -2037,9 +2226,23 @@ static int bq24190_get_config(struct bq24190_dev_info *bdi)
+ 		if (v >= bq24190_cvc_vreg_values[0] && v <= bdi->vreg_max)
+ 			bdi->vreg = bdi->vreg_max = v;
+ 
++		if (bdi->ce && device_property_present(bdi->dev, "ti,fuel-gauge") &&
++		    info->temp_min > INT_MIN && info->temp_max < INT_MAX) {
++			bdi->temp_guard = true;
++			bdi->temp_cool = true;
++			bdi->temp_ichg_max = BQ24190_ICHG_MIN_UA;
++			bdi->temp_min = info->temp_min * 10;
++			bdi->temp_max = info->temp_max * 10;
++			bdi->temp_alert_min = max(info->temp_alert_min, info->temp_min) * 10;
++			bdi->temp_alert_max = min(info->temp_alert_max, info->temp_max) * 10;
++		}
++
+ 		power_supply_put_battery_info(bdi->charger, info);
+ 	}
+ 
++	if (!bdi->temp_guard && device_property_present(bdi->dev, "ti,fuel-gauge"))
++		dev_warn(bdi->dev, "No CE GPIO or battery operating range, charging at any temperature\n");
++
+ 	return 0;
+ }
+ 
+@@ -2152,6 +2355,11 @@ static int bq24190_probe(struct i2c_client *client)
+ 	bdi->charge_type = POWER_SUPPLY_CHARGE_TYPE_FAST;
+ 	bdi->f_reg = 0;
+ 	bdi->ss_reg = BQ24190_REG_SS_VBUS_STAT_MASK; /* impossible state */
++	bdi->temp_health = POWER_SUPPLY_HEALTH_GOOD;
++
++	ret = devm_delayed_work_autocancel(dev, &bdi->temp_work, bq24190_temp_work);
++	if (ret)
++		return ret;
+ 
+ 	ret = devm_delayed_work_autocancel(dev, &bdi->input_current_limit_work,
+ 					   bq24190_input_current_limit_work);
+@@ -2265,6 +2473,7 @@ static int bq24190_probe(struct i2c_client *client)
+ 	return 0;
+ 
+ out_charger:
++	disable_delayed_work_sync(&bdi->temp_work);
+ 	if (!IS_ERR_OR_NULL(bdi->battery))
+ 		power_supply_unregister(bdi->battery);
+ 	power_supply_unregister(bdi->charger);
+@@ -2276,6 +2485,13 @@ out_pmrt:
+ 	return ret;
+ }
+ 
++/* Leave nothing that can write CE or the charge current. */
++static void bq24190_stop_charge_updates(struct bq24190_dev_info *bdi)
++{
++	disable_irq(bdi->client->irq);
++	disable_delayed_work_sync(&bdi->temp_work);
++}
++
+ static void bq24190_remove(struct i2c_client *client)
+ {
+ 	struct bq24190_dev_info *bdi = i2c_get_clientdata(client);
+@@ -2285,6 +2501,11 @@ static void bq24190_remove(struct i2c_client *client)
+ 	if (error < 0)
+ 		dev_warn(bdi->dev, "pm_runtime_get failed: %i\n", error);
+ 
++	/* The reset drops the current limit, so stop charging before it. */
++	if (bdi->temp_guard) {
++		bq24190_stop_charge_updates(bdi);
++		gpiod_set_value_cansleep(bdi->ce, 0);
++	}
+ 	bq24190_register_reset(bdi);
+ 	if (bdi->battery)
+ 		power_supply_unregister(bdi->battery);
+@@ -2299,8 +2520,17 @@ static void bq24190_shutdown(struct i2c_client *client)
+ {
+ 	struct bq24190_dev_info *bdi = i2c_get_clientdata(client);
+ 
++	if (bdi->temp_guard)
++		bq24190_stop_charge_updates(bdi);
++
+ 	/* Turn off 5V boost regulator on shutdown */
+ 	bdi->info->set_otg_vbus(bdi, false);
++
++	/* CE and the current stay as they are while the system is off. */
++	if (bdi->temp_guard && pm_runtime_resume_and_get(bdi->dev) >= 0) {
++		bq24190_check_temp(bdi, true);
++		pm_runtime_put_sync(bdi->dev);
++	}
+ }
+ 
+ static __maybe_unused int bq24190_runtime_suspend(struct device *dev)
+@@ -2332,6 +2562,23 @@ static __maybe_unused int bq24190_runtime_resume(struct device *dev)
+ 	return 0;
+ }
+ 
++static __maybe_unused int bq24190_pm_suspend(struct device *dev)
++{
++	struct bq24190_dev_info *bdi = dev_get_drvdata(dev);
++
++	if (!bdi->temp_guard)
++		return 0;
++
++	/* The chip charges on its own until resume, with what is set here. */
++	disable_delayed_work_sync(&bdi->temp_work);
++	if (pm_runtime_resume_and_get(dev) >= 0) {
++		bq24190_check_temp(bdi, true);
++		pm_runtime_put_autosuspend(dev);
++	}
++
++	return 0;
++}
++
+ static __maybe_unused int bq24190_pm_resume(struct device *dev)
+ {
+ 	struct i2c_client *client = to_i2c_client(dev);
+@@ -2353,8 +2600,16 @@ static __maybe_unused int bq24190_pm_resume(struct device *dev)
+ 	 * Re-applying the probe-time configuration is idempotent and cheap,
+ 	 * and covers a part that did somehow fall back to default mode.
+ 	 */
+-	scoped_guard(mutex, &bdi->status_lock)
++	scoped_guard(mutex, &bdi->status_lock) {
+ 		bq24190_set_config(bdi);
++		/* CE goes off until a new reading, which restarts the timer. */
++		bdi->temp_unattended = false;
++		bdi->temp_checked = false;
++	}
++	if (bdi->temp_guard) {
++		enable_delayed_work(&bdi->temp_work);
++		mod_delayed_work(system_freezable_wq, &bdi->temp_work, 0);
++	}
+ 	if (bq24190_refresh_input(bdi))
+ 		dev_err(bdi->dev, "Failed to refresh input after resume\n");
+ 
+@@ -2373,7 +2628,7 @@ static __maybe_unused int bq24190_pm_resume(struct device *dev)
+ static const struct dev_pm_ops bq24190_pm_ops = {
+ 	SET_RUNTIME_PM_OPS(bq24190_runtime_suspend, bq24190_runtime_resume,
+ 			   NULL)
+-	SET_SYSTEM_SLEEP_PM_OPS(NULL, bq24190_pm_resume)
++	SET_SYSTEM_SLEEP_PM_OPS(bq24190_pm_suspend, bq24190_pm_resume)
+ };
+ 
+ static const struct i2c_device_id bq24190_i2c_ids[] = {
