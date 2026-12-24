@@ -14,20 +14,24 @@ the clocks, remove the clamps, release the reset and let memory requests pass.
 Check the regulator before the first register access. Use the same order when
 the driver is removed.
 
-If clients are still busy, the GPU keeps its supply and the system sleeps
-anyway. If the GPU does not come back, unplug the DRM device, as an access to
-it can hang the CPU. The thermal driver still expects the GPU sensor then and
-may keep the CPU on PLLP.
+If clients are still busy after three seconds, cancel sleep, as the downstream
+NVIDIA driver does. A stopped job cannot always continue after LP0. A display
+update that waits for it would also block the suspend of the display driver
+forever, because the GPU is suspended first.
+
+If the GPU does not come back, unplug the DRM device, as an access to it can
+hang the CPU. The thermal driver still expects the GPU sensor then and may keep
+the CPU on PLLP.
 
 LP1, suspend-to-idle and device trees without the memory controller reset keep
 the supply on during sleep.
 
 Assisted-by: LLM
 ---
- .../gpu/drm/nouveau/include/nvkm/core/tegra.h |  12 ++
- drivers/gpu/drm/nouveau/nouveau_platform.c    |  89 ++++++++++++--
- .../drm/nouveau/nvkm/engine/device/tegra.c    | 111 +++++++++++++++---
- 3 files changed, 183 insertions(+), 29 deletions(-)
+ drivers/gpu/drm/nouveau/include/nvkm/core/tegra.h  |  12 +++
+ drivers/gpu/drm/nouveau/nouveau_platform.c         |  98 +++++++++++++++---
+ drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c | 111 ++++++++++++++++++---
+ 3 files changed, 191 insertions(+), 30 deletions(-)
 
 diff --git a/drivers/gpu/drm/nouveau/include/nvkm/core/tegra.h b/drivers/gpu/drm/nouveau/include/nvkm/core/tegra.h
 index d26ab995aa4d..ba71bc902bef 100644
@@ -67,10 +71,10 @@ index d26ab995aa4d..ba71bc902bef 100644
  			  struct platform_device *,
  			  const char *cfg, const char *dbg,
 diff --git a/drivers/gpu/drm/nouveau/nouveau_platform.c b/drivers/gpu/drm/nouveau/nouveau_platform.c
-index 20e511a5e213..0176a6ddcceb 100644
+index 20e511a5e213..bc5453334301 100644
 --- a/drivers/gpu/drm/nouveau/nouveau_platform.c
 +++ b/drivers/gpu/drm/nouveau/nouveau_platform.c
-@@ -55,44 +55,107 @@ static bool nouveau_platform_loses_context(struct device *dev)
+@@ -55,44 +55,114 @@ static bool nouveau_platform_loses_context(struct device *dev)
  	       tegra_pmc_get_suspend_mode() == TEGRA_SUSPEND_LP0;
  }
  
@@ -85,29 +89,38 @@ index 20e511a5e213..0176a6ddcceb 100644
  {
 +	struct nvkm_device_tegra *tdev = nouveau_platform_tegra(dev);
  	struct nouveau_drm *drm = dev_get_drvdata(dev);
-+	bool idle;
++	bool off = nouveau_platform_loses_context(dev);
  	int ret;
  
 +	/* An earlier resume could not restore the GPU. */
 +	if (drm_dev_is_unplugged(drm->dev))
 +		return 0;
 +
++	/*
++	 * A running job cannot be stopped and continued, and the display may
++	 * wait for it without a time limit. So cancel sleep if it does not end.
++	 */
++	if (off) {
++		ret = nouveau_drm_wait_idle(drm, 3 * HZ);
++		if (ret)
++			return ret;
++	}
++
  	ret = gk20a_devfreq_suspend(dev);
- 	if (ret || !nouveau_platform_loses_context(dev))
+-	if (ret || !nouveau_platform_loses_context(dev))
++	if (ret || !off)
  		return ret;
  
-+	/* Busy clients do not prevent sleep. The GPU just keeps its supply. */
-+	idle = !nouveau_drm_wait_idle(drm, HZ);
-+
  	ret = nouveau_do_suspend(drm, false);
 -	if (ret)
 +	if (ret) {
  		gk20a_devfreq_resume(dev);
 +		return ret;
 +	}
-+
+ 
+-	return ret;
 +	/* The memory controller must stop GPU requests before power goes. */
-+	tdev->idle = idle && tdev->rst_mc && tdev->vdd;
++	tdev->idle = tdev->rst_mc && tdev->vdd;
 +	tdev->suspended = true;
 +
 +	return 0;
@@ -124,8 +137,7 @@ index 20e511a5e213..0176a6ddcceb 100644
 +	ret = nvkm_device_tegra_power_down(tdev);
 +	if (ret)
 +		dev_warn(dev, "GPU stays powered during sleep: %d\n", ret);
- 
--	return ret;
++
 +	return 0;
 +}
 +

@@ -18,14 +18,14 @@ other devices.
 Assisted-by: LLM
 ---
  drivers/gpu/drm/nouveau/include/nvkm/core/tegra.h  |  2 +
- drivers/gpu/drm/nouveau/nouveau_chan.c             |  2 +
+ drivers/gpu/drm/nouveau/nouveau_chan.c             |  4 ++
  drivers/gpu/drm/nouveau/nouveau_drm.c              |  2 +
  drivers/gpu/drm/nouveau/nouveau_drv.h              |  3 +
  drivers/gpu/drm/nouveau/nouveau_fence.c            | 64 ++++++++++++++++------
  drivers/gpu/drm/nouveau/nouveau_fence.h            |  2 +
  drivers/gpu/drm/nouveau/nouveau_sched.c            | 10 ++++
  drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c |  4 ++
- 8 files changed, 72 insertions(+), 17 deletions(-)
+ 8 files changed, 74 insertions(+), 17 deletions(-)
 
 diff --git a/drivers/gpu/drm/nouveau/include/nvkm/core/tegra.h b/drivers/gpu/drm/nouveau/include/nvkm/core/tegra.h
 index ba71bc902bef..befeef2b02f8 100644
@@ -41,10 +41,19 @@ index ba71bc902bef..befeef2b02f8 100644
  	bool suspended;
  	/* No client needs the GPU, so this sleep may remove its supply. */
 diff --git a/drivers/gpu/drm/nouveau/nouveau_chan.c b/drivers/gpu/drm/nouveau/nouveau_chan.c
-index cc2ba19222a8..a8b7a9260f84 100644
+index cc2ba19222a8..8b15366d5f56 100644
 --- a/drivers/gpu/drm/nouveau/nouveau_chan.c
 +++ b/drivers/gpu/drm/nouveau/nouveau_chan.c
-@@ -94,6 +94,8 @@ nouveau_channel_idle(struct nouveau_channel *chan)
+@@ -78,6 +78,8 @@ nouveau_channel_wait_idle(struct nouveau_channel *chan, long timeout)
+ 
+ 	timeout = dma_fence_wait_timeout(&fence->base, false, timeout);
+ 	nouveau_fence_unref(&fence);
++	if (timeout > 0)
++		nouveau_fence_context_idle(chan);
+ 	return timeout;
+ }
+ 
+@@ -94,6 +96,8 @@ nouveau_channel_idle(struct nouveau_channel *chan)
  			ret = nouveau_fence_wait(fence, false, false);
  			nouveau_fence_unref(&fence);
  		}
