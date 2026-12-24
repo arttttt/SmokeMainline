@@ -32,7 +32,7 @@ These results cover the [development branch](series) on the Xiaomi Mi Pad
 | Hardware | Status | What to expect |
 | --- | --- | --- |
 | Display and backlight | ✅ Working | The Sharp panel displays 1536 × 2048 at 60 Hz across both halves. Brightness is adjustable. |
-| 3D graphics · GK20A | ✅ Working | Nouveau and [SmokeMesa](https://github.com/arttttt/SmokeMesa) accelerate GNOME on Wayland and OpenGL ES apps. The GPU supply turns off in LP0. |
+| 3D graphics · GK20A | ✅ Working | Nouveau and [SmokeMesa](https://github.com/arttttt/SmokeMesa) accelerate GNOME on Wayland and OpenGL ES apps. The GPU supply turns off after one second without work and in LP0. |
 | Touch · Atmel mXT1664T | ✅ Working | Gestures work on the `no_dummy` variant (firmware `1.0.AA`, user ID `0x00`). |
 | Video compositor · VIC | ⚪ Unverified | The driver loads. Hardware frame processing remains untested. |
 | Touch · other Atmel variants | ⚪ Unverified | The mXT1664T `with_dummy` and mXT1066T still need tests on matching tablets. |
