@@ -95,6 +95,8 @@ patches/bcm4354-clock/0001-arm-dts-tegra124-mocha-radio-lpo.patch
 
 patches/brcmfmac-wake/0001-wifi-brcmfmac-bcm4354-kso.patch
 
+patches/brcmfmac-ps-timeout/0001-wifi-brcmfmac-ps-timeout.patch
+
 patches/usb-charging/0001-power-bq24190-charge-enable.patch
 patches/usb-charging/0002-usb-tegra-utmi-charger-detection.patch
 patches/usb-charging/0003-arm-dts-mocha-usb-charger-supply.patch
