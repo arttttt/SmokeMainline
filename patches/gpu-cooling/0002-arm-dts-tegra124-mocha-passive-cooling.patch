@@ -15,6 +15,17 @@ R24.1 lowers the rate gradually from 85 C and allows about 1530 MHz at
 88 C. Start at 82 C and be stricter above it: the full rate on all cores
 brings the CPU from 85 C to the hot trip within seconds.
 
+The CPU limits are interim. All rates up to 1428 MHz still run at the
+900 mV minimum of the DFLL, so the lower limits save less heat than they
+could. Once CPU voltage scaling goes below 900 mV:
+- measure the limits again, they can probably be raised;
+- try the power_allocator governor instead of fixed limits. It needs
+  CONFIG_ENERGY_MODEL, dynamic-power-coefficient in the CPU nodes and
+  sustainable-power in this zone. Do not enable the energy model before
+  that: it marks rates that share a voltage with a faster one as
+  inefficient, ondemand skips them, and the CPU no longer slows down
+  when idle.
+
 Retain the external diode, skin and hardware protection maps.
 
 Reference: https://github.com/arttttt/SmokeR24.1-kernel/tree/26efd3919ce
@@ -31,7 +42,7 @@ Reference: https://github.com/arttttt/SmokeR24.1-kernel/tree/26efd3919ce
  		vdd-supply = <&vdd_gpu>;
  		status = "okay";
  	};
-@@ -2740,6 +2741,90 @@
+@@ -2740,6 +2741,96 @@
  	};
  
  	thermal-zones {
@@ -71,7 +82,13 @@ Reference: https://github.com/arttttt/SmokeR24.1-kernel/tree/26efd3919ce
 +				};
 +			};
 +
-+			/* The rates are for a 2116.5 MHz maximum. */
++			/*
++			 * The rates are for a 2116.5 MHz maximum.
++			 *
++			 * TODO: measure these limits again, or switch to
++			 * power_allocator, once the CPU voltage scales below
++			 * 900 mV. Up to 1428 MHz it is constant for now.
++			 */
 +			cooling-maps {
 +				map-warm {
 +					trip = <&cpu_warm>;	/* 1734 MHz */
