@@ -9,32 +9,91 @@ a buffer still changes the GPU page tables, a page fault can map BAR1, and
 devfreq can measure the load, read the clock or set it. On Tegra, an access to
 a GPU without power can hang the CPU.
 
-Check for an unplugged device there as well.
+Check for an unplugged device there as well. Do it with drm_dev_enter() where
+the GPU is used, so that unplugging waits for the calls that already run. That
+can take as long as such a call waits for a fence. Leave out the core ioctls,
+as waiting for a syncobj has no time limit. A debugger can access a mapped
+buffer without a page fault, so check there too.
 
 Assisted-by: LLM
 ---
- drivers/gpu/drm/nouveau/nouveau_drm.c         |  4 ++++
- drivers/gpu/drm/nouveau/nouveau_gem.c         | 20 +++++++++++++++++--
- .../nouveau/nvkm/subdev/clk/gk20a_devfreq.c   | 12 ++++++++++-
- 3 files changed, 33 insertions(+), 3 deletions(-)
+ drivers/gpu/drm/nouveau/nouveau_drm.c              | 26 ++++++++--
+ drivers/gpu/drm/nouveau/nouveau_gem.c              | 58 ++++++++++++++++++----
+ .../drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c    | 12 ++++-
+ 3 files changed, 82 insertions(+), 14 deletions(-)
 
 diff --git a/drivers/gpu/drm/nouveau/nouveau_drm.c b/drivers/gpu/drm/nouveau/nouveau_drm.c
-index 83bfc76324d9..aae84ef04434 100644
+index 5b57aae1c9af..1dfc529152b8 100644
 --- a/drivers/gpu/drm/nouveau/nouveau_drm.c
 +++ b/drivers/gpu/drm/nouveau/nouveau_drm.c
-@@ -1401,6 +1401,10 @@ nouveau_drm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
- 	struct drm_device *dev = filp->minor->dev;
- 	long ret;
- 
-+	/* The NVIF ioctl below does not go through drm_ioctl(). */
-+	if (drm_dev_is_unplugged(dev))
-+		return -ENODEV;
+@@ -1306,13 +1306,16 @@ nouveau_drm_open(struct drm_device *dev, struct drm_file *fpriv)
+ 	struct nouveau_drm *drm = nouveau_drm(dev);
+ 	struct nouveau_cli *cli;
+ 	char name[32];
+-	int ret;
++	int ret, idx;
 +
++	if (!drm_dev_enter(dev, &idx))
++		return -ENODEV;
+ 
+ 	/* need to bring up power immediately if opening device */
  	ret = pm_runtime_get_sync(dev->dev);
  	if (ret < 0 && ret != -EACCES) {
  		pm_runtime_put_autosuspend(dev->dev);
+-		return ret;
++		goto exit;
+ 	}
+ 
+ 	rcu_read_lock();
+@@ -1341,6 +1344,8 @@ done:
+ 
+ 	pm_runtime_mark_last_busy(dev->dev);
+ 	pm_runtime_put_autosuspend(dev->dev);
++exit:
++	drm_dev_exit(idx);
+ 	return ret;
+ }
+ 
+@@ -1405,15 +1410,25 @@ nouveau_drm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+ {
+ 	struct drm_file *filp = file->private_data;
+ 	struct drm_device *dev = filp->minor->dev;
++	unsigned int nr = _IOC_NR(cmd);
++	bool driver = nr >= DRM_COMMAND_BASE && nr < DRM_COMMAND_END;
+ 	long ret;
++	int idx = 0;
++
++	/*
++	 * Unplugging the device waits for the driver ioctls that already run.
++	 * The core ioctls can wait without a time limit, so leave them out.
++	 */
++	if (driver && !drm_dev_enter(dev, &idx))
++		return -ENODEV;
+ 
+ 	ret = pm_runtime_get_sync(dev->dev);
+ 	if (ret < 0 && ret != -EACCES) {
+ 		pm_runtime_put_autosuspend(dev->dev);
+-		return ret;
++		goto exit;
+ 	}
+ 
+-	switch (_IOC_NR(cmd) - DRM_COMMAND_BASE) {
++	switch (nr - DRM_COMMAND_BASE) {
+ 	case DRM_NOUVEAU_NVIF:
+ 		ret = nouveau_abi16_ioctl(filp, (void __user *)arg, _IOC_SIZE(cmd));
+ 		break;
+@@ -1424,6 +1439,9 @@ nouveau_drm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+ 
+ 	pm_runtime_mark_last_busy(dev->dev);
+ 	pm_runtime_put_autosuspend(dev->dev);
++exit:
++	if (driver)
++		drm_dev_exit(idx);
+ 	return ret;
+ }
+ 
 diff --git a/drivers/gpu/drm/nouveau/nouveau_gem.c b/drivers/gpu/drm/nouveau/nouveau_gem.c
-index a1199810a0bd..e392e49b668f 100644
+index a1199810a0bd..14e8f5e21a3e 100644
 --- a/drivers/gpu/drm/nouveau/nouveau_gem.c
 +++ b/drivers/gpu/drm/nouveau/nouveau_gem.c
 @@ -45,19 +45,28 @@ static vm_fault_t nouveau_ttm_fault(struct vm_fault *vmf)
@@ -68,32 +127,130 @@ index a1199810a0bd..e392e49b668f 100644
  	if (ret == VM_FAULT_RETRY && !(vmf->flags & FAULT_FLAG_RETRY_NOWAIT))
  		return ret;
  
-@@ -81,6 +90,10 @@ nouveau_gem_object_del(struct drm_gem_object *gem)
- 	struct device *dev = drm->dev->dev;
- 	int ret;
+@@ -66,11 +75,26 @@ error_unlock:
+ 	return ret;
+ }
  
-+	/* Unmapping needs the GPU, so leak the buffer like the client. */
-+	if (drm_dev_is_unplugged(drm->dev))
-+		return;
++/* A debugger does not need a page table entry to get here. */
++static int nouveau_ttm_access(struct vm_area_struct *vma, unsigned long addr,
++			      void *buf, int len, int write)
++{
++	struct ttm_buffer_object *bo = vma->vm_private_data;
++	int ret, idx;
 +
++	if (!drm_dev_enter(bo->base.dev, &idx))
++		return -EIO;
++
++	ret = ttm_bo_vm_access(vma, addr, buf, len, write);
++	drm_dev_exit(idx);
++	return ret;
++}
++
+ static const struct vm_operations_struct nouveau_ttm_vm_ops = {
+ 	.fault = nouveau_ttm_fault,
+ 	.open = ttm_bo_vm_open,
+ 	.close = ttm_bo_vm_close,
+-	.access = ttm_bo_vm_access
++	.access = nouveau_ttm_access
+ };
+ 
+ void
+@@ -79,18 +103,24 @@ nouveau_gem_object_del(struct drm_gem_object *gem)
+ 	struct nouveau_bo *nvbo = nouveau_gem_object(gem);
+ 	struct nouveau_drm *drm = nouveau_bdev(nvbo->bo.bdev);
+ 	struct device *dev = drm->dev->dev;
+-	int ret;
++	int ret, idx;
++
++	/* Unmapping needs the GPU, so leak the buffer like the client. */
++	if (!drm_dev_enter(drm->dev, &idx))
++		return;
+ 
  	ret = pm_runtime_get_sync(dev);
  	if (WARN_ON(ret < 0 && ret != -EACCES)) {
  		pm_runtime_put_autosuspend(dev);
-@@ -196,6 +209,9 @@ nouveau_gem_object_close(struct drm_gem_object *gem, struct drm_file *file_priv)
+-		return;
++		goto exit;
+ 	}
+ 
+ 	ttm_bo_fini(&nvbo->bo);
+ 
+ 	pm_runtime_mark_last_busy(dev);
+ 	pm_runtime_put_autosuspend(dev);
++exit:
++	drm_dev_exit(idx);
+ }
+ 
+ int
+@@ -103,7 +133,7 @@ nouveau_gem_object_open(struct drm_gem_object *gem, struct drm_file *file_priv)
+ 	struct nouveau_uvmm *uvmm = nouveau_cli_uvmm(cli);
+ 	struct nouveau_vmm *vmm = nouveau_cli_vmm(cli);
+ 	struct nouveau_vma *vma;
+-	int ret;
++	int ret, idx;
+ 
+ 	if (vmm->vmm.object.oclass < NVIF_CLASS_VMM_NV50)
+ 		return 0;
+@@ -112,9 +142,12 @@ nouveau_gem_object_open(struct drm_gem_object *gem, struct drm_file *file_priv)
+ 	    drm_gpuvm_resv(&uvmm->base) != nvbo->bo.base.resv)
+ 		return -EPERM;
+ 
++	if (!drm_dev_enter(drm->dev, &idx))
++		return -ENODEV;
++
+ 	ret = ttm_bo_reserve(&nvbo->bo, false, false, NULL);
+ 	if (ret)
+-		return ret;
++		goto exit;
+ 
+ 	ret = pm_runtime_get_sync(dev);
+ 	if (ret < 0 && ret != -EACCES) {
+@@ -131,6 +164,8 @@ nouveau_gem_object_open(struct drm_gem_object *gem, struct drm_file *file_priv)
+ 	pm_runtime_put_autosuspend(dev);
+ out:
+ 	ttm_bo_unreserve(&nvbo->bo);
++exit:
++	drm_dev_exit(idx);
+ 	return ret;
+ }
+ 
+@@ -188,7 +223,7 @@ nouveau_gem_object_close(struct drm_gem_object *gem, struct drm_file *file_priv)
+ 	struct device *dev = drm->dev->dev;
+ 	struct nouveau_vmm *vmm = nouveau_cli_vmm(cli);
+ 	struct nouveau_vma *vma;
+-	int ret;
++	int ret, idx;
+ 
+ 	if (vmm->vmm.object.oclass < NVIF_CLASS_VMM_NV50)
+ 		return;
+@@ -196,9 +231,12 @@ nouveau_gem_object_close(struct drm_gem_object *gem, struct drm_file *file_priv)
  	if (nouveau_cli_uvmm(cli))
  		return;
  
-+	if (drm_dev_is_unplugged(drm->dev))
++	if (!drm_dev_enter(drm->dev, &idx))
 +		return;
 +
  	ret = ttm_bo_reserve(&nvbo->bo, false, false, NULL);
  	if (ret)
- 		return;
+-		return;
++		goto exit;
+ 
+ 	vma = nouveau_vma_find(nvbo, vmm);
+ 	if (vma) {
+@@ -212,6 +250,8 @@ nouveau_gem_object_close(struct drm_gem_object *gem, struct drm_file *file_priv)
+ 		}
+ 	}
+ 	ttm_bo_unreserve(&nvbo->bo);
++exit:
++	drm_dev_exit(idx);
+ }
+ 
+ static int
 diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c
-index 389830cc4ce4..dcdd905d4849 100644
+index 642650f458a9..b16af7c273ed 100644
 --- a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c
 +++ b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c
-@@ -234,6 +234,9 @@ static int gk20a_devfreq_target(struct device *dev, unsigned long *freq,
+@@ -241,6 +241,9 @@ static int gk20a_devfreq_target(struct device *dev, unsigned long *freq,
  	int nr_pstates = base->func->nr_pstates;
  	int i, ret;
  
@@ -103,7 +260,7 @@ index 389830cc4ce4..dcdd905d4849 100644
  	for (i = 0; i < nr_pstates - 1; i++)
  		if (pstates[i].base.domain[nv_clk_src_gpc] * GK20A_CLK_GPC_MDIV >= *freq)
  			break;
-@@ -255,6 +258,9 @@ static int gk20a_devfreq_get_cur_freq(struct device *dev, unsigned long *freq)
+@@ -262,6 +265,9 @@ static int gk20a_devfreq_get_cur_freq(struct device *dev, unsigned long *freq)
  	struct nvkm_subdev *subdev = nvkm_device_subdev(drm->nvkm, NVKM_SUBDEV_CLK, 0);
  	struct nvkm_clk *base = nvkm_clk(subdev);
  
@@ -113,7 +270,7 @@ index 389830cc4ce4..dcdd905d4849 100644
  	*freq = nvkm_clk_read(base, nv_clk_src_gpc) * GK20A_CLK_GPC_MDIV;
  
  	return 0;
-@@ -277,8 +283,12 @@ static int gk20a_devfreq_get_dev_status(struct device *dev,
+@@ -284,8 +290,12 @@ static int gk20a_devfreq_get_dev_status(struct device *dev,
  	struct nouveau_drm *drm = dev_get_drvdata(dev);
  	struct gk20a_devfreq *gdevfreq = dev_to_gk20a_devfreq(dev);
  	u32 load;

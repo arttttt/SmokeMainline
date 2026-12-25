@@ -13,10 +13,10 @@ Assisted-by: LLM
  1 file changed, 44 insertions(+), 4 deletions(-)
 
 diff --git a/drivers/gpu/drm/nouveau/nouveau_gem.c b/drivers/gpu/drm/nouveau/nouveau_gem.c
-index e392e49b668f..0ea31c2fb9df 100644
+index 14e8f5e21a3e..6275ba532e92 100644
 --- a/drivers/gpu/drm/nouveau/nouveau_gem.c
 +++ b/drivers/gpu/drm/nouveau/nouveau_gem.c
-@@ -75,10 +75,36 @@ error_unlock:
+@@ -90,10 +90,36 @@ static int nouveau_ttm_access(struct vm_area_struct *vma, unsigned long addr,
  	return ret;
  }
  
@@ -52,10 +52,10 @@ index e392e49b668f..0ea31c2fb9df 100644
 -	.close = ttm_bo_vm_close,
 +	.open = nouveau_ttm_vm_open,
 +	.close = nouveau_ttm_vm_close,
- 	.access = ttm_bo_vm_access
+ 	.access = nouveau_ttm_access
  };
  
-@@ -233,9 +259,23 @@ nouveau_gem_object_close(struct drm_gem_object *gem, struct drm_file *file_priv)
+@@ -257,9 +283,23 @@ exit:
  static int
  nouveau_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma)
  {

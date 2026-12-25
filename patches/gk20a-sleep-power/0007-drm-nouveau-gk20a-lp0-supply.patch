@@ -28,9 +28,9 @@ the supply on during sleep.
 
 Assisted-by: LLM
 ---
- drivers/gpu/drm/nouveau/include/nvkm/core/tegra.h  |   12 ++
- drivers/gpu/drm/nouveau/nouveau_platform.c         |  124 ++++++++++++++++++--
- drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c |  113 +++++++++++++++---
+ drivers/gpu/drm/nouveau/include/nvkm/core/tegra.h  |  12 ++
+ drivers/gpu/drm/nouveau/nouveau_platform.c         | 124 ++++++++++++++++++---
+ drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c | 113 ++++++++++++++++---
  3 files changed, 218 insertions(+), 31 deletions(-)
 
 diff --git a/drivers/gpu/drm/nouveau/include/nvkm/core/tegra.h b/drivers/gpu/drm/nouveau/include/nvkm/core/tegra.h
@@ -71,7 +71,7 @@ index d26ab995aa4d..ba71bc902bef 100644
  			  struct platform_device *,
  			  const char *cfg, const char *dbg,
 diff --git a/drivers/gpu/drm/nouveau/nouveau_platform.c b/drivers/gpu/drm/nouveau/nouveau_platform.c
-index 20e511a5e213..bff664e066b1 100644
+index a7f66d10c614..8b90efd9c830 100644
 --- a/drivers/gpu/drm/nouveau/nouveau_platform.c
 +++ b/drivers/gpu/drm/nouveau/nouveau_platform.c
 @@ -26,6 +26,8 @@
@@ -343,9 +343,12 @@ index 757eb058f944..32705500cf0d 100644
  	clk_disable_unprepare(tdev->clk);
 -err_clk:
 -	if (tdev->vdd)
-+	return ret;
-+}
-+
+-		regulator_disable(tdev->vdd);
+-err_power:
+ 	return ret;
+ }
+ 
+-static int
 +int
 +nvkm_device_tegra_power_up(struct nvkm_device_tegra *tdev)
 +{
@@ -363,14 +366,11 @@ index 757eb058f944..32705500cf0d 100644
 +
 +	ret = nvkm_device_tegra_start(tdev);
 +	if (ret && tdev->vdd)
--		regulator_disable(tdev->vdd);
 +		tdev->vdd_held = regulator_disable(tdev->vdd);
--err_power:
 +
- 	return ret;
- }
- 
--static int
++	return ret;
++}
++
 +/* On failure the GPU runs again, or it is off and may keep its supply. */
 +int
  nvkm_device_tegra_power_down(struct nvkm_device_tegra *tdev)

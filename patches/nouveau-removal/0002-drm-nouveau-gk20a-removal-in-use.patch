@@ -1,0 +1,146 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Sat, 26 Dec 2026 03:00:00 +0200
+Subject: [PATCH] drm/nouveau: Keep the data of a Tegra GPU that is in use
+
+Removing the driver frees the clients, the buffer manager and the device data
+even if files are still open. Closing a file, unmapping a buffer or releasing
+an exported buffer then uses freed memory. Before that, the removal itself
+closes the channels of these clients after the fence data is gone.
+
+If a file or an exported buffer is still there, stop the GPU in the same way as
+for sleep and turn it off, but keep all data and the driver in memory until
+reboot, as for a GPU that did not start. If the GPU cannot be stopped, leave its
+supply on. Without users the driver can be removed and bound again as before.
+
+PCI devices still have the problem. Freeing the data with the last reference to
+the DRM device would solve it for all of them, but needs far larger changes.
+
+Assisted-by: LLM
+---
+ drivers/gpu/drm/nouveau/nouveau_drm.c      |  3 +-
+ drivers/gpu/drm/nouveau/nouveau_platform.c | 54 +++++++++++++++++++++++++-----
+ 2 files changed, 46 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/gpu/drm/nouveau/nouveau_drm.c b/drivers/gpu/drm/nouveau/nouveau_drm.c
+index 34a32ec96534..a66216382d65 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_drm.c
++++ b/drivers/gpu/drm/nouveau/nouveau_drm.c
+@@ -935,8 +935,6 @@ nouveau_drm_device_remove(struct nouveau_drm *drm)
+ {
+ 	struct nvkm_device *device = drm->nvkm;
+ 
+-	drm_dev_unplug(drm->dev);
+-
+ 	nouveau_drm_device_fini(drm);
+ 	nouveau_drm_device_del(drm);
+ 	nvkm_device_del(&device);
+@@ -950,6 +948,7 @@ nouveau_drm_remove(struct pci_dev *pdev)
+ 	/* revert our workaround */
+ 	if (drm->old_pm_cap)
+ 		pdev->pm_cap = drm->old_pm_cap;
++	drm_dev_unplug(drm->dev);
+ 	nouveau_drm_device_remove(drm);
+ 	pci_disable_device(pdev);
+ }
+diff --git a/drivers/gpu/drm/nouveau/nouveau_platform.c b/drivers/gpu/drm/nouveau/nouveau_platform.c
+index e892e7be063c..9b9c8cd2900a 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_platform.c
++++ b/drivers/gpu/drm/nouveau/nouveau_platform.c
+@@ -31,7 +31,7 @@
+ #define NOUVEAU_PLATFORM_AUTOSUSPEND_MS	1000
+ #define NOUVEAU_PLATFORM_START_ATTEMPTS	3
+ 
+-static void nouveau_platform_unplug_lost(struct nouveau_drm *drm)
++static void nouveau_platform_unplug(struct nouveau_drm *drm)
+ {
+ 	if (!drm_dev_is_unplugged(drm->dev))
+ 		drm_dev_unplug(drm->dev);
+@@ -40,7 +40,7 @@ static void nouveau_platform_unplug_lost(struct nouveau_drm *drm)
+ /* A caller of the failed resume can be inside drm_dev_enter(). */
+ static void nouveau_platform_lost_work(struct work_struct *work)
+ {
+-	nouveau_platform_unplug_lost(container_of(work, struct nouveau_drm, lost_work));
++	nouveau_platform_unplug(container_of(work, struct nouveau_drm, lost_work));
+ }
+ 
+ static void nouveau_platform_rpm_init(struct nouveau_drm *drm)
+@@ -77,10 +77,36 @@ static int nouveau_platform_probe(struct platform_device *pdev)
+ 	return 0;
+ }
+ 
++/*
++ * Open files and exported buffers hold a reference to the DRM device. A file
++ * that is closed after the unplug leaves its client behind.
++ */
++static bool nouveau_platform_in_use(struct nouveau_drm *drm)
++{
++	return kref_read(&drm->dev->ref) > 1 || !list_empty(&drm->clients);
++}
++
++/*
++ * Stop the GPU as for sleep. No new work can arrive after the unplug. Wait
++ * longer than the job timeout, which kills the channel of a job that hangs.
++ */
++static int nouveau_platform_stop(struct nouveau_drm *drm)
++{
++	int ret;
++
++	ret = nouveau_drm_wait_idle(drm, 15 * HZ);
++	if (!ret)
++		ret = gk20a_devfreq_suspend(drm->dev->dev);
++	if (!ret)
++		ret = nouveau_do_suspend(drm, false);
++	return ret;
++}
++
+ static void nouveau_platform_remove(struct platform_device *pdev)
+ {
+ 	struct nouveau_drm *drm = platform_get_drvdata(pdev);
+ 	struct device *dev = drm->rpm_dev;
++	int ret = 0;
+ 
+ 	if (dev) {
+ 		/* The teardown needs the GPU. */
+@@ -88,16 +114,26 @@ static void nouveau_platform_remove(struct platform_device *pdev)
+ 		cancel_work_sync(&drm->lost_work);
+ 	}
+ 
+-	/* Without runtime PM, only this keeps the clients off the GPU. */
+-	if (drm->lost)
+-		nouveau_platform_unplug_lost(drm);
++	/* This waits for running calls and keeps the clients off the GPU. */
++	nouveau_platform_unplug(drm);
+ 	if (dev)
+ 		pm_runtime_disable(dev);
+ 
+-	/* The registers of a lost GPU can hang the CPU, so only turn it off. */
+-	if (drm->lost) {
++	if (drm->lost || nouveau_platform_in_use(drm)) {
+ 		nouveau_hwmon_fini(drm->dev);
+-		nvkm_device_tegra_power_down(drm->nvkm->func->tegra(drm->nvkm));
++
++		/* The registers of a lost GPU can hang the CPU. */
++		if (!drm->lost) {
++			dev_warn(&pdev->dev, "still in use, GPU is not available until reboot\n");
++			__module_get(THIS_MODULE);
++			ret = nouveau_platform_stop(drm);
++		}
++
++		/* A GPU that still runs needs its supply. */
++		if (ret)
++			dev_err(&pdev->dev, "failed to stop the GPU: %d\n", ret);
++		else
++			nvkm_device_tegra_power_down(drm->nvkm->func->tegra(drm->nvkm));
+ 		gk20a_devfreq_fini(&pdev->dev);
+ 	} else {
+ 		nouveau_drm_device_remove(drm);
+@@ -334,7 +370,7 @@ static int nouveau_platform_resume(struct device *dev)
+ 		if (ret) {
+ 			dev_err(dev, "GPU is not available until reboot: %d\n", ret);
+ 			nouveau_platform_set_lost(drm);
+-			nouveau_platform_unplug_lost(drm);
++			nouveau_platform_unplug(drm);
+ 			ret = 0;
+ 			goto put;
+ 		}
