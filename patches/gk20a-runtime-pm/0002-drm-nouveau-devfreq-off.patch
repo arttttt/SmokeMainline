@@ -14,7 +14,7 @@ the callbacks need it now.
 
 The clock starts at its lowest rate after a power cycle. So update devfreq once
 on resume. Otherwise a higher minimum, and any limit that changed meanwhile,
-would only apply with the next poll.
+would not apply until the governor updates the clock again.
 
 Assisted-by: LLM
 ---

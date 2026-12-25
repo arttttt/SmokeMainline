@@ -19,19 +19,19 @@ NVIDIA driver does. A stopped job cannot always continue after LP0. A display
 update that waits for it would also block the suspend of the display driver
 forever, because the GPU is suspended first.
 
-If the GPU does not come back, unplug the DRM device, as an access to it can
-hang the CPU. The thermal driver still expects the GPU sensor then and may keep
-the CPU on PLLP.
+If the GPU does not start, repeat it after a power cycle. After three attempts,
+unplug the DRM device, as an access to it can hang the CPU. The thermal driver
+still expects the GPU sensor then and may keep the CPU on PLLP.
 
 LP1, suspend-to-idle and device trees without the memory controller reset keep
 the supply on during sleep.
 
 Assisted-by: LLM
 ---
- drivers/gpu/drm/nouveau/include/nvkm/core/tegra.h  |  12 +++
- drivers/gpu/drm/nouveau/nouveau_platform.c         |  98 +++++++++++++++---
- drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c | 111 ++++++++++++++++++---
- 3 files changed, 191 insertions(+), 30 deletions(-)
+ drivers/gpu/drm/nouveau/include/nvkm/core/tegra.h  |   12 ++
+ drivers/gpu/drm/nouveau/nouveau_platform.c         |  124 ++++++++++++++++++--
+ drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c |  113 +++++++++++++++---
+ 3 files changed, 218 insertions(+), 31 deletions(-)
 
 diff --git a/drivers/gpu/drm/nouveau/include/nvkm/core/tegra.h b/drivers/gpu/drm/nouveau/include/nvkm/core/tegra.h
 index d26ab995aa4d..ba71bc902bef 100644
@@ -71,10 +71,19 @@ index d26ab995aa4d..ba71bc902bef 100644
  			  struct platform_device *,
  			  const char *cfg, const char *dbg,
 diff --git a/drivers/gpu/drm/nouveau/nouveau_platform.c b/drivers/gpu/drm/nouveau/nouveau_platform.c
-index 20e511a5e213..bc5453334301 100644
+index 20e511a5e213..bff664e066b1 100644
 --- a/drivers/gpu/drm/nouveau/nouveau_platform.c
 +++ b/drivers/gpu/drm/nouveau/nouveau_platform.c
-@@ -55,44 +55,114 @@ static bool nouveau_platform_loses_context(struct device *dev)
+@@ -26,6 +26,8 @@
+ 
+ #include <nvkm/subdev/clk/gk20a_devfreq.h>
+ 
++#define NOUVEAU_PLATFORM_START_ATTEMPTS	3
++
+ static int nouveau_platform_probe(struct platform_device *pdev)
+ {
+ 	const struct nvkm_device_tegra_func *func;
+@@ -55,44 +57,138 @@ static bool nouveau_platform_loses_context(struct device *dev)
  	       tegra_pmc_get_suspend_mode() == TEGRA_SUSPEND_LP0;
  }
  
@@ -83,6 +92,30 @@ index 20e511a5e213..bc5453334301 100644
 +	struct nouveau_drm *drm = dev_get_drvdata(dev);
 +
 +	return drm->nvkm->func->tegra(drm->nvkm);
++}
++
++/*
++ * Start the GPU after its state was suspended. A failed start stops every
++ * unit again and keeps the saved state, so repeat it after a power cycle.
++ * After the last attempt, leave the supply as it is.
++ */
++static int nouveau_platform_start(struct device *dev, bool runtime)
++{
++	struct nvkm_device_tegra *tdev = nouveau_platform_tegra(dev);
++	int ret, attempt = 1;
++
++	for (;;) {
++		ret = tdev->off ? nvkm_device_tegra_power_up(tdev) : 0;
++		if (!ret)
++			ret = nouveau_do_resume(dev_get_drvdata(dev), runtime);
++		if (!ret)
++			return 0;
++		if (!tdev->can_power_off || attempt++ == NOUVEAU_PLATFORM_START_ATTEMPTS)
++			return ret;
++
++		dev_warn(dev, "failed to start the GPU, trying again: %d\n", ret);
++		nvkm_device_tegra_power_down(tdev);
++	}
 +}
 +
  static int nouveau_platform_suspend(struct device *dev)
@@ -117,12 +150,12 @@ index 20e511a5e213..bc5453334301 100644
  		gk20a_devfreq_resume(dev);
 +		return ret;
 +	}
- 
--	return ret;
++
 +	/* The memory controller must stop GPU requests before power goes. */
 +	tdev->idle = tdev->rst_mc && tdev->vdd;
 +	tdev->suspended = true;
-+
+ 
+-	return ret;
 +	return 0;
 +}
 +
@@ -176,9 +209,9 @@ index 20e511a5e213..bc5453334301 100644
 -		if (ret)
 -			return ret;
 +		/* WB0 leaves GK20A in reset. No GPU MMIO is safe until release. */
-+		ret = tdev->off ? -ENODEV : nvkm_device_tegra_reset(tdev);
++		ret = tdev->off ? 0 : nvkm_device_tegra_reset(tdev);
 +		if (!ret)
-+			ret = nouveau_do_resume(drm, false);
++			ret = nouveau_platform_start(dev, false);
 +
 +		/* The system can run without the GPU, so only drop the device. */
 +		if (ret) {
@@ -204,7 +237,7 @@ index 20e511a5e213..bc5453334301 100644
  
  #if IS_ENABLED(CONFIG_OF)
 diff --git a/drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c b/drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c
-index 757eb058f944..87d88e94fa67 100644
+index 757eb058f944..32705500cf0d 100644
 --- a/drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c
 +++ b/drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c
 @@ -30,7 +30,7 @@
@@ -330,7 +363,8 @@ index 757eb058f944..87d88e94fa67 100644
 +
 +	ret = nvkm_device_tegra_start(tdev);
 +	if (ret && tdev->vdd)
- 		regulator_disable(tdev->vdd);
+-		regulator_disable(tdev->vdd);
++		tdev->vdd_held = regulator_disable(tdev->vdd);
 -err_power:
 +
  	return ret;

@@ -282,7 +282,7 @@ index 1d95eb081d5d..7643472049ec 100644
  	job->done_fence = dma_fence_get(&job->base.s_fence->finished);
  	if (job->sync)
 diff --git a/drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c b/drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c
-index 87d88e94fa67..28a57e9c2592 100644
+index 32705500cf0d..90a4e77b04e9 100644
 --- a/drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c
 +++ b/drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c
 @@ -392,6 +392,10 @@ nvkm_device_tegra_new(const struct nvkm_device_tegra_func *func,
