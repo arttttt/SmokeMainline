@@ -1,0 +1,27 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Fri, 25 Dec 2026 12:00:00 +0200
+Subject: [PATCH] dt-bindings: memory: tegra124-emc: Add #cooling-cells
+
+LPDDR3 needs more frequent refreshes at high temperatures. Allow thermal
+zones to refer to the external memory controller, so that it can start
+watching the DRAM. The Tegra210 binding has the same property.
+
+Assisted-by: LLM
+---
+ .../devicetree/bindings/memory-controllers/nvidia,tegra124-emc.yaml    | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/memory-controllers/nvidia,tegra124-emc.yaml b/Documentation/devicetree/bindings/memory-controllers/nvidia,tegra124-emc.yaml
+index 9398aae..8e35828 100644
+--- a/Documentation/devicetree/bindings/memory-controllers/nvidia,tegra124-emc.yaml
++++ b/Documentation/devicetree/bindings/memory-controllers/nvidia,tegra124-emc.yaml
+@@ -37,6 +37,9 @@ properties:
+   "#interconnect-cells":
+     const: 0
+ 
++  "#cooling-cells":
++    const: 2
++
+   nvidia,memory-controller:
+     $ref: /schemas/types.yaml#/definitions/phandle
+     description:

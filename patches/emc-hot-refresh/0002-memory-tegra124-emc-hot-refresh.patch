@@ -1,0 +1,469 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Fri, 25 Dec 2026 12:00:00 +0200
+Subject: [PATCH] memory: tegra124-emc: Refresh hot LPDDR3 more often
+
+Above 85 C LPDDR3 needs two or four times as many refreshes. The driver
+always uses the nominal rate, so hot memory may lose data.
+
+The DRAM reports the rate it needs in MR4. Register a cooling device, as
+the Tegra210 driver does, and poll MR4 of all devices once a second while
+it is active. Keep polling until the DRAM is back to the nominal rate. If
+it cannot be read, refresh at least twice as often.
+
+The refresh registers are shadowed, so that a timing update applies them
+under traffic. Scale them on each rate change too, and restore them after
+LP0, which starts with the nominal interval.
+
+Tested on a Xiaomi Mi Pad with Samsung LPDDR3. Under a CPU and GPU load it
+asked for twice the rate with the SoC memory sensor at 76 C.
+
+There are no timings for the derating that the DRAM asks for beyond that. Only
+warn in this case.
+
+Do not reuse REFRESH_SPEEDUP() from the Tegra210 driver. It makes the interval
+longer.
+
+Link: https://github.com/arttttt/SmokeR24.1-kernel/blob/26efd3919ce/drivers/platform/tegra/mc/tegra_emc_timers.c
+Assisted-by: LLM
+---
+ drivers/memory/tegra/tegra124-emc.c | 313 +++++++++++++++++++++++++++++++++++-
+ 1 file changed, 311 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/memory/tegra/tegra124-emc.c b/drivers/memory/tegra/tegra124-emc.c
+index 3170424..acf752e 100644
+--- a/drivers/memory/tegra/tegra124-emc.c
++++ b/drivers/memory/tegra/tegra124-emc.c
+@@ -23,6 +23,8 @@
+ #include <linux/pm_opp.h>
+ #include <linux/sort.h>
+ #include <linux/string.h>
++#include <linux/thermal.h>
++#include <linux/workqueue.h>
+ 
+ #include <dt-bindings/memory/tegra124-mc.h>
+ 
+@@ -116,7 +118,7 @@
+ 
+ #define EMC_MRR					0xec
+ #define EMC_MRR_MA_SHIFT			16
+-#define LPDDR2_MR4_TEMP_SHIFT			0
++#define LPDDR2_MR4_TEMP_MASK			GENMASK(2, 0)
+ 
+ #define EMC_XM2DQSPADCTRL3			0xf8
+ #define EMC_FBIO_SPARE				0x100
+@@ -231,6 +233,9 @@
+ #define EMC_TXDSRVTTGEN				0x480
+ #define EMC_XM2CMDPADCTRL4			0x484
+ #define EMC_XM2CMDPADCTRL5			0x488
++#define EMC_CFG_3				0x49c
++#define EMC_CFG_3_MRR_BYTESEL_X16_MASK		GENMASK(6, 4)
++#define EMC_CFG_3_MRR_BYTESEL_X16(lane)		((lane) << 4)
+ #define EMC_DLL_XFORM_DQS8			0x4a0
+ #define EMC_DLL_XFORM_DQS9			0x4a4
+ #define EMC_DLL_XFORM_DQS10			0x4a8
+@@ -286,6 +291,7 @@
+ #define EMC_REFCTRL_DEV_SEL(n) (((n > 1) ? 0 : 2) << EMC_REFCTRL_DEV_SEL_SHIFT)
+ #define EMC_DRAM_DEV_SEL(n) ((n > 1) ? DRAM_DEV_SEL_ALL : DRAM_DEV_SEL_0)
+ 
++#define EMC_STATUS_MRR_DIVLD			BIT(20)
+ #define EMC_STATUS_DRAM_IN_DPD			GENMASK(13, 12)
+ #define EMC_STATUS_DRAM_IN_SELF_REFRESH		GENMASK(9, 8)
+ 
+@@ -501,6 +507,7 @@ struct tegra_emc {
+ 		struct dentry *root;
+ 		unsigned long min_rate;
+ 		unsigned long max_rate;
++		unsigned int temperature;
+ 	} debugfs;
+ 
+ 	struct tegra124_ptsa ptsa, ptsa_idle;
+@@ -509,6 +516,15 @@ struct tegra_emc {
+ 	struct icc_provider provider;
+ 
+ 	struct tegra_emc_rate_requests reqs;
++
++	struct {
++		struct delayed_work work;
++		/* The refresh interval is divided by 1 << shift. Under rate_lock. */
++		unsigned int shift;
++		/* Last MR4 code or error, to report each only once. */
++		int last;
++		bool hot;
++	} refresh;
+ };
+ 
+ static int tegra124_emc_wait_idle(struct tegra_emc *emc, u32 mask)
+@@ -519,6 +535,40 @@ static int tegra124_emc_wait_idle(struct tegra_emc *emc, u32 mask)
+ 					 !(status & mask), 1, EMC_STATUS_UPDATE_TIMEOUT);
+ }
+ 
++static bool tegra124_emc_is_refresh_reg(unsigned long reg)
++{
++	return reg == EMC_REFRESH || reg == EMC_PRE_REFRESH_REQ_CNT ||
++	       reg == EMC_DYN_SELF_REF_CONTROL;
++}
++
++/* The timing tables hold the nominal refresh interval. */
++static u32 tegra124_emc_burst_value(struct tegra_emc *emc,
++				    const struct emc_timing *timing, unsigned int i)
++{
++	u32 value = timing->emc_burst_data[i];
++
++	if (!tegra124_emc_is_refresh_reg(emc_burst_regs[i]))
++		return value;
++
++	return (value & GENMASK(31, 16)) |
++	       (value & GENMASK(15, 0)) >> emc->refresh.shift;
++}
++
++/* These registers are shadowed and may change under traffic (TRM 16.7.2). */
++static int tegra124_emc_write_refresh(struct tegra_emc *emc)
++{
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(emc_burst_regs); i++)
++		if (tegra124_emc_is_refresh_reg(emc_burst_regs[i]))
++			writel(tegra124_emc_burst_value(emc, &emc->last_timing, i),
++			       emc->regs + emc_burst_regs[i]);
++
++	writel(1, emc->regs + EMC_TIMING_CONTROL);
++
++	return tegra124_emc_wait_idle(emc, EMC_STATUS_TIMING_UPDATE_STALLED);
++}
++
+ #if defined(CONFIG_ARCH_TEGRA_124_SOC) && defined(CONFIG_PM_SLEEP) && \
+ 	defined(CONFIG_TEGRA124_EMC) && defined(CONFIG_TEGRA_IOMMU_SMMU)
+ /*
+@@ -699,6 +749,11 @@ int tegra124_emc_save_context(void)
+ 	for (i = 0; i < ARRAY_SIZE(emc_burst_regs); i++)
+ 		emc_context.burst[i] = readl(emc->regs + emc_burst_regs[i]);
+ 
++	/* BootROM returns to the nominal refresh interval. */
++	for (i = 0; emc->refresh.shift && i < ARRAY_SIZE(emc_burst_regs); i++)
++		if (tegra124_emc_is_refresh_reg(emc_burst_regs[i]))
++			emc_context.burst[i] = emc->last_timing.emc_burst_data[i];
++
+ 	err = tegra124_mc_save_context(emc->mc);
+ 	if (err)
+ 		goto rollback;
+@@ -789,6 +844,12 @@ int tegra124_emc_restore_context(void)
+ 	if (err)
+ 		return err;
+ 
++	if (emc->refresh.shift) {
++		err = tegra124_emc_write_refresh(emc);
++		if (err)
++			return err;
++	}
++
+ 	err = tegra124_mc_restore_context(emc->mc);
+ 	if (err)
+ 		return err;
+@@ -987,7 +1048,7 @@ static int tegra124_emc_prepare_timing_change(struct tegra_emc *emc,
+ 
+ 	/* Program burst shadow registers */
+ 	for (i = 0; i < ARRAY_SIZE(timing->emc_burst_data); ++i)
+-		writel(timing->emc_burst_data[i],
++		writel(tegra124_emc_burst_value(emc, timing, i),
+ 		       emc->regs + emc_burst_regs[i]);
+ 
+ 	writel(timing->emc_xm2dqspadctrl2, emc->regs + EMC_XM2DQSPADCTRL2);
+@@ -1182,6 +1243,184 @@ static int tegra124_emc_complete_timing_change(struct tegra_emc *emc,
+ 	return 0;
+ }
+ 
++/*
++ * LPDDR3 has to be refreshed more often when it is hot. The DRAM reports the
++ * rate it needs in MR4. Poll it while the thermal framework considers the
++ * memory hot, and until the DRAM is back to the nominal rate.
++ */
++
++#define EMC_MRR_FIFO_DEPTH			16
++#define EMC_REFRESH_POLL_MS			1000
++
++/* Sequence from TRM 16.7.2.55. */
++static int tegra124_emc_read_mr(struct tegra_emc *emc, unsigned int rank,
++				unsigned int reg, u32 *data)
++{
++	unsigned int i;
++	u32 status;
++	int err;
++
++	/* Replies come in order. Drop any left by a request that timed out. */
++	for (i = 0; readl(emc->regs + EMC_STATUS) & EMC_STATUS_MRR_DIVLD; i++) {
++		if (i == EMC_MRR_FIFO_DEPTH)
++			return -EIO;
++		readl(emc->regs + EMC_MRR);
++	}
++
++	/* Selecting both ranks at once is illegal. */
++	writel((rank ? DRAM_DEV_SEL_1 : DRAM_DEV_SEL_0) | reg << EMC_MRR_MA_SHIFT,
++	       emc->regs + EMC_MRR);
++
++	err = readl_poll_timeout_atomic(emc->regs + EMC_STATUS, status,
++					status & EMC_STATUS_MRR_DIVLD,
++					1, EMC_STATUS_UPDATE_TIMEOUT);
++	if (!err)
++		*data = readl(emc->regs + EMC_MRR);
++
++	return err;
++}
++
++/*
++ * Get the highest MR4 refresh code of all DRAM devices. On errors, this is the
++ * highest one read so far.
++ */
++static int tegra124_emc_get_temperature(struct tegra_emc *emc, unsigned int *temperature)
++{
++	unsigned int rank;
++	u32 cfg, val;
++	int err;
++
++	lockdep_assert_held(&emc->reqs.rate_lock);
++
++	*temperature = 0;
++
++	err = READ_ONCE(emc->reqs.rate_error);
++	if (err)
++		return err;
++
++	/* Return a byte of each half of the bus. LP0 resets this field. */
++	if (emc->dram_bus_width == 64) {
++		val = readl(emc->regs + EMC_CFG_3) & ~EMC_CFG_3_MRR_BYTESEL_X16_MASK;
++		writel(val | EMC_CFG_3_MRR_BYTESEL_X16(4), emc->regs + EMC_CFG_3);
++	}
++
++	/* Keep the DRAM out of power-down and self-refresh, as for a rate change. */
++	cfg = readl(emc->regs + EMC_CFG);
++	writel(cfg & ~EMC_CFG_POWER_FEATURES_MASK, emc->regs + EMC_CFG);
++	err = emc_seq_update_timing(emc);
++	if (err)
++		return err;
++	udelay(5);
++
++	for (rank = 0; rank < emc->dram_num; rank++) {
++		err = tegra124_emc_read_mr(emc, rank, 4, &val);
++		if (err)
++			break;
++
++		*temperature = max3(*temperature, val & LPDDR2_MR4_TEMP_MASK,
++				    val >> 8 & LPDDR2_MR4_TEMP_MASK);
++	}
++
++	writel(cfg, emc->regs + EMC_CFG);
++
++	return emc_seq_update_timing(emc) ?: err;
++}
++
++static void tegra124_emc_set_refresh(struct tegra_emc *emc, unsigned int shift)
++{
++	int err;
++
++	lockdep_assert_held(&emc->reqs.rate_lock);
++
++	if (shift == emc->refresh.shift || READ_ONCE(emc->reqs.rate_error))
++		return;
++
++	dev_dbg(emc->dev, "refreshing at %ux rate\n", 1 << shift);
++	emc->refresh.shift = shift;
++	err = tegra124_emc_write_refresh(emc);
++	if (err)
++		emc_timing_failed(emc, "refresh update", err);
++}
++
++static void tegra124_emc_poll_refresh(struct work_struct *work)
++{
++	struct tegra_emc *emc = container_of(to_delayed_work(work),
++					     struct tegra_emc, refresh.work);
++	unsigned int temperature, shift;
++	bool changed;
++	int err = 0;
++
++	mutex_lock(&emc->reqs.rate_lock);
++
++	temperature = emc->debugfs.temperature;
++	if (!temperature)
++		err = tegra124_emc_get_temperature(emc, &temperature);
++
++	changed = emc->refresh.last != (err ?: temperature);
++	emc->refresh.last = err ?: temperature;
++
++	if (temperature <= 3)
++		shift = 0;
++	else if (temperature == 4)
++		shift = 1;
++	else
++		shift = 2;
++
++	if (err) {
++		if (changed)
++			dev_err(emc->dev, "failed to read DRAM temperature: %d\n", err);
++		shift = max3(shift, emc->refresh.shift, 1U);
++	} else if (temperature > 5 && changed) {
++		/* There are no derated timings for this. */
++		dev_warn(emc->dev, "DRAM is too hot (%u)\n", temperature);
++	}
++
++	tegra124_emc_set_refresh(emc, shift);
++
++	/* The registers must not be touched after a failed update. */
++	if ((READ_ONCE(emc->refresh.hot) || shift) && !READ_ONCE(emc->reqs.rate_error))
++		queue_delayed_work(system_freezable_wq, &emc->refresh.work,
++				   msecs_to_jiffies(EMC_REFRESH_POLL_MS));
++
++	mutex_unlock(&emc->reqs.rate_lock);
++}
++
++static int tegra124_emc_cd_max_state(struct thermal_cooling_device *cd,
++				     unsigned long *state)
++{
++	*state = 1;
++
++	return 0;
++}
++
++static int tegra124_emc_cd_get_state(struct thermal_cooling_device *cd,
++				     unsigned long *state)
++{
++	struct tegra_emc *emc = cd->devdata;
++
++	*state = READ_ONCE(emc->refresh.hot);
++
++	return 0;
++}
++
++static int tegra124_emc_cd_set_state(struct thermal_cooling_device *cd,
++				     unsigned long state)
++{
++	struct tegra_emc *emc = cd->devdata;
++
++	WRITE_ONCE(emc->refresh.hot, state);
++	if (state)
++		mod_delayed_work(system_freezable_wq, &emc->refresh.work, 0);
++
++	return 0;
++}
++
++static const struct thermal_cooling_device_ops tegra124_emc_cd_ops = {
++	.get_max_state = tegra124_emc_cd_max_state,
++	.get_cur_state = tegra124_emc_cd_get_state,
++	.set_cur_state = tegra124_emc_cd_set_state,
++};
++
+ /* Initialization and deinitialization */
+ 
+ static void emc_read_current_timing(struct tegra_emc *emc,
+@@ -1372,6 +1611,9 @@ tegra124_emc_find_node_by_ram_code(struct device_node *node, u32 ram_code)
+  *       the value is lower than the currently configured EMC frequency, this
+  *       will cause the frequency to be decreased so that it stays within the
+  *       valid range.
++ *   - temperature: The refresh code reported by the DRAM in MR4, 3 being the
++ *       nominal rate. Writing a value makes the driver act on it instead,
++ *       until 0 is written.
+  */
+ 
+ static bool tegra124_emc_validate_rate(struct tegra_emc *emc, unsigned long rate)
+@@ -1464,6 +1706,42 @@ DEFINE_DEBUGFS_ATTRIBUTE(tegra124_emc_debug_max_rate_fops,
+ 			 tegra124_emc_debug_max_rate_get,
+ 			 tegra124_emc_debug_max_rate_set, "%llu\n");
+ 
++static int tegra124_emc_debug_temperature_get(void *data, u64 *val)
++{
++	struct tegra_emc *emc = data;
++	unsigned int temperature;
++	int err;
++
++	mutex_lock(&emc->reqs.rate_lock);
++	err = tegra124_emc_get_temperature(emc, &temperature);
++	mutex_unlock(&emc->reqs.rate_lock);
++	if (err)
++		return err;
++
++	*val = temperature;
++
++	return 0;
++}
++
++static int tegra124_emc_debug_temperature_set(void *data, u64 val)
++{
++	struct tegra_emc *emc = data;
++
++	if (val > LPDDR2_MR4_TEMP_MASK)
++		return -EINVAL;
++
++	mutex_lock(&emc->reqs.rate_lock);
++	emc->debugfs.temperature = val;
++	mutex_unlock(&emc->reqs.rate_lock);
++	mod_delayed_work(system_freezable_wq, &emc->refresh.work, 0);
++
++	return 0;
++}
++
++DEFINE_DEBUGFS_ATTRIBUTE(tegra124_emc_debug_temperature_fops,
++			 tegra124_emc_debug_temperature_get,
++			 tegra124_emc_debug_temperature_set, "%llu\n");
++
+ static void emc_debugfs_init(struct device *dev, struct tegra_emc *emc)
+ {
+ 	unsigned int i;
+@@ -1502,6 +1780,9 @@ static void emc_debugfs_init(struct device *dev, struct tegra_emc *emc)
+ 			    emc, &tegra124_emc_debug_min_rate_fops);
+ 	debugfs_create_file("max_rate", 0644, emc->debugfs.root,
+ 			    emc, &tegra124_emc_debug_max_rate_fops);
++	if (emc->num_timings && emc->dram_type == DRAM_TYPE_LPDDR3)
++		debugfs_create_file("temperature", 0644, emc->debugfs.root,
++				    emc, &tegra124_emc_debug_temperature_fops);
+ }
+ 
+ static inline struct tegra_emc *
+@@ -1937,6 +2218,7 @@ static int tegra124_emc_probe(struct platform_device *pdev)
+ 
+ 	platform_set_drvdata(pdev, emc);
+ 	tegra_emc_rate_requests_init(&emc->reqs, &pdev->dev);
++	INIT_DELAYED_WORK(&emc->refresh.work, tegra124_emc_poll_refresh);
+ 
+ 	tegra124_clk_set_emc_callbacks(tegra124_emc_prepare_timing_change,
+ 				       tegra124_emc_complete_timing_change);
+@@ -1970,6 +2252,15 @@ static int tegra124_emc_probe(struct platform_device *pdev)
+ 
+ 	tegra124_emc_interconnect_init(emc);
+ 
++	if (emc->num_timings && emc->dram_type == DRAM_TYPE_LPDDR3) {
++		struct thermal_cooling_device *cd;
++
++		cd = devm_thermal_of_cooling_device_register(&pdev->dev, 0, "emc", emc,
++							     &tegra124_emc_cd_ops);
++		if (IS_ERR(cd))
++			dev_warn(&pdev->dev, "no refresh control for hot DRAM: %pe\n", cd);
++	}
++
+ 	/*
+ 	 * Don't allow the kernel module to be unloaded. Unloading adds some
+ 	 * extra complexity which doesn't really worth the effort in a case of
+@@ -1985,8 +2276,26 @@ static int tegra124_emc_probe(struct platform_device *pdev)
+ 	return 0;
+ };
+ 
++static void tegra124_emc_shutdown(struct platform_device *pdev)
++{
++	struct tegra_emc *emc = platform_get_drvdata(pdev);
++
++	disable_delayed_work_sync(&emc->refresh.work);
++
++	/*
++	 * A kernel started by kexec takes the current interval for the nominal
++	 * one. Do not relax it for a power-off, which may be due to overheating.
++	 */
++	if (system_state == SYSTEM_RESTART) {
++		mutex_lock(&emc->reqs.rate_lock);
++		tegra124_emc_set_refresh(emc, 0);
++		mutex_unlock(&emc->reqs.rate_lock);
++	}
++}
++
+ static struct platform_driver tegra124_emc_driver = {
+ 	.probe = tegra124_emc_probe,
++	.shutdown = tegra124_emc_shutdown,
+ 	.driver = {
+ 		.name = "tegra-emc",
+ 		.of_match_table = tegra124_emc_of_match,

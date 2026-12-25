@@ -1,0 +1,23 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Fri, 25 Dec 2026 12:00:00 +0200
+Subject: [PATCH] ARM: dts: tegra124: Make the EMC a cooling device
+
+Let boards with LPDDR3 enable more frequent refreshes for hot memory.
+
+Assisted-by: LLM
+---
+ arch/arm/boot/dts/nvidia/tegra124.dtsi | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124.dtsi b/arch/arm/boot/dts/nvidia/tegra124.dtsi
+index f37f3a5..8b3fb4f 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124.dtsi
++++ b/arch/arm/boot/dts/nvidia/tegra124.dtsi
+@@ -783,6 +783,7 @@
+ 		operating-points-v2 = <&emc_icc_dvfs_opp_table>;
+ 
+ 		#interconnect-cells = <0>;
++		#cooling-cells = <2>;
+ 	};
+ 
+ 	sata@70020000 {

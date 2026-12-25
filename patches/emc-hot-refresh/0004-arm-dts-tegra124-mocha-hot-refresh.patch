@@ -1,0 +1,38 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Fri, 25 Dec 2026 12:00:00 +0200
+Subject: [PATCH] ARM: dts: tegra124: mocha: Watch the DRAM temperature
+
+Start polling the DRAM for the refresh rate it needs once the memory zone
+reaches 70 C, like Tegra210 does. The sensor is in the SoC, so leave some
+margin to the 85 C at which the DRAM needs more refreshes.
+
+Assisted-by: LLM
+---
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index 1a20e0a..d03fa98 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -3811,6 +3811,20 @@
+ 				mem-throttle-trip {
+ 					temperature = <91000>;
+ 				};
++
++				mem_warm: mem-warm-trip {
++					temperature = <70000>;
++					hysteresis = <5000>;
++					type = "active";
++				};
++			};
++
++			cooling-maps {
++				/* Ask the DRAM how often it needs a refresh. */
++				map-refresh {
++					trip = <&mem_warm>;
++					cooling-device = <&emc 1 1>;
++				};
+ 			};
+ 		};
+ 

@@ -43,7 +43,7 @@ These results cover the [development branch](series) on the Xiaomi Mi Pad
 
 | Hardware | Status | What to expect |
 | --- | --- | --- |
-| CPU and memory | ✅ Working | All four fast Cortex-A15 cores run. CPU and memory clocks scale with load. |
+| CPU and memory | ✅ Working | All four fast Cortex-A15 cores run. CPU and memory clocks scale with load. Hot memory is refreshed more often to keep its contents. |
 | Low-power CPU core | ✅ Working | Background work moves to the fifth core while the screen is off. Disabled by default. To enable it, write `1` to `/sys/module/cluster_tegra124/parameters/mode`. |
 | Temperature and cooling | ✅ Working | Temperature readings are available. CPU and GPU clocks respond to thermal limits. Hardware slows both down if they still get too hot. |
 | Internal storage · eMMC | ✅ Working | Reads and writes work. File contents matched after repeated sleep cycles. |

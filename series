@@ -273,3 +273,8 @@ patches/nouveau-removal/0001-drm-nouveau-mmu-page-table-cache.patch
 
 patches/gpu-hot-throttle/0001-thermal-tegra124-release-gpu-throttle.patch
 patches/gpu-hot-throttle/0002-drm-nouveau-gk20a-thermal-slowdown.patch
+
+patches/emc-hot-refresh/0001-dt-bindings-tegra124-emc-cooling.patch
+patches/emc-hot-refresh/0002-memory-tegra124-emc-hot-refresh.patch
+patches/emc-hot-refresh/0003-arm-dts-tegra124-emc-cooling.patch
+patches/emc-hot-refresh/0004-arm-dts-tegra124-mocha-hot-refresh.patch
