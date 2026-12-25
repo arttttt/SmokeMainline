@@ -18,11 +18,11 @@ would not apply until the governor updates the clock again.
 
 Assisted-by: LLM
 ---
- drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c |  89 ++++++++++++++++++++++++++++++--------------
- 1 file changed, 75 insertions(+), 14 deletions(-)
+ .../drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c    |   92 +++++++++++++++++---
+ 1 file changed, 78 insertions(+), 14 deletions(-)
 
 diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c
-index 6767ed1ae5cf..0ad43b12d5ae 100644
+index b16af7c273ed..1ff55b8cead3 100644
 --- a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c
 +++ b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c
 @@ -3,6 +3,7 @@
@@ -52,7 +52,7 @@ index 6767ed1ae5cf..0ad43b12d5ae 100644
  	/** @regs: Device registers. */
  	void __iomem *regs;
  
-@@ -227,6 +240,12 @@ static u32 gk20a_devfreq_update_utilization(struct gk20a_devfreq *gdevfreq)
+@@ -231,6 +244,12 @@ static u32 gk20a_devfreq_update_utilization(struct gk20a_devfreq *gdevfreq)
  	return norm;
  }
  
@@ -65,7 +65,7 @@ index 6767ed1ae5cf..0ad43b12d5ae 100644
  static int gk20a_devfreq_target(struct device *dev, unsigned long *freq,
  				u32 flags)
  {
-@@ -234,11 +253,15 @@ static int gk20a_devfreq_target(struct device *dev, unsigned long *freq,
+@@ -238,11 +257,15 @@ static int gk20a_devfreq_target(struct device *dev, unsigned long *freq,
  	struct nvkm_subdev *subdev = nvkm_device_subdev(drm->nvkm, NVKM_SUBDEV_CLK, 0);
  	struct nvkm_clk *base = nvkm_clk(subdev);
  	struct nvkm_pstate *pstates = base->func->pstates;
@@ -83,7 +83,7 @@ index 6767ed1ae5cf..0ad43b12d5ae 100644
  
  	for (i = 0; i < nr_pstates - 1; i++)
  		if (pstates[i].base.domain[nv_clk_src_gpc] * GK20A_CLK_GPC_MDIV >= *freq)
-@@ -251,21 +274,32 @@ static int gk20a_devfreq_target(struct device *dev, unsigned long *freq,
+@@ -255,21 +278,32 @@ static int gk20a_devfreq_target(struct device *dev, unsigned long *freq,
  	}
  
  	*freq = pstates[i].base.domain[nv_clk_src_gpc] * GK20A_CLK_GPC_MDIV;
@@ -120,7 +120,7 @@ index 6767ed1ae5cf..0ad43b12d5ae 100644
  	return 0;
  }
  
-@@ -286,11 +320,15 @@ static int gk20a_devfreq_get_dev_status(struct device *dev,
+@@ -290,11 +324,15 @@ static int gk20a_devfreq_get_dev_status(struct device *dev,
  	struct nouveau_drm *drm = dev_get_drvdata(dev);
  	struct gk20a_devfreq *gdevfreq = dev_to_gk20a_devfreq(dev);
  	u32 load;
@@ -140,7 +140,7 @@ index 6767ed1ae5cf..0ad43b12d5ae 100644
  
  	load = gk20a_devfreq_update_utilization(gdevfreq);
  	gk20a_emc_vote(dev, gdevfreq, status->current_frequency, load);
-@@ -352,6 +390,7 @@ int gk20a_devfreq_init(struct nvkm_clk *base, struct gk20a_devfreq **gdevfreq)
+@@ -356,6 +394,7 @@ int gk20a_devfreq_init(struct nvkm_clk *base, struct gk20a_devfreq **gdevfreq)
  	if (!new_gdevfreq)
  		return -ENOMEM;
  
@@ -148,7 +148,7 @@ index 6767ed1ae5cf..0ad43b12d5ae 100644
  	new_gdevfreq->regs = tdev->regs;
  	new_gdevfreq->emc_read = tdev->emc_read;
  	new_gdevfreq->emc_write = tdev->emc_write;
-@@ -365,18 +404,22 @@ int gk20a_devfreq_init(struct nvkm_clk *base, struct gk20a_devfreq **gdevfreq)
+@@ -369,18 +408,22 @@ int gk20a_devfreq_init(struct nvkm_clk *base, struct gk20a_devfreq **gdevfreq)
  
  	gk20a_devfreq_profile.initial_freq =
  		nvkm_clk_read(base, nv_clk_src_gpc) * GK20A_CLK_GPC_MDIV;
@@ -174,7 +174,15 @@ index 6767ed1ae5cf..0ad43b12d5ae 100644
  
  	ret = gk20a_cooling_init(device->dev, new_gdevfreq);
  	if (ret) {
-@@ -412,10 +455,25 @@ void gk20a_devfreq_fini(struct device *dev)
+@@ -416,15 +459,33 @@ void gk20a_devfreq_stop(struct device *dev)
+ 		return;
+ 
+ 	devfreq_suspend_device(gdevfreq->devfreq);
++
++	guard(mutex)(&gdevfreq->lock);
++	gdevfreq->off = true;
+ }
+ 
  int gk20a_devfreq_resume(struct device *dev)
  {
  	struct gk20a_devfreq *gdevfreq = dev_to_gk20a_devfreq(dev);
@@ -200,7 +208,7 @@ index 6767ed1ae5cf..0ad43b12d5ae 100644
  	return devfreq_resume_device(gdevfreq->devfreq);
  }
  
-@@ -431,7 +489,10 @@ int gk20a_devfreq_suspend(struct device *dev)
+@@ -440,7 +501,10 @@ int gk20a_devfreq_suspend(struct device *dev)
  	if (ret)
  		return ret;
  

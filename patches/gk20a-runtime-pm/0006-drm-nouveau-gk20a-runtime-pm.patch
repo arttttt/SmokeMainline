@@ -15,6 +15,9 @@ If the GPU does not start after three attempts, give up the device as after
 LP0. This is done in a worker, as a caller of the resume may be inside
 drm_dev_enter().
 
+Shutdown does not freeze user space, so wake the GPU there and keep it active.
+Otherwise a later resume would still change its supply.
+
 Use runpm=0 or the power/control file of the device to keep the GPU powered.
 Only Tegra124 is changed. The runtime PM setup for PCI is now limited to PCI
 devices, because runpm=1 would release a reference that Tegra never took.
@@ -23,9 +26,9 @@ Assisted-by: LLM
 ---
  drivers/gpu/drm/nouveau/nouveau_drm.c      |   14 +-
  drivers/gpu/drm/nouveau/nouveau_drv.h      |    5 +
- drivers/gpu/drm/nouveau/nouveau_platform.c |  189 ++++++++++++++++++++++++----
+ drivers/gpu/drm/nouveau/nouveau_platform.c |  191 ++++++++++++++++++++++++----
  drivers/gpu/drm/nouveau/nouveau_platform.h |    1 
- 4 files changed, 180 insertions(+), 29 deletions(-)
+ 4 files changed, 182 insertions(+), 29 deletions(-)
 
 diff --git a/drivers/gpu/drm/nouveau/nouveau_drm.c b/drivers/gpu/drm/nouveau/nouveau_drm.c
 index 38ce8042814f..572e6b2dcf58 100644
@@ -104,7 +107,7 @@ index 51dd1a3deba8..fa0e9aa94c39 100644
  	struct nouveau_svm *svm;
  
 diff --git a/drivers/gpu/drm/nouveau/nouveau_platform.c b/drivers/gpu/drm/nouveau/nouveau_platform.c
-index bff664e066b1..55bc5bad2a53 100644
+index 8b90efd9c830..36b420204b2b 100644
 --- a/drivers/gpu/drm/nouveau/nouveau_platform.c
 +++ b/drivers/gpu/drm/nouveau/nouveau_platform.c
 @@ -19,6 +19,7 @@
@@ -387,7 +390,16 @@ index bff664e066b1..55bc5bad2a53 100644
  	SYSTEM_SLEEP_PM_OPS(nouveau_platform_suspend, nouveau_platform_resume)
  	NOIRQ_SYSTEM_SLEEP_PM_OPS(nouveau_platform_suspend_noirq,
  				  nouveau_platform_resume_noirq)
-@@ -233,7 +374,7 @@ struct platform_driver nouveau_platform_driver = {
+@@ -232,6 +373,8 @@ MODULE_DEVICE_TABLE(of, nouveau_platform_match);
+ /* The GPU supply must not change any more when the PMIC turns the system off. */
+ static void nouveau_platform_shutdown(struct platform_device *pdev)
+ {
++	/* A later resume would turn the supply on and change the clock. */
++	pm_runtime_get_sync(&pdev->dev);
+ 	gk20a_devfreq_stop(&pdev->dev);
+ }
+ 
+@@ -239,7 +382,7 @@ struct platform_driver nouveau_platform_driver = {
  	.driver = {
  		.name = "nouveau",
  		.of_match_table = of_match_ptr(nouveau_platform_match),

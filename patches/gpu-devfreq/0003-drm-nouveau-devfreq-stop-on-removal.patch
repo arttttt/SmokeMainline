@@ -12,13 +12,19 @@ problem.
 Remove the devfreq device before dropping the DRM device in both cases. Remove
 its OPPs too, or the OPP core complains when the driver binds again.
 
+Nothing stops devfreq on shutdown either. If the GPU is busy, it keeps changing
+the clock and the supply until the very end. The other CPUs can then be stopped
+in the middle of an access to the PMIC. This leaves its lock held, and the power
+off hangs. Stop devfreq on shutdown.
+
 Fixes: 6ca1701cecdb ("drm/nouveau: Support devfreq for Tegra")
 Assisted-by: LLM
 ---
- drivers/gpu/drm/nouveau/nouveau_drm.c                  |  7 ++++++-
- .../gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c    | 18 ++++++++++++++++++
- .../gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.h    |  2 ++
- 3 files changed, 26 insertions(+), 1 deletion(-)
+ drivers/gpu/drm/nouveau/nouveau_drm.c              |    7 ++++-
+ drivers/gpu/drm/nouveau/nouveau_platform.c         |    7 +++++
+ .../drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c    |   27 ++++++++++++++++++++
+ .../drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.h    |    4 +++
+ 4 files changed, 44 insertions(+), 1 deletion(-)
 
 diff --git a/drivers/gpu/drm/nouveau/nouveau_drm.c b/drivers/gpu/drm/nouveau/nouveau_drm.c
 index 6424d0fa1f39..740ec3ffa9ab 100644
@@ -46,25 +52,53 @@ index 6424d0fa1f39..740ec3ffa9ab 100644
  
  	nvif_mmu_dtor(&drm->mmu);
  	nvif_device_dtor(&drm->device);
+diff --git a/drivers/gpu/drm/nouveau/nouveau_platform.c b/drivers/gpu/drm/nouveau/nouveau_platform.c
+index 9fd351273236..0a72aa0cc190 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_platform.c
++++ b/drivers/gpu/drm/nouveau/nouveau_platform.c
+@@ -94,6 +94,12 @@ static const struct of_device_id nouveau_platform_match[] = {
+ MODULE_DEVICE_TABLE(of, nouveau_platform_match);
+ #endif
+ 
++/* The GPU supply must not change any more when the PMIC turns the system off. */
++static void nouveau_platform_shutdown(struct platform_device *pdev)
++{
++	gk20a_devfreq_stop(&pdev->dev);
++}
++
+ struct platform_driver nouveau_platform_driver = {
+ 	.driver = {
+ 		.name = "nouveau",
+@@ -104,4 +110,5 @@ struct platform_driver nouveau_platform_driver = {
+ 	},
+ 	.probe = nouveau_platform_probe,
+ 	.remove = nouveau_platform_remove,
++	.shutdown = nouveau_platform_shutdown,
+ };
 diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c
-index 9db13aa6b62d..a2026f56edaa 100644
+index 9db13aa6b62d..6783ca5cf709 100644
 --- a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c
 +++ b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c
-@@ -298,6 +298,24 @@ int gk20a_devfreq_init(struct nvkm_clk *base, struct gk20a_devfreq **gdevfreq)
+@@ -78,6 +78,10 @@ static struct gk20a_devfreq *dev_to_gk20a_devfreq(struct device *dev)
+ 	struct nvkm_subdev *subdev = nvkm_device_subdev(drm->nvkm, NVKM_SUBDEV_CLK, 0);
+ 	struct nvkm_clk *base = nvkm_clk(subdev);
+ 
++	/* The clock subdev can be disabled by a module option. */
++	if (!subdev)
++		return NULL;
++
+ 	switch (drm->nvkm->chipset) {
+ 	case 0x13b: return gp10b_clk(base)->devfreq; break;
+ 	default: return gk20a_clk(base)->devfreq; break;
+@@ -298,6 +302,29 @@ int gk20a_devfreq_init(struct nvkm_clk *base, struct gk20a_devfreq **gdevfreq)
  	return 0;
  }
  
 +/* The governor and the profile use data that goes away with the DRM device. */
 +void gk20a_devfreq_fini(struct device *dev)
 +{
-+	struct nouveau_drm *drm = dev_get_drvdata(dev);
-+	struct gk20a_devfreq *gdevfreq;
++	struct gk20a_devfreq *gdevfreq = dev_to_gk20a_devfreq(dev);
 +
-+	/* The clock subdev can be disabled by a module option. */
-+	if (!nvkm_device_subdev(drm->nvkm, NVKM_SUBDEV_CLK, 0))
-+		return;
-+
-+	gdevfreq = dev_to_gk20a_devfreq(dev);
 +	if (gdevfreq)
 +		devm_devfreq_remove_device(dev, gdevfreq->devfreq);
 +
@@ -72,26 +106,42 @@ index 9db13aa6b62d..a2026f56edaa 100644
 +	dev_pm_opp_remove_all_dynamic(dev);
 +}
 +
++/* The GPU may still run. Leave its clock and supply alone from now on. */
++void gk20a_devfreq_stop(struct device *dev)
++{
++	struct gk20a_devfreq *gdevfreq = dev_to_gk20a_devfreq(dev);
++
++	if (!gdevfreq || !gdevfreq->devfreq)
++		return;
++
++	devfreq_suspend_device(gdevfreq->devfreq);
++}
++
  int gk20a_devfreq_resume(struct device *dev)
  {
  	struct gk20a_devfreq *gdevfreq = dev_to_gk20a_devfreq(dev);
 diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.h b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.h
-index 5b7ca8a7a5cd..701599a8f7fc 100644
+index 5b7ca8a7a5cd..0d429ddc26c2 100644
 --- a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.h
 +++ b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.h
-@@ -8,6 +8,7 @@ struct gk20a_devfreq;
+@@ -8,6 +8,8 @@ struct gk20a_devfreq;
  
  #if defined(CONFIG_PM_DEVFREQ)
  int gk20a_devfreq_init(struct nvkm_clk *base, struct gk20a_devfreq **devfreq);
 +void gk20a_devfreq_fini(struct device *dev);
++void gk20a_devfreq_stop(struct device *dev);
  
  int gk20a_devfreq_resume(struct device *dev);
  int gk20a_devfreq_suspend(struct device *dev);
-@@ -17,6 +18,7 @@ static inline int gk20a_devfreq_init(struct nvkm_clk *base, struct gk20a_devfreq
+@@ -17,6 +19,8 @@ static inline int gk20a_devfreq_init(struct nvkm_clk *base, struct gk20a_devfreq
  	return 0;
  }
  
 +static inline void gk20a_devfreq_fini(struct device *dev) { }
++static inline void gk20a_devfreq_stop(struct device *dev) { }
  static inline int gk20a_devfreq_resume(struct device dev) { return 0; }
  static inline int gk20a_devfreq_suspend(struct device *dev) { return 0; }
  #endif /* CONFIG_PM_DEVFREQ */
+-- 
+2.51.0
+
