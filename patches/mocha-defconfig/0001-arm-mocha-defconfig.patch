@@ -11,22 +11,22 @@ the interrupt controller, UARTs, APB DMA, USB PHY and other blocks.
 Enable the Sharp dual-DSI panel, LP8556 backlight, Palmas clock and
 USB detection, battery charger, sensors, haptics, LEDs and speaker
 amplifiers. Use UARTD for early debug and provide USB gadget functions
-through configfs for bring-up.
+through configfs for bring-up. Keep debugfs available for testing.
 
 Keep the upstream Tegra configuration unchanged.
 
 Assisted-by: LLM
 ---
- arch/arm/configs/mocha_defconfig | 231 +++++++++++++++++++++++++++++++
- 1 file changed, 231 insertions(+)
+ arch/arm/configs/mocha_defconfig | 232 +++++++++++++++++++++++++++++++
+ 1 file changed, 232 insertions(+)
  create mode 100644 arch/arm/configs/mocha_defconfig
 
 diff --git a/arch/arm/configs/mocha_defconfig b/arch/arm/configs/mocha_defconfig
 new file mode 100644
-index 0000000000000000000000000000000000000000..4eae615bc5cbecabbdb5fc47b698828ae70dfd10
+index 0000000000000000000000000000000000000000..302d95b772fdd1386add4ea52c8b326912049188
 --- /dev/null
 +++ b/arch/arm/configs/mocha_defconfig
-@@ -0,0 +1,231 @@
+@@ -0,0 +1,232 @@
 +CONFIG_SYSVIPC=y
 +CONFIG_NO_HZ_IDLE=y
 +CONFIG_HIGH_RES_TIMERS=y
@@ -250,6 +250,7 @@ index 0000000000000000000000000000000000000000..4eae615bc5cbecabbdb5fc47b698828a
 +CONFIG_PRINTK_TIME=y
 +CONFIG_DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT=y
 +CONFIG_MAGIC_SYSRQ=y
++CONFIG_DEBUG_FS=y
 +CONFIG_DEBUG_VM=y
 +CONFIG_DETECT_HUNG_TASK=y
 +CONFIG_SCHEDSTATS=y
