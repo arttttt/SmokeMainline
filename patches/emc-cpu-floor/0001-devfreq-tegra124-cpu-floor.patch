@@ -21,8 +21,8 @@ seconds to leave the lowest rate.
 
 Set the minimum EMC frequency from the CPU frequency alone on Tegra124.
 The downstream kernel ended up doing the same, and the table comes from
-there. Tegra210 falls back to the Tegra124 data, so it gets the floor as
-well. Tegra30 and Tegra114 keep their behaviour.
+there. Tegra132 and Tegra210 use the Tegra124 data, so they get the floor
+as well. Tegra30 and Tegra114 keep their behaviour.
 
 Assisted-by: LLM
 ---

@@ -282,3 +282,4 @@ patches/emc-hot-refresh/0003-arm-dts-tegra124-emc-cooling.patch
 patches/emc-hot-refresh/0004-arm-dts-tegra124-mocha-hot-refresh.patch
 
 patches/emc-cpu-floor/0001-devfreq-tegra124-cpu-floor.patch
+patches/emc-cpu-floor/0002-arm-tegra124-lp-emc-floor.patch

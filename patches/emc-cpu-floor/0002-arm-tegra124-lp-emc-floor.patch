@@ -1,0 +1,122 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Fri, 25 Dec 2026 15:00:00 +0200
+Subject: [PATCH] ARM: tegra124: Keep the EMC at 68 MHz or more on the LP CPU
+
+While Linux runs from the LP CPU, CPUFreq shows the parked rate of the G
+cluster. The devfreq driver takes the minimum EMC frequency from there and
+ends up with none. With the display off the EMC can then stay at 12.75 MHz
+and even short background work takes many times longer.
+
+Request a minimum of 68 MHz for the time on LP. Measured on a Xiaomi Mi Pad
+with the display off. The idle current is the mean of the lowest quarter of
+the samples, to leave out background work:
+
+  EMC minimum   idle current   random memory access
+  12.75 MHz     140 mA         4.5 s and 32 s
+  68 MHz        139 mA         2.4 s and 2.5 s
+  102 MHz       142 mA         1.9 s and 2.1 s
+  204 MHz       150 mA         1.7 s
+
+68 MHz shows no extra idle current, so a fixed request is enough.
+
+Assisted-by: LLM
+---
+ arch/arm/mach-tegra/cluster-tegra124.c | 32 +++++++++++++++++++++----
+ 1 file changed, 27 insertions(+), 5 deletions(-)
+
+diff --git a/arch/arm/mach-tegra/cluster-tegra124.c b/arch/arm/mach-tegra/cluster-tegra124.c
+index 3d0b079..ccdcc60 100644
+--- a/arch/arm/mach-tegra/cluster-tegra124.c
++++ b/arch/arm/mach-tegra/cluster-tegra124.c
+@@ -44,6 +44,12 @@
+ #define LP_KHZ			408000
+ #define LP_GPU_MAX_KHZ		708000	/* the LP temperature limits assume it */
+ 
++/*
++ * CPUFreq shows the parked rate of G, so the CPU floor in devfreq has no effect
++ * on LP. Of the measured rates this is the highest without extra idle current.
++ */
++#define LP_EMC_MIN_KHZ		68000
++
+ /*
+  * The G frequency changes too often to turn its busy time into kHz, so entry
+  * looks at the time alone: 10% of one CPU. LP stays at one rate. Nobody waits
+@@ -76,6 +82,7 @@ static DECLARE_WAIT_QUEUE_HEAD(lp_wait);
+ static struct tegra124_crail lp_rail;
+ static struct pm_qos_request lp_idle_qos;
+ static struct dev_pm_qos_request lp_gpu_qos;
++static struct dev_pm_qos_request lp_emc_qos;
+ static struct hrtimer lp_dog_timer;
+ 
+ static struct {
+@@ -441,6 +448,13 @@ static void lp_add_cpus(const struct cpumask *cpus)
+ 	}
+ }
+ 
++/* LP is only slower without it. */
++static void lp_emc_min(s32 khz)
++{
++	if (dev_pm_qos_request_active(&lp_emc_qos))
++		dev_pm_qos_update_request(&lp_emc_qos, khz);
++}
++
+ static int lp_trip(void)
+ {
+ 	static struct cpumask removed;
+@@ -451,6 +465,7 @@ static int lp_trip(void)
+ 		return -ERANGE;
+ 	cpumask_clear(&removed);
+ 	dev_pm_qos_update_request(&lp_gpu_qos, LP_GPU_MAX_KHZ);
++	lp_emc_min(LP_EMC_MIN_KHZ);
+ 	for_each_present_cpu(cpu) {
+ 		if (!cpu || !cpu_online(cpu))
+ 			continue;
+@@ -467,6 +482,7 @@ static int lp_trip(void)
+ 	}
+ 	lp_stats.back_ms = ktime_ms_delta(ktime_get(), READ_ONCE(lp_stats.asked));
+ 	lp_add_cpus(&removed);
++	lp_emc_min(PM_QOS_MIN_FREQUENCY_DEFAULT_VALUE);
+ 	dev_pm_qos_update_request(&lp_gpu_qos, PM_QOS_MAX_FREQUENCY_DEFAULT_VALUE);
+ 
+ 	return err;
+@@ -628,9 +644,10 @@ static const struct kernel_param_ops lp_stats_ops = {
+ };
+ module_param_cb(stats, &lp_stats_ops, NULL, 0444);
+ 
+-static int __init lp_limit_gpu(void)
++static int __init lp_add_qos(const char *compatible, struct dev_pm_qos_request *req,
++			     enum dev_pm_qos_req_type type, s32 value)
+ {
+-	struct device_node *np = of_find_compatible_node(NULL, NULL, "nvidia,gk20a");
++	struct device_node *np = of_find_compatible_node(NULL, NULL, compatible);
+ 	struct platform_device *pdev = np ? of_find_device_by_node(np) : NULL;
+ 	int err;
+ 
+@@ -638,8 +655,7 @@ static int __init lp_limit_gpu(void)
+ 	if (!pdev)
+ 		return -ENODEV;
+ 	/* The reference to the device is kept for the request. */
+-	err = dev_pm_qos_add_request(&pdev->dev, &lp_gpu_qos, DEV_PM_QOS_MAX_FREQUENCY,
+-				     PM_QOS_MAX_FREQUENCY_DEFAULT_VALUE);
++	err = dev_pm_qos_add_request(&pdev->dev, req, type, value);
+ 
+ 	return min(err, 0);
+ }
+@@ -651,9 +667,15 @@ static int __init tegra124_lp_init(void)
+ 
+ 	if (tegra_get_chip_id() != TEGRA124 || !of_machine_is_compatible("nvidia,tegra124"))
+ 		return 0;
+-	err = lp_limit_gpu();
++	err = lp_add_qos("nvidia,gk20a", &lp_gpu_qos, DEV_PM_QOS_MAX_FREQUENCY,
++			 PM_QOS_MAX_FREQUENCY_DEFAULT_VALUE);
+ 	if (err)
+ 		return err;
++	/* The memory frequency is the devfreq device of the activity monitor. */
++	err = lp_add_qos("nvidia,tegra124-actmon", &lp_emc_qos, DEV_PM_QOS_MIN_FREQUENCY,
++			 PM_QOS_MIN_FREQUENCY_DEFAULT_VALUE);
++	if (err)
++		pr_warn("no minimum memory frequency: %d\n", err);
+ 	cpu_latency_qos_add_request(&lp_idle_qos, PM_QOS_DEFAULT_VALUE);
+ 	hrtimer_setup(&lp_dog_timer, lp_dog_expired, CLOCK_MONOTONIC, HRTIMER_MODE_REL_HARD);
+ 	err = register_pm_notifier(&lp_pm_nb);
