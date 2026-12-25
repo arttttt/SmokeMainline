@@ -216,7 +216,7 @@ index 4dfe635f40c9..ecf1fa001402 100644
 +		    2 * (TEGRA124_LP_CHECK_MS + TEGRA124_LP_STALE_MS))
 +			return -EAGAIN;
 +
-+		*out_temp += zone->sg->pllx_hotspot_diff * 1000;
++		*out_temp += zone->sg->pllx_hotspot_diff * 500;
 +		return 0;
 +	}
 +

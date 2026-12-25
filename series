@@ -63,6 +63,8 @@ patches/soctherm-window/0002-thermal-tegra-rearm-after-transient-crossings.patch
 
 patches/soctherm-pm/0001-thermal-tegra-drain-irqs-before-reset.patch
 
+patches/soctherm-hotspot/0001-thermal-tegra124-hotspot-offset-unit.patch
+
 patches/gpu-cooling/0001-drm-nouveau-gk20a-devfreq-cooling.patch
 patches/gpu-cooling/0002-arm-dts-tegra124-mocha-passive-cooling.patch
 

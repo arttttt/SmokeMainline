@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Fri, 25 Dec 2026 06:00:00 +0200
+Subject: [PATCH] thermal/drivers/tegra: Fix the Tegra124 hotspot offset unit
+
+When no sensor of the CPU or GPU group is valid, SOC_THERM uses the PLLX
+temperature plus a hotspot offset instead. The driver writes 10 and 5 for
+10 C and 5 C, but the register counts in units of 0.5 C. With the sensors
+stopped, a Xiaomi Mi Pad reported PLLX + 5 C for the CPU and PLLX + 2.5 C
+for the GPU. The thermal shutdown would thus come 5 C too late.
+
+This matters because one busy core can be up to 17 C hotter than PLLX.
+
+Double both values. Tegra114, Tegra132 and Tegra210 may need the same, but
+I have no hardware to check it.
+
+Assisted-by: LLM
+---
+ drivers/thermal/tegra/soctherm.h          | 4 ++--
+ drivers/thermal/tegra/tegra124-soctherm.c | 4 ++--
+ 2 files changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/thermal/tegra/soctherm.h b/drivers/thermal/tegra/soctherm.h
+index aa4af92..8121b0e 100644
+--- a/drivers/thermal/tegra/soctherm.h
++++ b/drivers/thermal/tegra/soctherm.h
+@@ -68,8 +68,8 @@
+  * @pdiv: the sensor count post-divider to use during runtime
+  * @pdiv_ate: the sensor count post-divider used during automated test
+  * @pdiv_mask: register bitfield mask for the PDIV field for this sensor
+- * @pllx_hotspot_diff: hotspot offset from the PLLX sensor, must be 0 for
+-    PLLX sensor group
++ * @pllx_hotspot_diff: hotspot offset from the PLLX sensor as written to the
++ *    register, in units of 0.5 C on Tegra124, must be 0 for PLLX sensor group
+  * @pllx_hotspot_mask: register bitfield mask for the HOTSPOT field
+  */
+ struct tegra_tsensor_group {
+diff --git a/drivers/thermal/tegra/tegra124-soctherm.c b/drivers/thermal/tegra/tegra124-soctherm.c
+index d86acff..dfc8477 100644
+--- a/drivers/thermal/tegra/tegra124-soctherm.c
++++ b/drivers/thermal/tegra/tegra124-soctherm.c
+@@ -51,7 +51,7 @@ static const struct tegra_tsensor_group tegra124_tsensor_group_cpu = {
+ 	.pdiv = 8,
+ 	.pdiv_ate = 8,
+ 	.pdiv_mask = SENSOR_PDIV_CPU_MASK,
+-	.pllx_hotspot_diff = 10,
++	.pllx_hotspot_diff = 20, /* 10 C */
+ 	.pllx_hotspot_mask = SENSOR_HOTSPOT_CPU_MASK,
+ 	.thermtrip_any_en_mask = TEGRA124_THERMTRIP_ANY_EN_MASK,
+ 	.thermtrip_enable_mask = TEGRA124_THERMTRIP_CPU_EN_MASK,
+@@ -70,7 +70,7 @@ static const struct tegra_tsensor_group tegra124_tsensor_group_gpu = {
+ 	.pdiv = 8,
+ 	.pdiv_ate = 8,
+ 	.pdiv_mask = SENSOR_PDIV_GPU_MASK,
+-	.pllx_hotspot_diff = 5,
++	.pllx_hotspot_diff = 10, /* 5 C */
+ 	.pllx_hotspot_mask = SENSOR_HOTSPOT_GPU_MASK,
+ 	.thermtrip_any_en_mask = TEGRA124_THERMTRIP_ANY_EN_MASK,
+ 	.thermtrip_enable_mask = TEGRA124_THERMTRIP_GPU_EN_MASK,
