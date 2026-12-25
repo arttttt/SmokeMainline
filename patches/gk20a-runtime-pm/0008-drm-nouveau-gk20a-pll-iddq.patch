@@ -5,13 +5,14 @@ Subject: [PATCH] drm/nouveau/clk/gk20a: Really put the PLL into IDDQ
 
 nvkm_mask() takes a mask and a value, but the value here is 1, while IDDQ is
 bit 1. So this leaves IDDQ off and enables the PLL again, which has just been
-disabled. Pass the right value.
+disabled. Pass the right value. GM20B has a copy of the same line.
 
 Fixes: 6ed7e74219be ("drm/nouveau/clk/gk20a: improve MNP programming")
 Assisted-by: LLM
 ---
  drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a.c | 2 +-
- 1 file changed, 1 insertion(+), 1 deletion(-)
+ drivers/gpu/drm/nouveau/nvkm/subdev/clk/gm20b.c | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
 
 diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a.c b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a.c
 index 639a39fdef72..94cd2c8a2ef3 100644
@@ -19,6 +20,18 @@ index 639a39fdef72..94cd2c8a2ef3 100644
 +++ b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a.c
 @@ -562,7 +562,7 @@ gk20a_clk_fini(struct nvkm_clk *base)
  	gk20a_pllg_disable(clk);
+ 
+ 	/* set IDDQ */
+-	nvkm_mask(device, GPCPLL_CFG, GPCPLL_CFG_IDDQ, 1);
++	nvkm_mask(device, GPCPLL_CFG, GPCPLL_CFG_IDDQ, GPCPLL_CFG_IDDQ);
+ }
+ 
+ static int
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gm20b.c b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gm20b.c
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gm20b.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gm20b.c
+@@ -736,7 +736,7 @@ gm20b_clk_fini(struct nvkm_clk *base)
+ 	gm20b_pllg_disable(clk);
  
  	/* set IDDQ */
 -	nvkm_mask(device, GPCPLL_CFG, GPCPLL_CFG_IDDQ, 1);

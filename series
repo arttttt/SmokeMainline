@@ -38,11 +38,14 @@ patches/nouveau-clk-errors/0001-drm-nouveau-gk20a-volt-read-error.patch
 patches/nouveau-clk-errors/0002-drm-nouveau-gk20a-pll-lock-error.patch
 patches/nouveau-clk-errors/0003-drm-nouveau-clk-forget-failed-pstate.patch
 
+patches/nouveau-probe-error/0001-drm-nouveau-free-drm-on-alloc-error.patch
+
 patches/gk20a-sysmem-flush/0001-drm-nouveau-gk20a-sysmem-flush-page.patch
 
 patches/gpu-devfreq/0001-drm-nouveau-gk20a-pmu-devfreq.patch
 patches/gpu-devfreq/0002-drm-nouveau-devfreq-shared-request.patch
 patches/gpu-devfreq/0003-drm-nouveau-devfreq-stop-on-removal.patch
+patches/gpu-devfreq/0004-drm-nouveau-devfreq-resume-stub.patch
 
 patches/nouveau-ttm-move/0001-drm-nouveau-wait-before-changing-placement.patch
 

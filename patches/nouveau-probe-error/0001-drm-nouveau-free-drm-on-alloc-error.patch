@@ -1,0 +1,33 @@
+From db684a65df75ebd5c592b331e5b1beac10950523 Mon Sep 17 00:00:00 2001
+From: Lyude Paul <lyude@redhat.com>
+Date: Thu, 13 Aug 2026 16:46:47 -0400
+Subject: [PATCH] drm/nouveau: Fix cleanup bug in nouveau_drm_device_new()
+
+Sashiko caught this while reviewing the patches for enabling atomic by
+default - if we fail to allocate the DRM device pointer, we'll attempt to
+free the error pointer that it returns rather than the actual struct.
+Let's fix this while we're at it.
+
+Signed-off-by: Lyude Paul <lyude@redhat.com>
+Reviewed-by: Dave Airlie <airlied@redhat.com>
+Link: https://patch.msgid.link/20260813204803.2097176-2-lyude@redhat.com
+(cherry picked from commit db684a65df75ebd5c592b331e5b1beac10950523)
+[ Temporary backport from Linux 7.4. Drop this patch when the base kernel
+  is 7.4 or later. ]
+---
+ drivers/gpu/drm/nouveau/nouveau_drm.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/nouveau/nouveau_drm.c b/drivers/gpu/drm/nouveau/nouveau_drm.c
+--- a/drivers/gpu/drm/nouveau/nouveau_drm.c
++++ b/drivers/gpu/drm/nouveau/nouveau_drm.c
+@@ -749,7 +749,8 @@ nouveau_drm_device_new(const struct drm_driver *drm_driver, struct device *paren
+ 	drm->dev = drm_dev_alloc(drm_driver, parent);
+ 	if (IS_ERR(drm->dev)) {
+ 		ret = PTR_ERR(drm->dev);
+-		goto done;
++		kfree(drm);
++		return ERR_PTR(ret);
+ 	}
+ 
+ 	drm->dev->dev_private = drm;

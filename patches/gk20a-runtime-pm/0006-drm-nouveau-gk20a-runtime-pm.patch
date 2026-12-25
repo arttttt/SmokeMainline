@@ -18,17 +18,21 @@ drm_dev_enter().
 Shutdown does not freeze user space, so wake the GPU there and keep it active.
 Otherwise a later resume would still change its supply.
 
+Removing the driver accesses the GPU as well, and the registers of a GPU that
+did not start could hang the CPU. So only turn such a GPU off then, and keep the
+driver and its data in memory until reboot.
+
 Use runpm=0 or the power/control file of the device to keep the GPU powered.
 Only Tegra124 is changed. The runtime PM setup for PCI is now limited to PCI
 devices, because runpm=1 would release a reference that Tegra never took.
 
 Assisted-by: LLM
 ---
- drivers/gpu/drm/nouveau/nouveau_drm.c      |   14 +-
- drivers/gpu/drm/nouveau/nouveau_drv.h      |    5 +
- drivers/gpu/drm/nouveau/nouveau_platform.c |  191 ++++++++++++++++++++++++----
- drivers/gpu/drm/nouveau/nouveau_platform.h |    1 
- 4 files changed, 182 insertions(+), 29 deletions(-)
+ drivers/gpu/drm/nouveau/nouveau_drm.c      |  14 +-
+ drivers/gpu/drm/nouveau/nouveau_drv.h      |   5 +
+ drivers/gpu/drm/nouveau/nouveau_platform.c | 216 +++++++++++++++++++++++++----
+ drivers/gpu/drm/nouveau/nouveau_platform.h |   1 +
+ 4 files changed, 206 insertions(+), 30 deletions(-)
 
 diff --git a/drivers/gpu/drm/nouveau/nouveau_drm.c b/drivers/gpu/drm/nouveau/nouveau_drm.c
 index 38ce8042814f..572e6b2dcf58 100644
@@ -107,7 +111,7 @@ index 51dd1a3deba8..fa0e9aa94c39 100644
  	struct nouveau_svm *svm;
  
 diff --git a/drivers/gpu/drm/nouveau/nouveau_platform.c b/drivers/gpu/drm/nouveau/nouveau_platform.c
-index 8b90efd9c830..36b420204b2b 100644
+index 8b90efd9c830..cd4e10cd32ba 100644
 --- a/drivers/gpu/drm/nouveau/nouveau_platform.c
 +++ b/drivers/gpu/drm/nouveau/nouveau_platform.c
 @@ -19,6 +19,7 @@
@@ -118,19 +122,23 @@ index 8b90efd9c830..36b420204b2b 100644
  #include <linux/suspend.h>
  #include <soc/tegra/pmc.h>
  
-@@ -26,8 +27,35 @@
+@@ -26,8 +27,39 @@
  
  #include <nvkm/subdev/clk/gk20a_devfreq.h>
  
 +#define NOUVEAU_PLATFORM_AUTOSUSPEND_MS	1000
  #define NOUVEAU_PLATFORM_START_ATTEMPTS	3
  
++static void nouveau_platform_unplug_lost(struct nouveau_drm *drm)
++{
++	if (!drm_dev_is_unplugged(drm->dev))
++		drm_dev_unplug(drm->dev);
++}
++
 +/* A caller of the failed resume can be inside drm_dev_enter(). */
 +static void nouveau_platform_lost_work(struct work_struct *work)
 +{
-+	struct nouveau_drm *drm = container_of(work, struct nouveau_drm, lost_work);
-+
-+	drm_dev_unplug(drm->dev);
++	nouveau_platform_unplug_lost(container_of(work, struct nouveau_drm, lost_work));
 +}
 +
 +static void nouveau_platform_rpm_init(struct nouveau_drm *drm)
@@ -154,7 +162,7 @@ index 8b90efd9c830..36b420204b2b 100644
  static int nouveau_platform_probe(struct platform_device *pdev)
  {
  	const struct nvkm_device_tegra_func *func;
-@@ -37,33 +65,43 @@ static int nouveau_platform_probe(struct platform_device *pdev)
+@@ -37,33 +69,54 @@ static int nouveau_platform_probe(struct platform_device *pdev)
  	func = of_device_get_match_data(&pdev->dev);
  
  	drm = nouveau_platform_device_create(func, pdev, &device);
@@ -176,7 +184,6 @@ index 8b90efd9c830..36b420204b2b 100644
 +	if (dev) {
 +		/* The teardown needs the GPU. */
 +		pm_runtime_get_sync(dev);
-+		pm_runtime_disable(dev);
 +		cancel_work_sync(&drm->lost_work);
 +	}
  
@@ -184,7 +191,19 @@ index 8b90efd9c830..36b420204b2b 100644
 -static bool nouveau_platform_loses_context(struct device *dev)
 -{
 -	const struct nvkm_device_tegra_func *func = of_device_get_match_data(dev);
-+	nouveau_drm_device_remove(drm);
++	/* Without runtime PM, only this keeps the clients off the GPU. */
++	if (drm->lost)
++		nouveau_platform_unplug_lost(drm);
++	if (dev)
++		pm_runtime_disable(dev);
++
++	/* The registers of a lost GPU can hang the CPU, so only turn it off. */
++	if (drm->lost) {
++		nvkm_device_tegra_power_down(drm->nvkm->func->tegra(drm->nvkm));
++		gk20a_devfreq_fini(&pdev->dev);
++	} else {
++		nouveau_drm_device_remove(drm);
++	}
  
 -	return func && func->loses_context_in_lp0 && !dev->pm_domain &&
 -	       pm_suspend_target_state == PM_SUSPEND_MEM &&
@@ -209,10 +228,17 @@ index 8b90efd9c830..36b420204b2b 100644
  /*
   * Start the GPU after its state was suspended. A failed start stops every
   * unit again and keeps the saved state, so repeat it after a power cycle.
-@@ -88,6 +126,79 @@ static int nouveau_platform_start(struct device *dev, bool runtime)
+@@ -88,6 +141,86 @@ static int nouveau_platform_start(struct device *dev, bool runtime)
  	}
  }
  
++/* A lost GPU cannot be torn down, so its data and the driver stay in memory. */
++static void nouveau_platform_set_lost(struct nouveau_drm *drm)
++{
++	drm->lost = true;
++	__module_get(THIS_MODULE);
++}
++
 +static int nouveau_platform_restore(struct device *dev)
 +{
 +	struct nouveau_drm *drm = dev_get_drvdata(dev);
@@ -221,7 +247,7 @@ index 8b90efd9c830..36b420204b2b 100644
 +	ret = nouveau_platform_start(dev, true);
 +	if (ret) {
 +		dev_err(dev, "GPU is not available until reboot: %d\n", ret);
-+		drm->lost = true;
++		nouveau_platform_set_lost(drm);
 +		schedule_work(&drm->lost_work);
 +		return -ENODEV;
 +	}
@@ -289,7 +315,7 @@ index 8b90efd9c830..36b420204b2b 100644
  static int nouveau_platform_suspend(struct device *dev)
  {
  	struct nvkm_device_tegra *tdev = nouveau_platform_tegra(dev);
-@@ -95,8 +206,21 @@ static int nouveau_platform_suspend(struct device *dev)
+@@ -95,8 +228,21 @@ static int nouveau_platform_suspend(struct device *dev)
  	bool off = nouveau_platform_loses_context(dev);
  	int ret;
  
@@ -312,7 +338,7 @@ index 8b90efd9c830..36b420204b2b 100644
  		return 0;
  
  	/*
-@@ -106,24 +230,29 @@ static int nouveau_platform_suspend(struct device *dev)
+@@ -106,24 +252,29 @@ static int nouveau_platform_suspend(struct device *dev)
  	if (off) {
  		ret = nouveau_drm_wait_idle(drm, 3 * HZ);
  		if (ret)
@@ -348,7 +374,7 @@ index 8b90efd9c830..36b420204b2b 100644
  }
  
  static int nouveau_platform_suspend_noirq(struct device *dev)
-@@ -160,7 +289,13 @@ static int nouveau_platform_resume(struct device *dev)
+@@ -160,7 +311,13 @@ static int nouveau_platform_resume(struct device *dev)
  {
  	struct nvkm_device_tegra *tdev = nouveau_platform_tegra(dev);
  	struct nouveau_drm *drm = dev_get_drvdata(dev);
@@ -363,11 +389,14 @@ index 8b90efd9c830..36b420204b2b 100644
  
  	if (tdev->suspended) {
  		tdev->suspended = false;
-@@ -175,16 +310,22 @@ static int nouveau_platform_resume(struct device *dev)
+@@ -174,17 +331,24 @@ static int nouveau_platform_resume(struct device *dev)
+ 		/* The system can run without the GPU, so only drop the device. */
  		if (ret) {
  			dev_err(dev, "GPU is not available until reboot: %d\n", ret);
- 			drm_dev_unplug(drm->dev);
+-			drm_dev_unplug(drm->dev);
 -			return 0;
++			nouveau_platform_set_lost(drm);
++			nouveau_platform_unplug_lost(drm);
 +			ret = 0;
 +			goto put;
  		}
@@ -390,7 +419,7 @@ index 8b90efd9c830..36b420204b2b 100644
  	SYSTEM_SLEEP_PM_OPS(nouveau_platform_suspend, nouveau_platform_resume)
  	NOIRQ_SYSTEM_SLEEP_PM_OPS(nouveau_platform_suspend_noirq,
  				  nouveau_platform_resume_noirq)
-@@ -232,6 +373,8 @@ MODULE_DEVICE_TABLE(of, nouveau_platform_match);
+@@ -232,6 +396,8 @@ MODULE_DEVICE_TABLE(of, nouveau_platform_match);
  /* The GPU supply must not change any more when the PMIC turns the system off. */
  static void nouveau_platform_shutdown(struct platform_device *pdev)
  {
@@ -399,7 +428,7 @@ index 8b90efd9c830..36b420204b2b 100644
  	gk20a_devfreq_stop(&pdev->dev);
  }
  
-@@ -239,7 +382,7 @@ struct platform_driver nouveau_platform_driver = {
+@@ -239,7 +405,7 @@ struct platform_driver nouveau_platform_driver = {
  	.driver = {
  		.name = "nouveau",
  		.of_match_table = of_match_ptr(nouveau_platform_match),

@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Fri, 25 Dec 2026 12:00:00 +0200
+Subject: [PATCH] drm/nouveau/clk/gk20a: Fix the devfreq resume stub
+
+Without CONFIG_PM_DEVFREQ, gk20a_devfreq_resume() takes the device itself and
+not a pointer to it, so its callers would not compile.
+
+Fixes: 6ca1701cecdb ("drm/nouveau: Support devfreq for Tegra")
+Assisted-by: LLM
+---
+ drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.h | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.h b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.h
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.h
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.h
+@@ -21,7 +21,7 @@ static inline int gk20a_devfreq_init(struct nvkm_clk *base, struct gk20a_devfreq
+ 
+ static inline void gk20a_devfreq_fini(struct device *dev) { }
+ static inline void gk20a_devfreq_stop(struct device *dev) { }
+-static inline int gk20a_devfreq_resume(struct device dev) { return 0; }
++static inline int gk20a_devfreq_resume(struct device *dev) { return 0; }
+ static inline int gk20a_devfreq_suspend(struct device *dev) { return 0; }
+ #endif /* CONFIG_PM_DEVFREQ */
+ 
