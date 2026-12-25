@@ -1,8 +1,20 @@
 Subject: [PATCH] ARM: dts: tegra124: add passive SoCTHERM cooling to Mi Pad
 
-Use the 85 C CPU and 81 C GPU intervention points from R24.1.
-At the first GPU step cap the GPU at 684 MHz (state 4), then
-let step_wise follow the temperature with 2 C hysteresis.
+GPU: use the 81 C intervention point from R24.1. At the first step cap
+the GPU at 684 MHz (state 4), then let step_wise follow the temperature
+with 2 C hysteresis.
+
+CPU: the die follows a load change within tens of milliseconds. A limit
+that step_wise adds one step at a time comes too late, and the drop it
+causes makes step_wise take it back at the next poll. The CPU then
+reaches the 94 C hot trip, and hardware throttling cools it to about
+80 C, where every limit goes away at once. Use a fixed limit per trip
+instead, and keep it until the CPU is well below the trip.
+
+R24.1 lowers the rate gradually from 85 C and allows about 1530 MHz at
+88 C. Start at 82 C and be stricter above it: the full rate on all cores
+brings the CPU from 85 C to the hot trip within seconds.
+
 Retain the external diode, skin and hardware protection maps.
 
 Reference: https://github.com/arttttt/SmokeR24.1-kernel/tree/26efd3919ce
@@ -19,29 +31,70 @@ Reference: https://github.com/arttttt/SmokeR24.1-kernel/tree/26efd3919ce
  		vdd-supply = <&vdd_gpu>;
  		status = "okay";
  	};
-@@ -2740,6 +2741,49 @@
+@@ -2740,6 +2741,90 @@
  	};
  
  	thermal-zones {
 +		cpu-thermal {
-+			polling-delay-passive = <250>;
++			polling-delay-passive = <100>;
 +			polling-delay = <500>;
 +
 +			trips {
++				/*
++				 * A new limit cools the CPU by several degrees at
++				 * once, so release it well below the trip. The two
++				 * lower limits also outlast hardware throttling,
++				 * which cools the CPU to about 80 C.
++				 */
++				cpu_warm: cpu-warm {
++					temperature = <82000>;
++					hysteresis = <10000>;
++					type = "passive";
++				};
++
 +				cpu_passive: cpu-passive {
 +					temperature = <85000>;
-+					hysteresis = <2000>;
++					hysteresis = <8000>;
++					type = "passive";
++				};
++
++				cpu_high: cpu-high {
++					temperature = <88000>;
++					hysteresis = <8000>;
++					type = "passive";
++				};
++
++				cpu_max: cpu-max {
++					temperature = <91000>;
++					hysteresis = <8000>;
 +					type = "passive";
 +				};
 +			};
 +
++			/* The rates are for a 2116.5 MHz maximum. */
 +			cooling-maps {
++				map-warm {
++					trip = <&cpu_warm>;	/* 1734 MHz */
++					cooling-device = <&cpu0 4 4>, <&cpu1 4 4>,
++							 <&cpu2 4 4>, <&cpu3 4 4>;
++				};
++
 +				map-passive {
-+					trip = <&cpu_passive>;
-+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
-+							 <&cpu1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
-+							 <&cpu2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
-+							 <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++					trip = <&cpu_passive>;	/* 1326 MHz */
++					cooling-device = <&cpu0 8 8>, <&cpu1 8 8>,
++							 <&cpu2 8 8>, <&cpu3 8 8>;
++				};
++
++				map-high {
++					trip = <&cpu_high>;	/* 918 MHz */
++					cooling-device = <&cpu0 12 12>, <&cpu1 12 12>,
++							 <&cpu2 12 12>, <&cpu3 12 12>;
++				};
++
++				map-max {
++					trip = <&cpu_max>;	/* 510 MHz */
++					cooling-device = <&cpu0 16 16>, <&cpu1 16 16>,
++							 <&cpu2 16 16>, <&cpu3 16 16>;
 +				};
 +			};
 +		};
