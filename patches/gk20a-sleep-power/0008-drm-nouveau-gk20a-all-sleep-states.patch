@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Fri, 25 Dec 2026 12:00:00 +0200
+Subject: [PATCH] drm/nouveau: Remove the GK20A supply in every sleep state
+
+A GPU that is still active when the system goes to sleep only loses its supply
+in LP0. In LP1 and suspend-to-idle it keeps the supply and the last clock rate
+for the whole sleep. This is common, because the GPU stops one second after its
+last job, and sleep often starts earlier.
+
+Use the same path for all of them. As in LP0, a GPU that is still busy after
+three seconds cancels sleep. The downstream NVIDIA driver also refuses to sleep
+with a busy GPU and removes its supply no matter which sleep state is used.
+
+A device tree without the memory controller reset still keeps the supply on.
+
+Assisted-by: LLM
+---
+ drivers/gpu/drm/nouveau/nouveau_platform.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/nouveau/nouveau_platform.c b/drivers/gpu/drm/nouveau/nouveau_platform.c
+index cd4e10cd32ba..aa408b8d2d05 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_platform.c
++++ b/drivers/gpu/drm/nouveau/nouveau_platform.c
+@@ -225,7 +225,7 @@ static int nouveau_platform_suspend(struct device *dev)
+ {
+ 	struct nvkm_device_tegra *tdev = nouveau_platform_tegra(dev);
+ 	struct nouveau_drm *drm = dev_get_drvdata(dev);
+-	bool off = nouveau_platform_loses_context(dev);
++	bool off = tdev->can_power_off || nouveau_platform_loses_context(dev);
+ 	int ret;
+ 
+ 	/* Nothing uses an idle GPU until user space runs again. */
