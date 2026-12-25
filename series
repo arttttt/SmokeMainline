@@ -77,6 +77,8 @@ patches/mocha-thermal-limits/0001-arm-dts-tegra124-mocha-thermal-limits.patch
 
 patches/gk20a-clock-gating/0001-drm-nouveau-gk20a-gr-gating.patch
 
+patches/gk20a-helper-loads/0001-drm-nouveau-gk20a-helper-loads.patch
+
 patches/gpu-emc-vote/0001-drm-nouveau-gk20a-emc-vote.patch
 
 patches/emc-lpddr3/0001-memory-tegra124-emc-preserve-calibration.patch

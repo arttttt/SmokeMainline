@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Sat, 26 Dec 2026 12:00:00 +0200
+Subject: [PATCH] drm/nouveau/gr/gk20a: Enable memory loads in helper invocations
+
+The context firmware of GK20A sets bit 3 in 0x419f78, as on other Kepler GPUs.
+Then loads from memory return no data in helper invocations of a fragment
+shader. Derivatives of a value from a storage buffer are wrong at the edges of
+a triangle. OpenGL requires these loads.
+
+Commit 1cb9e2ef66d5 ("drm/nouveau/gr: enable memory loads on helper invocation
+on all channels") clears the bit on Kepler and newer GPUs that use the firmware
+of nouveau. With the firmware of NVIDIA this is left to user space, but Mesa
+only does it since GM200. GK20A uses the firmware of NVIDIA, so nothing clears
+the bit there. Clear it in the kernel as well.
+
+In a test with 768 small triangles 9984 of 74752 pixels were wrong, now none.
+
+Assisted-by: LLM
+---
+ drivers/gpu/drm/nouveau/nvkm/engine/gr/ctxgk20a.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/drivers/gpu/drm/nouveau/nvkm/engine/gr/ctxgk20a.c b/drivers/gpu/drm/nouveau/nvkm/engine/gr/ctxgk20a.c
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/gr/ctxgk20a.c
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/gr/ctxgk20a.c
+@@ -87,4 +87,5 @@ gk20a_grctx = {
+ 	.tpc_nr = gf100_grctx_generate_tpc_nr,
+ 	.rop_mapping = gf117_grctx_generate_rop_mapping,
+ 	.alpha_beta_tables = gk104_grctx_generate_alpha_beta_tables,
++	.r419f78 = gk110_grctx_generate_r419f78,
+ };
