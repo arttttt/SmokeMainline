@@ -43,10 +43,7 @@ if [[ $kind == kernel ]]; then
     test -d "$kdir/lib/modules/$(cat "$stage/kernel-release")"
     cp "$kdir/boot-test.img" "$stage/boot.img"
     (cd "$stage" && sha256sum boot.img kernel-release smokemainline-kernel.deb > SHA256SUMS)
-    out="$PWD/output/kernel-${stage##*.}"
-    mv "$stage" "$out"
-    trap - EXIT
-    echo "$out"
+    scripts/publish-output.sh "$stage" kernel
     exit
 fi
 [[ $kind == debian ]]
@@ -70,7 +67,4 @@ rm -rf "$stage/installer"
 (cd "$stage" && sha256sum SmokeMainline-mocha.zip boot.img debian-armhf.img packages.tsv kernel-release \
     mipad-manager.deb smokemainline-kernel.deb mesa-revision recipe-commit INSTALL.md \
     > SHA256SUMS && sha256sum --check SHA256SUMS >&2)
-out="$PWD/output/debian-gnome-${stage##*.}"
-mv "$stage" "$out"
-trap - EXIT
-printf '%s\n' "$out"
+scripts/publish-output.sh "$stage" debian-gnome

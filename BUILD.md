@@ -59,7 +59,8 @@ Run `./build.sh` in a terminal for the menu, or choose one action directly.
 | `./build.sh --dtb` | Build only the tablet device tree |
 | `./build.sh --check` | Prepare the patched tree without compiling |
 
-Every successful build has its own directory under `output/`. A full build
+A successful build gets a directory under `output/` and replaces the previous
+full or DTB-only one. Copy a result elsewhere to keep it. A full build
 contains `zImage`, `tegra124-xiaomi-mocha.dtb`, `lib/modules/`, the resolved
 `.config` and `build-info.json`. The latter records the Linux and recipe
 commits, applied patches, toolchain and output checksums. DTB-only builds
@@ -67,8 +68,8 @@ omit the image and modules. Keep the matching modules with the kernel.
 For a temporary boot on Mocha, use the test image option below.
 
 The builder owns `.smoke/`. It stages sources there and sends Kbuild output to
-a separate object directory. Clean builds clear this cache and keep completed
-outputs. Local changes to the recipe are allowed. A dirty build saves a copy
+a separate object directory. Clean builds clear this cache. A failed build
+leaves the previous result in place. Local changes to the recipe are allowed. A dirty build saves a copy
 of its inputs alongside the results.
 
 ## Boot Debian from eMMC

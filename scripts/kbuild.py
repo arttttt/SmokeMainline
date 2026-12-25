@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -110,6 +111,14 @@ def save_outputs(dest, obj, prepared, recipe, action, tools, temp):
     (dest / "build-info.json").write_text(json.dumps(prepared.info, indent=2) + "\n")
 
 
+def remove_previous(final, action):
+    """Keep one result per action. A new one replaces it, whatever it was built from."""
+    name = re.compile(rf"v[^/]+-[0-9a-f]{{12}}-{action}-[a-z0-9_]{{8}}")
+    for old in list(final.parent.iterdir()):
+        if old != final and name.fullmatch(old.name) and not old.is_symlink():
+            shutil.rmtree(old)
+
+
 def build(repo, recipe, prepared, temp, action, clean, tools):
     options, compiler = toolchain()
     jobs = int(os.environ.get("JOBS") or os.cpu_count() or 1)
@@ -179,4 +188,5 @@ def build(repo, recipe, prepared, temp, action, clean, tools):
             save_outputs(dest, obj, prepared, recipe, action, tools, temp)
             final = output / (prefix + dest.name.removeprefix(".staging-"))
             dest.rename(final)
+            remove_previous(final, action)
             return final

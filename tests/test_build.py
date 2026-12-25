@@ -316,5 +316,9 @@ class WorkflowTests(unittest.TestCase):
         self.assertFalse((dtb / "lib").exists())
         self.cli("--build", "--clean", code=5, SIMULATE_FAILURE="1")
         self.assertFalse(marker.exists())
-        self.assertEqual(set((self.repo / "output").iterdir()), {full, dtb})
+        output = self.repo / "output"
+        self.assertEqual(set(output.iterdir()), {full, dtb})
+        (output / "kernel-abcdefgh").mkdir()
+        again = Path(self.cli("--build")["output"])
+        self.assertEqual(set(output.iterdir()), {again, dtb, output / "kernel-abcdefgh"})
         self.assertFalse(self.git("status", "--porcelain", "--untracked-files=no"))

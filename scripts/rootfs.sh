@@ -16,7 +16,4 @@ git archive "$revision:rootfs" | docker buildx build \
     --build-arg "ROOTFS_MIB=${ROOTFS_MIB:-2048}" --progress plain --output "type=local,dest=$stage" - >&2
 (cd "$stage" && sha256sum --check SHA256SUMS >&2)
 printf '%s\n' "$revision" > "$stage/recipe-commit"
-out="$PWD/output/debian-armhf-${stage##*.}"
-mv "$stage" "$out"
-trap - EXIT
-printf '%s\n' "$out"
+scripts/publish-output.sh "$stage" debian-armhf
