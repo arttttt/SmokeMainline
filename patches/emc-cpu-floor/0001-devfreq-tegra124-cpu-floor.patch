@@ -1,0 +1,171 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Fri, 25 Dec 2026 09:00:00 +0200
+Subject: [PATCH] PM / devfreq: tegra30: Let the EMC follow the CPU on Tegra124
+
+On Tegra124 the EMC can stay at 12.75 MHz for many seconds while a CPU
+runs at full speed. On a Xiaomi Mi Pad with the display off, a test with
+random memory access then takes from 4 to more than 10 seconds instead
+of one.
+
+The CPU frequency only counts once the MCCPU activity is high enough. At
+12.75 MHz it never gets there: random access from the CPU uses at most
+about 25 % of the EMC cycles, or 3.2 MHz. The threshold of 16 MHz needs an
+average of 4.3 MHz and the consecutive upper watermark needs 3.4 MHz. The
+change is also too small to raise an average watermark interrupt. The CPU
+frequency changes when the load starts and the average is still low, and
+nothing makes the driver look again.
+
+A lower threshold does not help. Even at 3 MHz the EMC took up to five
+seconds to leave the lowest rate.
+
+Set the minimum EMC frequency from the CPU frequency alone on Tegra124.
+The downstream kernel ended up doing the same, and the table comes from
+there. Tegra210 falls back to the Tegra124 data, so it gets the floor as
+well. Tegra30 and Tegra114 keep their behaviour.
+
+Assisted-by: LLM
+---
+ drivers/devfreq/tegra30-devfreq.c | 58 ++++++++++++++++++++++++------
+ 1 file changed, 47 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/devfreq/tegra30-devfreq.c b/drivers/devfreq/tegra30-devfreq.c
+index 401aac6..4107b2d 100644
+--- a/drivers/devfreq/tegra30-devfreq.c
++++ b/drivers/devfreq/tegra30-devfreq.c
+@@ -95,6 +95,8 @@ struct tegra_devfreq_device_config {
+ 	 * CPU frequency isn't to be taken into account. This is to avoid
+ 	 * increasing the EMC frequency when the CPU is very busy but not
+ 	 * accessing the bus often.
++	 * SoCs with @cpu_floor_always set ignore the value, but it must not
++	 * be zero.
+ 	 */
+ 	u32		avg_dependency_threshold;
+ };
+@@ -170,10 +172,20 @@ struct tegra_devfreq_device {
+ 	unsigned long target_freq;
+ };
+ 
++struct tegra_actmon_emc_ratio {
++	unsigned long cpu_freq;
++	unsigned long emc_freq;
++};
++
+ struct tegra_devfreq_soc_data {
+ 	const struct tegra_devfreq_device_config *configs;
+ 	/* Weight value for count measurements */
+ 	unsigned int count_weight;
++	/* Minimum EMC frequency for a CPU frequency, in descending order */
++	const struct tegra_actmon_emc_ratio *emc_ratios;
++	unsigned int num_emc_ratios;
++	/* Apply @emc_ratios regardless of the CPU's memory activity */
++	bool cpu_floor_always;
+ };
+ 
+ struct tegra_devfreq {
+@@ -200,11 +212,6 @@ struct tegra_devfreq {
+ 	const struct tegra_devfreq_soc_data *soc;
+ };
+ 
+-struct tegra_actmon_emc_ratio {
+-	unsigned long cpu_freq;
+-	unsigned long emc_freq;
+-};
+-
+ static const struct tegra_actmon_emc_ratio actmon_emc_ratios[] = {
+ 	{ 1400000,    KHZ_MAX },
+ 	{ 1200000,    750000 },
+@@ -215,6 +222,18 @@ static const struct tegra_actmon_emc_ratio actmon_emc_ratios[] = {
+ 	{  250000,    100000 },
+ };
+ 
++static const struct tegra_actmon_emc_ratio tegra124_emc_ratios[] = {
++	{ 1734000,    KHZ_MAX },
++	{ 1326000,    792000 },
++	{ 1224000,    600000 },
++	{ 1044000,    528000 },
++	{  960000,    396000 },
++	{  828000,    300000 },
++	{  696000,    204000 },
++	{  564000,    102000 },
++	{  312000,    50000 },
++};
++
+ static u32 actmon_readl(struct tegra_devfreq *tegra, u32 offset)
+ {
+ 	return readl_relaxed(tegra->regs + offset);
+@@ -324,9 +343,9 @@ static unsigned long actmon_cpu_to_emc_rate(struct tegra_devfreq *tegra,
+ 					    unsigned long cpu_freq)
+ {
+ 	unsigned int i;
+-	const struct tegra_actmon_emc_ratio *ratio = actmon_emc_ratios;
++	const struct tegra_actmon_emc_ratio *ratio = tegra->soc->emc_ratios;
+ 
+-	for (i = 0; i < ARRAY_SIZE(actmon_emc_ratios); i++, ratio++)
++	for (i = 0; i < tegra->soc->num_emc_ratios; i++, ratio++)
+ 		if (cpu_freq >= ratio->cpu_freq)
+ 			return min(ratio->emc_freq, tegra->max_freq);
+ 
+@@ -346,6 +365,18 @@ static unsigned long actmon_device_target_freq(struct tegra_devfreq *tegra,
+ 	return target_freq;
+ }
+ 
++/* Check whether the CPU's frequency is taken into account at all */
++static bool actmon_cpu_freq_matters(struct tegra_devfreq *tegra,
++				    struct tegra_devfreq_device *dev,
++				    unsigned long freq)
++{
++	if (!dev->config->avg_dependency_threshold)
++		return false;
++
++	return tegra->soc->cpu_floor_always ||
++	       freq >= dev->config->avg_dependency_threshold;
++}
++
+ static void actmon_update_target(struct tegra_devfreq *tegra,
+ 				 struct tegra_devfreq_device *dev)
+ {
+@@ -354,8 +385,7 @@ static void actmon_update_target(struct tegra_devfreq *tegra,
+ 
+ 	dev->target_freq = actmon_device_target_freq(tegra, dev);
+ 
+-	if (dev->config->avg_dependency_threshold &&
+-	    dev->config->avg_dependency_threshold <= dev->target_freq) {
++	if (actmon_cpu_freq_matters(tegra, dev, dev->target_freq)) {
+ 		cpu_freq = cpufreq_quick_get(0);
+ 		static_cpu_emc_freq = actmon_cpu_to_emc_rate(tegra, cpu_freq);
+ 
+@@ -434,8 +464,7 @@ tegra_actmon_cpufreq_contribution(struct tegra_devfreq *tegra,
+ 
+ 	dev_freq = actmon_device_target_freq(tegra, actmon_dev);
+ 
+-	/* check whether CPU's freq is taken into account at all */
+-	if (dev_freq < actmon_dev->config->avg_dependency_threshold)
++	if (!actmon_cpu_freq_matters(tegra, actmon_dev, dev_freq))
+ 		return 0;
+ 
+ 	static_cpu_emc_freq = actmon_cpu_to_emc_rate(tegra, cpu_freq);
+@@ -950,16 +979,23 @@ static int tegra_devfreq_probe(struct platform_device *pdev)
+ static const struct tegra_devfreq_soc_data tegra124_soc = {
+ 	.configs = tegra124_device_configs,
+ 	.count_weight = 4 * 256,
++	.emc_ratios = tegra124_emc_ratios,
++	.num_emc_ratios = ARRAY_SIZE(tegra124_emc_ratios),
++	.cpu_floor_always = true,
+ };
+ 
+ static const struct tegra_devfreq_soc_data tegra114_soc = {
+ 	.configs = tegra124_device_configs,
+ 	.count_weight = 256,
++	.emc_ratios = actmon_emc_ratios,
++	.num_emc_ratios = ARRAY_SIZE(actmon_emc_ratios),
+ };
+ 
+ static const struct tegra_devfreq_soc_data tegra30_soc = {
+ 	.configs = tegra30_device_configs,
+ 	.count_weight = 2 * 256,
++	.emc_ratios = actmon_emc_ratios,
++	.num_emc_ratios = ARRAY_SIZE(actmon_emc_ratios),
+ };
+ 
+ static const struct of_device_id tegra_devfreq_of_match[] = {
