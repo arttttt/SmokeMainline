@@ -1,10 +1,15 @@
 From: arttttt <artem-bambalov@yandex.ru>
-Subject: [PATCH] thermal: tegra124: Qualify s2idle retention before CPUFreq resume
+Subject: [PATCH] thermal: tegra124: Qualify the retained monitor around s2idle
 
 Run the retained monitor check in early resume so the normal CPUFreq
-callback cannot race it. Allow a short conversion gap, then confirm
+callback cannot race it. Allow for a missed conversion, then confirm
 the programmed thresholds, throttle ownership and live channels.
 Restore IRQ service on failure but leave the CPU on PLLP.
+
+Run the same check on entry and refuse to sleep if it fails. The thermal
+core does not poll in s2idle, so only the hardware limits remain.
+A failure on either side keeps the CPU on PLLP and blocks sleep until
+the next boot.
 
 Assisted-by: LLM
 ---
@@ -12,39 +17,66 @@ diff --git a/drivers/thermal/tegra/soctherm.c b/drivers/thermal/tegra/soctherm.c
 index e012405..e44926e 100644
 --- a/drivers/thermal/tegra/soctherm.c
 +++ b/drivers/thermal/tegra/soctherm.c
-@@ -3265,11 +3265,30 @@ static int __maybe_unused soctherm_resume(struct device *dev)
+@@ -3200,6 +3200,32 @@ static bool soctherm_keep_running(struct tegra_soctherm *ts)
+ 	       pm_suspend_target_state == PM_SUSPEND_TO_IDLE;
+ }
+ 
++/*
++ * Retaining clocks avoids a reset but does not by itself qualify the live
++ * protection path. Leave monitoring running on failure and veto the normal
++ * CPUFreq return to DFLL.
++ */
++static int soctherm_qualify_retained(struct device *dev, const char *when)
++{
++	struct tegra_soctherm *ts = dev_get_drvdata(dev);
++	u32 missing;
++	int err;
++
++	err = read_poll_timeout(soctherm_unready_groups, missing, !missing,
++				100, 100000, false, ts);
++	if (!err && soctherm_verify_restore(dev) &&
++	    soctherm_cpu_throttle_ready(ts) && soctherm_cpu_throttle_ready(ts) &&
++	    !soctherm_unready_groups(ts))
++		return 0;
++
++	ts->soc->set_cpu_therm_pending(true);
++	dev_err(dev, "Unconfirmed thermal protection %s s2idle, mask %#x\n",
++		when, missing);
++	soctherm_resume_irqs(ts);
++
++	return err ?: -EIO;
++}
++
+ static int soctherm_suspend(struct device *dev)
+ {
+ 	struct tegra_soctherm *ts = dev_get_drvdata(dev);
+@@ -3230,7 +3258,7 @@ static int soctherm_suspend(struct device *dev)
+ 
+ 	/* CPUs can still execute in s2idle. Leave both clocks and trips live. */
+ 	if (soctherm_keep_running(ts))
+-		return 0;
++		return soctherm_qualify_retained(dev, "before");
+ 
+ 	err = soctherm_hold_throttle(ts);
+ 	if (err) {
+@@ -3265,11 +3291,12 @@ static int __maybe_unused soctherm_resume(struct device *dev)
  
  	/* Never reset a live monitor after a failed handoff. */
  	if (ts->throttle_held && ts->clocks_enabled)
  		return -EIO;
  
 -	if (!soctherm_keep_running(ts)) {
-+	if (soctherm_keep_running(ts)) {
-+		u32 missing;
-+
-+		/*
-+		 * Retaining clocks avoids a reset but does not by itself
-+		 * qualify the live protection path. Leave monitoring running
-+		 * on failure and veto the normal CPUFreq return to DFLL.
-+		 */
-+		err = read_poll_timeout(soctherm_unready_groups, missing, !missing,
-+					100, 10000, false, ts);
-+		if (err || !soctherm_verify_restore(dev) ||
-+		    !soctherm_cpu_throttle_ready(ts) || !soctherm_cpu_throttle_ready(ts) ||
-+		    soctherm_unready_groups(ts)) {
-+			ts->soc->set_cpu_therm_pending(true);
-+			dev_err(dev, "Unconfirmed thermal protection after s2idle, mask %#x\n",
-+				missing);
-+			soctherm_resume_irqs(ts);
-+			return err ?: -EIO;
-+		}
-+	} else {
++	if (soctherm_keep_running(ts))
++		err = soctherm_qualify_retained(dev, "after");
++	else
  		err = soctherm_restore(dev);
- 		if (err)
- 			return err;
- 	}
+-		if (err)
+-			return err;
+-	}
++	if (err)
++		return err;
  
-@@ -3280,11 +3299,12 @@ static int __maybe_unused soctherm_resume(struct device *dev)
+@@ -3280,11 +3307,12 @@ static int __maybe_unused soctherm_resume(struct device *dev)
  /* CPUFreq switches to PLLP in suspend and back to DFLL in resume. */
  static bool soctherm_late_pm(struct device *dev)
  {

@@ -11,6 +11,11 @@ Without bounds step_wise counts from the state the other zone has set
 and holds it after that zone lets go. Give the diode fixed limits:
 1326 MHz from 83 C and 306 MHz from 90 C.
 
+From 90 C also hold the GPU at 324 MHz. The SoCTHERM zones stop if the
+controller cannot be restored after LP0, and nothing else slows the GPU
+down then. With only the GPU loaded the diode reads 2 to 4 C above it,
+so the GPU zone acts first as long as it works.
+
 Reference: https://github.com/arttttt/SmokeR24.1-kernel/commit/eace63d04da12435a50c233d436e1dc3291e7427
 Link: https://github.com/arttttt/SmokeR24.1-kernel/blob/26efd3919ce/arch/arm/boot/dts/tegra124-platforms/tegra124-mocha-Tboard-Tdiode.dtsi
 
@@ -97,7 +102,7 @@ Link: https://github.com/arttttt/SmokeR24.1-kernel/blob/26efd3919ce/arch/arm/boo
  				cpu-crit {
  					/* shut down at 95C */
  					temperature = <95000>;
-@@ -2855,10 +2890,14 @@
+@@ -2855,10 +2890,16 @@
  			cooling-maps {
  				map-cpu {
  					trip = <&cpu_alert_trip>;
@@ -109,10 +114,12 @@ Link: https://github.com/arttttt/SmokeR24.1-kernel/blob/26efd3919ce/arch/arm/boo
 +							 <&cpu2 8 8>, <&cpu3 8 8>;
 +				};
 +
-+				map-cpu-high {
++				/* Also the backup for the GPU if SoCTHERM fails */
++				map-high {
 +					trip = <&cpu_diode_high>;
 +					cooling-device = <&cpu0 18 18>, <&cpu1 18 18>,
-+							 <&cpu2 18 18>, <&cpu3 18 18>;
++							 <&cpu2 18 18>, <&cpu3 18 18>,
++							 <&gpu 10 10>;
  				};
  			};
  		};
