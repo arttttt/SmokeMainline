@@ -91,6 +91,8 @@ patches/gpu-latency/0001-memory-tegra124-gpu-latency.patch
 
 patches/pllc-lock/0001-clk-tegra124-pllc-lock.patch
 
+patches/super-clk-div2/0001-clk-tegra-super-pllx-div2.patch
+
 patches/emc-rate-switch/0001-clk-tegra124-emc-retry.patch
 patches/emc-rate-switch/0002-memory-tegra124-emc-opp.patch
 

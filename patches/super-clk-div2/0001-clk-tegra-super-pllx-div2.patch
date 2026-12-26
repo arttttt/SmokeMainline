@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Sat, 26 Dec 2026 12:00:00 +0200
+Subject: [PATCH] clk: tegra: super: Select PLLX or PLLX/2 as requested
+
+CCLKLP can run from PLLX or from PLLX/2. Both use the same mux input, and the
+DIV2_BYPASS bit selects one of them. clk_super_set_parent() inverts this bit
+instead of setting it for the requested parent. The result then depends on the
+previous state of the bit: with the reset value a request for PLLX/2 selects
+PLLX, so the LP CPU would get twice the expected rate.
+
+Change the bit only if it does not match the request. The bit must not change
+while the clock runs from PLLX, so still refuse to switch directly between the
+two. Restoring the parent that is already selected is no longer an error.
+
+No driver selects these parents today. The problem was found by reading the
+code and checked with the two functions built against a register in memory.
+
+Fixes: 8f8f484bf355 ("clk: tegra: add Tegra specific clocks")
+Assisted-by: LLM
+---
+ drivers/clk/tegra/clk-super.c | 27 +++++++++++++++------------
+ 1 file changed, 15 insertions(+), 12 deletions(-)
+
+diff --git a/drivers/clk/tegra/clk-super.c b/drivers/clk/tegra/clk-super.c
+--- a/drivers/clk/tegra/clk-super.c
++++ b/drivers/clk/tegra/clk-super.c
+@@ -63,7 +63,7 @@
+ static int clk_super_set_parent(struct clk_hw *hw, u8 index)
+ {
+ 	struct tegra_clk_super_mux *mux = to_clk_super_mux(hw);
+-	u32 val, state;
++	u32 val, state, bypass;
+ 	int err = 0;
+ 	u8 parent_index, shift;
+ 	unsigned long flags = 0;
+@@ -86,19 +86,22 @@
+ 	 */
+ 	if ((mux->flags & TEGRA_DIVIDER_2) && ((index == mux->div2_index) ||
+ 					       (index == mux->pllx_index))) {
+-		parent_index = clk_super_get_parent(hw);
+-		if ((parent_index == mux->div2_index) ||
+-		    (parent_index == mux->pllx_index)) {
+-			err = -EINVAL;
+-			goto out;
+-		}
++		bypass = (index == mux->pllx_index) ? SUPER_LP_DIV2_BYPASS : 0;
+ 
+-		val ^= SUPER_LP_DIV2_BYPASS;
+-		writel_relaxed(val, mux->reg);
+-		udelay(2);
++		if ((val & SUPER_LP_DIV2_BYPASS) != bypass) {
++			parent_index = clk_super_get_parent(hw);
++			if ((parent_index == mux->div2_index) ||
++			    (parent_index == mux->pllx_index)) {
++				err = -EINVAL;
++				goto out;
++			}
+ 
+-		if (index == mux->div2_index)
+-			index = mux->pllx_index;
++			val ^= SUPER_LP_DIV2_BYPASS;
++			writel_relaxed(val, mux->reg);
++			udelay(2);
++		}
++
++		index = mux->pllx_index;
+ 	}
+ 
+ 	/* enable PLLP branches to CPU before selecting PLLP source */
