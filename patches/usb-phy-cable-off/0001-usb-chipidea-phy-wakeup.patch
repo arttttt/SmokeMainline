@@ -1,0 +1,48 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] usb: chipidea: Do not ask the PHY for wakeup if it is not needed
+
+Runtime suspend always enables wakeup in the PHY. The Tegra PHY then keeps
+its bias, OTG and transceiver circuits powered to detect the cable.
+
+Boards that detect both VBUS and ID outside of the PHY, by extcon or by a
+role switch, do not need that in the device role. The extcon notifier
+resumes the controller there. Let the PHY power down completely, as it does
+in system sleep. A host still needs the PHY to see its devices.
+
+Only the Tegra PHY driver implements this wakeup.
+
+--- a/drivers/usb/chipidea/core.c
++++ b/drivers/usb/chipidea/core.c
+@@ -1445,7 +1445,23 @@
+ 	return ret;
+ }
+ #endif /* CONFIG_PM_SLEEP */
++
++/*
++ * A host needs the PHY to notice that a device is attached or wants attention.
++ * In the device role the PHY only notices the cable, so it can be powered down
++ * if something else detects the cable.
++ */
++static bool ci_needs_phy_wakeup(struct ci_hdrc *ci)
++{
++	struct ci_hdrc_platform_data *pdata = ci->platdata;
++
++	if (ci->role == CI_ROLE_HOST || ci_otg_is_fsm_mode(ci))
++		return true;
+ 
++	return !ci->role_switch && (IS_ERR_OR_NULL(pdata->vbus_extcon.edev) ||
++				    IS_ERR_OR_NULL(pdata->id_extcon.edev));
++}
++
+ static int ci_runtime_suspend(struct device *dev)
+ {
+ 	struct ci_hdrc *ci = dev_get_drvdata(dev);
+@@ -1460,7 +1476,7 @@
+ 	if (ci_otg_is_fsm_mode(ci))
+ 		ci_otg_fsm_suspend_for_srp(ci);
+ 
+-	usb_phy_set_wakeup(ci->usb_phy, true);
++	usb_phy_set_wakeup(ci->usb_phy, ci_needs_phy_wakeup(ci));
+ 	ci_controller_suspend(ci);
+ 
+ 	return 0;

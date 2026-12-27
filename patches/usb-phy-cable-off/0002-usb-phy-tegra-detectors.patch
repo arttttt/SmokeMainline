@@ -1,0 +1,28 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] usb: phy: tegra: Turn off the wake detectors that are not needed
+
+The PMC has an ID and a VBUS detector for each UTMI port. The driver only
+touches the detectors that it is going to use, so a detector that an earlier
+kernel has enabled stays on across kexec. Turn both off first.
+
+--- a/drivers/usb/phy/phy-tegra-usb.c
++++ b/drivers/usb/phy/phy-tegra-usb.c
+@@ -1195,6 +1195,7 @@
+ 
+ static int tegra_usb_phy_configure_pmc(struct tegra_usb_phy *phy)
+ {
++	unsigned int all = (VBUS_WAKEUP_PD_P0 | ID_PD_P0) << phy->instance * 4;
+ 	int err, val = 0;
+ 
+ 	/* older device-trees don't have PMC regmap */
+@@ -1217,8 +1218,8 @@
+ 	if (phy->mode == USB_DR_MODE_OTG)
+ 		val |= ID_PD_P0 << phy->instance * 4;
+ 
+-	/* disable detectors to reset them */
+-	err = regmap_set_bits(phy->pmc_regmap, PMC_USB_AO, val);
++	/* disable detectors to reset them, those that are not needed stay off */
++	err = regmap_set_bits(phy->pmc_regmap, PMC_USB_AO, all);
+ 	if (err) {
+ 		dev_err(phy->u_phy.dev, "Failed to disable PMC AO: %d\n", err);
+ 		return err;

@@ -1,0 +1,20 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] ARM: tegra: mocha: Do not use the ID detector of the USB PHY
+
+The ID pin of USB1 is not connected on the Mi Pad. The PMIC detects the
+adapter and reports it to the controller by extcon. In the PHY node the OTG
+mode only enables the ID detector in the PMC, so use the peripheral mode
+there. The controller still selects the role.
+
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -3614,7 +3614,8 @@
+ 	usb-phy@7d000000 {
+ 		nvidia,enable-charger-detection;
+ 		status = "okay";
+-		dr_mode = "otg";
++		/* The ID pin is not connected, the PMIC detects the adapter. */
++		dr_mode = "peripheral";
+ 		nvidia,xcvr-lsfslew = <2>;
+ 		nvidia,xcvr-lsrslew = <2>;
+ 		vbus-supply = <&avdd_usb>;

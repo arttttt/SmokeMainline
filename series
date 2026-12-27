@@ -346,3 +346,9 @@ patches/vic-power-domain/0001-arm-dts-tegra124-vic-power-domain.patch
 patches/vdec-power-domain/0001-soc-tegra-pmc-vdec-lp0.patch
 
 patches/vdec-power-domain/0002-arm-dts-tegra124-mocha-vdec.patch
+
+patches/usb-phy-cable-off/0001-usb-chipidea-phy-wakeup.patch
+
+patches/usb-phy-cable-off/0002-usb-phy-tegra-detectors.patch
+
+patches/usb-phy-cable-off/0003-arm-tegra-mocha-usb-id-detector.patch
