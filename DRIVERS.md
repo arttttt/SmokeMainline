@@ -33,7 +33,7 @@ These results cover the [development branch](series) on the Xiaomi Mi Pad
 | --- | --- | --- |
 | Display and backlight | ✅ Working | The Sharp panel displays 1536 × 2048 at 60 Hz across both halves. Brightness is adjustable. |
 | 3D graphics · GK20A | ✅ Working | Nouveau and [SmokeMesa](https://github.com/arttttt/SmokeMesa) accelerate GNOME on Wayland and OpenGL ES apps. The GPU supply turns off after one second without work and stays off in every sleep mode. Sleep is canceled if the GPU is still busy after three seconds. |
-| Touch · Atmel mXT1664T | ✅ Working | Gestures work on the `no_dummy` variant (firmware `1.0.AA`, user ID `0x00`). |
+| Touch · Atmel mXT1664T | ✅ Working | Gestures work on the `no_dummy` variant (firmware `1.0.AA`, user ID `0x00`). The controller sleeps while the screen is off. |
 | Video compositor · VIC | ⚪ Unverified | The driver loads. Hardware frame processing remains untested. |
 | Touch · other Atmel variants | ⚪ Unverified | The mXT1664T `with_dummy` and mXT1066T still need tests on matching tablets. |
 | Video decoding and encoding | ❌ Unsupported | Hardware video codecs are unavailable. |
@@ -48,7 +48,7 @@ These results cover the [development branch](series) on the Xiaomi Mi Pad
 | Temperature and cooling | ✅ Working | Temperature readings are available. CPU and GPU clocks respond to thermal limits. Hardware slows both down if they still get too hot. |
 | Internal storage · eMMC | ✅ Working | Reads and writes work. File contents matched after repeated sleep cycles. |
 | Voltage scaling | 🟡 Partial | The CPU and GPU supplies follow their clocks. The SoC supply, which also feeds the memory controller, stays at its boot voltage. |
-| microSD | ⚪ Unverified | The controller is detected. Card access and hotplug remain untested. |
+| microSD | ⚪ Unverified | The controller is detected, and an empty slot has no power. Card access and hotplug remain untested. |
 
 ### Power and sleep
 
@@ -95,12 +95,19 @@ one tablet. Each row projects short samples to one hour at the same rate.
 | --- | --- | ---: | ---: |
 | Deep sleep (LP0) | 17 mA average during sleep | ≈17 mAh | 0.4% |
 | Suspend to idle (`s2idle`) | 6 mAh in 120.35 s | ≈180 mAh | 3.7% |
+| Awake, screen and radios off | 83 mA median over 30 s | ≈83 mAh | 1.7% |
 | GNOME idle, screen on | 514 mA average over 60 s | ≈514 mAh | 10.7% |
 
 **Conditions.** LP0 was measured on 24 December 2026 with
 `7.3.9-smoke-dcdaebbfdd9b`, a battery at about 80% and 32 °C, and Wi-Fi on.
 The charger input was suspended (`f_en_hiz`), so the battery fed the tablet.
 The previous build, which kept the GPU supply on in sleep, drew 20 mA.
+
+The row with the screen and radios off was measured on 27 December 2026 with
+`7.3.11-smoke-0fcc28ec0fb0` and a battery at 69%. GNOME, Wi-Fi and Bluetooth were
+stopped, the charger input was suspended and the USB role was `none`, which
+powers the controller down as without a cable. With a computer connected the
+same state draws 110 mA.
 
 For the other rows, the [test build](https://github.com/arttttt/SmokeMainline/commit/897e9190ac8a5c4081d5c58a4f8bb19dd8019f37)
 ran `7.3.9-smoke-4e7bb538485f` from eMMC with UART logging enabled.
