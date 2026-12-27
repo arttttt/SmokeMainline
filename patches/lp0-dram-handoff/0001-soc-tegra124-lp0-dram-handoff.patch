@@ -11,8 +11,11 @@ field comparisons before every entry and never change firmware locks.
 
 Require armed wake banks, the pad latch and separate power requests.
 Set the vector before its valid bit. Arm LP0 last and unwind state
-even on a direct return. Do not change the validated TLK sleep mode when
-the legacy DT vector is absent. TLK uses a separate WB0 handoff.
+even on a direct return. If the unwind of an aborted entry fails, refuse
+the next entry and retry the unwind there. Refuse a zero power-off count
+from the bootloader, because the TRM does not allow writing it back. Do
+not change the validated TLK sleep mode when the legacy DT vector is
+absent. TLK uses a separate WB0 handoff.
 
 Use the oscillator for the CPU power-off timer. The NVIDIA WB0 path starts
 CRAIL before Linux resumes and leaves the CPU power-good count intact, so
@@ -28,9 +31,9 @@ Link: https://chromium.googlesource.com/chromiumos/third_party/coreboot/+/99aaf8
 
 Assisted-by: LLM
 ---
- drivers/soc/tegra/pmc.c | 218 ++++++++++++++++++++++++++++++++++++++++++++++--
+ drivers/soc/tegra/pmc.c | 223 ++++++++++++++++++++++++++++++++++++++++++++++--
  include/soc/tegra/pmc.h |  10 +++
- 2 files changed, 220 insertions(+), 8 deletions(-)
+ 2 files changed, 225 insertions(+), 8 deletions(-)
 
 diff --git a/drivers/soc/tegra/pmc.c b/drivers/soc/tegra/pmc.c
 index 6b94f71e2b5c..4129162c3c05 100644
@@ -56,7 +59,7 @@ index 6b94f71e2b5c..4129162c3c05 100644
  
  	pmc->invert_irq = of_property_read_bool(np, "nvidia,invert-interrupt");
  
-@@ -3538,10 +3537,213 @@ int tegra124_pmc_pad_restore(enum tegra124_pad_client client)
+@@ -3538,10 +3537,218 @@ int tegra124_pmc_pad_restore(enum tegra124_pad_client client)
  }
  EXPORT_SYMBOL_GPL(tegra124_pmc_pad_restore);
  
@@ -204,7 +207,10 @@ index 6b94f71e2b5c..4129162c3c05 100644
 +	err |= tegra124_lp0_write(T124_PMC_SCRATCH1, tegra124_handoff.scratch1);
 +	err |= tegra124_lp0_write(PMC_CPUPWRGOOD_TIMER, old->good_time);
 +	err |= tegra124_lp0_write(PMC_CPUPWROFF_TIMER, old->off_time);
-+	tegra124_handoff.active = false;
++	/* Keep the saved words after an error, so that the next entry retries. */
++	if (!err)
++		tegra124_handoff.active = false;
++
 +	return err;
 +}
 +
@@ -246,7 +252,9 @@ index 6b94f71e2b5c..4129162c3c05 100644
 +	good = DIV_ROUND_UP_ULL(T124_WB0_PCLK_HZ * pmc->cpu_good_time,
 +				USEC_PER_SEC);
 +	off = DIV_ROUND_UP_ULL((u64)rate * pmc->cpu_off_time, USEC_PER_SEC);
-+	if (!good || !off || good > U32_MAX || off > U32_MAX)
++	/* The power-off count must never be zero, not even the restored one. */
++	if (!good || !off || good > U32_MAX || off > U32_MAX ||
++	    !tegra124_handoff.state.off_time)
 +		return -ERANGE;
 +
 +	tegra124_handoff.scratch1 = tegra_pmc_readl(pmc, T124_PMC_SCRATCH1);
