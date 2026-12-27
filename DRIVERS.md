@@ -71,7 +71,7 @@ These results cover the [development branch](series) on the Xiaomi Mi Pad
 | --- | --- | --- |
 | USB device mode | ✅ Working | The public image uses USB for charging only. The [development image](DEBIAN.md#connect-over-usb) also provides Ethernet and SSH. |
 | Wi-Fi · BCM4354 | 🟡 Partial | Scanning and data transfer work. Connecting can time out at startup. Wi-Fi can stay offline after wake. |
-| Bluetooth · BCM4354 | 🟡 Partial | The controller starts and BLE scans work. Pairing and reconnecting accessories still need testing. |
+| Bluetooth · BCM4354 | 🟡 Partial | The controller starts and BLE scans work. The chip has no power while Bluetooth is off. Pairing and reconnecting accessories still need testing. |
 | USB host · OTG | ⚪ Unverified | No test with a USB peripheral attached. |
 
 ### Audio, cameras and sensors
