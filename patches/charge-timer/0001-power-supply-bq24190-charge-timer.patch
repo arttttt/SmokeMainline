@@ -1,0 +1,42 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] power: supply: bq24190: Turn the safety timer off if the driver controls charging
+
+The fast charge safety timer keeps its default of 8 hours, or 16 hours
+while the input limits the charge. A large battery on a 500 mA USB port
+takes longer than that. The charge then stops until the cable is plugged in
+again.
+
+If the board has a fuel gauge, a CE GPIO and a temperature range for the
+battery, the driver switches charging on and off by itself. Turn the timer
+off in this case. This also turns off its 1 hour limit for a deeply
+discharged battery. The chip still ends a normal charge by voltage and
+current.
+
+Assisted-by: LLM
+---
+ drivers/power/supply/bq24190_charger.c | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/drivers/power/supply/bq24190_charger.c b/drivers/power/supply/bq24190_charger.c
+index db5c01353d1b51e5fa04cf0d34d763b3cade84cc..37c5c3f6b44b5eeb9df4a3f276600806996d355a 100644
+--- a/drivers/power/supply/bq24190_charger.c
++++ b/drivers/power/supply/bq24190_charger.c
+@@ -867,6 +867,18 @@ static int bq24190_set_config(struct bq24190_dev_info *bdi)
+ 			return ret;
+ 	}
+ 
++	/*
++	 * The driver itself decides when to charge. The safety timer would stop
++	 * a slow charge from a USB port until the cable is plugged in again.
++	 */
++	if (bdi->temp_guard) {
++		ret = bq24190_write_mask(bdi, BQ24190_REG_CTTC,
++					 BQ24190_REG_CTTC_EN_TIMER_MASK,
++					 BQ24190_REG_CTTC_EN_TIMER_SHIFT, 0);
++		if (ret < 0)
++			return ret;
++	}
++
+ 	/* Without a configured current, limit the one from the chip reset. */
+ 	if (bdi->temp_guard && !bdi->ichg) {
+ 		int ichg;
