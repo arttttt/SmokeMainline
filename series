@@ -362,3 +362,5 @@ patches/sd-slot-power/0002-arm-tegra-mocha-sd-slot-power.patch
 patches/dpaux-off/0001-drm-tegra-dpaux-unused.patch
 
 patches/dpaux-off/0002-arm-tegra-mocha-dpaux-off.patch
+
+patches/pwm-zero-duty/0001-pwm-tegra-zero-duty.patch

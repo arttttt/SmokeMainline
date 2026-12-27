@@ -1,0 +1,60 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] pwm: tegra: Stop the clock for a duty cycle of 0
+
+leds-pwm keeps its PWM enabled for an LED that is off, because not every PWM
+is known to stop at the inactive level. The controller then runs all the time
+for a constant low output. On a Tegra124 tablet that takes 0.7 mA from the
+battery.
+
+A channel of the Tegra PWM drives its pin low when it is disabled. The driver
+only supports the normal polarity, so this is the same output as a duty cycle
+of 0. Disable the channel and stop the clock in that case.
+
+--- a/drivers/pwm/pwm-tegra.c
++++ b/drivers/pwm/pwm-tegra.c
+@@ -140,6 +140,12 @@
+ 	writel(value, chip->regs + (pwm->hwpwm * 16) + offset);
+ }
+ 
++/* A disabled channel drives its pin low, which is a duty cycle of 0 as well. */
++static bool tegra_pwm_is_running(const struct pwm_state *state)
++{
++	return state->enabled && state->duty_cycle;
++}
++
+ static int tegra_pwm_config(struct pwm_chip *chip, struct pwm_device *pwm,
+ 			    int duty_ns, int period_ns)
+ {
+@@ -239,7 +245,7 @@
+ 	 * If the PWM channel is disabled, make sure to turn on the clock
+ 	 * before writing the register. Otherwise, keep it enabled.
+ 	 */
+-	if (!pwm_is_enabled(pwm)) {
++	if (!tegra_pwm_is_running(&pwm->state)) {
+ 		err = pm_runtime_resume_and_get(pwmchip_parent(chip));
+ 		if (err)
+ 			return err;
+@@ -252,7 +258,7 @@
+ 	/*
+ 	 * If the PWM is not enabled, turn the clock off again to save power.
+ 	 */
+-	if (!pwm_is_enabled(pwm))
++	if (!tegra_pwm_is_running(&pwm->state))
+ 		pm_runtime_put(pwmchip_parent(chip));
+ 
+ 	return 0;
+@@ -291,12 +297,12 @@
+ 			   const struct pwm_state *state)
+ {
+ 	int err;
+-	bool enabled = pwm->state.enabled;
++	bool enabled = tegra_pwm_is_running(&pwm->state);
+ 
+ 	if (state->polarity != PWM_POLARITY_NORMAL)
+ 		return -EINVAL;
+ 
+-	if (!state->enabled) {
++	if (!tegra_pwm_is_running(state)) {
+ 		if (enabled)
+ 			tegra_pwm_disable(chip, pwm);
+ 
