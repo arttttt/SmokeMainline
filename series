@@ -162,7 +162,8 @@ patches/sdio-resume/0001-mmc-tegra-sdio-context.patch
 
 patches/lp0-pad-isolation/0001-soc-tegra124-lp0-dpd.patch
 
-patches/lp0-car/0001-clk-tegra124-lp0-car.patch
+patches/lp0-car/0001-clk-tegra-pll-context.patch
+patches/lp0-car/0002-clk-tegra124-lp0-car.patch
 
 patches/lp0-dram-handoff/0001-soc-tegra124-lp0-dram-handoff.patch
 patches/lp0-dram-handoff/0002-memory-tegra124-lp0-boot-timing.patch
@@ -183,16 +184,9 @@ patches/uart-resume/0002-serial-tegra-console-fifo.patch
 patches/ahb-prefetch/0001-amba-tegra124-prefetch.patch
 patches/ahb-prefetch/0002-arm-dts-tegra124-ahb.patch
 
-patches/lp0-nor/0001-clk-tegra124-lp0-nor.patch
-
-patches/lp0-display-clocks/0001-clk-tegra124-lp0-display.patch
-
-patches/lp0-pllc/0001-clk-tegra124-lp0-pllc.patch
-
 patches/lp0-security-engine/0001-dt-bindings-tegra124-se.patch
 patches/lp0-security-engine/0002-soc-tegra124-se-lp0.patch
 patches/lp0-security-engine/0003-arm-dts-tegra124-se.patch
-patches/lp0-security-engine/0004-clk-tegra124-lp0-se.patch
 
 patches/lp0-emc-vote/0002-memory-tegra124-emc-confirm.patch
 

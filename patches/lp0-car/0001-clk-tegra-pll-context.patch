@@ -1,0 +1,183 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Sun, 27 Dec 2026 18:00:00 +0200
+Subject: [PATCH] clk: tegra: Save and restore PLLXC, PLLC2/3, PLLRE and PLLSS
+
+clk_restore_context() skips the PLLXC, PLLC2/3 and PLLRE types, so they
+stay at the reset dividers after the core power was off. The framework
+still has the old rate. A request for the same rate then programs
+nothing, and the PLL starts with the wrong dividers.
+
+The PLLSS type uses the generic handler, which sets the rate again.
+That fails for an idle PLL: registration programs the minimum VCO rate,
+which is not a rate that .set_rate() accepts.
+
+Save the registers of these PLLs and write them back while the PLL is
+off. Then enable the PLL if it has users. Leave a PLL alone if the
+firmware already started it. PLLE needs none of this, because its enable
+programs the dividers. PLLU is left to the SoC code.
+
+Assisted-by: LLM
+---
+ drivers/clk/tegra/clk-pll.c | 76 ++++++++++++++++++++++++++++++++++++++++++++-
+ drivers/clk/tegra/clk.h     | 19 ++++++++++++
+ 2 files changed, 94 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/clk/tegra/clk-pll.c b/drivers/clk/tegra/clk-pll.c
+index 2668c9c..693245e 100644
+--- a/drivers/clk/tegra/clk-pll.c
++++ b/drivers/clk/tegra/clk-pll.c
+@@ -2021,6 +2021,73 @@ struct clk *tegra_clk_register_pllu(const char *name, const char *parent_name,
+ 	defined(CONFIG_ARCH_TEGRA_124_SOC) || \
+ 	defined(CONFIG_ARCH_TEGRA_132_SOC) || \
+ 	defined(CONFIG_ARCH_TEGRA_210_SOC)
++/*
++ * The rate of an idle PLL may be one that .set_rate() refuses, such as the
++ * minimum programmed at registration. Keep the registers instead of the rate.
++ */
++static int tegra_clk_pll_save_regs(struct clk_hw *hw)
++{
++	struct tegra_clk_pll *pll = to_clk_pll(hw);
++	const struct tegra_clk_pll_params *params = pll->params;
++	unsigned int i;
++
++	pll->ctx.base = pll_readl_base(pll);
++	pll->ctx.misc = pll_readl_misc(pll);
++	if (params->iddq_reg)
++		pll->ctx.iddq = pll_readl(params->iddq_reg, pll);
++	if (params->dyn_ramp_reg)
++		pll->ctx.dyn_ramp = pll_readl(params->dyn_ramp_reg, pll);
++	for (i = 0; i < ARRAY_SIZE(params->ext_misc_reg); i++)
++		if (params->ext_misc_reg[i])
++			pll->ctx.ext_misc[i] = pll_readl(params->ext_misc_reg[i], pll);
++
++	return 0;
++}
++
++/* Leaves the PLL off. Returns false if it is running and must not be touched. */
++static bool tegra_clk_pll_restore_regs(struct tegra_clk_pll *pll)
++{
++	const struct tegra_clk_pll_params *params = pll->params;
++	unsigned int i;
++
++	if (clk_pll_is_enabled(&pll->hw))
++		return false;
++
++	pll_writel_misc(pll->ctx.misc, pll);
++	if (params->iddq_reg && params->iddq_reg != params->base_reg)
++		pll_writel(pll->ctx.iddq, params->iddq_reg, pll);
++	if (params->dyn_ramp_reg)
++		pll_writel(pll->ctx.dyn_ramp, params->dyn_ramp_reg, pll);
++	for (i = 0; i < ARRAY_SIZE(params->ext_misc_reg); i++)
++		if (params->ext_misc_reg[i])
++			pll_writel(pll->ctx.ext_misc[i], params->ext_misc_reg[i], pll);
++	pll_writel_base(pll->ctx.base & ~PLL_BASE_ENABLE, pll);
++
++	return true;
++}
++
++static void tegra_clk_pllxc_restore_context(struct clk_hw *hw)
++{
++	if (!tegra_clk_pll_restore_regs(to_clk_pll(hw)))
++		return;
++
++	if (__clk_get_enable_count(hw->clk))
++		clk_pll_enable(hw);
++	else
++		clk_pll_disable(hw);
++}
++
++static void tegra_clk_pllc_restore_context(struct clk_hw *hw)
++{
++	if (!tegra_clk_pll_restore_regs(to_clk_pll(hw)))
++		return;
++
++	/* Assert the reset again, clk_pllc_enable() releases it. */
++	clk_pllc_disable(hw);
++	if (__clk_get_enable_count(hw->clk))
++		clk_pllc_enable(hw);
++}
++
+ static const struct clk_ops tegra_clk_pllxc_ops = {
+ 	.is_enabled = clk_pll_is_enabled,
+ 	.enable = clk_pll_enable,
+@@ -2028,6 +2095,8 @@ static const struct clk_ops tegra_clk_pllxc_ops = {
+ 	.recalc_rate = clk_pll_recalc_rate,
+ 	.determine_rate = clk_pll_ramp_determine_rate,
+ 	.set_rate = clk_pllxc_set_rate,
++	.save_context = tegra_clk_pll_save_regs,
++	.restore_context = tegra_clk_pllxc_restore_context,
+ };
+ 
+ static const struct clk_ops tegra_clk_pllc_ops = {
+@@ -2037,6 +2106,8 @@ static const struct clk_ops tegra_clk_pllc_ops = {
+ 	.recalc_rate = clk_pll_recalc_rate,
+ 	.determine_rate = clk_pll_ramp_determine_rate,
+ 	.set_rate = clk_pllc_set_rate,
++	.save_context = tegra_clk_pll_save_regs,
++	.restore_context = tegra_clk_pllc_restore_context,
+ };
+ 
+ static const struct clk_ops tegra_clk_pllre_ops = {
+@@ -2046,6 +2117,8 @@ static const struct clk_ops tegra_clk_pllre_ops = {
+ 	.recalc_rate = clk_pllre_recalc_rate,
+ 	.determine_rate = clk_pllre_determine_rate,
+ 	.set_rate = clk_pllre_set_rate,
++	.save_context = tegra_clk_pll_save_regs,
++	.restore_context = tegra_clk_pllxc_restore_context,
+ };
+ 
+ static const struct clk_ops tegra_clk_plle_tegra114_ops = {
+@@ -2346,7 +2419,8 @@ static const struct clk_ops tegra_clk_pllss_ops = {
+ 	.recalc_rate = clk_pll_recalc_rate,
+ 	.determine_rate = clk_pll_ramp_determine_rate,
+ 	.set_rate = clk_pllxc_set_rate,
+-	.restore_context = tegra_clk_pll_restore_context,
++	.save_context = tegra_clk_pll_save_regs,
++	.restore_context = tegra_clk_pllxc_restore_context,
+ };
+ 
+ struct clk *tegra_clk_register_pllss(const char *name, const char *parent_name,
+diff --git a/drivers/clk/tegra/clk.h b/drivers/clk/tegra/clk.h
+index 88db576..ea183a4 100644
+--- a/drivers/clk/tegra/clk.h
++++ b/drivers/clk/tegra/clk.h
+@@ -367,6 +367,23 @@ struct tegra_clk_pll_params {
+ #define TEGRA_PLL_VCO_OUT BIT(13)
+ #define TEGRA_PLL_REQUIRE_LOCK BIT(14)
+ 
++/**
++ * struct tegra_clk_pll_context - PLL registers lost with the core power
++ *
++ * @base:	PLL base register
++ * @misc:	PLL misc register
++ * @iddq:	register with the power-down bit
++ * @dyn_ramp:	register with the dynamic ramp steps
++ * @ext_misc:	extra misc registers
++ */
++struct tegra_clk_pll_context {
++	u32	base;
++	u32	misc;
++	u32	iddq;
++	u32	dyn_ramp;
++	u32	ext_misc[MAX_PLL_MISC_REG_COUNT];
++};
++
+ /**
+  * struct tegra_clk_pll - Tegra PLL clock
+  *
+@@ -375,6 +392,7 @@ struct tegra_clk_pll_params {
+  * @pmc:	address of PMC, required to read override bits
+  * @lock:	register lock
+  * @params:	PLL parameters
++ * @ctx:	registers saved while the core power is off
+  */
+ struct tegra_clk_pll {
+ 	struct clk_hw	hw;
+@@ -382,6 +400,7 @@ struct tegra_clk_pll {
+ 	void __iomem	*pmc;
+ 	spinlock_t	*lock;
+ 	struct tegra_clk_pll_params	*params;
++	struct tegra_clk_pll_context	ctx;
+ };
+ 
+ #define to_clk_pll(_hw) container_of(_hw, struct tegra_clk_pll, hw)

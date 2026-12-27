@@ -135,7 +135,7 @@ index 6056c6f31434..b738cb547223 100644
  
  	/* ARM returns a positive value if the finisher returned zero. */
 diff --git a/drivers/clk/tegra/clk-tegra124.c b/drivers/clk/tegra/clk-tegra124.c
-index f744c899ee0c..0838aef711c6 100644
+index 81b8fda..43b5947 100644
 --- a/drivers/clk/tegra/clk-tegra124.c
 +++ b/drivers/clk/tegra/clk-tegra124.c
 @@ -3,6 +3,7 @@
@@ -144,11 +144,11 @@ index f744c899ee0c..0838aef711c6 100644
  
 +#include <linux/bitfield.h>
  #include <linux/io.h>
+ #include <linux/clk.h>
  #include <linux/clk-provider.h>
- #include <linux/clkdev.h>
-@@ -1405,6 +1406,29 @@ static bool tegra124_lp0_parent_valid(const struct tegra124_lp0_periph *p, u32 m
- 	}
- }
+@@ -1348,6 +1349,29 @@ static struct {
+ 	bool valid;
+ } lp0_car;
  
 +/*
 + * tegra30_switch_cpu_to_clk32k() selects CLK_M on a wake IRQ and

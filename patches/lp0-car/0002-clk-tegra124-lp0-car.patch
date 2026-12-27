@@ -1,40 +1,43 @@
-From 5f85d82e71587ac329b8567c16fa13bf455eb632 Mon Sep 17 00:00:00 2001
 From: arttttt <artem-bambalov@yandex.ru>
 Date: Thu, 17 Dec 2026 03:01:35 +0200
-Subject: [PATCH] clk: tegra124: Restore bus clocks and peripheral parents after WB0
+Subject: [PATCH] clk: tegra124: Restore the clock controller after LP0
 
-Keep the system on the oscillator during reconstruction of both PLLP
-divider pairs. Check the oscillator, the fixed PLLP and the supported
-muxes. Avoid changing the working memory parent and the CPU source.
+LP0 turns off the core power and the clock controller loses its state.
+The firmware brings back the oscillator, PLLP, PLLM and the memory clock.
 
-WB0 restores PLLP but leaves PLLP_OUT5, the GPU power clock, at its
-reset divider. Preserve the divider, override and gate bits in the
-upper half of PLLP_OUTC. Restore and verify them before resuming
-peripherals, even if the system clock policy needs no changes.
+Restore the rest like Tegra210 does: save the clock context and the
+enable and reset banks, then enable the peripheral clocks, restore PLLs,
+sources and dividers with clk_restore_context() and write the banks back.
+This also covers clocks which are off during suspend. The framework keeps
+their rate and parent, so a later request for the same value would leave
+the reset value in the register. PLLU is an exception: it is started again
+only if it was locked before suspend.
 
-Restore the DFLL inputs and clocks used by storage, USB, thermal,
-display, I2C and serial drivers using masked SET/CLR operations. Give
-the clock enables time to propagate before releasing resets. Reuse
-the PLLU sequence with the known oscillator frequency, without a clock
-name lookup while interrupts are disabled.
+The enable banks matter as well. The firmware leaves the NOR clock on.
+With it on, the CPU write queue to AHB was not empty and the board reset
+on repeated CPU starts after LP0.
 
-The caller must validate the memory context and translations first.
-The peripheral drivers still own their own power and reset sequences.
+The system bus and the PLLP outputs are in use at this point. Restore
+them first with the bus on the oscillator, and check the result. Start
+PLLU with the known oscillator frequency, because a clock lookup by name
+is not possible with interrupts disabled. Refuse to suspend unless the
+CPU runs from PLLP both in the register and in the framework, because the
+framework selects the CPU parent again.
 
-Reference: Tegra K1 TRM section 5.7.258
-Reference: SmokeR24.1 711a22f8ea5e, drivers/platform/tegra/tegra12_clocks.c
-Original-commit: SmokeR24.1 75299292f42e39cfc2289ed395685bd2eff23a00
+The caller must check the memory context and the translations first.
+
+Reference: Tegra K1 TRM sections 5.6.4 and 5.7.258
 
 Assisted-by: LLM
 ---
- drivers/clk/tegra/clk-pll.c      |  18 ++-
- drivers/clk/tegra/clk-tegra124.c | 279 +++++++++++++++++++++++++++++++++++++++
+ drivers/clk/tegra/clk-pll.c      |  18 ++--
+ drivers/clk/tegra/clk-tegra124.c | 192 +++++++++++++++++++++++++++++++++++++++
  drivers/clk/tegra/clk.h          |   1 +
  include/linux/clk/tegra.h        |   3 +
- 4 files changed, 294 insertions(+), 7 deletions(-)
+ 4 files changed, 207 insertions(+), 7 deletions(-)
 
 diff --git a/drivers/clk/tegra/clk-pll.c b/drivers/clk/tegra/clk-pll.c
-index 2668c9ca2692..28d40fbf270d 100644
+index 693245e..2c57dff 100644
 --- a/drivers/clk/tegra/clk-pll.c
 +++ b/drivers/clk/tegra/clk-pll.c
 @@ -1762,20 +1762,24 @@ static void clk_plle_tegra114_disable(struct clk_hw *hw)
@@ -70,10 +73,18 @@ index 2668c9ca2692..28d40fbf270d 100644
  	if (pll->lock)
  		spin_lock_irqsave(pll->lock, flags);
 diff --git a/drivers/clk/tegra/clk-tegra124.c b/drivers/clk/tegra/clk-tegra124.c
-index e84536915628..049d82785547 100644
+index e845369..81b8fda 100644
 --- a/drivers/clk/tegra/clk-tegra124.c
 +++ b/drivers/clk/tegra/clk-tegra124.c
-@@ -1302,6 +1302,285 @@ int tegra124_emc_clk_snapshot(struct tegra124_emc_clk_state *state)
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include <linux/io.h>
++#include <linux/clk.h>
+ #include <linux/clk-provider.h>
+ #include <linux/clkdev.h>
+ #include <linux/of.h>
+@@ -1302,6 +1303,197 @@ int tegra124_emc_clk_snapshot(struct tegra124_emc_clk_state *state)
  	return 0;
  }
  
@@ -100,83 +111,33 @@ index e84536915628..049d82785547 100644
 +#define T124_RUN_CLKM			BIT(29)
 +#define T124_RUN_PLLP_OUT2		(BIT(29) | (4 << 4))
 +
-+struct tegra124_lp0_periph {
-+	u16 offset;
-+	u8 id;
-+	u32 mask;
++/* Registers without a clock in the framework, or whose clocks do not restore them. */
++static const u16 tegra124_lp0_regs[] = {
++	0x044, 0x048,			/* CLK_MASK_ARM, MISC_CLK_ENB */
++	0x380, 0x384, 0x388,		/* CPU_SOFTRST_CTRL, CTRL1, CTRL2 */
++	0x49c,				/* AUDIO_DLY_CLK */
++	0x4a0, 0x4a4, 0x4a8,		/* AUDIO_SYNC_CLK_I2S0-2 */
++	0x4ac, 0x4b0, 0x4b4,		/* AUDIO_SYNC_CLK_I2S3-4, SPDIF */
++	0x55c,				/* SPARE_REG0 */
 +};
 +
-+#define T124_PERIPH_MASK			(GENMASK(31, 29) | GENMASK(7, 0))
-+#define T124_I2C_MASK			(GENMASK(31, 29) | GENMASK(15, 0))
-+#define T124_UART_MASK			(T124_I2C_MASK | BIT(24))
-+
-+/* Shared by the DFLL reference and SoC clock inputs. */
-+#define T124_DFLL_GATE			155
-+
-+static const struct tegra124_lp0_periph lp0_periphs[] = {
-+	{ 0x150, TEGRA124_CLK_SDMMC1, T124_PERIPH_MASK },
-+	{ 0x154, TEGRA124_CLK_SDMMC2, T124_PERIPH_MASK },
-+	{ 0x1bc, TEGRA124_CLK_SDMMC3, T124_PERIPH_MASK },
-+	{ 0x164, TEGRA124_CLK_SDMMC4, T124_PERIPH_MASK },
-+	{ 0x124, TEGRA124_CLK_I2C1, T124_I2C_MASK },
-+	{ 0x198, TEGRA124_CLK_I2C2, T124_I2C_MASK },
-+	{ 0x1b8, TEGRA124_CLK_I2C3, T124_I2C_MASK },
-+	{ 0x3c4, TEGRA124_CLK_I2C4, T124_I2C_MASK },
-+	{ 0x128, TEGRA124_CLK_I2C5, T124_I2C_MASK },
-+	{ 0x65c, TEGRA124_CLK_I2C6, T124_I2C_MASK },
-+	{ 0x178, TEGRA124_CLK_UARTA, T124_UART_MASK },
-+	{ 0x17c, 7, T124_UART_MASK }, /* UARTB and VFIR share the same gate */
-+	{ 0x1a0, TEGRA124_CLK_UARTC, T124_UART_MASK },
-+	{ 0x1c0, TEGRA124_CLK_UARTD, T124_UART_MASK },
-+	{ 0, TEGRA124_CLK_APBDMA },
-+	{ 0x62c, T124_DFLL_GATE, T124_PERIPH_MASK },
-+	{ 0x630, T124_DFLL_GATE, T124_PERIPH_MASK },
-+	{ 0x3e8, TEGRA124_CLK_ACTMON, T124_PERIPH_MASK },
-+	{ 0x1b4, TEGRA124_CLK_SBC4, T124_PERIPH_MASK },
-+	{ 0x110, TEGRA124_CLK_PWM, T124_PERIPH_MASK },
-+	{ 0x3fc, TEGRA124_CLK_I2CSLOW, T124_PERIPH_MASK },
-+	{ 0x644, TEGRA124_CLK_SOC_THERM, T124_PERIPH_MASK },
-+	{ 0x3b8, TEGRA124_CLK_TSENSOR, T124_PERIPH_MASK },
-+	{ 0x66c, TEGRA124_CLK_CLK72MHZ, T124_PERIPH_MASK },
-+	{ 0x620, TEGRA124_CLK_DSIALP, T124_PERIPH_MASK },
-+	{ 0x624, TEGRA124_CLK_DSIBLP, T124_PERIPH_MASK },
-+	{ 0, TEGRA124_CLK_MIPI_CAL },
-+	{ 0, TEGRA124_CLK_USBD },
-+	{ 0x180, TEGRA124_CLK_HOST1X, T124_I2C_MASK },
++/* Peripheral clocks which must run while their source is changed. */
++static const u32 tegra124_lp0_enb_mask[TEGRA124_CAR_BANK_COUNT] = {
++	0xfcd7dff1, 0xefddfff7, 0xfbfefbfa, 0xffc1fffb, 0x3f7fbfff, 0x00170979,
 +};
 +
 +static struct {
 +	u32 osc, pllp, outa, outb, out5, policy, divider, bus;
++	u32 regs[ARRAY_SIZE(tegra124_lp0_regs)];
 +	bool pllu;
-+	u32 source[ARRAY_SIZE(lp0_periphs)];
-+	u32 mask[TEGRA124_CAR_BANK_COUNT];
-+	u32 enable[TEGRA124_CAR_BANK_COUNT];
-+	u32 reset[TEGRA124_CAR_BANK_COUNT];
 +	bool valid;
 +} lp0_car;
-+
-+static bool tegra124_lp0_parent_valid(const struct tegra124_lp0_periph *p, u32 mux)
-+{
-+	switch (p->id) {
-+	case TEGRA124_CLK_HOST1X:
-+		return mux == 4; /* PLLP */
-+	case TEGRA124_CLK_SOC_THERM:
-+		return mux == 2; /* PLLP */
-+	case TEGRA124_CLK_PWM:
-+	case TEGRA124_CLK_TSENSOR:
-+	case TEGRA124_CLK_I2CSLOW:
-+	case TEGRA124_CLK_ACTMON:
-+		return mux == 0 || mux == 4 || mux == 6;
-+	default:
-+		return mux == 0 || mux == 6;
-+	}
-+}
 +
 +/* Called with all secondary CPUs and DMA clients stopped, before CSITE. */
 +int tegra124_car_save_context(void)
 +{
-+	const struct tegra_clk_periph_regs *bank;
 +	unsigned int i;
++	int err;
 +
 +	if (!clk_base)
 +		return -ENODEV;
@@ -203,30 +164,18 @@ index e84536915628..049d82785547 100644
 +	    (readl(clk_base + CCLKG_BURST_POLICY) & T124_CCLK_RUN_MASK) != T124_CCLK_PLLP)
 +		return -EOPNOTSUPP;
 +
-+	for (i = 0; i < ARRAY_SIZE(lp0_periphs); i++) {
-+		const struct tegra124_lp0_periph *p = &lp0_periphs[i];
-+		u32 val;
++	/* The framework selects its CPU parent again while the CPU runs from it. */
++	if (clk_hw_get_parent(__clk_get_hw(clks[TEGRA124_CLK_CCLK_G])) !=
++	    __clk_get_hw(clks[TEGRA124_CLK_PLL_P]))
++		return -EBUSY;
 +
-+		lp0_car.mask[p->id / 32] |= BIT(p->id % 32);
-+		if (!p->offset)
-+			continue;
++	err = clk_save_context();
++	if (err)
++		return err;
 +
-+		val = readl(clk_base + p->offset);
-+		/* These clients must be independent of PLLC/M reconstruction. */
-+		if (!tegra124_lp0_parent_valid(p, val >> 29))
-+			return -EOPNOTSUPP;
-+
-+		lp0_car.source[i] = val & p->mask;
-+	}
-+
-+	for (i = 0; i < ARRAY_SIZE(lp0_car.mask); i++) {
-+		if (!lp0_car.mask[i])
-+			continue;
-+
-+		bank = get_reg_bank(32 * i);
-+		lp0_car.enable[i] = readl(clk_base + bank->enb_reg) & lp0_car.mask[i];
-+		lp0_car.reset[i] = readl(clk_base + bank->rst_reg) & lp0_car.mask[i];
-+	}
++	for (i = 0; i < ARRAY_SIZE(tegra124_lp0_regs); i++)
++		lp0_car.regs[i] = readl(clk_base + tegra124_lp0_regs[i]);
++	tegra_clk_periph_suspend();
 +
 +	lp0_car.valid = true;
 +	return 0;
@@ -248,6 +197,13 @@ index e84536915628..049d82785547 100644
 +	return (readl(clk_base + offset) & mask) == value ? 0 : -EIO;
 +}
 +
++static int tegra124_restore_pllp_outputs(void)
++{
++	return tegra124_car_update(T124_PLLP_OUTA, T124_PLLP_PAIR_MASK, lp0_car.outa) ?:
++	       tegra124_car_update(T124_PLLP_OUTB, T124_PLLP_PAIR_MASK, lp0_car.outb) ?:
++	       tegra124_car_update(T124_PLLP_OUTC, T124_PLLP_OUT5_MASK, lp0_car.out5);
++}
++
 +static int tegra124_restore_bus(void)
 +{
 +	if ((readl(clk_base + T124_OSC_CTRL) & T124_OSC_MASK) != lp0_car.osc ||
@@ -263,44 +219,13 @@ index e84536915628..049d82785547 100644
 +
 +	/* Keep HCLK and PCLK on the oscillator until both dividers are safe. */
 +	if (tegra124_car_update(T124_SCLK_POLICY, T124_SCLK_POLICY_MASK, T124_RUN_CLKM) ||
-+	    tegra124_car_update(T124_PLLP_OUTA, T124_PLLP_PAIR_MASK, lp0_car.outa) ||
-+	    tegra124_car_update(T124_PLLP_OUTB, T124_PLLP_PAIR_MASK, lp0_car.outb) ||
++	    tegra124_restore_pllp_outputs() ||
 +	    tegra124_car_update(T124_SCLK_DIV, T124_SCLK_DIV_MASK, lp0_car.divider) ||
 +	    tegra124_car_update(T124_SYS_RATE, T124_BUS_MASK, lp0_car.bus))
 +		return -EIO;
 +
 +	fence_udelay(2, clk_base + T124_SYS_RATE);
 +	return tegra124_car_update(T124_SCLK_POLICY, T124_SCLK_POLICY_MASK, lp0_car.policy);
-+}
-+
-+static int tegra124_restore_bank(unsigned int i, bool prepare)
-+{
-+	const struct tegra_clk_periph_regs *bank = get_reg_bank(32 * i);
-+	u32 mask = lp0_car.mask[i];
-+	u32 reset = readl(clk_base + bank->rst_reg) & mask;
-+	u32 enable = readl(clk_base + bank->enb_reg) & mask;
-+	u32 release = reset & ~lp0_car.reset[i];
-+	u32 needed = lp0_car.enable[i] | release;
-+
-+	if (prepare) {
-+		if (lp0_car.reset[i] & ~reset)
-+			writel(lp0_car.reset[i] & ~reset, clk_base + bank->rst_set_reg);
-+		if (needed & ~enable)
-+			writel(needed & ~enable, clk_base + bank->enb_set_reg);
-+
-+		return (readl(clk_base + bank->enb_reg) & needed) == needed ? 0 : -EIO;
-+	}
-+
-+	if (release) {
-+		writel(release, clk_base + bank->rst_clr_reg);
-+		fence_udelay(2, clk_base + bank->rst_reg);
-+	}
-+	if ((readl(clk_base + bank->rst_reg) & mask) != lp0_car.reset[i])
-+		return -EIO;
-+	if (enable & ~lp0_car.enable[i])
-+		writel(enable & ~lp0_car.enable[i], clk_base + bank->enb_clr_reg);
-+
-+	return (readl(clk_base + bank->enb_reg) & mask) == lp0_car.enable[i] ? 0 : -EIO;
 +}
 +
 +/* Restore only after EMC, MC and translations have been checked. */
@@ -329,29 +254,27 @@ index e84536915628..049d82785547 100644
 +			return err;
 +	}
 +
-+	for (i = 0; i < ARRAY_SIZE(lp0_car.mask); i++) {
-+		if (lp0_car.mask[i] && tegra124_restore_bank(i, true))
-+			return -EIO;
-+	}
++	for (i = 0; i < ARRAY_SIZE(tegra124_lp0_regs); i++)
++		writel(lp0_car.regs[i], clk_base + tegra124_lp0_regs[i]);
 +
-+	for (i = 0; i < ARRAY_SIZE(lp0_periphs); i++) {
-+		const struct tegra124_lp0_periph *p = &lp0_periphs[i];
++	/* A clock must run while its source and divider change (TRM 5.6.4). */
++	for (i = 0; i < TEGRA124_CAR_BANK_COUNT; i++) {
++		void __iomem *enb = clk_base + get_reg_bank(32 * i)->enb_reg;
 +
-+		if (!p->offset)
-+			continue;
-+		err = tegra124_car_update(p->offset, p->mask, lp0_car.source[i]);
-+		if (err)
-+			return err;
++		writel(readl(enb) | tegra124_lp0_enb_mask[i], enb);
 +	}
++	fence_udelay(2, clk_base);
 +
-+	fence_udelay(5, clk_base + CLK_OUT_ENB_L);
-+	for (i = 0; i < ARRAY_SIZE(lp0_car.mask); i++) {
-+		if (!lp0_car.mask[i])
-+			continue;
-+		err = tegra124_restore_bank(i, false);
-+		if (err)
-+			return err;
-+	}
++	/* PLLP, PLLM, the CPU and the memory clock already run and stay as is. */
++	clk_restore_context();
++	fence_udelay(2, clk_base);
++
++	/* The framework turned off the PLLP outputs which it does not use. */
++	err = tegra124_restore_pllp_outputs();
++	if (err)
++		return err;
++
++	tegra_clk_periph_resume();
 +
 +	return 0;
 +}
@@ -360,10 +283,10 @@ index e84536915628..049d82785547 100644
  {
  	/* switch coresite to clk_m, save off original source */
 diff --git a/drivers/clk/tegra/clk.h b/drivers/clk/tegra/clk.h
-index 88db5760a53a..dda0546b6dfa 100644
+index ea183a4..58280fa 100644
 --- a/drivers/clk/tegra/clk.h
 +++ b/drivers/clk/tegra/clk.h
-@@ -483,6 +483,7 @@ struct clk *tegra_clk_register_pllu(const char *name, const char *parent_name,
+@@ -502,6 +502,7 @@ struct clk *tegra_clk_register_pllu(const char *name, const char *parent_name,
  				struct tegra_clk_pll_params *pll_params,
  				spinlock_t *lock);
  
@@ -372,7 +295,7 @@ index 88db5760a53a..dda0546b6dfa 100644
  				const char *parent_name,
  				void __iomem *clk_base, unsigned long flags,
 diff --git a/include/linux/clk/tegra.h b/include/linux/clk/tegra.h
-index 856df6bb6663..a27a41abe1ca 100644
+index 856df6b..a27a41a 100644
 --- a/include/linux/clk/tegra.h
 +++ b/include/linux/clk/tegra.h
 @@ -201,6 +201,9 @@ struct tegra124_emc_clk_state {

@@ -57,10 +57,10 @@ Assisted-by: LLM
  6 files changed, 453 insertions(+), 11 deletions(-)
 
 diff --git a/drivers/clk/tegra/clk-tegra124.c b/drivers/clk/tegra/clk-tegra124.c
-index 0838aef711c6..b94f06acac9a 100644
+index 43b5947..5132ce9 100644
 --- a/drivers/clk/tegra/clk-tegra124.c
 +++ b/drivers/clk/tegra/clk-tegra124.c
-@@ -1331,6 +1331,147 @@ int tegra124_emc_clk_snapshot(struct tegra124_emc_clk_state *state)
+@@ -1327,6 +1327,147 @@ int tegra124_emc_clk_snapshot(struct tegra124_emc_clk_state *state)
  #define T124_RUN_CLKM			BIT(29)
  #define T124_RUN_PLLP_OUT2		(BIT(29) | (4 << 4))
  
@@ -205,9 +205,9 @@ index 0838aef711c6..b94f06acac9a 100644
 +EXPORT_SYMBOL_GPL(tegra124_cpu_set_therm_control);
 +#endif
 +
- struct tegra124_lp0_periph {
- 	u16 offset;
- 	u8 id;
+ /* Registers without a clock in the framework, or whose clocks do not restore them. */
+ static const u16 tegra124_lp0_regs[] = {
+ 	0x044, 0x048,			/* CLK_MASK_ARM, MISC_CLK_ENB */
 diff --git a/drivers/cpufreq/tegra124-cpufreq.c b/drivers/cpufreq/tegra124-cpufreq.c
 index f8a76bbecef9..257c054681fb 100644
 --- a/drivers/cpufreq/tegra124-cpufreq.c
