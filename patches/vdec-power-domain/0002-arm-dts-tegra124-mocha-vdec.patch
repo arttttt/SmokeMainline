@@ -1,0 +1,25 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] ARM: dts: tegra124: Turn off the video decoder on Mi Pad
+
+No driver uses the video decoder on this board, but the bootloader leaves
+its partition on. Describe the domain, so that the PMC driver turns it off.
+With the display off this saves about 2 mA.
+
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -1688,6 +1688,15 @@
+ 				#power-domain-cells = <0>;
+ 			};
+ 
++			vdec {
++				clocks = <&tegra_car TEGRA124_CLK_VDE>,
++					 <&tegra_car TEGRA124_CLK_BSEV>;
++				resets = <&mc TEGRA124_MC_RESET_VDE>,
++					 <&tegra_car TEGRA124_CLK_VDE>,
++					 <&tegra_car TEGRA124_CLK_BSEV>;
++				#power-domain-cells = <0>;
++			};
++
+ 			mpe {
+ 				clocks = <&tegra_car TEGRA124_CLK_MSENC>;
+ 				resets = <&mc TEGRA124_MC_RESET_MSENC>,

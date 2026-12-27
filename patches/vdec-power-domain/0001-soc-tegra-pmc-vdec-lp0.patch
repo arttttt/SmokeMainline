@@ -1,0 +1,128 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] soc/tegra: pmc: Turn on the video decoder for LP0 on Tegra124
+
+The code that the boot ROM starts on the way out of LP0 writes to the
+bitstream engine of the video decoder. The PMC restores only the partitions
+that were on when LP0 was entered. NVIDIA R24.1 therefore turns the partition
+on before LP0 and off again afterwards, and names corrupted secure video
+playback as the symptom otherwise.
+
+Do the same if the device tree describes the domain. The generic power
+domain code cannot do it: it turns a domain on after the noirq phase of
+resume, and that is too late.
+
+Link: https://github.com/arttttt/SmokeR24.1-kernel/commit/4bd8e46f8aa
+
+--- a/drivers/soc/tegra/pmc.c
++++ b/drivers/soc/tegra/pmc.c
+@@ -426,6 +426,7 @@
+ 	bool supports_core_domain;
+ 	bool has_lp0_banks;
+ 	bool has_single_mmio_aperture;
++	bool needs_vdec_in_lp0;
+ };
+ 
+ /* Two 32-bit LP0 banks. IRQ callbacks only change the requested policy. */
+@@ -464,6 +465,8 @@
+  * @invert_irq: polarity of the PMU IRQ is inverted
+  * @powergates_available: Bitmap of available power gates
+  * @powergates_lock: mutex for power gate register access
++ * @vdec: video decoder domain if it has to be on during LP0
++ * @vdec_on_for_lp0: whether the domain was turned on only for LP0
+  * @pctl_dev: pin controller exposed by the PMC
+  * @domain: IRQ domain provided by the PMC
+  * @irq: chip implementation for the IRQ domain
+@@ -513,6 +516,9 @@
+ 
+ 	struct mutex powergates_lock;
+ 
++	struct tegra_powergate *vdec;
++	bool vdec_on_for_lp0;
++
+ 	struct pinctrl_dev *pctl_dev;
+ 
+ 	struct irq_domain *domain;
+@@ -1465,6 +1471,9 @@
+ 			np, err);
+ 		goto remove_genpd;
+ 	}
++
++	if (id == TEGRA_POWERGATE_VDEC && pmc->soc->needs_vdec_in_lp0)
++		pmc->vdec = pg;
+ 
+ 	dev_dbg(dev, "added PM domain %s\n", pg->genpd.name);
+ 
+@@ -4138,9 +4147,56 @@
+ };
+ 
+ #if defined(CONFIG_PM_SLEEP) && defined(CONFIG_ARM)
++/*
++ * The code that runs on the way out of LP0 writes to the bitstream engine of
++ * the video decoder before the kernel is back. The PMC restores the partitions
++ * that were on when LP0 was entered, so turn this one on for LP0.
++ *
++ * TODO: the partition has no consumer. One that is added must not let the
++ * domain go off in the noirq phase.
++ */
++static int tegra_pmc_vdec_enter_lp0(struct tegra_pmc *pmc)
++{
++	int err;
++
++	if (!pmc->vdec || pmc->suspend_mode != TEGRA_SUSPEND_LP0 ||
++	    pm_suspend_target_state != PM_SUSPEND_MEM ||
++	    tegra_powergate_is_powered(pmc, TEGRA_POWERGATE_VDEC))
++		return 0;
++
++	err = tegra_powergate_power_up(pmc->vdec, true);
++	if (err) {
++		dev_err(pmc->dev, "failed to turn on VDEC for LP0: %d\n", err);
++		return err;
++	}
++
++	pmc->vdec_on_for_lp0 = true;
++
++	return 0;
++}
++
++static void tegra_pmc_vdec_leave_lp0(struct tegra_pmc *pmc)
++{
++	int err;
++
++	if (!pmc->vdec_on_for_lp0)
++		return;
++
++	pmc->vdec_on_for_lp0 = false;
++
++	err = tegra_powergate_power_down(pmc->vdec);
++	if (err)
++		dev_err(pmc->dev, "failed to turn off VDEC after LP0: %d\n", err);
++}
++
+ static int tegra_pmc_suspend(struct device *dev)
+ {
+ 	struct tegra_pmc *pmc = dev_get_drvdata(dev);
++	int err;
++
++	err = tegra_pmc_vdec_enter_lp0(pmc);
++	if (err)
++		return err;
+ 
+ 	tegra_pmc_writel(pmc, virt_to_phys(tegra_resume), PMC_SCRATCH41);
+ 
+@@ -4153,6 +4209,8 @@
+ 
+ 	tegra_pmc_writel(pmc, 0x0, PMC_SCRATCH41);
+ 
++	tegra_pmc_vdec_leave_lp0(pmc);
++
+ 	return 0;
+ }
+ 
+@@ -4551,6 +4609,7 @@
+ 	.has_blink_output = true,
+ 	.has_usb_sleepwalk = true,
+ 	.has_single_mmio_aperture = true,
++	.needs_vdec_in_lp0 = true,
+ };
+ 
+ static const char * const tegra210_powergates[] = {
