@@ -9,6 +9,9 @@ completion wait, reject translated AHB routes and check SCRATCH43
 before CPU hotplug and again before committing the warm boot vector.
 Restore the previous scratch word on abort and return.
 
+Reset the entropy source before its clocks are gated. Otherwise it can
+stay active and cost 28 mA from the battery of a Mi Pad.
+
 Only run for suspend-to-RAM with LP0 selected. This implements the
 Tegra124 handoff without exposing a crypto service or changing the
 translation policy of any other PPCS client.
@@ -23,10 +26,10 @@ Assisted-by: LLM
  arch/arm/mach-tegra/pm.c        |  54 ++++-
  drivers/soc/tegra/Makefile      |   3 +
  drivers/soc/tegra/pmc.c         |  63 +++++
- drivers/soc/tegra/tegra124-se.c | 413 ++++++++++++++++++++++++++++++++
+ drivers/soc/tegra/tegra124-se.c | 431 ++++++++++++++++++++++++++++++++
  include/soc/tegra/pm.h          |   1 +
  include/soc/tegra/pmc.h         |   3 +
- 6 files changed, 536 insertions(+), 1 deletion(-)
+ 6 files changed, 554 insertions(+), 1 deletion(-)
  create mode 100644 drivers/soc/tegra/tegra124-se.c
 
 diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
@@ -226,14 +229,15 @@ index bf5275b..5166409 100644
  
 diff --git a/drivers/soc/tegra/tegra124-se.c b/drivers/soc/tegra/tegra124-se.c
 new file mode 100644
-index 0000000..a891f81
+index 0000000..ffecc1e
 --- /dev/null
 +++ b/drivers/soc/tegra/tegra124-se.c
-@@ -0,0 +1,413 @@
+@@ -0,0 +1,431 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* Tegra124 Security Engine context handoff to BootROM for LP0. */
 +#include <linux/bitops.h>
 +#include <linux/clk.h>
++#include <linux/delay.h>
 +#include <linux/dma-mapping.h>
 +#include <linux/io.h>
 +#include <linux/iopoll.h>
@@ -315,7 +319,8 @@ index 0000000..a891f81
 +	void __iomem *regs;
 +	struct clk *clk;
 +	struct clk *entropy;
-+	struct reset_control *resets;
++	struct reset_control *reset;
++	struct reset_control *entropy_reset;
 +	struct tegra_se_buffer *buf;
 +	dma_addr_t dma;
 +	phys_addr_t phys;
@@ -464,11 +469,15 @@ index 0000000..a891f81
 +	if (err)
 +		goto disable_se;
 +
-+	err = reset_control_deassert(se->resets);
++	err = reset_control_deassert(se->reset);
++	if (!err)
++		err = reset_control_deassert(se->entropy_reset);
 +	if (err) {
 +		clk_disable_unprepare(se->entropy);
 +		goto disable_se;
 +	}
++	/* Let the resets propagate before the first access. */
++	udelay(10);
 +
 +	writel(SE_RO_ENABLE | SE_RO_LOCK, se->regs + SE_RNG_SRC);
 +	return 0;
@@ -481,6 +490,14 @@ index 0000000..a891f81
 +static void tegra_se_disable(struct tegra_se *se)
 +{
 +	readl(se->regs + SE_INT_STATUS);
++	/*
++	 * If its clocks stop too early, the entropy source stays active and
++	 * draws about 100 mW. Put it in reset first. Leave the engine itself
++	 * alone, a reset may drop the settings of the secure firmware.
++	 */
++	if (reset_control_assert(se->entropy_reset))
++		dev_warn(se->dev, "failed to reset the entropy source\n");
++	udelay(10);
 +	clk_disable_unprepare(se->entropy);
 +	clk_disable_unprepare(se->clk);
 +}
@@ -592,9 +609,13 @@ index 0000000..a891f81
 +	se->entropy = devm_clk_get(dev, "entropy");
 +	if (IS_ERR(se->entropy))
 +		return dev_err_probe(dev, PTR_ERR(se->entropy), "missing entropy clock\n");
-+	se->resets = devm_reset_control_array_get_exclusive(dev);
-+	if (IS_ERR(se->resets))
-+		return dev_err_probe(dev, PTR_ERR(se->resets), "missing resets\n");
++	se->reset = devm_reset_control_get_exclusive(dev, "se");
++	if (IS_ERR(se->reset))
++		return dev_err_probe(dev, PTR_ERR(se->reset), "missing SE reset\n");
++	se->entropy_reset = devm_reset_control_get_exclusive(dev, "entropy");
++	if (IS_ERR(se->entropy_reset))
++		return dev_err_probe(dev, PTR_ERR(se->entropy_reset),
++				     "missing entropy reset\n");
 +
 +	err = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
 +	if (err)
