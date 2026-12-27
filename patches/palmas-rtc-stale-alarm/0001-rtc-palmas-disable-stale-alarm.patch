@@ -1,0 +1,42 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Sun, 27 Dec 2026 07:50:00 +0200
+Subject: [PATCH] rtc: palmas: Disable a stale alarm on probe
+
+On the Xiaomi Mi Pad (Tegra124, TPS65913) the bootloader enables the RTC
+alarm interrupt on each boot and does not change the alarm time. If an
+alarm was set and cancelled before a reboot, the interrupt enable bit is
+clear before the reboot and set after it. The RTC core reads this state
+when the device is registered and restores the cancelled alarm, which can
+then wake the system.
+
+The driver cannot tell such an alarm from a real one, so disable the
+alarm interrupt before the RTC is registered. An alarm that was set
+before a reboot has to be set again. An alarm that powers on the system
+should still work, because it fires before the driver starts.
+
+Fixes: 0101e53cbb1c ("rtc: palmas: Add RTC driver Palmas series PMIC")
+Assisted-by: LLM
+---
+ drivers/rtc/rtc-palmas.c |   10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/drivers/rtc/rtc-palmas.c b/drivers/rtc/rtc-palmas.c
+--- a/drivers/rtc/rtc-palmas.c
++++ b/drivers/rtc/rtc-palmas.c
+@@ -247,6 +247,16 @@ static int palmas_rtc_probe(struct platform_device *pdev)
+ 		return ret;
+ 	}
+ 
++	/*
++	 * Boot firmware can leave the alarm interrupt enabled even if no alarm
++	 * is set. The RTC core would take the old alarm time for a real alarm.
++	 */
++	ret = palmas_rtc_alarm_irq_enable(&pdev->dev, 0);
++	if (ret < 0) {
++		dev_err(&pdev->dev, "Disable RTC alarm failed, err = %d\n", ret);
++		return ret;
++	}
++
+ 	palmas_rtc->dev = &pdev->dev;
+ 	platform_set_drvdata(pdev, palmas_rtc);
+ 

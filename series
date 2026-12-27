@@ -312,3 +312,5 @@ patches/sdhci-runtime-pm/0001-mmc-sdhci-tegra-runtime-pm.patch
 patches/brcmfmac-host-runtime-pm/0001-brcmfmac-host-runtime-pm-oob.patch
 
 patches/gpio-wake-mask/0001-gpio-tegra-keep-masked-wake-irqs.patch
+
+patches/palmas-rtc-stale-alarm/0001-rtc-palmas-disable-stale-alarm.patch
