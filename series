@@ -314,3 +314,9 @@ patches/cpuidle-coupled-refcount/0001-cpuidle-coupled-free-on-last-reference.pat
 patches/watchdog-suspend/0001-watchdog-tegra-run-through-device-suspend.patch
 
 patches/charge-timer/0001-power-supply-bq24190-charge-timer.patch
+
+patches/io-rail-isolation/0001-dt-bindings-tegra-pmc-io-rails.patch
+
+patches/io-rail-isolation/0002-soc-tegra-pmc-io-rail-isolation.patch
+
+patches/io-rail-isolation/0003-arm-tegra-mocha-io-rails.patch

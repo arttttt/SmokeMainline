@@ -1,0 +1,55 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] dt-bindings: soc: tegra: pmc: Describe the I/O rail supplies
+
+I/O pads without power leave their inputs to the core floating. The PMC of
+Tegra124 has one isolation bit for each I/O rail against this. The bit has
+to change together with the supply of the rail, so describe these supplies.
+
+Assisted-by: LLM
+---
+ .../bindings/soc/tegra/nvidia,tegra20-pmc.yaml     | 25 ++++++++++++++++++++++
+ 1 file changed, 25 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/soc/tegra/nvidia,tegra20-pmc.yaml b/Documentation/devicetree/bindings/soc/tegra/nvidia,tegra20-pmc.yaml
+index f516960dbbefbac09c968dfb972a5f66c225290b..32883c738bc206607b20bee666045a05af25d386 100644
+--- a/Documentation/devicetree/bindings/soc/tegra/nvidia,tegra20-pmc.yaml
++++ b/Documentation/devicetree/bindings/soc/tegra/nvidia,tegra20-pmc.yaml
+@@ -140,6 +140,21 @@ properties:
+       - operating-points-v2
+       - '#power-domain-cells'
+ 
++  io-rails:
++    type: object
++    description: Supplies of the I/O pads which can be switched off. While a
++      supply is off, the PMC isolates the inputs of its pads from the core.
++    additionalProperties: false
++    properties:
++      compatible:
++        const: nvidia,tegra124-pmc-io-rails
++
++      mipi-supply:
++        description: Supply of the MIPI DSI and CSI pads.
++
++    required:
++      - compatible
++
+   i2c-thermtrip:
+     type: object
+     description: On Tegra30, Tegra114 and Tegra124 if i2c-thermtrip subnode
+@@ -323,6 +338,16 @@ required:
+   - '#clock-cells'
+ 
+ allOf:
++  - if:
++      not:
++        properties:
++          compatible:
++            contains:
++              const: nvidia,tegra124-pmc
++    then:
++      properties:
++        io-rails: false
++
+   - if:
+       properties:
+         compatible:

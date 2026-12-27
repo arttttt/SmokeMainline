@@ -1,0 +1,183 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] soc: tegra: pmc: Isolate the MIPI pads of Tegra124 while they are off
+
+The DSI driver switches the supply of the MIPI pads off with the screen and
+before LP0. The pads then leave their inputs to the core floating.
+
+The TRM (9.2.18, APBDEV_PMC_NO_IOPOWER) asks to set the bit of an I/O rail
+before the rail goes off, and to clear it only when the rail is stable
+again. Follow the regulator to do so. The rail has several users (DSI, VI),
+so this cannot be left to one of them.
+
+A rail that no driver ever enables is switched off late in boot without an
+event. Its pads are not isolated then, as before.
+
+Assisted-by: LLM
+---
+ drivers/soc/tegra/pmc.c | 132 ++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 132 insertions(+)
+
+diff --git a/drivers/soc/tegra/pmc.c b/drivers/soc/tegra/pmc.c
+index cb4c0709ab2b5fe7567cc12b999093a6abd2599f..c447387916836946ada079e0a4f49666b531e6be 100644
+--- a/drivers/soc/tegra/pmc.c
++++ b/drivers/soc/tegra/pmc.c
+@@ -44,6 +44,7 @@
+ #include <linux/power_supply.h>
+ #include <linux/reboot.h>
+ #include <linux/regmap.h>
++#include <linux/regulator/consumer.h>
+ #include <linux/reset.h>
+ #include <linux/seq_file.h>
+ #include <linux/slab.h>
+@@ -98,6 +99,7 @@
+ #define PMC_BLINK_TIMER			0x40
+ #define PMC_IMPL_E_33V_PWR		0x40
+ 
++#define PMC_NO_IOPOWER			0x44
+ #define PMC_PWR_DET			0x48
+ 
+ #define PMC_SCRATCH0_MODE_RECOVERY	BIT(31)
+@@ -3374,6 +3376,10 @@ static int tegra_pmc_probe(struct platform_device *pdev)
+ 	if (pmc->soc->num_powergates)
+ 		debugfs_create_file("powergate", 0444, NULL, pmc, &powergate_fops);
+ 
++	/* The I/O supplies come from a PMIC, which probes later than the PMC. */
++	if (devm_of_platform_populate(&pdev->dev))
++		dev_warn(&pdev->dev, "failed to create child devices\n");
++
+ 	return 0;
+ 
+ cleanup_powergates:
+@@ -5721,6 +5727,132 @@ static struct platform_driver tegra_pmc_driver = {
+ };
+ builtin_platform_driver(tegra_pmc_driver);
+ 
++/*
++ * Pads without power leave their inputs to the core floating. A bit in
++ * PMC_NO_IOPOWER isolates the inputs of one I/O rail. It must be set before
++ * the rail goes off and may be cleared only when the rail is stable.
++ */
++struct tegra_io_rail_soc {
++	const char *supply;
++	unsigned int bit;
++};
++
++struct tegra_io_rail {
++	struct notifier_block nb;
++	struct tegra_io_rails *rails;
++	u32 mask;
++};
++
++struct tegra_io_rails {
++	struct tegra_pmc *pmc;
++	spinlock_t lock; /* PMC_NO_IOPOWER */
++	struct tegra_io_rail rail[];
++};
++
++static const struct tegra_io_rail_soc tegra124_io_rails[] = {
++	{ .supply = "mipi", .bit = 9 },
++	{ }
++};
++
++static void tegra_io_rail_isolate(struct tegra_io_rail *rail, bool isolate)
++{
++	struct tegra_io_rails *rails = rail->rails;
++	u32 value;
++
++	guard(spinlock_irqsave)(&rails->lock);
++
++	value = tegra_pmc_readl(rails->pmc, PMC_NO_IOPOWER);
++	if (isolate)
++		value |= rail->mask;
++	else
++		value &= ~rail->mask;
++	tegra_pmc_writel(rails->pmc, value, PMC_NO_IOPOWER);
++	/* The write must land before the rail or its user goes on. */
++	tegra_pmc_readl(rails->pmc, PMC_NO_IOPOWER);
++}
++
++static int tegra_io_rail_notify(struct notifier_block *nb, unsigned long event,
++				void *data)
++{
++	struct tegra_io_rail *rail = container_of(nb, struct tegra_io_rail, nb);
++
++	if (event & REGULATOR_EVENT_PRE_DISABLE)
++		tegra_io_rail_isolate(rail, true);
++	else if (event & (REGULATOR_EVENT_ENABLE | REGULATOR_EVENT_ABORT_DISABLE))
++		tegra_io_rail_isolate(rail, false);
++
++	return NOTIFY_OK;
++}
++
++static int tegra_io_rails_probe(struct platform_device *pdev)
++{
++	const struct tegra_io_rail_soc *soc = device_get_match_data(&pdev->dev);
++	struct tegra_io_rails *rails;
++	unsigned int i, num = 0;
++	int err;
++
++	while (soc[num].supply)
++		num++;
++
++	rails = devm_kzalloc(&pdev->dev, struct_size(rails, rail, num), GFP_KERNEL);
++	if (!rails)
++		return -ENOMEM;
++
++	rails->pmc = dev_get_drvdata(pdev->dev.parent);
++	spin_lock_init(&rails->lock);
++
++	for (i = 0; i < num; i++) {
++		struct tegra_io_rail *rail = &rails->rail[i];
++		struct regulator *supply;
++
++		supply = devm_regulator_get_optional(&pdev->dev, soc[i].supply);
++		if (IS_ERR(supply)) {
++			if (PTR_ERR(supply) == -ENODEV)
++				continue;
++			return dev_err_probe(&pdev->dev, PTR_ERR(supply),
++					     "failed to get %s supply\n",
++					     soc[i].supply);
++		}
++
++		rail->rails = rails;
++		rail->mask = BIT(soc[i].bit);
++		rail->nb.notifier_call = tegra_io_rail_notify;
++
++		err = devm_regulator_register_notifier(supply, &rail->nb);
++		if (err)
++			return dev_err_probe(&pdev->dev, err,
++					     "failed to watch %s supply\n",
++					     soc[i].supply);
++
++		/*
++		 * The notifier does not report the current state, and a kernel
++		 * before kexec may have left the bit set. Look at the rail again
++		 * after the first write, because it may have come up meanwhile.
++		 */
++		if (!regulator_is_enabled(supply))
++			tegra_io_rail_isolate(rail, true);
++		if (regulator_is_enabled(supply))
++			tegra_io_rail_isolate(rail, false);
++	}
++
++	return 0;
++}
++
++static const struct of_device_id tegra_io_rails_match[] = {
++	{ .compatible = "nvidia,tegra124-pmc-io-rails", .data = tegra124_io_rails },
++	{ }
++};
++
++static struct platform_driver tegra_io_rails_driver = {
++	.driver = {
++		.name = "tegra-pmc-io-rails",
++		.suppress_bind_attrs = true,
++		.of_match_table = tegra_io_rails_match,
++	},
++	.probe = tegra_io_rails_probe,
++};
++builtin_platform_driver(tegra_io_rails_driver);
++
+ #if defined(CONFIG_ARM)
+ /**
+  * tegra_get_cpu_powergate_id() - convert from CPU ID to partition ID

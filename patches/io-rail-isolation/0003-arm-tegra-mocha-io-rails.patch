@@ -1,0 +1,26 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] ARM: tegra: mocha: Describe the supply of the MIPI pads
+
+Let the PMC isolate the DSI and CSI pads while avdd_dsi_csi is off.
+
+Assisted-by: LLM
+---
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index 00632663b8950c6e713efb5593f2050393e8160b..0f174feadc0dae47cba41234648f7c557d0b1c2f 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -1631,6 +1631,11 @@
+ 		nvidia,sys-clock-req-active-high;
+ 		core-supply = <&vdd_core>;
+ 
++		io-rails {
++			compatible = "nvidia,tegra124-pmc-io-rails";
++			mipi-supply = <&avdd_dsi_csi>;
++		};
++
+ 		/* Clear DEV_ON bit in DEV_CTRL register of TPS65913 PMIC */
+ 		i2c-thermtrip {
+ 			nvidia,i2c-controller-id = <4>;
