@@ -1,0 +1,440 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] gpu: host1x: Suspend while no client is active
+
+The driver keeps host1x active from probe on, because some of its code
+touches the registers without a reference. The clock then runs even with the
+display off. On a Tegra124 tablet that takes about 2 mA from the battery.
+
+Clients are child devices, so host1x is active while any of them is. The
+security engine driver of Tegra234 does not use runtime PM, though, so hold a
+reference for each submitted job as well. What is left are the paths that do
+not belong to a client:
+
+- Reading a syncpoint. Nothing increments it while host1x is suspended, so
+  use the cached value then. This works in atomic context too.
+- Incrementing a syncpoint from the CPU. Resume host1x for it.
+- Fences. A fence can be added, or be pending, while host1x is suspended.
+  Do not touch the registers then, and program the thresholds on resume.
+  A fence can also expire just before suspend, when its interrupt is not
+  handled any more. Signal it from the saved values.
+- The dump of the state in debugfs. Resume host1x for all of it.
+
+Wait for a running interrupt handler before the clock is disabled. Save the
+values of all allocated syncpoints, as the cached ones are now used by readers.
+
+Use a short autosuspend delay, so that host1x stays up between the probes of
+its clients and between two operations from user space.
+
+--- a/drivers/gpu/host1x/cdma.c
++++ b/drivers/gpu/host1x/cdma.c
+@@ -14,6 +14,7 @@
+ #include <linux/kernel.h>
+ #include <linux/kfifo.h>
+ #include <linux/overflow.h>
++#include <linux/pm_runtime.h>
+ #include <linux/slab.h>
+ #include <trace/events/host1x.h>
+ 
+@@ -308,6 +309,7 @@
+  */
+ static void update_cdma_locked(struct host1x_cdma *cdma)
+ {
++	struct host1x *host1x = cdma_to_host1x(cdma);
+ 	bool signal = false;
+ 	struct host1x_job *job, *n;
+ 
+@@ -347,6 +349,7 @@
+ 
+ 		list_del(&job->list);
+ 		host1x_job_put(job);
++		pm_runtime_put_autosuspend(host1x->dev);
+ 	}
+ 
+ 	if (cdma->event == CDMA_EVENT_SYNC_QUEUE_EMPTY &&
+--- a/drivers/gpu/host1x/channel.c
++++ b/drivers/gpu/host1x/channel.c
+@@ -7,6 +7,7 @@
+ 
+ #include <linux/slab.h>
+ #include <linux/module.h>
++#include <linux/pm_runtime.h>
+ 
+ #include "channel.h"
+ #include "dev.h"
+@@ -40,8 +41,21 @@
+ int host1x_job_submit(struct host1x_job *job)
+ {
+ 	struct host1x *host = dev_get_drvdata(job->channel->dev->parent);
++	int err;
+ 
+-	return host1x_hw_channel_submit(host, job);
++	/*
++	 * Not every client uses runtime PM, so keep host1x active until the job
++	 * leaves the sync queue.
++	 */
++	err = pm_runtime_resume_and_get(host->dev);
++	if (err < 0)
++		return err;
++
++	err = host1x_hw_channel_submit(host, job);
++	if (err)
++		pm_runtime_put_autosuspend(host->dev);
++
++	return err;
+ }
+ EXPORT_SYMBOL(host1x_job_submit);
+ 
+--- a/drivers/gpu/host1x/debug.c
++++ b/drivers/gpu/host1x/debug.c
+@@ -127,6 +127,9 @@
+ {
+ 	unsigned int i;
+ 
++	if (pm_runtime_resume_and_get(m->dev) < 0)
++		return;
++
+ 	host1x_hw_show_mlocks(m, o);
+ 	show_syncpts(m, o, true);
+ 	host1x_debug_output(o, "---- channels ----\n");
+@@ -139,6 +142,8 @@
+ 			host1x_channel_put(ch);
+ 		}
+ 	}
++
++	pm_runtime_put_autosuspend(m->dev);
+ }
+ 
+ static int host1x_debug_all_show(struct seq_file *s, void *unused)
+--- a/drivers/gpu/host1x/dev.c
++++ b/drivers/gpu/host1x/dev.c
+@@ -677,7 +677,9 @@
+ 	if (err)
+ 		goto pm_disable;
+ 
+-	/* the driver's code isn't ready yet for the dynamic RPM */
++	pm_runtime_set_autosuspend_delay(&pdev->dev, 100);
++	pm_runtime_use_autosuspend(&pdev->dev);
++
+ 	err = pm_runtime_resume_and_get(&pdev->dev);
+ 	if (err)
+ 		goto pm_disable;
+@@ -697,6 +699,9 @@
+ 	err = devm_of_platform_populate(&pdev->dev);
+ 	if (err < 0)
+ 		goto unregister;
++
++	/* From here on, the clients keep host1x active while they are. */
++	pm_runtime_put_autosuspend(&pdev->dev);
+ 
+ 	return 0;
+ 
+@@ -708,6 +713,7 @@
+ pm_put:
+ 	pm_runtime_put_sync_suspend(&pdev->dev);
+ pm_disable:
++	pm_runtime_dont_use_autosuspend(&pdev->dev);
+ 	pm_runtime_disable(&pdev->dev);
+ 	host1x_syncpt_deinit(host);
+ free_contexts:
+@@ -729,6 +735,7 @@
+ 	host1x_unregister(host);
+ 	host1x_debug_deinit(host);
+ 
++	pm_runtime_dont_use_autosuspend(&pdev->dev);
+ 	pm_runtime_force_suspend(&pdev->dev);
+ 
+ 	host1x_intr_deinit(host);
+@@ -747,6 +754,7 @@
+ 	host1x_channel_stop_all(host);
+ 	host1x_intr_stop(host);
+ 	host1x_syncpt_save(host);
++	host1x_intr_signal_saved(host);
+ 
+ 	if (!host->info->skip_reset_assert) {
+ 		err = reset_control_bulk_assert(host->nresets, host->resets);
+--- a/drivers/gpu/host1x/dev.h
++++ b/drivers/gpu/host1x/dev.h
+@@ -147,6 +147,7 @@
+ 	dma_addr_t iova_end;
+ 
+ 	struct mutex intr_mutex;
++	bool intr_active;
+ 
+ 	const struct host1x_syncpt_ops *syncpt_op;
+ 	const struct host1x_intr_ops *intr_op;
+--- a/drivers/gpu/host1x/hw/cdma_hw.c
++++ b/drivers/gpu/host1x/hw/cdma_hw.c
+@@ -28,10 +28,12 @@
+ static void cdma_timeout_cpu_incr(struct host1x_cdma *cdma, u32 getptr,
+ 				u32 syncpt_incrs, u32 syncval, u32 nr_slots)
+ {
++	struct host1x *host1x = cdma_to_host1x(cdma);
+ 	unsigned int i;
+ 
++	/* The client of the job keeps host1x active. */
+ 	for (i = 0; i < syncpt_incrs; i++)
+-		host1x_syncpt_incr(cdma->timeout.syncpt);
++		host1x_hw_syncpt_cpu_incr(host1x, cdma->timeout.syncpt);
+ 
+ 	/* after CPU incr, ensure shadow is up to date */
+ 	host1x_syncpt_load(cdma->timeout.syncpt);
+--- a/drivers/gpu/host1x/intr.c
++++ b/drivers/gpu/host1x/intr.c
+@@ -33,6 +33,10 @@
+ {
+ 	struct host1x_syncpt_fence *fence;
+ 
++	/* host1x_intr_start() makes up for this. */
++	if (!READ_ONCE(host->intr_active))
++		return;
++
+ 	if (!list_empty(&sp->fences.list)) {
+ 		fence = list_first_entry(&sp->fences.list, struct host1x_syncpt_fence, list);
+ 
+@@ -73,16 +77,10 @@
+ 	return true;
+ }
+ 
+-void host1x_intr_handle_interrupt(struct host1x *host, unsigned int id)
++static void host1x_intr_signal_fences_locked(struct host1x_syncpt *sp, u32 value)
+ {
+-	struct host1x_syncpt *sp = &host->syncpt[id];
+ 	struct host1x_syncpt_fence *fence, *tmp;
+-	unsigned int value;
+ 
+-	value = host1x_syncpt_load(sp);
+-
+-	spin_lock(&sp->fences.lock);
+-
+ 	list_for_each_entry_safe(fence, tmp, &sp->fences.list, list) {
+ 		if ((wrapping_sub(u32, value, fence->threshold) & 0x80000000U) != 0U) {
+ 			/* Fence is not yet expired, we are done */
+@@ -92,7 +90,19 @@
+ 		list_del_init(&fence->list);
+ 		host1x_fence_signal(fence);
+ 	}
++}
+ 
++void host1x_intr_handle_interrupt(struct host1x *host, unsigned int id)
++{
++	struct host1x_syncpt *sp = &host->syncpt[id];
++	u32 value;
++
++	value = host1x_syncpt_load_powered(sp);
++
++	spin_lock(&sp->fences.lock);
++
++	host1x_intr_signal_fences_locked(sp, value);
++
+ 	/*
+ 	 * Re-enable interrupt if necessary. The ISR already disabled the interrupt,
+ 	 * so if no fences remain, no update is needed.
+@@ -106,16 +116,8 @@
+ int host1x_intr_init(struct host1x *host)
+ {
+ 	struct host1x_intr_irq_data *irq_data;
+-	unsigned int id;
+ 	int i, err;
+ 
+-	for (id = 0; id < host1x_syncpt_nb_pts(host); ++id) {
+-		struct host1x_syncpt *syncpt = &host->syncpt[id];
+-
+-		spin_lock_init(&syncpt->fences.lock);
+-		INIT_LIST_HEAD(&syncpt->fences.list);
+-	}
+-
+ 	irq_data = devm_kcalloc(host->dev, host->num_syncpt_irqs, sizeof(irq_data[0]), GFP_KERNEL);
+ 	if (!irq_data)
+ 		return -ENOMEM;
+@@ -143,6 +145,7 @@
+ void host1x_intr_start(struct host1x *host)
+ {
+ 	u32 hz = clk_get_rate(host->clk);
++	unsigned int id;
+ 	int err;
+ 
+ 	mutex_lock(&host->intr_mutex);
+@@ -152,9 +155,61 @@
+ 		return;
+ 	}
+ 	mutex_unlock(&host->intr_mutex);
++
++	/*
++	 * The thresholds are lost in reset, and fences may have been added
++	 * since. A fence that is added from now on is either seen here or sees
++	 * that interrupts are active.
++	 */
++	WRITE_ONCE(host->intr_active, true);
++
++	for (id = 0; id < host1x_syncpt_nb_pts(host); id++) {
++		struct host1x_syncpt *sp = &host->syncpt[id];
++
++		guard(spinlock_irqsave)(&sp->fences.lock);
++
++		if (!list_empty(&sp->fences.list))
++			host1x_intr_update_hw_state(host, sp);
++	}
+ }
+ 
++/*
++ * No interrupt is handled and no register is written for a fence once this
++ * returns.
++ */
+ void host1x_intr_stop(struct host1x *host)
+ {
++	unsigned int id;
++	int i;
++
++	WRITE_ONCE(host->intr_active, false);
++
++	for (id = 0; id < host1x_syncpt_nb_pts(host); id++) {
++		struct host1x_syncpt *sp = &host->syncpt[id];
++
++		/* Wait for those that have seen the old value. */
++		guard(spinlock_irqsave)(&sp->fences.lock);
++	}
++
+ 	host1x_hw_intr_disable_all_syncpt_intrs(host);
++
++	for (i = 0; i < host->num_syncpt_irqs; i++)
++		synchronize_irq(host->syncpt_irqs[i]);
+ }
++
++/*
++ * Signal the fences whose interrupt was lost when host1x_intr_stop() ran. The
++ * values must have been saved. Later fences check the saved values themselves.
++ */
++void host1x_intr_signal_saved(struct host1x *host)
++{
++	unsigned int id;
++
++	for (id = 0; id < host1x_syncpt_nb_pts(host); id++) {
++		struct host1x_syncpt *sp = &host->syncpt[id];
++
++		guard(spinlock_irqsave)(&sp->fences.lock);
++
++		host1x_intr_signal_fences_locked(sp, host1x_syncpt_read_min(sp));
++	}
++}
+--- a/drivers/gpu/host1x/intr.h
++++ b/drivers/gpu/host1x/intr.h
+@@ -28,6 +28,9 @@
+ /* Disable host1x sync point interrupt */
+ void host1x_intr_stop(struct host1x *host);
+ 
++/* Signal fences that have expired by the time of host1x_syncpt_save() */
++void host1x_intr_signal_saved(struct host1x *host);
++
+ void host1x_intr_handle_interrupt(struct host1x *host, unsigned int id);
+ 
+ void host1x_intr_add_fence_locked(struct host1x *host, struct host1x_syncpt_fence *fence);
+--- a/drivers/gpu/host1x/syncpt.c
++++ b/drivers/gpu/host1x/syncpt.c
+@@ -9,6 +9,7 @@
+ #include <linux/device.h>
+ #include <linux/dma-fence.h>
+ #include <linux/overflow.h>
++#include <linux/pm_runtime.h>
+ #include <linux/slab.h>
+ 
+ #include <trace/events/host1x.h>
+@@ -171,10 +172,13 @@
+ 	unsigned int i;
+ 
+ 	for (i = 0; i < host1x_syncpt_nb_pts(host); i++) {
+-		if (host1x_syncpt_client_managed(sp_base + i))
+-			host1x_hw_syncpt_load(host, sp_base + i);
+-		else
+-			WARN_ON(!host1x_syncpt_idle(sp_base + i));
++		/* Nobody waits for a syncpoint that is not allocated. */
++		if (!sp_base[i].name)
++			continue;
++
++		host1x_hw_syncpt_load(host, sp_base + i);
++		WARN_ON(!host1x_syncpt_client_managed(sp_base + i) &&
++			!host1x_syncpt_idle(sp_base + i));
+ 	}
+ 
+ 	for (i = 0; i < host1x_syncpt_nb_bases(host); i++)
+@@ -183,15 +187,38 @@
+ 
+ /*
+  * Updates the cached syncpoint value by reading a new value from the hardware
+- * register
++ * register. The caller makes sure that host1x is powered.
+  */
+-u32 host1x_syncpt_load(struct host1x_syncpt *sp)
++u32 host1x_syncpt_load_powered(struct host1x_syncpt *sp)
+ {
+ 	u32 val;
+ 
+ 	val = host1x_hw_syncpt_load(sp->host, sp);
+ 	trace_host1x_syncpt_load_min(sp->id, val);
++
++	return val;
++}
++
++/*
++ * Updates the cached syncpoint value if host1x is active. Nothing can increment
++ * a syncpoint while host1x is suspended, so the cached value is the current one
++ * then. In system sleep runtime PM is disabled and its status may be stale.
++ */
++u32 host1x_syncpt_load(struct host1x_syncpt *sp)
++{
++	struct device *dev = sp->host->dev;
++	int active;
++	u32 val;
+ 
++	active = pm_runtime_get_if_active(dev);
++	if (!active || (active < 0 && !READ_ONCE(sp->host->intr_active)))
++		return host1x_syncpt_read_min(sp);
++
++	val = host1x_syncpt_load_powered(sp);
++
++	if (active > 0)
++		pm_runtime_put(dev);
++
+ 	return val;
+ }
+ 
+@@ -211,7 +238,18 @@
+  */
+ int host1x_syncpt_incr(struct host1x_syncpt *sp)
+ {
+-	return host1x_hw_syncpt_cpu_incr(sp->host, sp);
++	struct device *dev = sp->host->dev;
++	int err;
++
++	err = pm_runtime_resume_and_get(dev);
++	if (err < 0)
++		return err;
++
++	err = host1x_hw_syncpt_cpu_incr(sp->host, sp);
++
++	pm_runtime_put_autosuspend(dev);
++
++	return err;
+ }
+ EXPORT_SYMBOL(host1x_syncpt_incr);
+ 
+@@ -306,6 +344,8 @@
+ 	for (i = 0; i < host->info->nb_pts; i++) {
+ 		syncpt[i].id = i;
+ 		syncpt[i].host = host;
++		spin_lock_init(&syncpt[i].fences.lock);
++		INIT_LIST_HEAD(&syncpt[i].fences.list);
+ 	}
+ 
+ 	for (i = 0; i < host->info->nb_bases; i++)
+--- a/drivers/gpu/host1x/syncpt.h
++++ b/drivers/gpu/host1x/syncpt.h
+@@ -103,6 +103,9 @@
+ /* Load current value from hardware to the shadow register. */
+ u32 host1x_syncpt_load(struct host1x_syncpt *sp);
+ 
++/* The same for callers that know host1x to be powered. */
++u32 host1x_syncpt_load_powered(struct host1x_syncpt *sp);
++
+ /* Check if the given syncpoint value has already passed */
+ bool host1x_syncpt_is_expired(struct host1x_syncpt *sp, u32 thresh);
+ 
