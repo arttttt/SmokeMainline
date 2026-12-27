@@ -142,7 +142,7 @@ test "$(blockdev --getro {LNX})" = 1
 
     def publish(self, command, data, old, target):
         try:
-            self.run(command, data, timeout=180)
+            self.run(command, data, timeout=600)
         except (RuntimeError, sp.TimeoutExpired) as exc:
             # A disconnect can also happen after the atomic rename.
             try:
