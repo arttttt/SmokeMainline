@@ -1,0 +1,254 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Sun, 27 Dec 2026 07:10:00 +0200
+Subject: [PATCH] mmc: sdhci-tegra: Stop the clock of an idle host on Tegra124
+
+The driver takes a runtime PM reference in probe and keeps it, so the
+module clocks of all SD/MMC controllers run all the time, even without
+a card.
+
+Use autosuspend with a delay of 20 ms, which R24.1 uses for eMMC. The
+clock stops, but the controller is neither reset nor powered off, so it
+keeps its registers and the tuned tap value. SDIO interrupts hold a
+runtime PM reference in the SDHCI core.
+
+The Tegra K1 TRM requires software to clear SDMMC_CLK in the vendor
+clock control register before the clock stops, and to set it again
+after the clock starts. Mark the host as suspended for the interrupt
+handler as well. Stop the clock of the card first, as R24.1 does.
+
+System suspend accesses the registers, so wake the host first. Keep the
+reference until resume, otherwise pm_runtime_force_resume() leaves the
+host suspended.
+
+Limit this to the Tegra124 controller data, which Tegra132 also uses.
+An earlier attempt to add autosuspend for all SoCs caused a hang on
+Tegra20. Tested on Tegra124 only. Hosts that detect the card with the
+controller itself also keep their clock.
+
+Link: https://lkml.indiana.edu/2007.3/05220.html
+Link: https://github.com/arttttt/SmokeR24.1-kernel/blob/26efd3919ceaf491b9635c33acbb772ed46c9809/drivers/mmc/host/sdhci-tegra.c
+Assisted-by: LLM
+---
+ drivers/mmc/host/sdhci-tegra.c |  115 ++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 110 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/mmc/host/sdhci-tegra.c b/drivers/mmc/host/sdhci-tegra.c
+--- a/drivers/mmc/host/sdhci-tegra.c
++++ b/drivers/mmc/host/sdhci-tegra.c
+@@ -42,6 +42,7 @@
+ #define SDHCI_CLOCK_CTRL_SDR50_TUNING_OVERRIDE		BIT(5)
+ #define SDHCI_CLOCK_CTRL_PADPIPE_CLKEN_OVERRIDE		BIT(3)
+ #define SDHCI_CLOCK_CTRL_SPI_MODE_CLKEN_OVERRIDE	BIT(2)
++#define SDHCI_CLOCK_CTRL_SDMMC_CLK			BIT(0)
+ 
+ #define SDHCI_TEGRA_VENDOR_SYS_SW_CTRL			0x104
+ #define SDHCI_TEGRA_SYS_SW_CTRL_ENHANCED_STROBE		BIT(31)
+@@ -127,6 +128,14 @@
+ #define NVQUIRK_HAS_ANDROID_GPT_SECTOR			BIT(11)
+ #define NVQUIRK_PROGRAM_STREAMID			BIT(12)
+ 
++/*
++ * NVQUIRK_RUNTIME_PM is for SoC's whose module clock may be stopped while the
++ * host is idle. The controller keeps its registers and the tuned tap value.
++ */
++#define NVQUIRK_RUNTIME_PM				BIT(13)
++
++#define SDHCI_TEGRA_AUTOSUSPEND_DELAY_MS		20
++
+ /* SDMMC CQE Base Address for Tegra Host Ver 4.1 and Higher */
+ #define SDHCI_TEGRA_CQE_BASE_ADDR			0xF000
+ 
+@@ -166,6 +175,8 @@ struct sdhci_tegra {
+ 	bool pad_calib_required;
+ 	bool pad_control_available;
+ 	bool bus_powered;
++	bool runtime_pm;
++	bool card_clk_enabled;
+ 
+ 	struct reset_control *rst;
+ 	struct pinctrl *pinctrl_sdmmc;
+@@ -1466,7 +1477,8 @@ static const struct sdhci_pltfm_data sdhci_tegra124_pdata = {
+ static const struct sdhci_tegra_soc_data soc_data_tegra124 = {
+ 	.pdata = &sdhci_tegra124_pdata,
+ 	.dma_mask = DMA_BIT_MASK(34),
+-	.nvquirks = NVQUIRK_HAS_ANDROID_GPT_SECTOR,
++	.nvquirks = NVQUIRK_HAS_ANDROID_GPT_SECTOR |
++		    NVQUIRK_RUNTIME_PM,
+ };
+ 
+ static const struct sdhci_ops tegra210_sdhci_ops = {
+@@ -1677,6 +1689,20 @@ static void sdhci_tegra_program_stream_id(struct sdhci_host *host)
+ 	}
+ }
+ 
++static bool sdhci_tegra_can_runtime_suspend(struct sdhci_host *host)
++{
++	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
++	struct sdhci_tegra *tegra_host = sdhci_pltfm_priv(pltfm_host);
++	struct mmc_host *mmc = host->mmc;
++
++	if (!(tegra_host->soc_data->nvquirks & NVQUIRK_RUNTIME_PM))
++		return false;
++
++	/* The card detection of the controller needs the module clock. */
++	return !mmc_card_is_removable(mmc) || mmc_host_can_gpio_cd(mmc) ||
++	       (mmc->caps & MMC_CAP_NEEDS_POLL);
++}
++
+ static int sdhci_tegra_probe(struct platform_device *pdev)
+ {
+ 	const struct sdhci_tegra_soc_data *soc_data;
+@@ -1830,6 +1856,14 @@ static int sdhci_tegra_probe(struct platform_device *pdev)
+ 
+ 	sdhci_tegra_program_stream_id(host);
+ 
++	tegra_host->runtime_pm = sdhci_tegra_can_runtime_suspend(host);
++	if (tegra_host->runtime_pm) {
++		pm_runtime_set_autosuspend_delay(&pdev->dev,
++						 SDHCI_TEGRA_AUTOSUSPEND_DELAY_MS);
++		pm_runtime_use_autosuspend(&pdev->dev);
++		pm_runtime_put_autosuspend(&pdev->dev);
++	}
++
+ 	return 0;
+ 
+ err_add_host:
+@@ -1851,8 +1885,16 @@ static void sdhci_tegra_remove(struct platform_device *pdev)
+ 	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
+ 	struct sdhci_tegra *tegra_host = sdhci_pltfm_priv(pltfm_host);
+ 
++	if (tegra_host->runtime_pm) {
++		pm_runtime_get_sync(&pdev->dev);
++		pm_runtime_dont_use_autosuspend(&pdev->dev);
++	}
++
+ 	sdhci_remove_host(host, 0);
+ 
++	/* The registers are not accessible in reset. */
++	tegra_host->runtime_pm = false;
++
+ 	reset_control_assert(tegra_host->rst);
+ 	usleep_range(2000, 4000);
+ 
+@@ -1862,10 +1904,43 @@ static void sdhci_tegra_remove(struct platform_device *pdev)
+ 	clk_disable_unprepare(tegra_host->tmclk);
+ }
+ 
++/*
++ * Tell the controller whether the module clock is supplied. This has to be
++ * cleared before the clock stops and set again after it starts.
++ */
++static void sdhci_tegra_set_clk_supplied(struct sdhci_host *host, bool supplied)
++{
++	u32 val;
++
++	val = sdhci_readl(host, SDHCI_TEGRA_VENDOR_CLOCK_CTRL);
++	if (supplied)
++		val |= SDHCI_CLOCK_CTRL_SDMMC_CLK;
++	else
++		val &= ~SDHCI_CLOCK_CTRL_SDMMC_CLK;
++	sdhci_writel(host, val, SDHCI_TEGRA_VENDOR_CLOCK_CTRL);
++
++	/* Make sure that the write arrives before the clock changes. */
++	sdhci_readl(host, SDHCI_TEGRA_VENDOR_CLOCK_CTRL);
++}
++
+ static int sdhci_tegra_runtime_suspend(struct device *dev)
+ {
+ 	struct sdhci_host *host = dev_get_drvdata(dev);
+ 	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
++	struct sdhci_tegra *tegra_host = sdhci_pltfm_priv(pltfm_host);
++	unsigned long flags;
++
++	if (tegra_host->runtime_pm) {
++		/* Keep the interrupt handler away from a host without a clock. */
++		spin_lock_irqsave(&host->lock, flags);
++		host->runtime_suspended = true;
++		spin_unlock_irqrestore(&host->lock, flags);
++
++		/* Stop the clock of the card before its source. */
++		tegra_host->card_clk_enabled =
++			tegra_sdhci_configure_card_clk(host, false);
++		sdhci_tegra_set_clk_supplied(host, false);
++	}
+ 
+ 	clk_disable_unprepare(pltfm_host->clk);
+ 
+@@ -1876,8 +1951,24 @@ static int sdhci_tegra_runtime_resume(struct device *dev)
+ {
+ 	struct sdhci_host *host = dev_get_drvdata(dev);
+ 	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
++	struct sdhci_tegra *tegra_host = sdhci_pltfm_priv(pltfm_host);
++	unsigned long flags;
++	int ret;
++
++	ret = clk_prepare_enable(pltfm_host->clk);
++	if (ret)
++		return ret;
++
++	if (tegra_host->runtime_pm) {
++		sdhci_tegra_set_clk_supplied(host, true);
++		tegra_sdhci_configure_card_clk(host, tegra_host->card_clk_enabled);
++
++		spin_lock_irqsave(&host->lock, flags);
++		host->runtime_suspended = false;
++		spin_unlock_irqrestore(&host->lock, flags);
++	}
+ 
+-	return clk_prepare_enable(pltfm_host->clk);
++	return 0;
+ }
+ 
+ static int sdhci_tegra_suspend(struct device *dev)
+@@ -1887,16 +1978,24 @@ static int sdhci_tegra_suspend(struct device *dev)
+ 	struct sdhci_tegra *tegra_host = sdhci_pltfm_priv(pltfm_host);
+ 	int ret;
+ 
++	/*
++	 * The host can be idle here. Wake it to save its state, and keep the
++	 * reference so that pm_runtime_force_resume() wakes it again.
++	 */
++	ret = pm_runtime_resume_and_get(dev);
++	if (ret)
++		return ret;
++
+ 	if (host->mmc->caps2 & MMC_CAP2_CQE) {
+ 		ret = cqhci_suspend(host->mmc);
+ 		if (ret)
+-			return ret;
++			goto put_pm;
+ 	}
+ 
+ 	ret = sdhci_suspend_host(host);
+ 	if (ret) {
+ 		cqhci_resume(host->mmc);
+-		return ret;
++		goto put_pm;
+ 	}
+ 
+ 	tegra_host->bus_powered = (host->mmc->pm_flags & MMC_PM_KEEP_POWER) &&
+@@ -1906,10 +2005,14 @@ static int sdhci_tegra_suspend(struct device *dev)
+ 	if (ret) {
+ 		sdhci_resume_host(host);
+ 		cqhci_resume(host->mmc);
+-		return ret;
++		goto put_pm;
+ 	}
+ 
+ 	return mmc_gpio_set_cd_wake(host->mmc, true);
++
++put_pm:
++	pm_runtime_put_autosuspend(dev);
++	return ret;
+ }
+ 
+ static int sdhci_tegra_resume(struct device *dev)
+@@ -1951,6 +2054,8 @@ static int sdhci_tegra_resume(struct device *dev)
+ 			goto suspend_host;
+ 	}
+ 
++	pm_runtime_put_autosuspend(dev);
++
+ 	return 0;
+ 
+ suspend_host:
