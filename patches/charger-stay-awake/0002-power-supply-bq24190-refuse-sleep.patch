@@ -1,0 +1,54 @@
+From f0f9c92119e75b2383348412512e575248353c7b Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Sun, 27 Dec 2026 02:08:47 +0200
+Subject: [PATCH] power: supply: bq24190: Refuse to sleep on external power
+
+The device should stay awake while a powered cable is connected and only
+turn its screen off. An active wakeup source does not do this: the PM core
+checks wakeup sources only for user space that uses wakeup_count or
+autosleep, and systemd uses neither. Return -EBUSY from the prepare
+callback while the input is powered. The refusal comes before any device
+is suspended.
+
+A device that is not allowed to wake the system does not keep it awake
+either, so clearing power/wakeup in sysfs permits sleep on external power.
+
+Assisted-by: LLM
+---
+ drivers/power/supply/bq24190_charger.c | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/drivers/power/supply/bq24190_charger.c b/drivers/power/supply/bq24190_charger.c
+index c27cdba754558a6ca8681fce34e066e23b36fd59..db5c01353d1b51e5fa04cf0d34d763b3cade84cc 100644
+--- a/drivers/power/supply/bq24190_charger.c
++++ b/drivers/power/supply/bq24190_charger.c
+@@ -2560,6 +2560,21 @@ static __maybe_unused int bq24190_runtime_resume(struct device *dev)
+ 	return 0;
+ }
+ 
++/*
++ * Refuse to sleep while external power is present. This is tied to the
++ * wakeup setting: clear it in sysfs to allow sleep on external power.
++ */
++static __maybe_unused int bq24190_pm_prepare(struct device *dev)
++{
++	struct bq24190_dev_info *bdi = dev_get_drvdata(dev);
++
++	if (device_may_wakeup(dev) &&
++	    extcon_get_state(bdi->edev, EXTCON_USB) > 0)
++		return -EBUSY;
++
++	return 0;
++}
++
+ static __maybe_unused int bq24190_pm_suspend(struct device *dev)
+ {
+ 	struct bq24190_dev_info *bdi = dev_get_drvdata(dev);
+@@ -2624,6 +2639,7 @@ static __maybe_unused int bq24190_pm_resume(struct device *dev)
+ }
+ 
+ static const struct dev_pm_ops bq24190_pm_ops = {
++	.prepare = pm_sleep_ptr(bq24190_pm_prepare),
+ 	SET_RUNTIME_PM_OPS(bq24190_runtime_suspend, bq24190_runtime_resume,
+ 			   NULL)
+ 	SET_SYSTEM_SLEEP_PM_OPS(bq24190_pm_suspend, bq24190_pm_resume)

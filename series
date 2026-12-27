@@ -127,6 +127,9 @@ patches/charge-temperature/0002-dt-bindings-bq24190-fuel-gauge.patch
 patches/charge-temperature/0003-power-supply-bq24190-battery-temperature.patch
 patches/charge-temperature/0004-arm-tegra-mocha-charge-temperature.patch
 
+patches/charger-stay-awake/0001-power-supply-bq24190-otg-online.patch
+patches/charger-stay-awake/0002-power-supply-bq24190-refuse-sleep.patch
+
 patches/ina231-monitor/0001-arm-tegra-mocha-ina231.patch
 
 patches/suspend-abort/0001-arm-tegra-propagate-suspend-aborts.patch

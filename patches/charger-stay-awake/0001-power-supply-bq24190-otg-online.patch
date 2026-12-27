@@ -1,0 +1,69 @@
+From 7a6aab70fe1f8dee67cd82d53001d8a136553162 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Sun, 27 Dec 2026 02:08:46 +0200
+Subject: [PATCH] power: supply: bq24190: Do not report the OTG output as
+ external power
+
+The charger is online whenever the power good bit is set. The data sheet
+does not say what this bit reads while the chip itself supplies VBUS in
+OTG mode. If it is set, user space takes a tablet with a USB stick for
+one on external power. Check VBUS_STAT as well, as the charge enable
+code already does.
+
+Assisted-by: LLM
+---
+ drivers/power/supply/bq24190_charger.c | 22 ++++++++++------------
+ 1 file changed, 10 insertions(+), 12 deletions(-)
+
+diff --git a/drivers/power/supply/bq24190_charger.c b/drivers/power/supply/bq24190_charger.c
+index b40d5556ebd152c6b8173e23c35fe5c8b12640b3..c27cdba754558a6ca8681fce34e066e23b36fd59 100644
+--- a/drivers/power/supply/bq24190_charger.c
++++ b/drivers/power/supply/bq24190_charger.c
+@@ -1154,15 +1154,20 @@ static int bq24190_charger_get_health(struct bq24190_dev_info *bdi,
+ 	return 0;
+ }
+ 
++/* VBUS_STAT = 11 means the converter itself is sourcing VBUS. */
++static bool bq24190_has_input(u8 status)
++{
++	return (status & BQ24190_REG_SS_PG_STAT_MASK) &&
++	       (status & BQ24190_REG_SS_VBUS_STAT_MASK) != BQ24190_REG_SS_VBUS_STAT_MASK;
++}
++
+ static int bq24190_charger_get_online(struct bq24190_dev_info *bdi,
+ 		union power_supply_propval *val)
+ {
+-	u8 pg_stat, batfet_disable;
++	u8 ss_reg, batfet_disable;
+ 	int ret;
+ 
+-	ret = bq24190_read_mask(bdi, BQ24190_REG_SS,
+-			BQ24190_REG_SS_PG_STAT_MASK,
+-			BQ24190_REG_SS_PG_STAT_SHIFT, &pg_stat);
++	ret = bq24190_read(bdi, BQ24190_REG_SS, &ss_reg);
+ 	if (ret < 0)
+ 		return ret;
+ 
+@@ -1172,7 +1177,7 @@ static int bq24190_charger_get_online(struct bq24190_dev_info *bdi,
+ 	if (ret < 0)
+ 		return ret;
+ 
+-	val->intval = pg_stat && !batfet_disable;
++	val->intval = bq24190_has_input(ss_reg) && !batfet_disable;
+ 
+ 	return 0;
+ }
+@@ -1499,13 +1504,6 @@ static int bq24190_charger_property_is_writeable(struct power_supply *psy,
+ 	}
+ }
+ 
+-/* VBUS_STAT = 11 means the converter itself is sourcing VBUS. */
+-static bool bq24190_has_input(u8 status)
+-{
+-	return (status & BQ24190_REG_SS_PG_STAT_MASK) &&
+-	       (status & BQ24190_REG_SS_VBUS_STAT_MASK) != BQ24190_REG_SS_VBUS_STAT_MASK;
+-}
+-
+ static void bq24190_input_current_limit_work(struct work_struct *work)
+ {
+ 	struct bq24190_dev_info *bdi =

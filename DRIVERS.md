@@ -113,6 +113,10 @@ sample yet. Overnight drain needs longer measurements.
 <details>
 <summary>How to reproduce the estimates</summary>
 
+The kernel refuses to suspend while a powered cable is connected, even with
+`f_en_hiz` set. To measure sleep over USB, first write `disabled` to
+`/sys/bus/i2c/devices/1-006b/power/wakeup`.
+
 For LP0, raise the averaging of the INA231 until one conversion takes about
 8.6 seconds, start it so that it begins and ends during a 20 second sleep and
 read the current after waking.
