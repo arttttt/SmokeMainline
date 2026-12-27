@@ -45,6 +45,7 @@ RUN --mount=type=bind,from=tools,source=/usr/bin/qemu-arm-static,target=/usr/bin
 
 FROM manager-tools AS system-packages
 COPY public/smoke-charge.c public/smoke-charge.service /public/
+COPY public/cable-power/ /public/cable-power/
 COPY system/ /system/
 RUN --mount=type=bind,from=tools,source=/usr/bin/qemu-arm-static,target=/usr/bin/qemu-arm-static \
     cd /system && sh build

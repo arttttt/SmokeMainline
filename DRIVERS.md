@@ -57,6 +57,7 @@ These results cover the [development branch](series) on the Xiaomi Mi Pad
 | Deep sleep · LP0 | ✅ Working | This is the default sleep mode. The CPU and most of the SoC lose power while memory keeps its contents. See [battery drain](#estimated-battery-drain). |
 | LP1 and suspend to idle | ✅ Working | The tablet enters both modes and wakes from them. The kernel selects LP1 if the warm boot image is missing at startup. |
 | Power button and RTC alarms | ✅ Working | A short press wakes the tablet. Both the Tegra and Palmas alarms can wake it from LP0 and LP1. |
+| Staying awake on external power | ✅ Working | While a powered cable is connected, the kernel refuses to suspend. The GNOME desktop turns the screen off when idle, and the power button turns it off and locks it. Where the bundled GNOME extension is not active, such as the login screen and the initial setup, the button only blinks the screen. |
 | Reboot | ✅ Working | The tablet restarts normally or into OrangeFox or fastboot. |
 | Power off | ✅ Working | The Palmas PMIC cuts the power. The power button turns the tablet on. If no USB cable was connected at power off, connecting one should too, but this is untested. |
 | Wall charging · BQ24192 | ✅ Working | The battery charges from a wall adapter. |
@@ -78,8 +79,9 @@ These results cover the [development branch](series) on the Xiaomi Mi Pad
 | Hardware | Status | What to expect |
 | --- | --- | --- |
 | Ambient light · ISL29035 | ⚪ Unverified | The driver loads. Light readings remain untested. |
-| Volume keys and cover sensors | ⚪ Unverified | The input drivers load. Button presses and lid events still need a check. |
+| Volume keys | ⚪ Unverified | The input driver loads. Button presses still need a check. |
 | Status LED and key backlight | ⚪ Unverified | The LP5521 and PWM drivers load. The lights still need a visual check. |
+| Cover sensors | ❌ Unsupported | The device tree declares them as keys, so the system gets no lid events. |
 | Audio · RT5671 and TFA9890 | ❌ Unsupported | Speakers, headphones and microphone are unavailable. |
 | Front and rear cameras | ❌ Unsupported | No capture from the OV5693 or IMX179. |
 | Motion sensors · LSM6DB0 | ❌ Unsupported | Acceleration and rotation readings are unavailable. |

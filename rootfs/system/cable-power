@@ -1,0 +1,13 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+set -eu
+root=$1
+input=/public/cable-power
+extension="$root/usr/share/gnome-shell/extensions/cable-power@smokemainline"
+install -Dm644 "$input/metadata.json" "$extension/metadata.json"
+install -m644 "$input/extension.js" "$extension/"
+# Sorts after 99_mocha.gschema.override of the base image. The dpkg trigger
+# of GLib compiles the schemas.
+install -Dm644 "$input/gschema.override" \
+    "$root/usr/share/glib-2.0/schemas/99_mocha_cable-power.gschema.override"
+echo 'Keep the Xiaomi Mi Pad awake while external power is connected'

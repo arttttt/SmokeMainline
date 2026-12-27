@@ -144,7 +144,7 @@ prepare() { reset; stage "$1" || fail "stage returned $?"; [[ -L root/system-upd
 : > log
 for id in ${COMPONENTS-kernel mesa system}; do
     files=("$id.zip")
-    [[ $id != system ]] || files=(smokemainline-system.deb smokemainline-system-usb-charge.deb)
+    [[ $id != system ]] || files=(smokemainline-system.deb smokemainline-system-usb-charge.deb smokemainline-system-cable-power.deb)
     test="$id" SECONDS=0
     prepare "$id"
     cp -a "$data/pending" "$id.pending"

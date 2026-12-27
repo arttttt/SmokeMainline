@@ -1,0 +1,7 @@
+{
+  "uuid": "cable-power@smokemainline",
+  "name": "Power button on a cable",
+  "description": "While external power is connected, the power button turns the screen off instead of suspending.",
+  "shell-version": ["48"],
+  "session-modes": ["user", "unlock-dialog"]
+}
