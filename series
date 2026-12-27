@@ -112,6 +112,12 @@ patches/hci-serdev-unregister/0001-bluetooth-hci-serdev-unregister-first.patch
 
 patches/hci-serdev-receive-lock/0001-bluetooth-hci-serdev-receive-lock.patch
 
+patches/hci-bcm-power/0001-bluetooth-hci-bcm-fast-download.patch
+
+patches/hci-bcm-power/0002-bluetooth-hci-bcm-power-off.patch
+
+patches/hci-bcm-power/0003-bluetooth-hci-sync-public-address.patch
+
 patches/palmas-power-off/0001-mfd-palmas-sys-off.patch
 
 patches/usb-charging/0001-power-bq24190-charge-enable.patch

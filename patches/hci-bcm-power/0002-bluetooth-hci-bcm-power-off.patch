@@ -1,0 +1,333 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] Bluetooth: hci_bcm: Power the controller only while it is in use
+
+The controller is powered when the driver binds and stays on until the driver
+goes away, and so do the serial port and its clock, even with Bluetooth turned
+off.
+
+If a serdev device has a shutdown GPIO, turn the controller off when the HCI
+device closes and on again when it opens. The firmware is lost, so mark the
+setup as non-persistent: the core runs setup() on each open and hci_serdev
+closes the port. Release the wake interrupt and stop runtime PM before the
+port closes, and keep system sleep away from the closed port. System sleep
+now arms the wake interrupt only if it has been requested.
+
+The setup now runs each time Bluetooth is turned on, and a suspend in the
+middle of it makes a command time out. On serdev devices, let the suspend wait
+for the core for up to three seconds and abort it if the core is still busy.
+---
+--- a/drivers/bluetooth/hci_bcm.c
++++ b/drivers/bluetooth/hci_bcm.c
+@@ -99,6 +99,9 @@
+  * @irq: interrupt triggered by HOST_WAKE_BT pin
+  * @irq_active_low: whether @irq is active low
+  * @irq_acquired: flag to show if IRQ handler has been assigned
++ * @irq_wake: whether the IRQ is armed for system sleep
++ * @wakeup_ready: whether the device has been set up as a wakeup source
++ * @port_closed: whether the port is closed or about to be closed
+  * @hu: pointer to HCI UART controller struct,
+  *	used to disable flow control during runtime suspend and system sleep
+  * @is_suspended: whether flow control is currently disabled
+@@ -138,6 +141,9 @@
+ 	int			irq;
+ 	bool			irq_active_low;
+ 	bool			irq_acquired;
++	bool			irq_wake;
++	bool			wakeup_ready;
++	bool			port_closed;
+ 
+ #ifdef CONFIG_PM
+ 	struct hci_uart		*hu;
+@@ -157,6 +163,10 @@
+ 	struct sk_buff_head	txq;
+ 
+ 	struct bcm_device	*dev;
++
++	/* Callbacks of hci_serdev that open and close the port */
++	int			(*port_open)(struct hci_dev *hdev);
++	int			(*port_close)(struct hci_dev *hdev);
+ };
+ 
+ /* List of BCM BT UART devices */
+@@ -358,7 +368,11 @@
+ 
+ 	bdev->irq_acquired = true;
+ 
+-	device_init_wakeup(bdev->dev, true);
++	/* Keep the choice of userspace when the controller is powered again */
++	if (!bdev->wakeup_ready) {
++		device_init_wakeup(bdev->dev, true);
++		bdev->wakeup_ready = true;
++	}
+ 
+ 	pm_runtime_set_autosuspend_delay(bdev->dev,
+ 					 BCM_AUTOSUSPEND_DELAY);
+@@ -437,6 +451,41 @@
+ 	return 0;
+ }
+ 
++/* Must be called with bcm_device_lock held */
++static void bcm_free_irq(struct bcm_device *bdev)
++{
++	if (!IS_ENABLED(CONFIG_PM) || !bdev->irq_acquired)
++		return;
++
++	if (bdev->irq_wake) {
++		disable_irq_wake(bdev->irq);
++		bdev->irq_wake = false;
++	}
++
++	devm_free_irq(bdev->dev, bdev->irq, bdev);
++	bdev->irq_acquired = false;
++	pm_runtime_dont_use_autosuspend(bdev->dev);
++	pm_runtime_disable(bdev->dev);
++}
++
++/* Must be called with bcm_device_lock held and the port open */
++static int bcm_power_on(struct hci_uart *hu, struct bcm_device *bdev)
++{
++	int err;
++
++	if (bdev->use_autobaud_mode)
++		hci_uart_set_flow_control(hu, false);	/* Assert BT_UART_CTS_N */
++	else if (bdev->drive_rts_on_open)
++		hci_uart_set_flow_control(hu, true);
++
++	err = bcm_gpio_set_power(bdev, true);
++
++	if (bdev->drive_rts_on_open)
++		hci_uart_set_flow_control(hu, false);
++
++	return err;
++}
++
+ static int bcm_open(struct hci_uart *hu)
+ {
+ 	struct bcm_data *bcm;
+@@ -484,11 +533,6 @@
+ 
+ out:
+ 	if (bcm->dev) {
+-		if (bcm->dev->use_autobaud_mode)
+-			hci_uart_set_flow_control(hu, false);	/* Assert BT_UART_CTS_N */
+-		else if (bcm->dev->drive_rts_on_open)
+-			hci_uart_set_flow_control(hu, true);
+-
+ 		if (bcm->dev->use_autobaud_mode && bcm->dev->max_autobaud_speed)
+ 			hu->init_speed = min(bcm->dev->oper_speed, bcm->dev->max_autobaud_speed);
+ 		else
+@@ -500,11 +544,7 @@
+ 		if (!bcm->dev->no_early_set_baudrate && !bcm->dev->use_autobaud_mode)
+ 			hu->oper_speed = bcm->dev->oper_speed;
+ 
+-		err = bcm_gpio_set_power(bcm->dev, true);
+-
+-		if (bcm->dev->drive_rts_on_open)
+-			hci_uart_set_flow_control(hu, false);
+-
++		err = bcm_power_on(hu, bcm->dev);
+ 		if (err)
+ 			goto err_unset_hu;
+ 	}
+@@ -544,11 +584,10 @@
+ 	}
+ 
+ 	if (bdev) {
+-		if (IS_ENABLED(CONFIG_PM) && bdev->irq_acquired) {
+-			devm_free_irq(bdev->dev, bdev->irq, bdev);
++		bcm_free_irq(bdev);
++		if (bdev->wakeup_ready) {
+ 			device_init_wakeup(bdev->dev, false);
+-			pm_runtime_dont_use_autosuspend(bdev->dev);
+-			pm_runtime_disable(bdev->dev);
++			bdev->wakeup_ready = false;
+ 		}
+ 
+ 		err = bcm_gpio_set_power(bdev, false);
+@@ -576,8 +615,86 @@
+ 	skb_queue_purge(&bcm->txq);
+ 
+ 	return 0;
++}
++
++static int bcm_serdev_hci_open(struct hci_dev *hdev)
++{
++	struct hci_uart *hu = hci_get_drvdata(hdev);
++	struct bcm_data *bcm = hu->priv;
++	int err;
++
++	err = bcm->port_open(hdev);
++	if (err)
++		return err;
++
++	mutex_lock(&bcm_device_lock);
++	if (!bcm->dev->res_enabled)
++		err = bcm_power_on(hu, bcm->dev);
++	bcm->dev->port_closed = !!err;
++	mutex_unlock(&bcm_device_lock);
++
++	if (err)
++		bcm->port_close(hdev);
++
++	return err;
++}
++
++static int bcm_serdev_hci_close(struct hci_dev *hdev)
++{
++	struct hci_uart *hu = hci_get_drvdata(hdev);
++	struct bcm_data *bcm = hu->priv;
++	struct bcm_device *bdev = bcm->dev;
++	int err;
++
++	/* bcm_close() powers down when the device goes away */
++	if (hci_dev_test_flag(hdev, HCI_UNREGISTER))
++		return bcm->port_close(hdev);
++
++	/* Keep runtime PM and system sleep away from the port from now on */
++	mutex_lock(&bcm_device_lock);
++	bdev->port_closed = true;
++	bcm_free_irq(bdev);
++	mutex_unlock(&bcm_device_lock);
++
++	err = bcm->port_close(hdev);
++
++	/* The port stays open if the device goes away right now */
++	if (!test_bit(HCI_UART_PROTO_READY, &hu->flags)) {
++		kfree_skb(bcm->rx_skb);
++		bcm->rx_skb = NULL;
++	}
++
++	mutex_lock(&bcm_device_lock);
++#ifdef CONFIG_PM
++	bdev->is_suspended = false;
++#endif
++	if (bcm_gpio_set_power(bdev, false))
++		bt_dev_err(hdev, "Failed to power down");
++	else
++		pm_runtime_set_suspended(bdev->dev);
++	mutex_unlock(&bcm_device_lock);
++
++	return err;
+ }
+ 
++/* Power the controller only while the HCI device is open */
++static void bcm_serdev_power_on_demand(struct hci_uart *hu)
++{
++	struct hci_dev *hdev = hu->hdev;
++	struct bcm_data *bcm = hu->priv;
++
++	if (!hu->serdev || !bcm->dev->shutdown || bcm->port_close)
++		return;
++
++	bcm->port_open = hdev->open;
++	bcm->port_close = hdev->close;
++	hdev->open = bcm_serdev_hci_open;
++	hdev->close = bcm_serdev_hci_close;
++
++	/* The firmware is lost: close the port and run setup() again */
++	hci_set_quirk(hdev, HCI_QUIRK_NON_PERSISTENT_SETUP);
++}
++
+ /*
+  * The controllers that cannot change the speed before setup() lose the new
+  * speed in the HCI reset that setup() starts with. Raise it after that reset,
+@@ -611,6 +728,8 @@
+ 
+ 	hu->hdev->set_diag = bcm_set_diag;
+ 	hu->hdev->set_bdaddr = btbcm_set_bdaddr;
++
++	bcm_serdev_power_on_demand(hu);
+ 
+ 	err = btbcm_initialize(hu->hdev, &fw_load_done, use_autobaud_mode,
+ 			       bcm_prepare_download);
+@@ -720,6 +839,10 @@
+ 	if (!test_bit(HCI_UART_REGISTERED, &hu->flags))
+ 		return -EUNATCH;
+ 
++	/* The line is not driven until the controller has power */
++	if (hu->serdev && bcm->dev->port_closed)
++		return count;
++
+ 	bcm->rx_skb = h4_recv_buf(hu, bcm->rx_skb, data, count,
+ 				  bcm_recv_pkts, ARRAY_SIZE(bcm_recv_pkts));
+ 	if (IS_ERR(bcm->rx_skb)) {
+@@ -836,6 +959,25 @@
+ #endif
+ 
+ #ifdef CONFIG_PM_SLEEP
++/*
++ * The core holds the request lock while it opens or closes the device. A
++ * suspend in the middle of that loses replies of the controller.
++ */
++static int bcm_wait_for_requests(struct hci_dev *hdev)
++{
++	unsigned long timeout = jiffies + 3 * HZ;
++
++	while (!mutex_trylock(&hdev->req_lock)) {
++		if (time_after(jiffies, timeout))
++			return -EBUSY;
++
++		msleep(10);
++	}
++	mutex_unlock(&hdev->req_lock);
++
++	return 0;
++}
++
+ /* suspend callback */
+ static int bcm_suspend(struct device *dev)
+ {
+@@ -844,6 +986,14 @@
+ 
+ 	bt_dev_dbg(bdev, "suspend: is_suspended %d", bdev->is_suspended);
+ 
++	if (bdev->serdev_hu.serdev) {
++		error = bcm_wait_for_requests(bdev->serdev_hu.hdev);
++		if (error) {
++			dev_err(dev, "Bluetooth is busy, not suspending\n");
++			return error;
++		}
++	}
++
+ 	/*
+ 	 * When used with a device instantiated as platform_device, bcm_suspend
+ 	 * can be called at any time as long as the platform device is bound,
+@@ -852,14 +1002,15 @@
+ 	 */
+ 	mutex_lock(&bcm_device_lock);
+ 
+-	if (!bdev->hu)
++	if (!bdev->hu || bdev->port_closed)
+ 		goto unlock;
+ 
+ 	if (pm_runtime_active(dev))
+ 		bcm_suspend_device(dev);
+ 
+-	if (device_may_wakeup(dev) && bdev->irq > 0) {
++	if (device_may_wakeup(dev) && bdev->irq_acquired) {
+ 		error = enable_irq_wake(bdev->irq);
++		bdev->irq_wake = !error;
+ 		if (!error)
+ 			bt_dev_dbg(bdev, "BCM irq: enabled");
+ 	}
+@@ -886,11 +1037,18 @@
+ 	 */
+ 	mutex_lock(&bcm_device_lock);
+ 
+-	if (!bdev->hu)
++	if (bdev->port_closed) {
++		/* Leave the state of runtime PM alone as well */
++		err = -ENODEV;
+ 		goto unlock;
++	}
+ 
+-	if (device_may_wakeup(dev) && bdev->irq > 0) {
++	if (!bdev->hu)
++		goto unlock;
++
++	if (bdev->irq_wake) {
+ 		disable_irq_wake(bdev->irq);
++		bdev->irq_wake = false;
+ 		bt_dev_dbg(bdev, "BCM irq: disabled");
+ 	}
+ 

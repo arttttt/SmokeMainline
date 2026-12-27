@@ -1,0 +1,119 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] Bluetooth: hci_bcm: Send the BCM4354 firmware at full speed
+
+The BCM4354 does not take a higher speed before setup(): the HCI reset that
+setup() starts with then times out. So its firmware goes out at 115200 baud,
+which takes about six seconds.
+
+Commit 5d6f391073d5 ("Bluetooth: hci_bcm: Disallow set_baudrate for BCM4354")
+concluded that the controller needs its firmware for a higher speed. On the
+Xiaomi Mi Pad it accepts 4 Mbaud without the firmware, but only after that
+reset. Raise the speed right before the download, as the vendor tools do, and
+stay at the low speed if the controller refuses. Once started, the firmware is
+back at the default speed, and setup() raises it again as before.
+
+On the Mi Pad turning Bluetooth on takes 1.4 seconds instead of 7.4.
+---
+--- a/drivers/bluetooth/btbcm.c
++++ b/drivers/bluetooth/btbcm.c
+@@ -563,7 +563,8 @@
+ #endif
+ }
+ 
+-int btbcm_initialize(struct hci_dev *hdev, bool *fw_load_done, bool use_autobaud_mode)
++int btbcm_initialize(struct hci_dev *hdev, bool *fw_load_done, bool use_autobaud_mode,
++		     void (*prepare_download)(struct hci_dev *hdev))
+ {
+ 	u16 subver, rev, pid, vid;
+ 	struct sk_buff *skb;
+@@ -678,6 +679,9 @@
+ 	}
+ 
+ 	if (*fw_load_done) {
++		if (prepare_download)
++			prepare_download(hdev);
++
+ 		err = btbcm_patchram(hdev, fw);
+ 		if (err)
+ 			bt_dev_info(hdev, "BCM: Patch failed (%d)", err);
+@@ -700,7 +704,8 @@
+ 
+ 	/* Re-initialize if necessary */
+ 	if (*fw_load_done) {
+-		err = btbcm_initialize(hdev, fw_load_done, use_autobaud_mode);
++		err = btbcm_initialize(hdev, fw_load_done, use_autobaud_mode,
++				       NULL);
+ 		if (err)
+ 			return err;
+ 	}
+@@ -720,7 +725,7 @@
+ 	int err;
+ 
+ 	/* Initialize */
+-	err = btbcm_initialize(hdev, &fw_load_done, use_autobaud_mode);
++	err = btbcm_initialize(hdev, &fw_load_done, use_autobaud_mode, NULL);
+ 	if (err)
+ 		return err;
+ 
+--- a/drivers/bluetooth/btbcm.h
++++ b/drivers/bluetooth/btbcm.h
+@@ -62,7 +62,8 @@
+ int btbcm_setup_patchram(struct hci_dev *hdev);
+ int btbcm_setup_apple(struct hci_dev *hdev);
+ 
+-int btbcm_initialize(struct hci_dev *hdev, bool *fw_load_done, bool use_autobaud_mode);
++int btbcm_initialize(struct hci_dev *hdev, bool *fw_load_done, bool use_autobaud_mode,
++		     void (*prepare_download)(struct hci_dev *hdev));
+ int btbcm_finalize(struct hci_dev *hdev, bool *fw_load_done, bool use_autobaud_mode);
+ 
+ #else
+@@ -104,7 +105,8 @@
+ 	return 0;
+ }
+ 
+-static inline int btbcm_initialize(struct hci_dev *hdev, bool *fw_load_done, bool use_autobaud_mode)
++static inline int btbcm_initialize(struct hci_dev *hdev, bool *fw_load_done, bool use_autobaud_mode,
++				   void (*prepare_download)(struct hci_dev *hdev))
+ {
+ 	return 0;
+ }
+--- a/drivers/bluetooth/hci_bcm.c
++++ b/drivers/bluetooth/hci_bcm.c
+@@ -576,6 +576,27 @@
+ 	skb_queue_purge(&bcm->txq);
+ 
+ 	return 0;
++}
++
++/*
++ * The controllers that cannot change the speed before setup() lose the new
++ * speed in the HCI reset that setup() starts with. Raise it after that reset,
++ * just before the firmware is sent. The firmware starts at the default speed
++ * again.
++ */
++static void bcm_prepare_download(struct hci_dev *hdev)
++{
++	struct hci_uart *hu = hci_get_drvdata(hdev);
++	struct bcm_data *bcm = hu->priv;
++
++	if (!bcm->dev || !bcm->dev->no_early_set_baudrate ||
++	    bcm->dev->oper_speed <= bcm->dev->init_speed)
++		return;
++
++	if (bcm_set_baudrate(hu, bcm->dev->oper_speed))
++		bt_dev_warn(hdev, "BCM: sending the firmware at low speed");
++	else
++		host_set_baudrate(hu, bcm->dev->oper_speed);
+ }
+ 
+ static int bcm_setup(struct hci_uart *hu)
+@@ -591,7 +612,8 @@
+ 	hu->hdev->set_diag = bcm_set_diag;
+ 	hu->hdev->set_bdaddr = btbcm_set_bdaddr;
+ 
+-	err = btbcm_initialize(hu->hdev, &fw_load_done, use_autobaud_mode);
++	err = btbcm_initialize(hu->hdev, &fw_load_done, use_autobaud_mode,
++			       bcm_prepare_download);
+ 	if (err)
+ 		return err;
+ 

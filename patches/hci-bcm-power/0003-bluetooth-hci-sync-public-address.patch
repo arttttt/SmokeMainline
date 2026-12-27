@@ -1,0 +1,53 @@
+From: Zhongyuan Zhang <zhongyuan026@gmail.com>
+Date: Tue, 8 Dec 2026 18:41:42 +0000
+Subject: [PATCH] Bluetooth: hci_sync: Reprogram the public address after every setup
+
+A public address set through mgmt (MGMT_OP_SET_PUBLIC_ADDRESS) is
+programmed into the controller by hci_dev_setup_sync() only when the
+transport driver marked the controller's own address as invalid
+(HCI_QUIRK_INVALID_BDADDR or HCI_QUIRK_USE_BDADDR_PROPERTY).
+
+Controllers with HCI_QUIRK_NON_PERSISTENT_SETUP run their setup again at
+every power on, and the QCA WCN chips reload their firmware there. When
+the firmware's default address is not one that the driver flags as
+invalid, every later power cycle (rfkill, a desktop toggling Bluetooth,
+suspend) silently brings back the default address, while hdev->public_addr
+still holds the configured one. Bonded LE devices then reconnect to an
+address that bluetoothd does not listen on: the ATT channel is never
+picked up, and the link is dropped as idle every two seconds.
+
+Also program hdev->public_addr after every setup of a controller with
+non-persistent setup, so the configured address survives power cycles.
+
+Tested on the Xiaomi 13 Ultra (SM8550, WCN7850 over UART; v7.4-rc5 with
+out-of-tree board support, hci_dev_setup_sync() is unchanged in
+linux-next), with the address set from userspace through mgmt: without
+this change the controller is back on its firmware default address
+00:00:00:00:5A:AD after a Bluetooth off/on; with it the configured
+address is kept across Bluetooth off/on and suspend.
+
+Assisted-by: Claude:claude-opus-5-5
+Signed-off-by: Zhongyuan Zhang <zhongyuan026@gmail.com>
+Link: https://lore.kernel.org/r/20261208-upstream-bt-public-addr-v1-1-f52caa314682@gmail.com
+[ Not merged yet. Drop this patch when the base kernel has it. ]
+---
+diff --git a/net/bluetooth/hci_sync.c b/net/bluetooth/hci_sync.c
+index c76ae0c5a2c1..26af979be4e0 100644
+--- a/net/bluetooth/hci_sync.c
++++ b/net/bluetooth/hci_sync.c
+@@ -5978,7 +5978,14 @@ static int hci_dev_setup_sync(struct hci_dev *hdev)
+ 		    !bacmp(&hdev->public_addr, BDADDR_ANY))
+ 			hci_dev_get_bd_addr_from_property(hdev);
+ 
+-		if (invalid_bdaddr && bacmp(&hdev->public_addr, BDADDR_ANY) &&
++		/* A controller with non-persistent setup (e.g. QCA WCN
++		 * chips, which reload their firmware at every power on)
++		 * forgets a public address configured through mgmt: program
++		 * it again after every setup, not only after the first one.
++		 */
++		if ((invalid_bdaddr ||
++		     hci_test_quirk(hdev, HCI_QUIRK_NON_PERSISTENT_SETUP)) &&
++		    bacmp(&hdev->public_addr, BDADDR_ANY) &&
+ 		    hdev->set_bdaddr) {
+ 			ret = hdev->set_bdaddr(hdev, &hdev->public_addr);
+ 			if (!ret)
