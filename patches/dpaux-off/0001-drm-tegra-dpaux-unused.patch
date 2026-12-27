@@ -1,0 +1,182 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] drm/tegra: dpaux: Suspend the device while its pads are off
+
+The DPAUX pads are powered after reset. The TRM (24.7.21) asks to power them
+down on a system without DisplayPort, as they take a lot of power. A board
+can do so by the "off" pin control function, but then the driver still keeps
+the device active, and so its clocks, PLLDP and host1x.
+
+Drop the reference at the end of probe if a pin control state of the device
+itself has turned the pads off. Take it back once somebody attaches an output
+or asks for another function. Do not assert the reset in that state, as this
+would power up the pads, and power them down again after system sleep.
+
+Let outputs find the device only after that decision. This also keeps it off
+the list if probe fails.
+
+--- a/drivers/gpu/drm/tegra/dpaux.c
++++ b/drivers/gpu/drm/tegra/dpaux.c
+@@ -53,6 +53,9 @@
+ 
+ 	struct regulator *vdd;
+ 
++	bool pads_off;
++	bool unused;
++
+ 	struct completion complete;
+ 	struct work_struct work;
+ 	struct list_head list;
+@@ -322,7 +325,26 @@
+ 
+ 	tegra_dpaux_writel(dpaux, value, DPAUX_HYBRID_SPARE);
+ }
++
++/* Take back the reference that probe drops if the pads are off. */
++static int tegra_dpaux_use(struct tegra_dpaux *dpaux)
++{
++	int err;
++
++	guard(mutex)(&dpaux_lock);
++
++	if (!dpaux->unused)
++		return 0;
+ 
++	err = pm_runtime_resume_and_get(dpaux->dev);
++	if (err < 0)
++		return err;
++
++	dpaux->unused = false;
++
++	return 0;
++}
++
+ static int tegra_dpaux_pad_config(struct tegra_dpaux *dpaux, unsigned function)
+ {
+ 	u32 value;
+@@ -347,6 +369,7 @@
+ 
+ 	case DPAUX_PADCTL_FUNC_OFF:
+ 		tegra_dpaux_pad_power_down(dpaux);
++		dpaux->pads_off = true;
+ 		return 0;
+ 
+ 	default:
+@@ -355,6 +378,7 @@
+ 
+ 	tegra_dpaux_writel(dpaux, value, DPAUX_HYBRID_PADCTL);
+ 	tegra_dpaux_pad_power_up(dpaux);
++	dpaux->pads_off = false;
+ 
+ 	return 0;
+ }
+@@ -432,7 +456,12 @@
+ 			       unsigned int function, unsigned int group)
+ {
+ 	struct tegra_dpaux *dpaux = pinctrl_dev_get_drvdata(pinctrl);
++	int err;
+ 
++	err = tegra_dpaux_use(dpaux);
++	if (err < 0)
++		return err;
++
+ 	return tegra_dpaux_pad_config(dpaux, function);
+ }
+ 
+@@ -560,15 +589,23 @@
+ 	tegra_dpaux_writel(dpaux, value, DPAUX_INTR_EN_AUX);
+ 	tegra_dpaux_writel(dpaux, value, DPAUX_INTR_AUX);
+ 
+-	mutex_lock(&dpaux_lock);
+-	list_add_tail(&dpaux->list, &dpaux_list);
+-	mutex_unlock(&dpaux_lock);
+-
+ 	err = devm_of_dp_aux_populate_ep_devices(&dpaux->aux);
+ 	if (err < 0) {
+ 		dev_err(dpaux->dev, "failed to populate AUX bus: %d\n", err);
+ 		goto err_pm_disable;
++	}
++
++	/*
++	 * If the board turns the pads off by a pin control state of this
++	 * device, nothing needs the clocks until somebody asks for the pads.
++	 */
++	mutex_lock(&dpaux_lock);
++	if (dpaux->pads_off) {
++		dpaux->unused = true;
++		pm_runtime_put_sync(&pdev->dev);
+ 	}
++	list_add_tail(&dpaux->list, &dpaux_list);
++	mutex_unlock(&dpaux_lock);
+ 
+ 	return 0;
+ 
+@@ -584,10 +621,12 @@
+ 
+ 	cancel_work_sync(&dpaux->work);
+ 
+-	/* make sure pads are powered down when not in use */
+-	tegra_dpaux_pad_power_down(dpaux);
++	if (!dpaux->unused) {
++		/* make sure pads are powered down when not in use */
++		tegra_dpaux_pad_power_down(dpaux);
++		pm_runtime_put_sync(&pdev->dev);
++	}
+ 
+-	pm_runtime_put_sync(&pdev->dev);
+ 	pm_runtime_disable(&pdev->dev);
+ 
+ 	mutex_lock(&dpaux_lock);
+@@ -600,7 +639,8 @@
+ 	struct tegra_dpaux *dpaux = dev_get_drvdata(dev);
+ 	int err = 0;
+ 
+-	if (dpaux->rst) {
++	/* The reset would power up the pads again. */
++	if (dpaux->rst && !dpaux->unused) {
+ 		err = reset_control_assert(dpaux->rst);
+ 		if (err < 0) {
+ 			dev_err(dev, "failed to assert reset: %d\n", err);
+@@ -652,10 +692,32 @@
+ disable_clk:
+ 	clk_disable_unprepare(dpaux->clk);
+ 	return err;
++}
++
++/* The pads are powered up again if the SoC has lost its state. */
++static int tegra_dpaux_system_resume(struct device *dev)
++{
++	struct tegra_dpaux *dpaux = dev_get_drvdata(dev);
++	int err;
++
++	guard(mutex)(&dpaux_lock);
++
++	if (!dpaux->unused)
++		return 0;
++
++	err = pm_runtime_resume_and_get(dev);
++	if (err < 0)
++		return err;
++
++	tegra_dpaux_pad_power_down(dpaux);
++	pm_runtime_put_sync(dev);
++
++	return 0;
+ }
+ 
+ static const struct dev_pm_ops tegra_dpaux_pm_ops = {
+ 	RUNTIME_PM_OPS(tegra_dpaux_suspend, tegra_dpaux_resume, NULL)
++	SYSTEM_SLEEP_PM_OPS(NULL, tegra_dpaux_system_resume)
+ };
+ 
+ static const struct tegra_dpaux_soc tegra124_dpaux_soc = {
+@@ -718,6 +780,10 @@
+ 	unsigned long timeout;
+ 	int err;
+ 
++	err = tegra_dpaux_use(dpaux);
++	if (err < 0)
++		return err;
++
+ 	aux->drm_dev = output->connector.dev;
+ 	err = drm_dp_aux_register(aux);
+ 	if (err < 0)

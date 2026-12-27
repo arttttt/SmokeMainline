@@ -1,0 +1,28 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] ARM: tegra: mocha: Power down the DPAUX pads
+
+The Mi Pad has no DisplayPort and no HDMI, but the DPAUX pads are powered
+after reset. Turn them off.
+
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -60,6 +60,19 @@
+ 	};
+ 
+ 	host1x@50000000 {
++		/* Not connected. The pads are powered after reset, so turn them off. */
++		dpaux@545c0000 {
++			status = "okay";
++
++			pinctrl-names = "default";
++			pinctrl-0 = <&dpaux_off>;
++
++			dpaux_off: pinmux-off {
++				groups = "dpaux-io";
++				function = "off";
++			};
++		};
++
+ 		dsia: dsi@54300000 {
+ 			status = "okay";
+ 
