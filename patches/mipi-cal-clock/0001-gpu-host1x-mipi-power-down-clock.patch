@@ -1,0 +1,30 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Sun, 27 Dec 2026 07:10:00 +0200
+Subject: [PATCH] gpu: host1x: mipi: Disable the clock after powering down the pads
+
+tegra114_mipi_power_down() enables the module clock to access the bias
+pad registers and returns without disabling it. The clock then stays on
+each time the last user of the pads goes away. On the Xiaomi Mi Pad it
+keeps running with the display off, together with its parent PLL_P
+output.
+
+Disable the clock before returning, as tegra114_mipi_power_up() does.
+
+Fixes: 15372d4be7f0 ("gpu: host1x: mipi: Power down regulators when unused")
+Assisted-by: LLM
+---
+ drivers/gpu/host1x/tegra114-mipi.c |    2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/drivers/gpu/host1x/tegra114-mipi.c b/drivers/gpu/host1x/tegra114-mipi.c
+--- a/drivers/gpu/host1x/tegra114-mipi.c
++++ b/drivers/gpu/host1x/tegra114-mipi.c
+@@ -199,6 +199,8 @@ static int tegra114_mipi_power_down(struct tegra_mipi *mipi)
+ 	value |= MIPI_CAL_BIAS_PAD_PDVCLAMP;
+ 	tegra_mipi_writel(mipi, value, MIPI_CAL_BIAS_PAD_CFG0);
+ 
++	clk_disable(mipi->clk);
++
+ 	return 0;
+ }
+ 
