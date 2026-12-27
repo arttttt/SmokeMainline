@@ -1,0 +1,113 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Sun, 27 Dec 2026 03:06:00 +0200
+Subject: [PATCH] ARM: dts: tegra124: Turn off unused power domains on Mi Pad
+
+No driver uses SATA, PCIe, XUSB, the camera block or the video
+encoder on this board, but the bootloader leaves their power domains
+on and nothing turns them off later. Describe the domains, so that
+the PMC driver gates them when it probes. The PMC keeps them gated
+across LP0. R24.1 also turns off SATA, PCIe and XUSB at boot.
+
+The host part of XUSB requires a powered PCIe domain, see bug
+1320346 in R24.1. Express it as a parent domain and list PCIe
+after XUSB. The camera domain depends on DIS in the same way, but the
+display driver still controls DIS through the old PMC interface. Move
+DIS to a domain before adding a consumer of the camera domain.
+
+Keep the description in the board file. The SATA and PCIe drivers
+control the resets of their domains themselves, so the boards that
+use these blocks need changes in the drivers first.
+
+Link: https://github.com/arttttt/SmokeR24.1-kernel/blob/26efd3919ceaf491b9635c33acbb772ed46c9809/drivers/platform/tegra/common.c#L744-L797
+Link: https://github.com/arttttt/SmokeR24.1-kernel/blob/26efd3919ceaf491b9635c33acbb772ed46c9809/drivers/platform/tegra/powergate/powergate-t12x.c
+Assisted-by: LLM
+---
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 73 ++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 73 insertions(+)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -1633,6 +1633,79 @@
+ 			nvidia,reg-addr = <0xa0>;
+ 			nvidia,reg-data = <0x00>;
+ 		};
++
++		/*
++		 * No driver uses these blocks on this board, but the bootloader
++		 * leaves them powered. The PMC driver turns a described domain
++		 * off until it gets a consumer. The host part of XUSB needs the
++		 * PCIe domain, so PCIe goes last.
++		 *
++		 * TODO: VENC needs DIS as its parent before it gets a consumer.
++		 */
++		powergates {
++			sata {
++				clocks = <&tegra_car TEGRA124_CLK_SATA>,
++					 <&tegra_car TEGRA124_CLK_SATA_OOB>;
++				resets = <&mc TEGRA124_MC_RESET_SATA>,
++					 <&tegra_car TEGRA124_CLK_SATA>,
++					 <&tegra_car TEGRA124_CLK_SATA_OOB>,
++					 <&tegra_car TEGRA124_CLK_SATA_COLD>;
++				#power-domain-cells = <0>;
++			};
++
++			venc {
++				clocks = <&tegra_car TEGRA124_CLK_ISP>,
++					 <&tegra_car TEGRA124_CLK_ISPB>,
++					 <&tegra_car TEGRA124_CLK_VI>,
++					 <&tegra_car TEGRA124_CLK_CSI>;
++				resets = <&mc TEGRA124_MC_RESET_ISP2>,
++					 <&mc TEGRA124_MC_RESET_ISP2B>,
++					 <&mc TEGRA124_MC_RESET_VI>,
++					 <&tegra_car TEGRA124_CLK_ISP>,
++					 <&tegra_car TEGRA124_CLK_ISPB>,
++					 <&tegra_car 20 /* VI */>,
++					 <&tegra_car TEGRA124_CLK_CSI>;
++				#power-domain-cells = <0>;
++			};
++
++			mpe {
++				clocks = <&tegra_car TEGRA124_CLK_MSENC>;
++				resets = <&mc TEGRA124_MC_RESET_MSENC>,
++					 <&tegra_car TEGRA124_CLK_MSENC>;
++				#power-domain-cells = <0>;
++			};
++
++			xusbb {
++				clocks = <&tegra_car TEGRA124_CLK_XUSB_DEV>;
++				resets = <&mc TEGRA124_MC_RESET_XUSB_DEV>,
++					 <&tegra_car 95 /* XUSB_DEV */>;
++				#power-domain-cells = <0>;
++			};
++
++			xusba {
++				clocks = <&tegra_car TEGRA124_CLK_XUSB_SS>;
++				resets = <&tegra_car TEGRA124_CLK_XUSB_SS>;
++				#power-domain-cells = <0>;
++			};
++
++			xusbc {
++				clocks = <&tegra_car TEGRA124_CLK_XUSB_HOST>;
++				resets = <&mc TEGRA124_MC_RESET_XUSB_HOST>,
++					 <&tegra_car TEGRA124_CLK_XUSB_HOST>;
++				power-domains = <&pd_pcie>;
++				#power-domain-cells = <0>;
++			};
++
++			pd_pcie: pcie {
++				clocks = <&tegra_car TEGRA124_CLK_AFI>,
++					 <&tegra_car TEGRA124_CLK_PCIE>;
++				resets = <&mc TEGRA124_MC_RESET_AFI>,
++					 <&tegra_car TEGRA124_CLK_AFI>,
++					 <&tegra_car TEGRA124_CLK_PCIE>,
++					 <&tegra_car 74 /* PCIE_X */>;
++				#power-domain-cells = <0>;
++			};
++		};
+ 	};
+ 
+ 	crypto@70012000 {
+-- 
+2.56.1
+
