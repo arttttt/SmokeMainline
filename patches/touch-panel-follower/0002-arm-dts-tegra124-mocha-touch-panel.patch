@@ -1,0 +1,25 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] ARM: tegra: mocha: Link the touchscreen to the panel
+
+The touchscreen has nothing to do while the panel is off. Link the two
+so that the driver can put the controller to sleep.
+
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -66,7 +66,7 @@
+ 			avdd-dsi-csi-supply = <&avdd_dsi_csi>;
+ 			nvidia,ganged-mode = <&dsib>;
+ 
+-			panel@0 {
++			panel: panel@0 {
+ 				compatible = "sharp,lq079l1sx01";
+ 				reg = <0>;
+ 
+@@ -1330,6 +1330,7 @@
+ 			reset-gpios = <&gpio TEGRA_GPIO(K, 4) GPIO_ACTIVE_LOW>;
+ 
+ 			linux,keycodes = <KEY_BACK KEY_HOME KEY_MENU>;
++			panel = <&panel>;
+ 
+ 			vdda-supply = <&avdd_3v3_ts>;
+ 			vdd-supply  = <&vdd_2v8_tp>;

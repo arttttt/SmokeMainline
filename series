@@ -326,3 +326,7 @@ patches/emc-iso-share/0001-drm-tegra-downscale-bandwidth.patch
 patches/emc-iso-share/0002-drm-tegra-bandwidth-order.patch
 
 patches/emc-iso-share/0003-memory-tegra124-iso-share.patch
+
+patches/touch-panel-follower/0001-input-atmel-mxt-panel-follower.patch
+
+patches/touch-panel-follower/0002-arm-dts-tegra124-mocha-touch-panel.patch

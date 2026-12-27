@@ -1,0 +1,221 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] Input: atmel_mxt_ts - sleep while the panel is off
+
+The controller keeps scanning with the panel off as long as anything
+holds the input device open, and the virtual console always does. On
+the Mi Pad this takes about 9 mA from the battery.
+
+Follow the panel when the device tree links the touchscreen to one. The
+controller goes to deep sleep before the panel is powered off, and wakes
+up after it is powered on if the input device is in use. Opening the
+input device and system resume leave it asleep while the panel is off.
+
+A sleeping controller does not report that a finger has been lifted.
+Release all contacts and keys when it goes to sleep, as the input core
+does for an inhibited device.
+
+The configuration is loaded asynchronously, so the panel can change
+state before there is an input device. Remember the state and apply it
+once the device is registered.
+
+--- a/drivers/input/touchscreen/Kconfig
++++ b/drivers/input/touchscreen/Kconfig
+@@ -130,6 +130,8 @@
+ config TOUCHSCREEN_ATMEL_MXT
+ 	tristate "Atmel mXT I2C Touchscreen"
+ 	depends on I2C
++	# We need to call into panel code so if DRM=m, this can't be 'y'
++	depends on DRM || !DRM
+ 	select FW_LOADER
+ 	help
+ 	  Say Y here if you have Atmel mXT series I2C touchscreen,
+--- a/drivers/input/touchscreen/atmel_mxt_ts.c
++++ b/drivers/input/touchscreen/atmel_mxt_ts.c
+@@ -32,6 +32,7 @@
+ #include <media/v4l2-ioctl.h>
+ #include <media/videobuf2-v4l2.h>
+ #include <media/videobuf2-vmalloc.h>
++#include <drm/drm_panel.h>
+ #include <dt-bindings/input/atmel-maxtouch.h>
+ 
+ /* Firmware files */
+@@ -358,6 +359,12 @@
+ 	u32 wakeup_method;
+ 
+ 	struct touchscreen_properties prop;
++
++	struct drm_panel_follower panel_follower;
++	/* Protects input_dev against the panel callbacks */
++	struct mutex panel_lock;
++	/* Protected by the input_dev mutex once there is an input_dev */
++	bool panel_off;
+ };
+ 
+ struct mxt_vb2_buffer {
+@@ -1687,6 +1694,8 @@
+ 
+ static void mxt_free_input_device(struct mxt_data *data)
+ {
++	guard(mutex)(&data->panel_lock);
++
+ 	if (data->input_dev) {
+ 		input_unregister_device(data->input_dev);
+ 		data->input_dev = NULL;
+@@ -2050,6 +2059,7 @@
+ 
+ static int mxt_input_open(struct input_dev *dev);
+ static void mxt_input_close(struct input_dev *dev);
++static void mxt_update_power(struct mxt_data *data);
+ 
+ static void mxt_set_up_as_touchpad(struct input_dev *input_dev,
+ 				   struct mxt_data *data)
+@@ -2214,7 +2224,15 @@
+ 		goto err_free_mem;
+ 	}
+ 
+-	data->input_dev = input_dev;
++	scoped_guard(mutex, &data->panel_lock) {
++		data->input_dev = input_dev;
++
++		/* The panel may have changed since the device was opened. */
++		if (drm_is_panel_follower(dev)) {
++			guard(mutex)(&input_dev->mutex);
++			mxt_update_power(data);
++		}
++	}
+ 
+ 	return 0;
+ 
+@@ -3102,13 +3120,24 @@
+ 	}
+ 
+ 	mxt_wakeup_toggle(data->client, false, false);
++}
++
++/* Called with the input_dev mutex held */
++static void mxt_update_power(struct mxt_data *data)
++{
++	if (input_device_enabled(data->input_dev) && !data->panel_off)
++		mxt_start(data);
++	else
++		mxt_stop(data);
+ }
+ 
+ static int mxt_input_open(struct input_dev *dev)
+ {
+ 	struct mxt_data *data = input_get_drvdata(dev);
+ 
+-	mxt_start(data);
++	/* The controller sleeps until the panel is on */
++	if (!data->panel_off)
++		mxt_start(data);
+ 
+ 	return 0;
+ }
+@@ -3120,6 +3149,65 @@
+ 	mxt_stop(data);
+ }
+ 
++/* The controller does not report the release of a contact while it sleeps. */
++static void mxt_release_contacts(struct mxt_data *data)
++{
++	struct input_dev *input_dev = data->input_dev;
++	unsigned int i;
++
++	synchronize_irq(data->irq);
++
++	for (i = 0; input_dev->mt && i < input_dev->mt->num_slots; i++) {
++		input_mt_slot(input_dev, i);
++		input_mt_report_slot_inactive(input_dev);
++	}
++
++	for (i = 0; i < data->t15_num_keys; i++)
++		input_report_key(input_dev, data->t15_keymap[i], 0);
++
++	for (i = 0; i < data->t19_num_keys; i++)
++		input_report_key(input_dev, data->t19_keymap[i], 0);
++
++	mxt_input_sync(data);
++}
++
++static void mxt_set_panel_off(struct mxt_data *data, bool off)
++{
++	guard(mutex)(&data->panel_lock);
++
++	/* The configuration is loaded asynchronously */
++	if (!data->input_dev) {
++		data->panel_off = off;
++		return;
++	}
++
++	guard(mutex)(&data->input_dev->mutex);
++
++	data->panel_off = off;
++	mxt_update_power(data);
++	if (off)
++		mxt_release_contacts(data);
++}
++
++static int mxt_panel_prepared(struct drm_panel_follower *follower)
++{
++	mxt_set_panel_off(container_of(follower, struct mxt_data, panel_follower), false);
++
++	return 0;
++}
++
++static int mxt_panel_unpreparing(struct drm_panel_follower *follower)
++{
++	mxt_set_panel_off(container_of(follower, struct mxt_data, panel_follower), true);
++
++	return 0;
++}
++
++static const struct drm_panel_follower_funcs mxt_panel_follower_funcs = {
++	.panel_prepared = mxt_panel_prepared,
++	.panel_unpreparing = mxt_panel_unpreparing,
++};
++
+ static int mxt_parse_device_properties(struct mxt_data *data)
+ {
+ 	static const char keymap_property[] = "linux,gpio-keymap";
+@@ -3245,6 +3333,10 @@
+ 	init_completion(&data->reset_completion);
+ 	init_completion(&data->crc_completion);
+ 
++	error = devm_mutex_init(&client->dev, &data->panel_lock);
++	if (error)
++		return error;
++
+ 	data->suspend_mode = dmi_check_system(chromebook_T9_suspend_dmi) ?
+ 		MXT_SUSPEND_T9_CTRL : MXT_SUSPEND_DEEP_SLEEP;
+ 
+@@ -3294,6 +3386,15 @@
+ 		return error;
+ 	}
+ 
++	if (drm_is_panel_follower(&client->dev)) {
++		data->panel_off = true;
++		data->panel_follower.funcs = &mxt_panel_follower_funcs;
++		error = devm_drm_panel_add_follower(&client->dev, &data->panel_follower);
++		if (error)
++			return dev_err_probe(&client->dev, error,
++					     "Failed to follow the panel\n");
++	}
++
+ 	error = regulator_bulk_enable(ARRAY_SIZE(data->regulators),
+ 				      data->regulators);
+ 	if (error) {
+@@ -3387,8 +3488,12 @@
+ 	enable_irq(data->irq);
+ 
+ 	scoped_guard(mutex, &input_dev->mutex) {
+-		if (input_device_enabled(input_dev))
++		if (data->panel_off) {
++			/* Sleep is lost if the controller lost power */
++			mxt_stop(data);
++		} else if (input_device_enabled(input_dev)) {
+ 			mxt_start(data);
++		}
+ 	}
+ 
+ 	return 0;
