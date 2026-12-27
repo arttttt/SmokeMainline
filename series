@@ -304,3 +304,5 @@ patches/unused-power-domains/0001-arm-dts-tegra124-mocha-unused-power-domains.pa
 patches/mipi-cal-clock/0001-gpu-host1x-mipi-power-down-clock.patch
 
 patches/pwm-max-rate/0001-pwm-tegra-restore-48mhz-limit.patch
+
+patches/sbc4-clock/0001-clk-tegra124-sbc4-off.patch
