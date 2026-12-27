@@ -1,0 +1,126 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Sun, 27 Dec 2026 07:10:00 +0200
+Subject: [PATCH] gpio: tegra: Keep masked level interrupts masked across suspend
+
+tegra_gpio_suspend() enables all wake-up interrupts and
+tegra_gpio_resume() restores the saved enable bits. Both run in the
+noirq phase and ignore that a wake-up interrupt can have fired between
+suspend_device_irqs() and these callbacks. The core disables and masks
+such an interrupt until resume_device_irqs().
+
+If the interrupt is level-triggered and its line is still active, it
+fires again as soon as it is handled, because the core considers it
+masked and does not mask it again. The CPU keeps taking the interrupt
+and may never reach resume_device_irqs().
+
+Do not enable masked level-triggered interrupts for wake-up, and skip
+all masked interrupts on resume. The core or the driver of the device
+enables them later. Masked edge-triggered interrupts still wake the
+system as before.
+
+A driver can also have disabled its wake-up interrupt before suspend,
+for example brcmfmac after a packet that it cannot handle until resume.
+Such an interrupt must still wake the system. Set
+IRQCHIP_ENABLE_WAKEUP_ON_SUSPEND, so that the core enables it in
+suspend_device_irqs() and aborts suspend if its line is active.
+
+Fixes: 9ccaf106c2cf ("gpio: tegra: Use NOIRQ phase for suspend/resume")
+Assisted-by: LLM
+---
+ drivers/gpio/gpio-tegra.c |   49 +++++++++++++++++++++++++++++++++++++++------
+ 1 file changed, 43 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/gpio/gpio-tegra.c b/drivers/gpio/gpio-tegra.c
+--- a/drivers/gpio/gpio-tegra.c
++++ b/drivers/gpio/gpio-tegra.c
+@@ -502,6 +502,32 @@ static void tegra_gpio_unregister_syscore(void *data)
+ 	unregister_syscore(data);
+ }
+ 
++/*
++ * An interrupt can fire around suspend after the core disabled it. The core
++ * then masks it until resume_device_irqs(), but the saved value can still have
++ * it enabled. Leave such interrupts to the core, or a level-triggered one
++ * fires again and again.
++ */
++static void tegra_gpio_restore_int_enb(struct tegra_gpio_info *tgi,
++				       unsigned long enb, unsigned int gpio)
++{
++	struct irq_domain *domain = tgi->gc.irq.domain;
++	struct irq_data *d;
++	unsigned int pin;
++
++	/* A wake-up interrupt must not fire between the check and the write. */
++	guard(irqsave)();
++
++	for_each_set_bit(pin, &enb, 8) {
++		d = irq_domain_get_irq_data(domain,
++					    irq_find_mapping(domain, gpio + pin));
++		if (d && irqd_irq_masked(d))
++			enb &= ~BIT(pin);
++	}
++
++	tegra_gpio_writel(tgi, enb, GPIO_INT_ENB(tgi, gpio));
++}
++
+ static int tegra_gpio_resume(struct device *dev)
+ {
+ 	struct tegra_gpio_info *tgi = dev_get_drvdata(dev);
+@@ -518,8 +544,7 @@ static int tegra_gpio_resume(struct device *dev)
+ 
+ 			tegra_gpio_writel(tgi, bank->int_lvl[p],
+ 					  GPIO_INT_LVL(tgi, gpio));
+-			tegra_gpio_writel(tgi, bank->int_enb[p],
+-					  GPIO_INT_ENB(tgi, gpio));
++			tegra_gpio_restore_int_enb(tgi, bank->int_enb[p], gpio);
+ 		}
+ 	}
+ 
+@@ -545,6 +570,12 @@ static int tegra_gpio_suspend(struct device *dev)
+ 		for (p = 0; p < ARRAY_SIZE(bank->oe); p++) {
+ 			unsigned int gpio = (b << 5) | (p << 3);
+ 
++			/*
++			 * A wake-up interrupt must not fire between reading
++			 * the enable bits and writing them.
++			 */
++			guard(irqsave)();
++
+ 			bank->cnf[p] = tegra_gpio_readl(tgi,
+ 							GPIO_CNF(tgi, gpio));
+ 			bank->out[p] = tegra_gpio_readl(tgi,
+@@ -563,8 +594,12 @@ static int tegra_gpio_suspend(struct device *dev)
+ 			bank->int_lvl[p] = tegra_gpio_readl(tgi,
+ 						GPIO_INT_LVL(tgi, gpio));
+ 
+-			/* Enable gpio irq for wake up source */
+-			tegra_gpio_writel(tgi, bank->wake_enb[p],
++			/*
++			 * Enable gpio irq for wake up source. Leave a masked
++			 * level-triggered one alone: it has already fired.
++			 */
++			tegra_gpio_writel(tgi, bank->wake_enb[p] &
++					  (bank->int_enb[p] | bank->int_lvl[p] >> 8),
+ 					  GPIO_INT_ENB(tgi, gpio));
+ 		}
+ 	}
+@@ -657,7 +692,8 @@ static const struct irq_chip tegra_gpio_irq_chip = {
+ 	.irq_print_chip		= tegra_gpio_irq_print_chip,
+ 	.irq_request_resources	= tegra_gpio_irq_request_resources,
+ 	.irq_release_resources	= tegra_gpio_irq_release_resources,
+-	.flags			= IRQCHIP_IMMUTABLE,
++	.flags			= IRQCHIP_IMMUTABLE |
++				  IRQCHIP_ENABLE_WAKEUP_ON_SUSPEND,
+ };
+ 
+ static const struct irq_chip tegra210_gpio_irq_chip = {
+@@ -673,7 +709,8 @@ static const struct irq_chip tegra210_gpio_irq_chip = {
+ 	.irq_print_chip		= tegra_gpio_irq_print_chip,
+ 	.irq_request_resources	= tegra_gpio_irq_request_resources,
+ 	.irq_release_resources	= tegra_gpio_irq_release_resources,
+-	.flags			= IRQCHIP_IMMUTABLE,
++	.flags			= IRQCHIP_IMMUTABLE |
++				  IRQCHIP_ENABLE_WAKEUP_ON_SUSPEND,
+ };
+ 
+ #ifdef	CONFIG_DEBUG_FS

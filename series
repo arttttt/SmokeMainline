@@ -310,3 +310,5 @@ patches/sbc4-clock/0001-clk-tegra124-sbc4-off.patch
 patches/sdhci-runtime-pm/0001-mmc-sdhci-tegra-runtime-pm.patch
 
 patches/brcmfmac-host-runtime-pm/0001-brcmfmac-host-runtime-pm-oob.patch
+
+patches/gpio-wake-mask/0001-gpio-tegra-keep-masked-wake-irqs.patch
