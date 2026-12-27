@@ -110,6 +110,8 @@ patches/brcmfmac-connect-status/0001-wifi-brcmfmac-log-connect-status.patch
 
 patches/hci-serdev-unregister/0001-bluetooth-hci-serdev-unregister-first.patch
 
+patches/hci-serdev-receive-lock/0001-bluetooth-hci-serdev-receive-lock.patch
+
 patches/palmas-power-off/0001-mfd-palmas-sys-off.patch
 
 patches/usb-charging/0001-power-bq24190-charge-enable.patch
