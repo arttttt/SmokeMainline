@@ -1,0 +1,207 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] memory: tegra124: Size the EMC rate by the ISO share
+
+The peak request of an isochronous client is multiplied by four. The
+factor came with the interconnect support and is not derived for this
+SoC. A single 32 bpp window with a 214.8 MHz pixel clock reads 859 MB/s
+and ends up at 215 MHz, just above the 204 MHz step, so the memory runs
+at 300 MHz and keeps PLLC on for a still picture.
+
+The factor also hides that the peaks of two heads are never added up.
+The interconnect core takes the maximum of all requests on a node.
+
+NVIDIA R24.1 adds up the ISO clients and divides the sum by the share
+of the DRAM bandwidth they can count on while other clients are active.
+Do the same in the EMC driver, which already looks at the raw peaks of
+both heads for PTSA. Take the lowest share of the DDR3, LPDDR3 and
+derated LPDDR3 tables, so the rate does not depend on the memory type
+or its temperature.
+
+One such window now asks for 119 MHz, two for 215 MHz and three for
+366 MHz. Slow displays ask for more than before, as the share is lower
+at low rates.
+
+--- a/drivers/memory/tegra/tegra124-emc.c
++++ b/drivers/memory/tegra/tegra124-emc.c
+@@ -1912,17 +1912,19 @@
+ 	return tegra124_ptsa_matches(mc, p);
+ }
+ 
+-/* The ICC core serializes requests, including reapplication on failure. */
+-static void tegra124_emc_update_ptsa(struct tegra_emc *emc)
++/* Raw peaks of the isochronous clients, in ICC units. */
++struct tegra124_iso_bw {
++	u32 dc, dcb;
++	u64 other;
++	bool boot;
++};
++
++static void tegra124_emc_get_iso_bw(struct tegra_mc *mc, struct tegra124_iso_bw *bw)
+ {
+-	static const struct tegra124_ptsa reset = { .min = 0x3f, .max = 0x3f };
+-	/* Signed six-bit priority range of -5 to +31. */
+-	static const struct tegra124_ptsa idle = { .min = 0x3b, .max = 0x1f };
+-	struct tegra124_ptsa target = idle, previous;
+-	struct tegra_mc *mc = emc->mc;
+ 	struct icc_node *node;
+-	u32 dc = 0, dcb = 0;
+ 
++	memset(bw, 0, sizeof(*bw));
++
+ 	/* Each DRM plane vote already includes the overlapping windows. */
+ 	list_for_each_entry(node, &mc->provider.nodes, node_list) {
+ 		const struct tegra_mc_client *client = node->data;
+@@ -1931,19 +1933,96 @@
+ 			continue;
+ 
+ 		if (node->init_peak)
+-			return;
++			bw->boot = true;
+ 
+-		if (client->swgroup == TEGRA_SWGROUP_DC)
+-			dc = max(dc, node->peak_bw);
+-		else if (client->swgroup == TEGRA_SWGROUP_DCB)
+-			dcb = max(dcb, node->peak_bw);
++		switch (client->swgroup) {
++		case TEGRA_SWGROUP_DC:
++			bw->dc = max(bw->dc, node->peak_bw);
++			break;
++		case TEGRA_SWGROUP_DCB:
++			bw->dcb = max(bw->dcb, node->peak_bw);
++			break;
++		case TEGRA_SWGROUP_PTC:
++		case TEGRA_SWGROUP_VI:
++			bw->other += node->peak_bw;
++			break;
++		default:
++			break;
++		}
+ 	}
++}
+ 
+-	if (!dc && !dcb && !emc->ptsa.ring)
++/*
++ * Share of the DRAM bandwidth that isochronous clients can rely on while
++ * other clients are active, by the EMC rate their own data takes. From
++ * tegra12_emc.c in NVIDIA R24.1. The driver there has a table for DDR3, one
++ * for LPDDR3 and one for LPDDR3 with derated refresh. These are the lowest
++ * shares of the three, which are the ones for derated refresh.
++ */
++static const struct {
++	unsigned int mhz;
++	unsigned int percent;
++} tegra124_iso_share[] = {
++	{ 180, 35 }, { 160, 44 }, { 140, 48 }, { 60, 50 }, { 40, 45 },
++	{ 30, 40 }, { 20, 30 }, { 10, 20 }, { 0, 15 },
++};
++
++static u64 tegra124_emc_bw_to_rate(struct tegra_emc *emc, u64 bw)
++{
++	const unsigned int ddr = 2;
++
++	/*
++	 * Tegra124 EMC runs on a clock rate of SDRAM bus. This means that
++	 * EMC clock rate is twice smaller than the peak data rate because
++	 * data is sampled on both EMC clock edges.
++	 */
++	do_div(bw, ddr * emc->dram_bus_width / 8);
++
++	return bw;
++}
++
++static u64 tegra124_emc_iso_rate(struct tegra_emc *emc)
++{
++	struct tegra_mc *mc = emc->mc;
++	struct tegra124_iso_bw bw;
++	unsigned int i;
++	u64 rate;
++
++	/* Older DTs have no MC provider or client list. */
++	if (mc->provider.dev != mc->dev)
++		return 0;
++
++	tegra124_emc_get_iso_bw(mc, &bw);
++	rate = tegra124_emc_bw_to_rate(emc, icc_units_to_bps(bw.other + bw.dc + bw.dcb));
++
++	for (i = 0; i < ARRAY_SIZE(tegra124_iso_share) - 1; i++) {
++		if (rate >= tegra124_iso_share[i].mhz * 1000000ULL)
++			break;
++	}
++
++	return DIV_ROUND_UP_ULL(rate * 100, tegra124_iso_share[i].percent);
++}
++
++/* The ICC core serializes requests, including reapplication on failure. */
++static void tegra124_emc_update_ptsa(struct tegra_emc *emc)
++{
++	static const struct tegra124_ptsa reset = { .min = 0x3f, .max = 0x3f };
++	/* Signed six-bit priority range of -5 to +31. */
++	static const struct tegra124_ptsa idle = { .min = 0x3b, .max = 0x1f };
++	struct tegra124_ptsa target = idle, previous;
++	struct tegra_mc *mc = emc->mc;
++	struct tegra124_iso_bw bw;
++	u32 dc, dcb;
++
++	tegra124_emc_get_iso_bw(mc, &bw);
++	if (bw.boot)
+ 		return;
+ 
+-	dc = tegra124_ptsa_mbps(dc);
+-	dcb = tegra124_ptsa_mbps(dcb);
++	if (!bw.dc && !bw.dcb && !emc->ptsa.ring)
++		return;
++
++	dc = tegra124_ptsa_mbps(bw.dc);
++	dcb = tegra124_ptsa_mbps(bw.dcb);
+ 	target.dis = tegra124_ptsa_display(dc);
+ 	target.disb = tegra124_ptsa_display(dcb);
+ 	target.ring = tegra124_ptsa_ring(dc + dcb);
+@@ -1998,18 +2077,10 @@
+ 	struct tegra_emc *emc = to_tegra_emc_provider(dst->provider);
+ 	unsigned long long peak_bw = icc_units_to_bps(dst->peak_bw);
+ 	unsigned long long avg_bw = icc_units_to_bps(dst->avg_bw);
+-	unsigned long long rate = max(avg_bw, peak_bw);
+-	unsigned int dram_data_bus_width_bytes;
+-	const unsigned int ddr = 2;
++	u64 rate = tegra124_emc_bw_to_rate(emc, max(avg_bw, peak_bw));
+ 	int err;
+ 
+-	/*
+-	 * Tegra124 EMC runs on a clock rate of SDRAM bus. This means that
+-	 * EMC clock rate is twice smaller than the peak data rate because
+-	 * data is sampled on both EMC clock edges.
+-	 */
+-	dram_data_bus_width_bytes = emc->dram_bus_width / 8;
+-	do_div(rate, ddr * dram_data_bus_width_bytes);
++	rate = max(rate, tegra124_emc_iso_rate(emc));
+ 	rate = min_t(u64, rate, U32_MAX);
+ 
+ 	err = tegra_emc_set_min_rate(&emc->reqs, rate, TEGRA_EMC_RATE_ICC);
+--- a/drivers/memory/tegra/tegra124.c
++++ b/drivers/memory/tegra/tegra124.c
+@@ -1154,23 +1154,10 @@
+ static int tegra124_mc_icc_aggreate(struct icc_node *node, u32 tag, u32 avg_bw,
+ 				    u32 peak_bw, u32 *agg_avg, u32 *agg_peak)
+ {
+-	const struct tegra_mc_client *client = node->data;
+-
+ 	/*
+-	 * ISO clients need to reserve extra bandwidth up-front because
+-	 * there could be high bandwidth pressure during initial filling
+-	 * of the client's FIFO buffers.  Secondly, we need to take into
+-	 * account impurities of the memory subsystem.
+-	 *
+-	 * Keep the unscaled peak at the display leaf for PTSA. The ICC
+-	 * core aggregates the original request independently at each
+-	 * node, so the fabric and EMC still get the full ISO margin.
++	 * The peaks are kept as requested. The EMC driver adds up the ISO
++	 * clients and applies their margin to the sum.
+ 	 */
+-	if ((tag & TEGRA_MC_ICC_TAG_ISO) &&
+-	    (!client || (client->swgroup != TEGRA_SWGROUP_DC &&
+-			 client->swgroup != TEGRA_SWGROUP_DCB)))
+-		peak_bw = tegra_mc_scale_percents(peak_bw, 400);
+-
+ 	*agg_avg += avg_bw;
+ 	*agg_peak = max(*agg_peak, peak_bw);
+ 

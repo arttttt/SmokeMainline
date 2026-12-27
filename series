@@ -320,3 +320,9 @@ patches/io-rail-isolation/0001-dt-bindings-tegra-pmc-io-rails.patch
 patches/io-rail-isolation/0002-soc-tegra-pmc-io-rail-isolation.patch
 
 patches/io-rail-isolation/0003-arm-tegra-mocha-io-rails.patch
+
+patches/emc-iso-share/0001-drm-tegra-downscale-bandwidth.patch
+
+patches/emc-iso-share/0002-drm-tegra-bandwidth-order.patch
+
+patches/emc-iso-share/0003-memory-tegra124-iso-share.patch

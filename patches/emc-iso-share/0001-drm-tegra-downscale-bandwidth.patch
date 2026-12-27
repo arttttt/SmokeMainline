@@ -1,0 +1,40 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] drm/tegra: plane: Account for downscaling in the peak bandwidth
+
+The peak bandwidth of a plane is the pixel clock times the pixel size. A
+downscaled plane reads more than one source pixel for each pixel on the
+screen, both along a line and across lines, so its peak is higher by the
+scale factors. NVIDIA R24.1 multiplies by them as well.
+
+Two by two downscaling needs four times the bandwidth. So far that was
+partly hidden by the margin that the memory driver adds on top.
+
+--- a/drivers/gpu/drm/tegra/plane.c
++++ b/drivers/gpu/drm/tegra/plane.c
+@@ -249,8 +249,7 @@
+ 	/*
+ 	 * Note that real memory bandwidth vary depending on format and
+ 	 * memory layout, we are not taking that into account because small
+-	 * estimation error isn't important since bandwidth is rounded up
+-	 * anyway.
++	 * estimation error is covered by the margin of the memory driver.
+ 	 */
+ 	for (i = 0, bpp = 0; i < fmt->num_planes; i++) {
+ 		unsigned int bpp_plane = fmt->cpp[i] * 8;
+@@ -274,7 +273,16 @@
+ 
+ 	/* mode.clock in kHz, peak bandwidth in kbytes/sec */
+ 	peak_bandwidth = DIV_ROUND_UP(crtc_state->adjusted_mode.clock * bpp, 8);
++
++	/* All of the source is read, even if only a part of it is shown. */
++	if (src_w > dst_w)
++		peak_bandwidth = DIV_ROUND_UP_ULL(peak_bandwidth * src_w, dst_w);
++	if (src_h > dst_h)
++		peak_bandwidth = DIV_ROUND_UP_ULL(peak_bandwidth * src_h, dst_h);
+ 
++	/* The peaks of overlapping planes are added up in 32 bits. */
++	peak_bandwidth = min_t(u64, peak_bandwidth, U32_MAX / 8);
++
+ 	/*
+ 	 * Tegra30/114 Memory Controller can't interleave DC memory requests
+ 	 * for the tiled windows because DC uses 16-bytes atom, while DDR3

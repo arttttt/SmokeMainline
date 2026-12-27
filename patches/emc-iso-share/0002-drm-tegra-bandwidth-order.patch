@@ -1,0 +1,51 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] drm/tegra: Lower the bandwidth before the next commit can start
+
+The memory bandwidth request of a plane is lowered at the end of a commit,
+after the vertical blank. The code reads plane->state and crtc->state for
+that. By then the commit has already reported that the hardware is done, so
+the next commit may have replaced both.
+
+If the next commit needs less bandwidth, the request drops while the current
+frame is still on the screen. The request can also be lowered after the next
+commit has raised it. If the next commit disables the CRTC, the request of a
+plane that the current one has removed is never released, and the memory
+clock stays up with the screen off.
+
+Lower the request before the hardware is reported to be done. A commit waits
+for that before it replaces the state, so the state is still the one of the
+commit that reads it. The order of the other steps is the one of
+drm_atomic_helper_commit_tail_rpm(). SoCs with a display hub do not request
+bandwidth this way and keep their order.
+
+--- a/drivers/gpu/drm/tegra/drm.c
++++ b/drivers/gpu/drm/tegra/drm.c
+@@ -88,11 +88,25 @@
+ 		dma_fence_end_signalling(fence_cookie);
+ 		drm_atomic_helper_wait_for_vblanks(drm, old_state);
+ 		drm_atomic_helper_cleanup_planes(drm, old_state);
++		tegra_atomic_post_commit(drm, old_state);
+ 	} else {
+-		drm_atomic_helper_commit_tail_rpm(old_state);
+-	}
++		drm_atomic_helper_commit_modeset_disables(drm, old_state);
++		drm_atomic_helper_commit_modeset_enables(drm, old_state);
++		drm_atomic_helper_commit_planes(drm, old_state,
++						DRM_PLANE_COMMIT_ACTIVE_ONLY);
++		drm_atomic_helper_fake_vblank(old_state);
++		drm_atomic_helper_wait_for_vblanks(drm, old_state);
+ 
+-	tegra_atomic_post_commit(drm, old_state);
++		/*
++		 * This looks at the current state of the CRTC and its planes.
++		 * The next commit can replace that state once the hardware is
++		 * reported to be done.
++		 */
++		tegra_atomic_post_commit(drm, old_state);
++
++		drm_atomic_helper_commit_hw_done(old_state);
++		drm_atomic_helper_cleanup_planes(drm, old_state);
++	}
+ }
+ 
+ static const struct drm_mode_config_helper_funcs
