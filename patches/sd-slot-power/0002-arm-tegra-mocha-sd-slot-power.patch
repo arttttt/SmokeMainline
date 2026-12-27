@@ -1,0 +1,44 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] ARM: tegra: mocha: Switch the power of the microSD slot
+
+The power GPIO of the SDHCI node is set at probe and never cleared, so the
+slot is always powered. The card can neither be powered off nor be reset
+after a failed voltage switch. Describe the switch as the vmmc regulator.
+
+Drop the 1.8 V modes. The vendor kernel does not use them for the slot.
+
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -3538,14 +3538,10 @@
+ 	sdmmc3: mmc@700b0400 {
+ 		status = "okay";
+ 		bus-width = <4>;
+-
+-		sd-uhs-sdr104;
+-		mmc-ddr-1_8v;
+ 
+ 		cd-gpios = <&gpio TEGRA_GPIO(V, 2) GPIO_ACTIVE_HIGH>;
+-		power-gpios = <&gpio TEGRA_GPIO(R, 0) GPIO_ACTIVE_HIGH>;
+ 
+-		vmmc-supply = <&vdd_hv_sdmmc>;
++		vmmc-supply = <&vdd_usd>;
+ 		vqmmc-supply = <&vddio_usd>;
+ 	};
+ 
+@@ -3792,6 +3788,16 @@
+ 		gpio = <&gpio TEGRA_GPIO(BB, 4) GPIO_ACTIVE_HIGH>;
+ 		enable-active-high;
+ 		vin-supply = <&vdd_1v8_vio>;
++	};
++
++	vdd_usd: regulator-usd {
++		compatible = "regulator-fixed";
++		regulator-name = "vdd_usd";
++		regulator-min-microvolt = <3300000>;
++		regulator-max-microvolt = <3300000>;
++		gpio = <&gpio TEGRA_GPIO(R, 0) GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		vin-supply = <&vdd_hv_sdmmc>;
+ 	};
+ 
+ 	vdd_lcd_io: regulator-lcd-vio {

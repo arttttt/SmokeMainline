@@ -354,3 +354,7 @@ patches/usb-phy-cable-off/0002-usb-phy-tegra-detectors.patch
 patches/usb-phy-cable-off/0003-arm-tegra-mocha-usb-id-detector.patch
 
 patches/pll-power-down/0001-clk-tegra124-pll-iddq.patch
+
+patches/sd-slot-power/0001-mmc-sdhci-tegra-vqmmc.patch
+
+patches/sd-slot-power/0002-arm-tegra-mocha-sd-slot-power.patch

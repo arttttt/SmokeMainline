@@ -1,0 +1,80 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] mmc: sdhci-tegra: Switch vqmmc together with the card
+
+The SDHCI core enables vqmmc at probe and keeps it on until remove, so the
+supply of the pads stays on for an empty slot and for a card that is powered
+off.
+
+Do what several other SDHCI drivers do: get the supplies before the core
+does, enable vqmmc after vmmc when the card is powered up, and disable it
+before vmmc when the card is powered off. Skip the pad calibration that would
+otherwise run on pads without a supply.
+
+Only do so on Tegra114 and Tegra124, which share their operations, and only
+if the supply of the card is described. Otherwise a powered card would drive
+its lines into pads without a supply.
+
+--- a/drivers/mmc/host/sdhci-tegra.c
++++ b/drivers/mmc/host/sdhci-tegra.c
+@@ -1064,7 +1064,9 @@
+ 
+ 	sdhci_set_uhs_signaling(host, timing);
+ 
+-	tegra_sdhci_pad_autocalib(host);
++	/* The pads may have no supply now, there is nothing to calibrate. */
++	if (host->mmc->ios.power_mode != MMC_POWER_OFF)
++		tegra_sdhci_pad_autocalib(host);
+ 
+ 	if (tegra_host->tuned_tap_delay && !set_default_tap)
+ 		tegra_sdhci_set_tap(host, tegra_host->tuned_tap_delay);
+@@ -1430,6 +1432,24 @@
+ 		    NVQUIRK_HAS_ANDROID_GPT_SECTOR |
+ 		    NVQUIRK_HAS_PADCALIB,
+ };
++
++/*
++ * Power the pads only while the card is powered. If the supply of the card is
++ * not known, the SDHCI core holds vqmmc as well, and it stays on.
++ */
++static void tegra_sdhci_set_power(struct sdhci_host *host, unsigned char mode,
++				  unsigned short vdd)
++{
++	struct mmc_host *mmc = host->mmc;
++
++	if (mode == MMC_POWER_OFF)
++		mmc_regulator_disable_vqmmc(mmc);
++
++	sdhci_set_power(host, mode, vdd);
++
++	if (mode == MMC_POWER_UP)
++		mmc_regulator_enable_vqmmc(mmc);
++}
+ 
+ static const struct sdhci_ops tegra114_sdhci_ops = {
+ 	.get_ro     = tegra_sdhci_get_ro,
+@@ -1439,6 +1459,7 @@
+ 	.set_clock  = tegra_sdhci_set_clock,
+ 	.set_dma_mask = tegra_sdhci_set_dma_mask,
+ 	.set_bus_width = sdhci_set_bus_width,
++	.set_power  = tegra_sdhci_set_power,
+ 	.reset      = tegra_sdhci_reset,
+ 	.platform_execute_tuning = tegra_sdhci_execute_tuning,
+ 	.set_uhs_signaling = tegra_sdhci_set_uhs_signaling,
+@@ -1751,6 +1772,17 @@
+ 	rc = mmc_of_parse(host->mmc);
+ 	if (rc)
+ 		return rc;
++
++	/*
++	 * The SDHCI core leaves vqmmc to .set_power() if it is known already.
++	 * A card that is always powered must not see pads without a supply.
++	 */
++	if (host->ops->set_power &&
++	    device_property_present(&pdev->dev, "vmmc-supply")) {
++		rc = mmc_regulator_get_supply(host->mmc);
++		if (rc)
++			return rc;
++	}
+ 
+ 	if (tegra_host->soc_data->nvquirks & NVQUIRK_ENABLE_DDR50)
+ 		host->mmc->caps |= MMC_CAP_1_8V_DDR;
