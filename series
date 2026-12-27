@@ -302,3 +302,5 @@ patches/usb-streaming/0001-usb-chipidea-tegra124-device-streaming.patch
 patches/unused-power-domains/0001-arm-dts-tegra124-mocha-unused-power-domains.patch
 
 patches/mipi-cal-clock/0001-gpu-host1x-mipi-power-down-clock.patch
+
+patches/pwm-max-rate/0001-pwm-tegra-restore-48mhz-limit.patch
