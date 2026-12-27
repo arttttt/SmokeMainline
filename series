@@ -340,3 +340,5 @@ patches/io-rail-detect/0003-arm-tegra-mocha-io-rail-supplies.patch
 patches/host1x-runtime-pm/0001-gpu-host1x-runtime-suspend.patch
 
 patches/host1x-runtime-pm/0002-clk-tegra124-host1x-gate.patch
+
+patches/vic-power-domain/0001-arm-dts-tegra124-vic-power-domain.patch

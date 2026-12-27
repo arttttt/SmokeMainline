@@ -1,0 +1,37 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] ARM: dts: tegra124: Add the power domain of VIC
+
+VIC has a power partition of its own on Tegra124, and the bootloader leaves
+it on. Describe the domain as on Tegra210, so that it is off while VIC is
+suspended. On a tablet with the display off this saves about 1 mA.
+
+The memory controller has to flush the requests of VIC before the partition
+goes off, so its reset is in the list as well. The PMC therefore depends on
+the memory controller driver, CONFIG_TEGRA_MC, on every Tegra124 board.
+
+--- a/arch/arm/boot/dts/nvidia/tegra124.dtsi
++++ b/arch/arm/boot/dts/nvidia/tegra124.dtsi
+@@ -230,6 +230,7 @@
+ 			reset-names = "vic";
+ 
+ 			iommus = <&mc TEGRA_SWGROUP_VIC>;
++			power-domains = <&pd_vic>;
+ 		};
+ 
+ 		dsib: dsi@54400000 {
+@@ -727,6 +728,15 @@
+ 		clocks = <&tegra_car TEGRA124_CLK_PCLK>, <&clk32k_in>;
+ 		clock-names = "pclk", "clk32k_in";
+ 		#clock-cells = <1>;
++
++		powergates {
++			pd_vic: vic {
++				clocks = <&tegra_car TEGRA124_CLK_VIC03>;
++				resets = <&mc TEGRA124_MC_RESET_VIC>,
++					 <&tegra_car 178>;
++				#power-domain-cells = <0>;
++			};
++		};
+ 	};
+ 
+ 	fuse@7000f800 {
