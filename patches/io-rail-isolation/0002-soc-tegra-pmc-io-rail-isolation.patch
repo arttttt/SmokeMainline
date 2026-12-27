@@ -13,12 +13,7 @@ A rail that no driver ever enables is switched off late in boot without an
 event. Its pads are not isolated then, as before.
 
 Assisted-by: LLM
----
- drivers/soc/tegra/pmc.c | 132 ++++++++++++++++++++++++++++++++++++++++++++++++
- 1 file changed, 132 insertions(+)
 
-diff --git a/drivers/soc/tegra/pmc.c b/drivers/soc/tegra/pmc.c
-index cb4c0709ab2b5fe7567cc12b999093a6abd2599f..c447387916836946ada079e0a4f49666b531e6be 100644
 --- a/drivers/soc/tegra/pmc.c
 +++ b/drivers/soc/tegra/pmc.c
 @@ -44,6 +44,7 @@
@@ -37,18 +32,18 @@ index cb4c0709ab2b5fe7567cc12b999093a6abd2599f..c447387916836946ada079e0a4f49666
  #define PMC_PWR_DET			0x48
  
  #define PMC_SCRATCH0_MODE_RECOVERY	BIT(31)
-@@ -3374,6 +3376,10 @@ static int tegra_pmc_probe(struct platform_device *pdev)
+@@ -3373,6 +3375,10 @@
+ 
  	if (pmc->soc->num_powergates)
  		debugfs_create_file("powergate", 0444, NULL, pmc, &powergate_fops);
- 
++
 +	/* The I/O supplies come from a PMIC, which probes later than the PMC. */
 +	if (devm_of_platform_populate(&pdev->dev))
 +		dev_warn(&pdev->dev, "failed to create child devices\n");
-+
+ 
  	return 0;
  
- cleanup_powergates:
-@@ -5721,6 +5727,132 @@ static struct platform_driver tegra_pmc_driver = {
+@@ -5721,6 +5727,143 @@
  };
  builtin_platform_driver(tegra_pmc_driver);
  
@@ -65,6 +60,7 @@ index cb4c0709ab2b5fe7567cc12b999093a6abd2599f..c447387916836946ada079e0a4f49666
 +struct tegra_io_rail {
 +	struct notifier_block nb;
 +	struct tegra_io_rails *rails;
++	struct regulator *supply;
 +	u32 mask;
 +};
 +
@@ -141,9 +137,19 @@ index cb4c0709ab2b5fe7567cc12b999093a6abd2599f..c447387916836946ada079e0a4f49666
 +
 +		rail->rails = rails;
 +		rail->mask = BIT(soc[i].bit);
++		rail->supply = supply;
 +		rail->nb.notifier_call = tegra_io_rail_notify;
++	}
 +
-+		err = devm_regulator_register_notifier(supply, &rail->nb);
++	/* All supplies are there, so the pads can be touched now. */
++	for (i = 0; i < num; i++) {
++		struct tegra_io_rail *rail = &rails->rail[i];
++		int enabled;
++
++		if (!rail->supply)
++			continue;
++
++		err = devm_regulator_register_notifier(rail->supply, &rail->nb);
 +		if (err)
 +			return dev_err_probe(&pdev->dev, err,
 +					     "failed to watch %s supply\n",
@@ -151,13 +157,13 @@ index cb4c0709ab2b5fe7567cc12b999093a6abd2599f..c447387916836946ada079e0a4f49666
 +
 +		/*
 +		 * The notifier does not report the current state, and a kernel
-+		 * before kexec may have left the bit set. Look at the rail again
-+		 * after the first write, because it may have come up meanwhile.
++		 * before kexec may have left the bit set. The rail can go on or
++		 * off meanwhile, so repeat until its state is the one written.
 +		 */
-+		if (!regulator_is_enabled(supply))
-+			tegra_io_rail_isolate(rail, true);
-+		if (regulator_is_enabled(supply))
-+			tegra_io_rail_isolate(rail, false);
++		do {
++			enabled = regulator_is_enabled(rail->supply);
++			tegra_io_rail_isolate(rail, !enabled);
++		} while (regulator_is_enabled(rail->supply) != enabled);
 +	}
 +
 +	return 0;
