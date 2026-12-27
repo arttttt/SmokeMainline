@@ -1,0 +1,22 @@
+{
+  "en": [
+    "The kernel is based on Linux 7.3.11.",
+    "The tablet no longer sleeps while a powered cable is connected. Only the screen turns off. Install the system components update 2026.12.27 as well, otherwise the screen turns on again by itself.",
+    "The memory speed follows the processor load, so the system no longer slows down sharply with the screen off. A USB connection no longer stops during a transfer with the screen off.",
+    "The idle GPU is powered off, starts more reliably and slows down when it gets too hot.",
+    "Charging follows the battery temperature: it is slower in the cold and stops below 0 °C and above 45 °C.",
+    "The tablet turns off completely and stays off when the USB cable is unplugged.",
+    "Sleep works again after the processor has been hot. Rendering errors in some shaders are fixed.",
+    "Known issue: during testing the tablet once hung at startup. If this happens, hold Power until it turns off, then turn it on again."
+  ],
+  "ru": [
+    "Ядро обновлено до Linux 7.3.11.",
+    "Пока подключён кабель с питанием, планшет не засыпает, гаснет только экран. Установите и обновление системных компонентов 2026.12.27, иначе экран будет сам загораться.",
+    "Скорость памяти следует за нагрузкой процессора, и система больше не замедляется резко с погашенным экраном. USB-соединение не обрывается при передаче с погашенным экраном.",
+    "Простаивающий GPU полностью отключается, надёжнее запускается и замедляется при перегреве.",
+    "Зарядка учитывает температуру батареи: на холоде она медленнее, ниже 0 °C и выше 45 °C останавливается.",
+    "Планшет выключается полностью и не включается при отсоединении USB-кабеля.",
+    "Планшет снова засыпает после нагрева процессора. Исправлены ошибки отрисовки в некоторых шейдерах.",
+    "Известная ошибка: при проверках планшет один раз завис при запуске. Если это случится, удерживайте кнопку питания до выключения и включите его снова."
+  ]
+}

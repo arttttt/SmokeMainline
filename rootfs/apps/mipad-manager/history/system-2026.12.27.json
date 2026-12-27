@@ -1,0 +1,10 @@
+{
+  "en": [
+    "While a powered cable is connected, GNOME turns the screen off instead of suspending, both when idle and when you press Power. Power also locks the screen. On battery nothing changes. Install this update before the kernel 2026.12.27.",
+    "If you have changed the list of GNOME extensions yourself, turn the new one on: gnome-extensions enable cable-power@smokemainline"
+  ],
+  "ru": [
+    "Пока подключён кабель с питанием, GNOME гасит экран вместо перехода в сон: и при бездействии, и по кнопке питания. Кнопка также включает блокировку. От батареи всё работает как раньше. Установите это обновление раньше ядра 2026.12.27.",
+    "Если вы сами меняли список расширений GNOME, включите новое: gnome-extensions enable cable-power@smokemainline"
+  ]
+}
