@@ -316,3 +316,5 @@ patches/gpio-wake-mask/0001-gpio-tegra-keep-masked-wake-irqs.patch
 patches/palmas-rtc-stale-alarm/0001-rtc-palmas-disable-stale-alarm.patch
 
 patches/cpuidle-coupled-refcount/0001-cpuidle-coupled-free-on-last-reference.patch
+
+patches/watchdog-suspend/0001-watchdog-tegra-run-through-device-suspend.patch
