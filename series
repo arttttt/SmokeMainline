@@ -308,3 +308,5 @@ patches/pwm-max-rate/0001-pwm-tegra-restore-48mhz-limit.patch
 patches/sbc4-clock/0001-clk-tegra124-sbc4-off.patch
 
 patches/sdhci-runtime-pm/0001-mmc-sdhci-tegra-runtime-pm.patch
+
+patches/brcmfmac-host-runtime-pm/0001-brcmfmac-host-runtime-pm-oob.patch

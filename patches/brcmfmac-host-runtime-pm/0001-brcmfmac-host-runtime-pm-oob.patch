@@ -1,0 +1,57 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Sun, 27 Dec 2026 07:10:00 +0200
+Subject: [PATCH] wifi: brcmfmac: Let the SDIO host suspend with an out-of-band interrupt
+
+The driver forbids runtime PM of the SDIO host, because some hosts do
+not deliver the interrupt of the card in runtime suspend. This also
+keeps the host clock running on boards where the device has a separate
+interrupt line, although the driver does not use the SDIO interrupt
+there.
+
+Forbid runtime PM only without an out-of-band interrupt. The MMC core
+wakes the host for each transfer. The interrupt line comes only from the
+device tree, so the ACPI hosts that this was added for, and that can
+also power off the device, are not affected.
+
+On the Xiaomi Mi Pad the BCM4354 signals through a GPIO, and the clock
+of its host can stop between transfers.
+
+Link: https://git.kernel.org/torvalds/c/063d51776bd60ebf2587682eb394851c792e58d9
+Assisted-by: LLM
+---
+ .../wireless/broadcom/brcm80211/brcmfmac/bcmsdh.c  |   15 +++++++++++----
+ 1 file changed, 11 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bcmsdh.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bcmsdh.c
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bcmsdh.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bcmsdh.c
+@@ -892,10 +892,17 @@ int brcmf_sdiod_remove(struct brcmf_sdio_dev *sdiodev)
+ 	return 0;
+ }
+ 
+-static void brcmf_sdiod_host_fixup(struct mmc_host *host)
++static void brcmf_sdiod_host_fixup(struct brcmf_sdio_dev *sdiodev)
+ {
+-	/* runtime-pm powers off the device */
+-	pm_runtime_forbid(host->parent);
++	struct mmc_host *host = sdiodev->func2->card->host;
++
++	/*
++	 * Some hosts lose the in-band interrupt in runtime suspend. A device
++	 * with an out-of-band interrupt does not depend on the host for it.
++	 */
++	if (!sdiodev->settings->bus.sdio.oob_irq_supported)
++		pm_runtime_forbid(host->parent);
++
+ 	/* avoid removal detection upon resume */
+ 	host->caps |= MMC_CAP_NONREMOVABLE;
+ }
+@@ -959,7 +966,7 @@ int brcmf_sdiod_probe(struct brcmf_sdio_dev *sdiodev)
+ 	if (ret)
+ 		goto out;
+ 
+-	brcmf_sdiod_host_fixup(sdiodev->func2->card->host);
++	brcmf_sdiod_host_fixup(sdiodev);
+ out:
+ 	if (ret)
+ 		brcmf_sdiod_remove(sdiodev);
