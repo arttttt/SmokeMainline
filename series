@@ -352,3 +352,5 @@ patches/usb-phy-cable-off/0001-usb-chipidea-phy-wakeup.patch
 patches/usb-phy-cable-off/0002-usb-phy-tegra-detectors.patch
 
 patches/usb-phy-cable-off/0003-arm-tegra-mocha-usb-id-detector.patch
+
+patches/pll-power-down/0001-clk-tegra124-pll-iddq.patch

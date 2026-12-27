@@ -1,0 +1,140 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] clk: tegra124: Power down PLLM, PLLC2 and PLLC3 while they are off
+
+The TRM (5.3.8) describes the IDDQ control of these PLLs, which gates the
+power of their logic. Registration of PLLC2 and PLLC3 takes them out of the
+reset state with IDDQ set, and the driver does not know the bit of PLLM, so
+all three stay powered while nobody uses them.
+
+Describe the bits, so that the PLLs leave IDDQ before they are enabled and
+return to it once they are disabled. Set the bit at registration for a PLL
+that is off.
+
+The LP1 resume code takes PLLM, PLLC and PLLX out of IDDQ even if it does
+not enable them. Skip the PLLs that were off before.
+
+--- a/drivers/clk/tegra/clk-pll.c
++++ b/drivers/clk/tegra/clk-pll.c
+@@ -384,6 +384,19 @@
+ 		val |= PMC_PLLP_WB0_OVERRIDE_PLLM_ENABLE;
+ 		writel_relaxed(val, pll->pmc + PMC_PLLP_WB0_OVERRIDE);
+ 	}
++}
++
++static void _clk_pll_set_iddq(struct tegra_clk_pll *pll)
++{
++	u32 val;
++
++	if (!pll->params->iddq_reg)
++		return;
++
++	val = pll_readl(pll->params->iddq_reg, pll);
++	val |= BIT(pll->params->iddq_bit_idx);
++	pll_writel(val, pll->params->iddq_reg, pll);
++	udelay(2);
+ }
+ 
+ static void _clk_pll_disable(struct clk_hw *hw)
+@@ -409,12 +422,7 @@
+ 		pll_writel(val, pll->params->reset_reg, pll);
+ 	}
+ 
+-	if (pll->params->iddq_reg) {
+-		val = pll_readl(pll->params->iddq_reg, pll);
+-		val |= BIT(pll->params->iddq_bit_idx);
+-		pll_writel(val, pll->params->iddq_reg, pll);
+-		udelay(2);
+-	}
++	_clk_pll_set_iddq(pll);
+ }
+ 
+ static void pll_clk_start_ss(struct tegra_clk_pll *pll)
+@@ -2290,6 +2298,8 @@
+ 				      &tegra_clk_pll_ops);
+ 	if (IS_ERR(clk))
+ 		kfree(pll);
++	else if (!clk_pll_is_enabled(&pll->hw))
++		_clk_pll_set_iddq(pll);
+ 
+ 	return clk;
+ }
+@@ -2355,6 +2365,8 @@
+ 
+ 	pll_writel_misc(PLLCX_MISC_DEFAULT, pll);
+ 	pll_writel(PLLCX_MISC1_DEFAULT, pll_params->ext_misc_reg[0], pll);
++	/* The PLL is off, keep it powered down until it is enabled. */
++	_clk_pll_set_iddq(pll);
+ 	pll_writel(PLLCX_MISC2_DEFAULT, pll_params->ext_misc_reg[1], pll);
+ 	pll_writel(PLLCX_MISC3_DEFAULT, pll_params->ext_misc_reg[2], pll);
+ 
+--- a/drivers/clk/tegra/clk-tegra124.c
++++ b/drivers/clk/tegra/clk-tegra124.c
+@@ -70,6 +70,8 @@
+ #define PLLC4_MISC 0x5a8
+ 
+ #define PLLC_IDDQ_BIT 26
++#define PLLCX_IDDQ_BIT 27
++#define PLLM_IDDQ_BIT 5
+ #define PLLRE_IDDQ_BIT 16
+ #define PLLSS_IDDQ_BIT 19
+ 
+@@ -287,6 +289,8 @@
+ 	.pdiv_tohw = pllc_p,
+ 	.div_nmp = &pllcx_nmp,
+ 	.max_p = 7,
++	.iddq_reg = 0x4f0,
++	.iddq_bit_idx = PLLCX_IDDQ_BIT,
+ 	.ext_misc_reg[0] = 0x4f0,
+ 	.ext_misc_reg[1] = 0x4f4,
+ 	.ext_misc_reg[2] = 0x4f8,
+@@ -309,6 +313,8 @@
+ 	.pdiv_tohw = pllc_p,
+ 	.div_nmp = &pllcx_nmp,
+ 	.max_p = 7,
++	.iddq_reg = 0x504,
++	.iddq_bit_idx = PLLCX_IDDQ_BIT,
+ 	.ext_misc_reg[0] = 0x504,
+ 	.ext_misc_reg[1] = 0x508,
+ 	.ext_misc_reg[2] = 0x50c,
+@@ -425,6 +431,8 @@
+ 	.vco_max = 1066000000,
+ 	.base_reg = PLLM_BASE,
+ 	.misc_reg = PLLM_MISC,
++	.iddq_reg = PLLM_MISC,
++	.iddq_bit_idx = PLLM_IDDQ_BIT,
+ 	.lock_mask = PLL_BASE_LOCK,
+ 	.lock_delay = 300,
+ 	.max_p = 5,
+--- a/arch/arm/mach-tegra/sleep-tegra30.S
++++ b/arch/arm/mach-tegra/sleep-tegra30.S
+@@ -191,10 +191,13 @@
+ 2:
+ .endm
+ 
+-.macro pll_iddq_exit, rd, car, iddq, iddq_bit
+-	ldr	\rd, [\car, #\iddq]
+-	bic	\rd, \rd, #(1<<\iddq_bit)
+-	str	\rd, [\car, #\iddq]
++/* A PLL that was off before LP1 stays powered down. */
++.macro pll_iddq_exit, rd, car, iddq, iddq_bit, test_mask
++	test_pll_state \rd, \test_mask
++
++	ldrne	\rd, [\car, #\iddq]
++	bicne	\rd, \rd, #(1<<\iddq_bit)
++	strne	\rd, [\car, #\iddq]
+ .endm
+ 
+ .macro pll_iddq_entry, rd, car, iddq, iddq_bit
+@@ -411,9 +414,9 @@
+ 	cmp	r10, #TEGRA30
+ 	beq	_no_pll_iddq_exit
+ 
+-	pll_iddq_exit r1, r0, CLK_RESET_PLLM_MISC, CLK_RESET_PLLM_MISC_IDDQ
+-	pll_iddq_exit r1, r0, CLK_RESET_PLLC_MISC, CLK_RESET_PLLC_MISC_IDDQ
+-	pll_iddq_exit r1, r0, CLK_RESET_PLLX_MISC3, CLK_RESET_PLLX_MISC3_IDDQ
++	pll_iddq_exit r1, r0, CLK_RESET_PLLM_MISC, CLK_RESET_PLLM_MISC_IDDQ, PLLM_STORE_MASK
++	pll_iddq_exit r1, r0, CLK_RESET_PLLC_MISC, CLK_RESET_PLLC_MISC_IDDQ, PLLC_STORE_MASK
++	pll_iddq_exit r1, r0, CLK_RESET_PLLX_MISC3, CLK_RESET_PLLX_MISC3_IDDQ, PLLX_STORE_MASK
+ 
+ 	mov32	r7, TEGRA_TMRUS_BASE
+ 	ldr	r1, [r7]
