@@ -1,0 +1,64 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] dt-bindings: soc: tegra: pmc: Describe all I/O rail supplies
+
+The PMC of Tegra124 isolates every I/O rail, not only the one of the MIPI
+pads. It also detects whether a rail is at 1.8 V or at 3.3 V, and the cells
+which do that draw power for as long as they are enabled. To disable them,
+the kernel has to know what each rail is supplied from.
+
+--- a/Documentation/devicetree/bindings/soc/tegra/nvidia,tegra20-pmc.yaml
++++ b/Documentation/devicetree/bindings/soc/tegra/nvidia,tegra20-pmc.yaml
+@@ -142,16 +142,51 @@
+ 
+   io-rails:
+     type: object
+-    description: Supplies of the I/O pads which can be switched off. While a
+-      supply is off, the PMC isolates the inputs of its pads from the core.
++    description: Supplies of the I/O pads. While a supply is off, the PMC
++      isolates the inputs of its pads from the core. The PMC also detects the
++      voltage of a supply. It does so all the time unless the supply is given
++      here.
+     additionalProperties: false
+     properties:
+       compatible:
+         const: nvidia,tegra124-pmc-io-rails
+ 
++      sys-supply:
++        description: Supply of the system pads.
++
++      nand-supply:
++        description: Supply of the GMI pads.
++
++      uart-supply:
++        description: Supply of the UART and debug pads.
++
++      bb-supply:
++        description: Supply of the baseband pads.
++
++      audio-supply:
++        description: Supply of the audio pads.
++
+       mipi-supply:
+         description: Supply of the MIPI DSI and CSI pads.
+ 
++      cam-supply:
++        description: Supply of the camera control pads.
++
++      pex-cntrl-supply:
++        description: Supply of the PCI Express control pads.
++
++      sdmmc1-supply:
++        description: Supply of the SDMMC1 pads.
++
++      sdmmc3-supply:
++        description: Supply of the SDMMC3 pads.
++
++      sdmmc4-supply:
++        description: Supply of the SDMMC4 pads.
++
++      hv-supply:
++        description: Supply of the high voltage pads.
++
+     required:
+       - compatible
+ 

@@ -1,0 +1,39 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] ARM: tegra: mocha: Describe the supplies of the I/O pads
+
+Let the PMC disable the voltage detectors of the I/O rails. Only the rail of
+the microSD slot can change its voltage. The supply of the PCI Express
+control pads is not known, so its detector stays enabled.
+
+The PMIC driver does not know how long the voltage of an LDO takes to change.
+Give the rail of the slot the same time as for its start, so that the
+detector does not sample it too early.
+
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -1583,6 +1583,7 @@
+ 						regulator-name = "vddio_sdmmc";
+ 						regulator-min-microvolt = <1800000>;
+ 						regulator-max-microvolt = <3300000>;
++						regulator-settling-time-us = <500>;
+ 					};
+ 
+ 					avdd_usb: ldousb {
+@@ -1633,7 +1634,17 @@
+ 
+ 		io-rails {
+ 			compatible = "nvidia,tegra124-pmc-io-rails";
++			sys-supply = <&vdd_1v8_vio>;
++			nand-supply = <&vdd_1v8_vio>;
++			uart-supply = <&vdd_1v8_vio>;
++			bb-supply = <&vdd_1v8_vio>;
++			audio-supply = <&vdd_1v8_vio>;
+ 			mipi-supply = <&avdd_dsi_csi>;
++			cam-supply = <&vdd_1v8_vio>;
++			sdmmc1-supply = <&vdd_1v8_vio>;
++			sdmmc3-supply = <&vddio_usd>;
++			sdmmc4-supply = <&vdd_1v8_vio>;
++			hv-supply = <&vdd_1v8_vio>;
+ 		};
+ 
+ 		/* Clear DEV_ON bit in DEV_CTRL register of TPS65913 PMIC */

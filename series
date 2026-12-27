@@ -330,3 +330,9 @@ patches/emc-iso-share/0003-memory-tegra124-iso-share.patch
 patches/touch-panel-follower/0001-input-atmel-mxt-panel-follower.patch
 
 patches/touch-panel-follower/0002-arm-dts-tegra124-mocha-touch-panel.patch
+
+patches/io-rail-detect/0001-dt-bindings-tegra-pmc-io-rail-supplies.patch
+
+patches/io-rail-detect/0002-soc-tegra-pmc-io-rail-detect.patch
+
+patches/io-rail-detect/0003-arm-tegra-mocha-io-rail-supplies.patch
