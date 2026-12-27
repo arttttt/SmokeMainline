@@ -1,0 +1,28 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Sun, 27 Dec 2026 15:50:00 +0200
+Subject: [PATCH] cpuidle: coupled: Free the coupled set on the last reference
+
+The check in cpuidle_coupled_unregister_device() is inverted. It frees
+the shared structure while other CPUs still use it, and can free it again
+for each of them. A set with one CPU is never freed.
+
+Free it when the reference count drops to zero.
+
+Fixes: 4126c0197bc8 ("cpuidle: add support for states that affect multiple cpus")
+Assisted-by: LLM
+---
+ drivers/cpuidle/coupled.c |    2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/cpuidle/coupled.c b/drivers/cpuidle/coupled.c
+--- a/drivers/cpuidle/coupled.c
++++ b/drivers/cpuidle/coupled.c
+@@ -687,7 +687,7 @@ void cpuidle_coupled_unregister_device(struct cpuidle_device *dev)
+ 	if (cpumask_empty(&dev->coupled_cpus))
+ 		return;
+ 
+-	if (--coupled->refcnt)
++	if (!--coupled->refcnt)
+ 		kfree(coupled);
+ 	dev->coupled = NULL;
+ }
