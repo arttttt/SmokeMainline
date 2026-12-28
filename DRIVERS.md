@@ -3,6 +3,10 @@
 These results cover the [development branch](series) on the Xiaomi Mi Pad
 (`mocha`). The [public image](INSTALL.md) may include an older kernel.
 
+All tests ran on one tablet with 2 GB of Samsung memory. Tablets with Hynix
+memory and those with 3 GB are untested. The kernel has no memory timings for
+them, so they cannot use deep sleep. See [memory variants](#memory-variants).
+
 [Overview](#overview) · [Details](#details) · [Battery drain](#estimated-battery-drain) · [Hardware references](#hardware-references)
 
 ## Overview
@@ -43,18 +47,33 @@ These results cover the [development branch](series) on the Xiaomi Mi Pad
 
 | Hardware | Status | What to expect |
 | --- | --- | --- |
-| CPU and memory | ✅ Working | All four fast Cortex-A15 cores run. CPU and memory clocks scale with load. Hot memory is refreshed more often to keep its contents. |
+| CPU and memory | ✅ Working | All four fast Cortex-A15 cores run. CPU and memory clocks scale with load. Hot memory is refreshed more often to keep its contents. The memory part depends on the [memory variant](#memory-variants). |
 | Low-power CPU core | ✅ Working | Background work moves to the fifth core while the screen is off. Disabled by default. To enable it, write `1` to `/sys/module/cluster_tegra124/parameters/mode`. |
-| Temperature and cooling | ✅ Working | Temperature readings are available. CPU and GPU clocks respond to thermal limits. Hardware slows both down if they still get too hot. |
+| Temperature and cooling | ✅ Working | Temperature readings are available. CPU and GPU clocks respond to thermal limits. Hardware slows both down if they still get too hot. As a last resort, the TMP451 is set to cut the power at 90 °C on the board or 100 °C at its CPU diode. This cut is untested. |
 | Internal storage · eMMC | ✅ Working | Reads and writes work. File contents matched after repeated sleep cycles. |
 | Voltage scaling | 🟡 Partial | The CPU and GPU supplies follow their clocks. The SoC supply, which also feeds the memory controller, stays at its boot voltage. |
 | microSD | ⚪ Unverified | The controller is detected, and an empty slot has no power. Card access and hotplug remain untested. |
+
+#### Memory variants
+
+Tablets came with different memory chips. The kernel knows the timings of two
+memory codes. Without timings the memory stays at 924 MHz, hot memory is not
+refreshed more often, and the tablet uses suspend to idle instead of LP0.
+
+| Memory | Status | What to expect |
+| --- | --- | --- |
+| Samsung, 2 GB | ✅ Working | Memory clocks, faster refresh and LP0 work. |
+| Hynix, 2 GB | ⚪ Unverified | No timings for the code that the bootloader reports. The battery drains much faster in sleep. |
+| Samsung, 3 GB | ⚪ Unverified | Linux has never been started on this variant. The kernel is built without LPAE, so it cannot use the third gigabyte. No timings, so the battery would drain much faster in sleep. |
+
+To see which case applies, look for `no memory timings for RAM code` in the
+kernel log.
 
 ### Power and sleep
 
 | Hardware | Status | What to expect |
 | --- | --- | --- |
-| Deep sleep · LP0 | ✅ Working | This is the default sleep mode. The CPU and most of the SoC lose power while memory keeps its contents. See [battery drain](#estimated-battery-drain). |
+| Deep sleep · LP0 | ✅ Working | This is the default sleep mode. The CPU and most of the SoC lose power while memory keeps its contents. It needs a supported [memory variant](#memory-variants). See [battery drain](#estimated-battery-drain). |
 | LP1 and suspend to idle | ✅ Working | The tablet enters both modes and wakes from them. The kernel selects LP1 if the warm boot image is missing at startup. |
 | Power button and RTC alarms | ✅ Working | A short press wakes the tablet. Both the Tegra and Palmas alarms can wake it from LP0 and LP1. |
 | Staying awake on external power | ✅ Working | While a powered cable is connected, the kernel refuses to suspend. The GNOME desktop turns the screen off when idle, and the power button turns it off and locks it. Where the bundled GNOME extension is not active, such as the login screen and the initial setup, the button only blinks the screen. |
@@ -93,31 +112,26 @@ one tablet. Each row projects short samples to one hour at the same rate.
 
 | Mode | Measured without USB | Estimated use in 1 h | Share of capacity |
 | --- | --- | ---: | ---: |
-| Deep sleep (LP0) | 17 mA average during sleep | ≈17 mAh | 0.4% |
-| Suspend to idle (`s2idle`) | 6 mAh in 120.35 s | ≈180 mAh | 3.7% |
+| Deep sleep (LP0) | 15 mA average during sleep | ≈15 mAh | 0.3% |
+| Suspend to idle (`s2idle`) | 95 mA average during sleep | ≈95 mAh | 2.0% |
 | Awake, screen and radios off | 83 mA median over 30 s | ≈83 mAh | 1.7% |
-| GNOME idle, screen on | 514 mA average over 60 s | ≈514 mAh | 10.7% |
+| GNOME idle, screen on | 368 mA average over 60 s | ≈368 mAh | 7.6% |
 
-**Conditions.** LP0 was measured on 24 December 2026 with
-`7.3.9-smoke-dcdaebbfdd9b`, a battery at about 80% and 32 °C, and Wi-Fi on.
-The charger input was suspended (`f_en_hiz`), so the battery fed the tablet.
-The previous build, which kept the GPU supply on in sleep, drew 20 mA.
+**Conditions.** LP0, `s2idle` and GNOME were measured on 28 December 2026 with
+`7.3.11-smoke-98956e7912eb`, a battery at 63% and 30 °C, and Wi-Fi and Bluetooth
+on. The screen showed a still picture at brightness 12/255.
 
 The row with the screen and radios off was measured on 27 December 2026 with
 `7.3.11-smoke-0fcc28ec0fb0` and a battery at 69%. GNOME, Wi-Fi and Bluetooth were
-stopped, the charger input was suspended and the USB role was `none`, which
-powers the controller down as without a cable. With a computer connected the
-same state draws 110 mA.
+stopped. With a computer connected the same state draws 110 mA.
 
-For the other rows, the [test build](https://github.com/arttttt/SmokeMainline/commit/897e9190ac8a5c4081d5c58a4f8bb19dd8019f37)
-ran `7.3.9-smoke-4e7bb538485f` from eMMC with UART logging enabled.
-The battery was at 53% and about 30 °C. Bluetooth was on. Wi-Fi was on
-but disconnected. Screen brightness was 12/255 while awake.
+In every row the charger input was suspended (`f_en_hiz`), so the battery fed
+the tablet. The USB role was `none`, which powers the controller down as without
+a cable.
 
-**Accuracy.** The LP0 figure is the mean of four sleeps and leaves out entry
-and wake. The `s2idle` sample covers one cycle with both. A 1 mAh step in the
-gauge changes its hourly estimate by about 30 mAh. There is no comparable LP1
-sample yet. Overnight drain needs longer measurements.
+**Accuracy.** The LP0 and `s2idle` figures are the means of two sleeps of 22
+seconds each and leave out entry and wake. There is no comparable LP1 sample
+yet. Overnight drain needs longer measurements.
 
 <details>
 <summary>How to reproduce the estimates</summary>
@@ -126,14 +140,9 @@ The kernel refuses to suspend while a powered cable is connected, even with
 `f_en_hiz` set. To measure sleep over USB, first write `disabled` to
 `/sys/bus/i2c/devices/1-006b/power/wakeup`.
 
-For LP0, raise the averaging of the INA231 until one conversion takes about
-8.6 seconds, start it so that it begins and ends during a 20 second sleep and
-read the current after waking.
-
-For `s2idle`, read `charge_now` before requesting suspend and immediately
-after waking. Convert the difference from µAh to mAh, then multiply by
-3,600 and divide by elapsed seconds. The table rounds the result to the
-nearest 10 mAh.
+For LP0 and `s2idle`, raise the averaging of the INA231 until one conversion
+takes about 8.6 seconds, so that a whole conversion fits into a 22 second sleep,
+and read the current right after waking.
 
 For GNOME, average the INA231 discharge current sampled once per second over a
 minute. Divide the unrounded one-hour drain by `charge_full` in mAh and multiply by 100.

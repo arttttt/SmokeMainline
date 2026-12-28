@@ -8,7 +8,17 @@ Look for a tag starting with `debian-`.
 > **A full installation erases all internal storage, including photos and
 > applications.** Back up your files to a computer. Save a copy of the BKB
 > partition, which may contain the factory Wi-Fi and Bluetooth addresses.
-> Make sure you can restore the previous system before you continue.
+> Make sure you can restore the previous system before you continue. This
+> guide does not cover returning to Android, and that path is untested.
+
+> **Do not install on a tablet with a Synaptics touchscreen.** Touch does not
+> work there, so you cannot finish the initial setup. Do not install on a
+> tablet with 3 GB of memory either: Linux has never been started on one.
+>
+> Audio, cameras and screen rotation do not work on any tablet yet. Tablets
+> with Hynix memory are untested and are expected to drain the battery much
+> faster in sleep. See [Hardware support](DRIVERS.md) before you erase the
+> tablet.
 
 ## Before you start
 
