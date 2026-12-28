@@ -1,30 +1,35 @@
-From 996f72dbe7e28ab76a9b8c5435e7ca627f81dc5f Mon Sep 17 00:00:00 2001
 From: arttttt <artem-bambalov@yandex.ru>
 Date: Thu, 17 Dec 2026 15:46:14 +0200
-Subject: [PATCH] amba: tegra-ahb: Preserve Tegra124 prefetch settings across
- sleep
+Subject: [PATCH] amba: tegra-ahb: Add Tegra124 support
 
-The firmware may enable individual prefetch engines before Linux.
-LP0 resets these fields. Save the active policy and restore only
-documented configuration bits which have changed, retaining reset
-values for reserved bits. Verify writes, as on Tegra in 24.1.
+Set the three AHB_MEM defaults that the Tegra K1 TRM, section 17.3.1.1, asks
+software to set. WR_WAIT_COMMIT_ON_1K holds a write to memory until all
+earlier writes to other 4 KB pages have arrived. Without it the memory
+controller may reorder them, and a driver that polls a USB descriptor can see
+the transfer finished before the data is there.
+EN_USB_WAIT_COMMIT_ON_1K_STALL does the same for the requests of USB.
+ENB_FAST_REARBITRATE is a performance setting. The downstream kernel sets
+all three. On a Xiaomi Mi Pad they are off after boot.
 
-Do not apply the legacy gizmo defaults or set XBAR_CTRL bit 17 on
-Tegra124. The latter is not defined by the Tegra K1 TRM, section
-17.4.2.6. Earlier SoCs retain the existing register table.
+No stale data has been seen in either state: half a million checked packets,
+most of them at 924 MHz and some at rates down to 12.75 MHz, arrived intact
+with and without the settings. The USB throughput is the same.
 
-Reference: SmokeR24.1-kernel 0db09184d35d266c0937b0064e76c7f5ac36e53e
+The firmware may enable individual prefetch engines before Linux. LP0 resets
+these fields and AHB_MEM. Restore the documented prefetch fields and the three
+AHB_MEM bits if they have changed, and leave all other bits at their reset
+values. Verify the writes, as the downstream kernel does.
+
+Do not raise the AHB priority of USB or set IMMEDIATE, although section 19.11
+recommends both for speed: they made no difference to the USB throughput. Do
+not set bit 17 of XBAR_CTRL, which the TRM does not define in section 17.4.2.6.
+Earlier SoCs keep the existing register table.
+
 Assisted-by: LLM
 ---
- drivers/amba/tegra-ahb.c | 95 +++++++++++++++++++++++++++++++++++-----
- 1 file changed, 85 insertions(+), 10 deletions(-)
-
-diff --git a/drivers/amba/tegra-ahb.c b/drivers/amba/tegra-ahb.c
-index f23c3ed018101c0c29243b8abdd83659a39d3b43..569eb4cf1d6ef59fdf244082f546b0d4262bd9c6 100644
 --- a/drivers/amba/tegra-ahb.c
 +++ b/drivers/amba/tegra-ahb.c
-@@ -16,8 +16,9 @@
- #include <linux/module.h>
+@@ -17,6 +17,7 @@
  #include <linux/platform_device.h>
  #include <linux/io.h>
  #include <linux/of.h>
@@ -32,9 +37,16 @@ index f23c3ed018101c0c29243b8abdd83659a39d3b43..569eb4cf1d6ef59fdf244082f546b0d4
  
  #include <soc/tegra/ahb.h>
  
- #define DRV_NAME "tegra-ahb"
-@@ -53,8 +54,12 @@
+@@ -32,6 +33,8 @@
+ #define AHB_GIZMO_AHB_MEM		0x10
+ #define   ENB_FAST_REARBITRATE BIT(2)
+ #define   DONT_SPLIT_AHB_WR     BIT(7)
++#define   WR_WAIT_COMMIT_ON_1K	BIT(8)
++#define   EN_USB_WAIT_COMMIT_ON_1K_STALL	BIT(9)
  
+ #define AHB_GIZMO_APB_DMA		0x14
+ #define AHB_GIZMO_IDE			0x1c
+@@ -54,6 +57,10 @@
  #define AHB_GIZMO_SDMMC1		0x84
  #define AHB_GIZMO_SDMMC2		0x88
  #define AHB_GIZMO_SDMMC3		0x8c
@@ -45,16 +57,19 @@ index f23c3ed018101c0c29243b8abdd83659a39d3b43..569eb4cf1d6ef59fdf244082f546b0d4
  #define AHB_MEM_PREFETCH_CFG_X		0xdc
  #define AHB_ARBITRATION_XBAR_CTRL	0xe0
  #define AHB_MEM_PREFETCH_CFG3		0xe4
- #define AHB_MEM_PREFETCH_CFG4		0xe8
-@@ -116,9 +121,38 @@ static const u32 tegra_ahb_gizmo[] = {
- 	AHB_MEM_PREFETCH_CFG2,
+@@ -117,7 +124,41 @@ static const u32 tegra_ahb_gizmo[] = {
  	AHB_ARBITRATION_AHB_MEM_WRQUE_MST_ID,
  };
  
++/* The defaults that the TRM asks software to set. */
++#define TEGRA124_AHB_MEM_DEFAULTS \
++	(ENB_FAST_REARBITRATE | WR_WAIT_COMMIT_ON_1K | EN_USB_WAIT_COMMIT_ON_1K_STALL)
++
 +/* Bits 20:16 read back differently across resets and are reserved. */
 +#define AHB_PREFETCH_MASK (GENMASK(31, 21) | GENMASK(15, 0))
 +
-+static const u32 tegra124_prefetch[] = {
++static const u32 tegra124_ahb_regs[] = {
++	AHB_GIZMO_AHB_MEM,
 +	AHB_MEM_PREFETCH_CFG_X,
 +	AHB_MEM_PREFETCH_CFG1, AHB_MEM_PREFETCH_CFG2,
 +	AHB_MEM_PREFETCH_CFG3, AHB_MEM_PREFETCH_CFG4,
@@ -65,7 +80,7 @@ index f23c3ed018101c0c29243b8abdd83659a39d3b43..569eb4cf1d6ef59fdf244082f546b0d4
 +struct tegra_ahb_soc {
 +	const u32 *offsets;
 +	unsigned int count;
-+	bool prefetch_only;
++	bool is_tegra124;
 +};
 +
 +static const struct tegra_ahb_soc tegra_ahb_legacy = {
@@ -74,9 +89,9 @@ index f23c3ed018101c0c29243b8abdd83659a39d3b43..569eb4cf1d6ef59fdf244082f546b0d4
 +};
 +
 +static const struct tegra_ahb_soc tegra124_ahb = {
-+	.offsets = tegra124_prefetch,
-+	.count = ARRAY_SIZE(tegra124_prefetch),
-+	.prefetch_only = true,
++	.offsets = tegra124_ahb_regs,
++	.count = ARRAY_SIZE(tegra124_ahb_regs),
++	.is_tegra124 = true,
 +};
 +
  struct tegra_ahb {
@@ -84,9 +99,7 @@ index f23c3ed018101c0c29243b8abdd83659a39d3b43..569eb4cf1d6ef59fdf244082f546b0d4
  	void __iomem	*regs;
  	struct device	*dev;
  	u32		ctx[];
- };
-@@ -139,8 +173,12 @@ int tegra_ahb_enable_smmu(struct device_node *dn)
- 	struct device *dev;
+@@ -140,6 +181,10 @@ int tegra_ahb_enable_smmu(struct device_node *dn)
  	u32 val;
  	struct tegra_ahb *ahb;
  
@@ -97,9 +110,7 @@ index f23c3ed018101c0c29243b8abdd83659a39d3b43..569eb4cf1d6ef59fdf244082f546b0d4
  	dev = driver_find_device_by_of_node(&tegra_ahb_driver.driver, dn);
  	if (!dev)
  		return -EPROBE_DEFER;
- 	ahb = dev_get_drvdata(dev);
-@@ -157,21 +195,53 @@ static int __maybe_unused tegra_ahb_suspend(struct device *dev)
- {
+@@ -158,19 +203,63 @@ static int __maybe_unused tegra_ahb_suspend(struct dev
  	int i;
  	struct tegra_ahb *ahb = dev_get_drvdata(dev);
  
@@ -110,26 +121,38 @@ index f23c3ed018101c0c29243b8abdd83659a39d3b43..569eb4cf1d6ef59fdf244082f546b0d4
  	return 0;
  }
  
-+static int tegra124_restore_prefetch(struct tegra_ahb *ahb, u32 offset, u32 saved)
++static u32 tegra124_ahb_mask(u32 offset)
 +{
-+	u32 mask = offset == AHB_MEM_PREFETCH_CFG_X ? GENMASK(15, 0) : AHB_PREFETCH_MASK;
++	switch (offset) {
++	case AHB_GIZMO_AHB_MEM:
++		return TEGRA124_AHB_MEM_DEFAULTS;
++	case AHB_MEM_PREFETCH_CFG_X:
++		return GENMASK(15, 0);
++	default:
++		return AHB_PREFETCH_MASK;
++	}
++}
++
++static int tegra124_ahb_set(struct tegra_ahb *ahb, u32 offset, u32 bits)
++{
++	u32 mask = tegra124_ahb_mask(offset);
 +	u32 value = gizmo_readl(ahb, offset);
 +	unsigned int retry;
 +
 +	/* Leave retained state alone on shallow sleep and cancelled entry. */
-+	if (!((value ^ saved) & mask))
++	if (!((value ^ bits) & mask))
 +		return 0;
 +
 +	/* AHB writes can be lost. Check only the documented fields. */
 +	for (retry = 0; retry < 10; retry++) {
-+		value = (value & ~mask) | (saved & mask);
++		value = (value & ~mask) | (bits & mask);
 +		gizmo_writel(ahb, value, offset);
 +		value = gizmo_readl(ahb, offset);
-+		if (!((value ^ saved) & mask))
++		if (!((value ^ bits) & mask))
 +			return 0;
 +	}
 +
-+	dev_err(ahb->dev, "failed to restore prefetch register %#x\n", offset);
++	dev_err(ahb->dev, "failed to set register %#x\n", offset);
 +	return -EIO;
 +}
 +
@@ -145,8 +168,8 @@ index f23c3ed018101c0c29243b8abdd83659a39d3b43..569eb4cf1d6ef59fdf244082f546b0d4
 +	for (i = 0; i < ahb->soc->count; i++) {
 +		u32 offset = ahb->soc->offsets[i];
 +
-+		if (ahb->soc->prefetch_only) {
-+			if (tegra124_restore_prefetch(ahb, offset, ahb->ctx[i]))
++		if (ahb->soc->is_tegra124) {
++			if (tegra124_ahb_set(ahb, offset, ahb->ctx[i]))
 +				err = -EIO;
 +		} else {
 +			gizmo_writel(ahb, ahb->ctx[i], offset);
@@ -157,9 +180,7 @@ index f23c3ed018101c0c29243b8abdd83659a39d3b43..569eb4cf1d6ef59fdf244082f546b0d4
  }
  
  static UNIVERSAL_DEV_PM_OPS(tegra_ahb_pm,
- 			    tegra_ahb_suspend,
-@@ -238,14 +308,16 @@ static void tegra_ahb_gizmo_init(struct tegra_ahb *ahb)
- }
+@@ -239,12 +328,14 @@ static int tegra_ahb_probe(struct platform_device *pde
  
  static int tegra_ahb_probe(struct platform_device *pdev)
  {
@@ -177,9 +198,7 @@ index f23c3ed018101c0c29243b8abdd83659a39d3b43..569eb4cf1d6ef59fdf244082f546b0d4
  	if (!ahb)
  		return -ENOMEM;
  
- 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
-@@ -261,15 +333,18 @@ static int tegra_ahb_probe(struct platform_device *pdev)
- 	ahb->regs = devm_ioremap_resource(&pdev->dev, res);
+@@ -262,13 +353,19 @@ static int tegra_ahb_probe(struct platform_device *pde
  	if (IS_ERR(ahb->regs))
  		return PTR_ERR(ahb->regs);
  
@@ -187,7 +206,10 @@ index f23c3ed018101c0c29243b8abdd83659a39d3b43..569eb4cf1d6ef59fdf244082f546b0d4
  	ahb->dev = &pdev->dev;
  	platform_set_drvdata(pdev, ahb);
 -	tegra_ahb_gizmo_init(ahb);
-+	if (!soc->prefetch_only)
++	/* If this fails, still keep the prefetch settings across LP0. */
++	if (soc->is_tegra124)
++		tegra124_ahb_set(ahb, AHB_GIZMO_AHB_MEM, TEGRA124_AHB_MEM_DEFAULTS);
++	else
 +		tegra_ahb_gizmo_init(ahb);
  	return 0;
  }
@@ -197,4 +219,3 @@ index f23c3ed018101c0c29243b8abdd83659a39d3b43..569eb4cf1d6ef59fdf244082f546b0d4
  	{ .compatible = "nvidia,tegra30-ahb", },
  	{ .compatible = "nvidia,tegra20-ahb", },
  	{},
- };

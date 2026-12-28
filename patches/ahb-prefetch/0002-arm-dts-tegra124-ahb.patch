@@ -4,8 +4,8 @@ Date: Thu, 17 Dec 2026 15:46:14 +0200
 Subject: [PATCH] ARM: dts: tegra124: Describe the AHB arbitration controller
 
 Use the Tegra124 compatible and the fallback specified by the
-existing binding so that the AHB driver can retain prefetch state
-across a warm boot.
+existing binding so that the AHB driver can apply the TRM defaults of
+AHB_MEM and retain them and the prefetch state across a warm boot.
 
 Assisted-by: LLM
 ---
