@@ -378,3 +378,9 @@ patches/lm90-critical-limit/0001-dt-bindings-hwmon-lm90-critical-temperature.pat
 patches/lm90-critical-limit/0002-hwmon-lm90-critical-temperature.patch
 
 patches/lm90-critical-limit/0003-arm-tegra-mocha-tmp451-limits.patch
+
+patches/usb-udc-timeouts/0001-usb-chipidea-udc-halt-timeout.patch
+
+patches/usb-udc-timeouts/0002-usb-chipidea-udc-flush-timeout.patch
+
+patches/usb-udc-timeouts/0003-usb-chipidea-udc-enqueue-error.patch
