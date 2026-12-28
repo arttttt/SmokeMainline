@@ -1,0 +1,44 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] dt-bindings: hwmon: lm90: Add a critical temperature per channel
+
+The critical output of these chips can be wired to the power management IC
+and cut the power without any software. The right limit then depends on the
+board, but the chip starts with its reset default or with what the previous
+system has left there. Let the board describe the limit.
+---
+--- a/Documentation/devicetree/bindings/hwmon/national,lm90.yaml
++++ b/Documentation/devicetree/bindings/hwmon/national,lm90.yaml
+@@ -92,6 +92,12 @@
+       temperature-offset-millicelsius:
+         description: Temperature offset to be added to or subtracted from remote temperature measurements.
+ 
++      critical-temperature-millicelsius:
++        description:
++          Temperature at which the chip asserts its critical output (THERM,
++          T_CRIT or OVERT). For boards where this output cuts the power.
++          Without this property the chip keeps its current limit.
++
+     required:
+       - reg
+ 
+@@ -118,6 +124,20 @@
+         compatible:
+           contains:
+             enum:
++              - dallas,max6654
++              - nuvoton,nct7716
++              - nuvoton,nct7717
++    then:
++      patternProperties:
++        "^channel@([0-2])$":
++          properties:
++            critical-temperature-millicelsius: false
++
++  - if:
++      properties:
++        compatible:
++          contains:
++            enum:
+               - dallas,max6646
+               - dallas,max6647
+               - dallas,max6649

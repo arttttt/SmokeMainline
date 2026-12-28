@@ -1,0 +1,60 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] hwmon: (lm90) Set the critical temperature from the firmware node
+
+Write the critical limit of a channel if the board describes one. The limit
+is encoded for the temperature range that the chip uses, and the driver only
+knows it after lm90_init_client(), so parse the channels after that.
+
+This also keeps the configuration of the chip when an offset is set for the
+second remote channel. Selecting that channel wrote the configuration register
+before the driver had read it.
+---
+--- a/drivers/hwmon/lm90.c
++++ b/drivers/hwmon/lm90.c
+@@ -2740,7 +2740,22 @@
+ 			return err;
+ 		}
+ 	}
++
++	err = fwnode_property_read_u32(child, "critical-temperature-millicelsius", (u32 *)&val);
++	if (!err) {
++		if (!(data->channel_config[id] & HWMON_T_CRIT)) {
++			dev_err(dev, "channel %d has no critical temperature limit\n", id);
++			return -EINVAL;
++		}
+ 
++		err = lm90_set_temp(data, lm90_temp_crit_index[id], id, val);
++		if (err) {
++			dev_err(dev, "can't set critical temperature %d for channel %d (%d)\n",
++				val, id, err);
++			return err;
++		}
++	}
++
+ 	return 0;
+ }
+ 
+@@ -2890,11 +2905,6 @@
+ 
+ 	/* Set maximum conversion rate */
+ 	data->max_convrate = lm90_params[data->kind].max_convrate;
+-
+-	/* Parse channel information */
+-	err = lm90_parse_channel_info(client, data);
+-	if (err)
+-		return err;
+ 
+ 	/* Initialize the LM90 chip */
+ 	err = lm90_init_client(client, data);
+@@ -2903,6 +2913,11 @@
+ 		return err;
+ 	}
+ 
++	/* Parse channel information. The limits depend on the temperature range. */
++	err = lm90_parse_channel_info(client, data);
++	if (err)
++		return err;
++
+ 	hwmon_dev = devm_hwmon_device_register_with_info(dev, client->name,
+ 							 data, &data->chip,
+ 							 NULL);

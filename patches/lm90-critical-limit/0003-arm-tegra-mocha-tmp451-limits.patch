@@ -1,0 +1,40 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] ARM: tegra: mocha: Set the emergency limits of the TMP451
+
+THERM of the TMP451 is wired to PWRDOWN of the PMIC. After a cold start the
+limits are 85 C for the board and 108 C for the CPU diode, and after the
+vendor kernel they are 120 C and 95 C. A limit equal to the critical trip of
+its thermal zone, 85 C for the board and 95 C for the diode, can cut the power
+before Linux has shut down. 120 C hardly protects the board.
+
+Use 90 C and 100 C, 5 C above the critical trips.
+---
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -1261,6 +1261,26 @@
+ 
+ 			vcc-supply = <&vdd_1v8_vio>;
+ 			#thermal-sensor-cells = <1>;
++
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			/*
++			 * THERM is wired to PWRDOWN of the PMIC and cuts the
++			 * power. Keep these limits above the critical trips of
++			 * the thermal zones, which shut the system down.
++			 */
++			channel@0 {
++				reg = <0>;
++				label = "board";
++				critical-temperature-millicelsius = <90000>;
++			};
++
++			channel@1 {
++				reg = <1>;
++				label = "cpu-diode";
++				critical-temperature-millicelsius = <100000>;
++			};
+ 		};
+ 
+ 		haptic-engine@5a {

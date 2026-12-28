@@ -372,3 +372,9 @@ patches/dpaux-off/0001-drm-tegra-dpaux-unused.patch
 patches/dpaux-off/0002-arm-tegra-mocha-dpaux-off.patch
 
 patches/pwm-zero-duty/0001-pwm-tegra-zero-duty.patch
+
+patches/lm90-critical-limit/0001-dt-bindings-hwmon-lm90-critical-temperature.patch
+
+patches/lm90-critical-limit/0002-hwmon-lm90-critical-temperature.patch
+
+patches/lm90-critical-limit/0003-arm-tegra-mocha-tmp451-limits.patch
