@@ -1,0 +1,24 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] dt-bindings: soc: tegra: ahb: Add the flush window
+
+The address map in the Tegra K1 TRM has a window "PPCS (AHB to MC flush)". The
+downstream kernel reads from it to wait until the earlier writes of an AHB
+master are in memory. The offset is the ID of the master. Describe the window
+as an optional second region.
+---
+--- a/Documentation/devicetree/bindings/soc/tegra/nvidia,tegra20-ahb.yaml
++++ b/Documentation/devicetree/bindings/soc/tegra/nvidia,tegra20-ahb.yaml
+@@ -24,7 +24,12 @@ properties:
+           - const: nvidia,tegra30-ahb
+ 
+   reg:
+-    maxItems: 1
++    minItems: 1
++    items:
++      - description: arbitration and gizmo registers
++      - description:
++          window for flushing the writes of an AHB master to memory, one byte
++          per master
+ 
+ additionalProperties: false
+ 

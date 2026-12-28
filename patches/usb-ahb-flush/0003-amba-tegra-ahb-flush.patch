@@ -1,0 +1,130 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] amba: tegra-ahb: Add a way to flush the writes of a master
+
+The write of an AHB master is complete for the master before it is in memory.
+The Tegra K1 TRM says so in the chapter on the APB DMA and lists a window for
+the flush in the address map, "PPCS (AHB to MC flush)". It does not say how to
+use it. The downstream kernel reads a byte at the ID of the master, and the
+read returns after the earlier writes of that master.
+
+Let the drivers of AHB masters use it. The link between the devices keeps the
+AHB driver bound while they use it and orders system suspend and resume.
+---
+--- a/drivers/amba/tegra-ahb.c
++++ b/drivers/amba/tegra-ahb.c
+@@ -160,6 +160,7 @@ struct tegra_ahb {
+ struct tegra_ahb {
+ 	const struct tegra_ahb_soc *soc;
+ 	void __iomem	*regs;
++	void __iomem	*flush;
+ 	struct device	*dev;
+ 	u32		ctx[];
+ };
+@@ -172,8 +173,62 @@ static inline void gizmo_writel(struct tegra_ahb *ahb,
+ static inline void gizmo_writel(struct tegra_ahb *ahb, u32 value, u32 offset)
+ {
+ 	writel(value, ahb->regs + offset);
++}
++
++/**
++ * tegra_ahb_get_master() - look up the AHB master of a device
++ * @dev: device with an "nvidia,ahb-master" property
++ * @master: where to store the ID of the master
++ *
++ * The AHB driver stays bound for as long as @dev is, and is suspended after it.
++ *
++ * Return: the device to pass to tegra_ahb_flush(), -ENODEV if the master cannot
++ * be flushed, or another error, such as -EPROBE_DEFER.
++ */
++struct device *tegra_ahb_get_master(struct device *dev, unsigned int *master)
++{
++	struct of_phandle_args args;
++	struct device *ahb_dev;
++	struct tegra_ahb *ahb;
++
++	if (of_parse_phandle_with_fixed_args(dev->of_node, "nvidia,ahb-master",
++					     1, 0, &args))
++		return ERR_PTR(-ENODEV);
++
++	ahb_dev = driver_find_device_by_of_node(&tegra_ahb_driver.driver, args.np);
++	of_node_put(args.np);
++	if (!ahb_dev)
++		return ERR_PTR(-EPROBE_DEFER);
++
++	ahb = dev_get_drvdata(ahb_dev);
++	if (!ahb->flush || args.args[0] > 31) {
++		dev_warn(dev, "cannot flush AHB master %u\n", args.args[0]);
++		ahb_dev = ERR_PTR(-ENODEV);
++	} else if (!device_link_add(dev, ahb_dev, DL_FLAG_AUTOREMOVE_CONSUMER)) {
++		ahb_dev = ERR_PTR(-EINVAL);
++	} else {
++		*master = args.args[0];
++	}
++
++	put_device(ahb->dev);
++	return ahb_dev;
+ }
++EXPORT_SYMBOL_GPL(tegra_ahb_get_master);
+ 
++/**
++ * tegra_ahb_flush() - wait until the writes of an AHB master are in memory
++ * @ahb_dev: device from tegra_ahb_get_master()
++ * @master: ID of the master
++ */
++void tegra_ahb_flush(struct device *ahb_dev, unsigned int master)
++{
++	struct tegra_ahb *ahb = dev_get_drvdata(ahb_dev);
++
++	/* The read completes after the earlier writes of this master. */
++	readb(ahb->flush + master);
++}
++EXPORT_SYMBOL_GPL(tegra_ahb_flush);
++
+ #ifdef CONFIG_TEGRA_IOMMU_SMMU
+ int tegra_ahb_enable_smmu(struct device_node *dn)
+ {
+@@ -353,6 +408,15 @@ static int tegra_ahb_probe(struct platform_device *pde
+ 	if (IS_ERR(ahb->regs))
+ 		return PTR_ERR(ahb->regs);
+ 
++	res = platform_get_resource(pdev, IORESOURCE_MEM, 1);
++	if (res) {
++		ahb->flush = devm_ioremap_resource(&pdev->dev, res);
++		if (IS_ERR(ahb->flush)) {
++			dev_warn(&pdev->dev, "failed to map the flush window\n");
++			ahb->flush = NULL;
++		}
++	}
++
+ 	ahb->soc = soc;
+ 	ahb->dev = &pdev->dev;
+ 	platform_set_drvdata(pdev, ahb);
+--- a/include/soc/tegra/ahb.h
++++ b/include/soc/tegra/ahb.h
+@@ -6,6 +6,26 @@
+ #ifndef __SOC_TEGRA_AHB_H__
+ #define __SOC_TEGRA_AHB_H__
+ 
++#include <linux/err.h>
++
++struct device;
++struct device_node;
++
+ extern int tegra_ahb_enable_smmu(struct device_node *ahb);
+ 
++#ifdef CONFIG_TEGRA_AHB
++struct device *tegra_ahb_get_master(struct device *dev, unsigned int *master);
++void tegra_ahb_flush(struct device *ahb_dev, unsigned int master);
++#else
++static inline struct device *tegra_ahb_get_master(struct device *dev,
++						  unsigned int *master)
++{
++	return ERR_PTR(-ENODEV);
++}
++
++static inline void tegra_ahb_flush(struct device *ahb_dev, unsigned int master)
++{
++}
++#endif
++
+ #endif /* __SOC_TEGRA_AHB_H__ */

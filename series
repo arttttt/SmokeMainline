@@ -384,3 +384,13 @@ patches/usb-udc-timeouts/0001-usb-chipidea-udc-halt-timeout.patch
 patches/usb-udc-timeouts/0002-usb-chipidea-udc-flush-timeout.patch
 
 patches/usb-udc-timeouts/0003-usb-chipidea-udc-enqueue-error.patch
+
+patches/usb-ahb-flush/0001-dt-bindings-soc-tegra-ahb-flush.patch
+
+patches/usb-ahb-flush/0002-dt-bindings-usb-tegra-ahb-master.patch
+
+patches/usb-ahb-flush/0003-amba-tegra-ahb-flush.patch
+
+patches/usb-ahb-flush/0004-usb-chipidea-tegra-ahb-flush.patch
+
+patches/usb-ahb-flush/0005-arm-dts-tegra124-ahb-flush.patch

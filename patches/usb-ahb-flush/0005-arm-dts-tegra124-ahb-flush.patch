@@ -1,0 +1,45 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] ARM: dts: tegra124: Describe the AHB flush of the USB controllers
+
+Add the flush window of the AHB and the master IDs of the three USB
+controllers.
+---
+--- a/arch/arm/boot/dts/nvidia/tegra124.dtsi
++++ b/arch/arm/boot/dts/nvidia/tegra124.dtsi
+@@ -377,9 +377,10 @@
+ 		reg = <0x0 0x60007000 0x0 0x1000>;
+ 	};
+ 
+-	ahb@6000c000 {
++	ahb: ahb@6000c000 {
+ 		compatible = "nvidia,tegra124-ahb", "nvidia,tegra30-ahb";
+-		reg = <0x0 0x6000c000 0x0 0x150>;
++		reg = <0x0 0x6000c000 0x0 0x150>,
++		      <0x0 0x7c000000 0x0 0x10000>;
+ 	};
+ 
+ 	actmon: actmon@6000c800 {
+@@ -1208,6 +1209,7 @@
+ 		resets = <&tegra_car 22>;
+ 		reset-names = "usb";
+ 		nvidia,phy = <&phy1>;
++		nvidia,ahb-master = <&ahb 6>;
+ 		status = "disabled";
+ 	};
+ 
+@@ -1248,6 +1250,7 @@
+ 		resets = <&tegra_car 58>;
+ 		reset-names = "usb";
+ 		nvidia,phy = <&phy2>;
++		nvidia,ahb-master = <&ahb 18>;
+ 		status = "disabled";
+ 	};
+ 
+@@ -1287,6 +1290,7 @@
+ 		resets = <&tegra_car 59>;
+ 		reset-names = "usb";
+ 		nvidia,phy = <&phy3>;
++		nvidia,ahb-master = <&ahb 17>;
+ 		status = "disabled";
+ 	};
+ 

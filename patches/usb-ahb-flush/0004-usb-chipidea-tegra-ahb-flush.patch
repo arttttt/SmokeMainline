@@ -1,0 +1,161 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] usb: chipidea: tegra: Wait for the writes of the controller
+
+On Tegra124 the interrupt of a finished transfer can arrive before the
+controller has updated the transfer descriptor in memory. The driver then
+finds the descriptor active and leaves the request in the queue. There is no
+other interrupt for it. A control request gets no status stage, and the host
+gives up after its timeout.
+
+On a Xiaomi Mi Pad the driver read an old descriptor in two cases among about
+a million control requests. It was updated within 10 us, and each time the
+host reported a timeout. The CPU was slow, and the EMC rate changed all the
+time.
+
+Add a hook that waits for the writes, and use the flush of the AHB for it. In
+a separate run under a similar load the write queue of the AHB held data of
+the controller in 1.4% of the completion checks, although no descriptor was
+old. After the flush the queue was empty in all of the 2373 cases in which it
+had held data. After a read of another AHB register instead, it still held
+data in 2289 of 3849.
+
+Call it before the driver reads what the controller writes: the token of a
+descriptor, a setup packet, and the current descriptor of a queue head. Call
+it also after an endpoint flush, because the callers free the descriptors.
+
+Data and descriptor are in different pages, so WR_WAIT_COMMIT_ON_1K in the
+AHB driver keeps their order, and a finished descriptor means that the data
+has arrived.
+
+The downstream kernel does the same read for Tegra124. It once removed the
+read for Tegra114 and had to restore it. The controller also has a fence of
+its own, COHERENCY_EN. The downstream kernel used it for a while together with
+MEM_ALIGNMENT_MUX_EN and turned both off again for Tegra124. With COHERENCY_EN
+alone the controller stops.
+
+This covers device mode only.
+---
+--- a/drivers/usb/chipidea/ci_hdrc_tegra.c
++++ b/drivers/usb/chipidea/ci_hdrc_tegra.c
+@@ -17,6 +17,7 @@
+ #include <linux/usb/of.h>
+ #include <linux/usb/phy.h>
+ 
++#include <soc/tegra/ahb.h>
+ #include <soc/tegra/common.h>
+ 
+ #include "../host/ehci.h"
+@@ -39,6 +40,9 @@ struct tegra_usb {
+ 
+ 	bool needs_double_reset;
+ 	bool pmu_vbus;
++
++	struct device *ahb;
++	unsigned int ahb_master;
+ };
+ 
+ struct tegra_usb_soc_info {
+@@ -310,6 +314,13 @@ static void tegra_usb_enter_lpm(struct ci_hdrc *ci, bo
+ 	usb_phy_set_suspend(ci->usb_phy, enable);
+ }
+ 
++static void tegra_usb_sync_dma(struct ci_hdrc *ci)
++{
++	struct tegra_usb *usb = dev_get_drvdata(ci->dev->parent);
++
++	tegra_ahb_flush(usb->ahb, usb->ahb_master);
++}
++
+ static int tegra_usb_probe(struct platform_device *pdev)
+ {
+ 	const struct tegra_usb_soc_info *soc;
+@@ -338,6 +349,14 @@ static int tegra_usb_probe(struct platform_device *pde
+ 		return dev_err_probe(&pdev->dev, PTR_ERR(usb->clk),
+ 				     "failed to get clock");
+ 
++	usb->ahb = tegra_ahb_get_master(&pdev->dev, &usb->ahb_master);
++	if (IS_ERR(usb->ahb)) {
++		if (PTR_ERR(usb->ahb) != -ENODEV)
++			return dev_err_probe(&pdev->dev, PTR_ERR(usb->ahb),
++					     "failed to get AHB");
++		usb->ahb = NULL;
++	}
++
+ 	err = devm_tegra_core_dev_init_opp_table_common(&pdev->dev);
+ 	if (err)
+ 		return err;
+@@ -382,6 +401,8 @@ static int tegra_usb_probe(struct platform_device *pde
+ 	usb->data.enter_lpm = tegra_usb_enter_lpm;
+ 	usb->data.hub_control = tegra_ehci_hub_control;
+ 	usb->data.notify_event = tegra_usb_notify_event;
++	if (usb->ahb)
++		usb->data.sync_dma = tegra_usb_sync_dma;
+ 
+ 	/* Tegra PHY driver currently doesn't support LPM for ULPI */
+ 	if (of_usb_get_phy_mode(pdev->dev.of_node) == USBPHY_INTERFACE_MODE_ULPI)
+--- a/drivers/usb/chipidea/udc.c
++++ b/drivers/usb/chipidea/udc.c
+@@ -94,6 +94,13 @@ static int hw_device_state(struct ci_hdrc *ci, u32 dma
+ 	return 0;
+ }
+ 
++/* An interrupt can arrive before the last writes of the controller do. */
++static void ci_sync_dma(struct ci_hdrc *ci)
++{
++	if (ci->platdata->sync_dma)
++		ci->platdata->sync_dma(ci);
++}
++
+ /**
+  * hw_ep_flush: flush endpoint fifo (execute without interruption)
+  * @ci: the controller
+@@ -112,8 +119,11 @@ static int hw_ep_flush(struct ci_hdrc *ci, int num, in
+ 
+ 	do {
+ 		if (!hw_read(ci, OP_ENDPTFLUSH, BIT(n))) {
+-			if (!hw_read(ci, OP_ENDPTSTAT, BIT(n)))
++			if (!hw_read(ci, OP_ENDPTSTAT, BIT(n))) {
++				/* the caller is going to free the memory */
++				ci_sync_dma(ci);
+ 				return 0;
++			}
+ 			/* a packet was in progress, so the flush was refused */
+ 			hw_write(ci, OP_ENDPTFLUSH, ~0, BIT(n));
+ 		}
+@@ -777,6 +787,9 @@ static int _hardware_enqueue(struct ci_hw_ep *hwep, st
+ 		hw_write(ci, OP_USBCMD, USBCMD_ATDTW, 0);
+ 		if (tmp_stat)
+ 			goto done;
++
++		/* the controller updates the queue head */
++		ci_sync_dma(ci);
+ 
+ 		/* OP_ENDPTSTAT will be clear by HW when the endpoint met
+ 		 * err. This dTD don't push to dQH if current dTD point is
+@@ -870,6 +883,7 @@ static int _hardware_dequeue(struct ci_hw_ep *hwep, st
+ 	hwreq->req.status = 0;
+ 
+ 	list_for_each_entry_safe(node, tmpnode, &hwreq->tds, td) {
++		ci_sync_dma(ci);
+ 		tmptoken = le32_to_cpu(node->ptr->token);
+ 		trace_ci_complete_td(hwep, hwreq, node);
+ 		if ((TD_STATUS_ACTIVE & tmptoken) != 0) {
+@@ -1374,6 +1388,7 @@ __acquires(ci->lock)
+ 	/* read_setup_packet */
+ 	do {
+ 		hw_test_and_set_setup_guard(ci);
++		ci_sync_dma(ci);
+ 		memcpy(&req, &hwep->qh.ptr->setup, sizeof(req));
+ 	} while (!hw_test_and_clear_setup_guard(ci));
+ 
+--- a/include/linux/usb/chipidea.h
++++ b/include/linux/usb/chipidea.h
+@@ -101,6 +101,8 @@ struct ci_hdrc_platform_data {
+ 			   u16 wIndex, char *buf, u16 wLength,
+ 			   bool *done, unsigned long *flags);
+ 	void (*enter_lpm)(struct ci_hdrc *ci, bool enable);
++	/* wait until the writes of the controller are in memory */
++	void (*sync_dma)(struct ci_hdrc *ci);
+ };
+ 
+ /* Default offset of capability registers */

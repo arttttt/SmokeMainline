@@ -1,0 +1,25 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] dt-bindings: usb: ci-hdrc-usb2: Add nvidia,ahb-master
+
+The USB controllers of Tegra are AHB masters. Name the AHB and the ID of the
+master, so that the driver can flush the writes of the controller.
+---
+--- a/Documentation/devicetree/bindings/usb/ci-hdrc-usb2.yaml
++++ b/Documentation/devicetree/bindings/usb/ci-hdrc-usb2.yaml
+@@ -78,6 +78,16 @@ properties:
+       requires the controller to supply the session-valid signals from
+       the VBUS provider in the first extcon entry.
+ 
++  nvidia,ahb-master:
++    description:
++      AHB master of the controller. The driver uses it to wait until the
++      writes of the controller are in memory.
++    $ref: /schemas/types.yaml#/definitions/phandle-array
++    items:
++      - items:
++          - description: phandle of the AHB node
++          - description: ID of the AHB master
++
+   nvidia,needs-double-reset:
+     description: Indicates double reset or not.
+     type: boolean
