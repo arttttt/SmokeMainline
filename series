@@ -411,3 +411,6 @@ patches/sor-power-domain/0006-drm-tegra-dpaux-domain-pads.patch
 patches/sor-power-domain/0007-arm-tegra-mocha-sor-power-domain.patch
 
 patches/emc-route/0001-clk-tegra124-preview-backup.patch
+
+patches/core-vote/0001-soc-tegra-core-vote.patch
+patches/core-vote/0002-soc-tegra-core-vote-test.patch

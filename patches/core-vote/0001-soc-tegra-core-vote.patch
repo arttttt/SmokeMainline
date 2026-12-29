@@ -1,0 +1,53 @@
+From aed8df1dbce8c93a72f7e5264092827d96578121 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Tue, 29 Dec 2026 16:25:07 +0200
+Subject: [PATCH] soc/tegra: Calculate the local CORE floor across an
+ intermediate rate
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Keep the temporary requirement separate from the final vote. Reject
+incomplete voltage data without overwriting the caller's last vote.
+
+Assisted-by: LLM
+---
+ include/soc/tegra/core-dvfs.h | 29 +++++++++++++++++++++++++++++
+ 1 file changed, 29 insertions(+)
+ create mode 100644 include/soc/tegra/core-dvfs.h
+
+diff --git a/include/soc/tegra/core-dvfs.h b/include/soc/tegra/core-dvfs.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..6c73614f3ecb92bc028f79980be7e7bb2c02308d
+--- /dev/null
++++ b/include/soc/tegra/core-dvfs.h
+@@ -0,0 +1,29 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __SOC_TEGRA_CORE_DVFS_H__
++#define __SOC_TEGRA_CORE_DVFS_H__
++
++#include <linux/errno.h>
++#include <linux/minmax.h>
++
++/* One client's minimum requirements, before regulator rounding. */
++struct tegra_core_vote {
++	unsigned long hold_uv;
++	unsigned long final_uv;
++};
++
++/* A missing requirement is distinct from an absent intermediate step. */
++static inline int tegra_core_calc_vote(unsigned long old_uv, unsigned long target_uv,
++				       const unsigned long *via_uv, struct tegra_core_vote *vote)
++{
++	if (!old_uv || !target_uv || (via_uv && !*via_uv))
++		return -ENODATA;
++
++	vote->hold_uv = max(old_uv, target_uv);
++	if (via_uv)
++		vote->hold_uv = max(vote->hold_uv, *via_uv);
++	vote->final_uv = target_uv;
++
++	return 0;
++}
++
++#endif
