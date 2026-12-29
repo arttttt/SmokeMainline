@@ -12,8 +12,8 @@ Assisted-by: LLM
 ---
  drivers/soc/Makefile                 |   1 +
  drivers/soc/tegra/Kconfig            |  12 +
- drivers/soc/tegra/core-supply-test.c | 456 +++++++++++++++++++++++++++
- 3 files changed, 469 insertions(+)
+ drivers/soc/tegra/core-supply-test.c | 654 +++++++++++++++++++++++++++++++++++
+ 3 files changed, 667 insertions(+)
  create mode 100644 drivers/soc/tegra/core-supply-test.c
 
 diff --git a/drivers/soc/Makefile b/drivers/soc/Makefile
@@ -50,10 +50,10 @@ index b7a1912..8e8aeb2 100644
 +	  required. If unsure, say N.
 diff --git a/drivers/soc/tegra/core-supply-test.c b/drivers/soc/tegra/core-supply-test.c
 new file mode 100644
-index 0000000..e424d12
+index 00000000..be5dce1
 --- /dev/null
 +++ b/drivers/soc/tegra/core-supply-test.c
-@@ -0,0 +1,456 @@
+@@ -0,0 +1,654 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +#include <kunit/device.h>
 +#include <kunit/test.h>
@@ -70,14 +70,19 @@ index 0000000..e424d12
 +	struct generic_pm_domain pd, child;
 +	struct tegra_core_supply supply;
 +	struct device *a, *b, *c;
-+	unsigned int sel, writes;
-+	bool lost_ack, ignore_write, fail_readback, fail_restore;
++	struct regulator_dev *rdev;
++	unsigned int sel, writes, fail_at, largest;
++	unsigned int lost_at, delays;
++	bool disabled, unreadable, lost_ack, ignore_write;
++	bool fail_readback, fail_restore;
 +};
 +
 +static int core_get_sel(struct regulator_dev *rdev)
 +{
 +	struct core_test *ctx = rdev_get_drvdata(rdev);
 +
++	if (ctx->unreadable)
++		return -ETIMEDOUT;
 +	if (ctx->fail_readback && ctx->writes) {
 +		ctx->fail_readback = false;
 +		return -ETIMEDOUT;
@@ -90,20 +95,49 @@ index 0000000..e424d12
 +	struct core_test *ctx = rdev_get_drvdata(rdev);
 +
 +	ctx->writes++;
++	ctx->largest = max(ctx->largest, (unsigned int)abs((int)sel - (int)ctx->sel));
++	if (ctx->writes == ctx->fail_at)
++		return -EIO;
 +	if (ctx->fail_restore && ctx->writes > 1)
 +		return -EIO;
 +	if (!ctx->ignore_write)
 +		ctx->sel = sel;
-+	if (ctx->lost_ack) {
++	if (ctx->lost_ack || ctx->lost_at == ctx->writes) {
 +		ctx->lost_ack = false;
 +		return -EREMOTEIO;
 +	}
 +	return 0;
 +}
 +
++static int core_time_sel(struct regulator_dev *rdev, unsigned int old,
++			 unsigned int new)
++{
++	struct core_test *ctx = rdev_get_drvdata(rdev);
++	int delay = regulator_set_voltage_time_sel(rdev, old, new);
++
++	if (delay > 0)
++		ctx->delays++;
++
++	return delay;
++}
++
++static int core_enabled(struct regulator_dev *rdev)
++{
++	struct core_test *ctx = rdev_get_drvdata(rdev);
++
++	return !ctx->disabled;
++}
++
++static const struct linear_range core_ranges[] = {
++	REGULATOR_LINEAR_RANGE(0, 0, 0, 0),
++	REGULATOR_LINEAR_RANGE(810000, 1, 35, 10000),
++};
++
 +static const struct regulator_ops core_ops = {
-+	.list_voltage = regulator_list_voltage_linear,
-+	.set_voltage_time_sel = regulator_set_voltage_time_sel,
++	.is_enabled = core_enabled,
++	.list_voltage = regulator_list_voltage_linear_range,
++	.map_voltage = regulator_map_voltage_linear_range,
++	.set_voltage_time_sel = core_time_sel,
 +	.get_voltage_sel = core_get_sel,
 +	.set_voltage_sel = core_set_sel,
 +};
@@ -113,9 +147,10 @@ index 0000000..e424d12
 +	.type = REGULATOR_VOLTAGE,
 +	.owner = THIS_MODULE,
 +	.ops = &core_ops,
-+	.min_uV = 800000,
-+	.uV_step = 10000,
++	.linear_ranges = core_ranges,
++	.n_linear_ranges = ARRAY_SIZE(core_ranges),
 +	.n_voltages = 36,
++	.vsel_readback = true,
 +};
 +
 +static int core_set_level(struct generic_pm_domain *pd, unsigned int level)
@@ -181,6 +216,7 @@ index 0000000..e424d12
 +		.constraints = {
 +			.min_uV = 800000,
 +			.max_uV = 1150000,
++			.settling_time = 1,
 +			.valid_ops_mask = REGULATOR_CHANGE_VOLTAGE,
 +		},
 +		.consumer_supplies = &map,
@@ -228,6 +264,7 @@ index 0000000..e424d12
 +	rdev = devm_regulator_register(dev, &core_desc, &cfg);
 +	if (IS_ERR(rdev))
 +		return PTR_ERR(rdev);
++	ctx->rdev = rdev;
 +	ctx->supply.reg = devm_regulator_get_optional(dev, "core");
 +	if (IS_ERR(ctx->supply.reg))
 +		return PTR_ERR(ctx->supply.reg);
@@ -487,7 +524,168 @@ index 0000000..e424d12
 +	pm_runtime_disable(ctx->a);
 +}
 +
++static void core_short_step(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++	struct regulator *reg = ctx->supply.reg;
++
++	ctx->rdev->constraints->max_uV_step = 100000;
++	KUNIT_EXPECT_EQ(test, regulator_set_voltage(reg, 900000, 1150000), 0);
++	KUNIT_EXPECT_EQ(test, regulator_get_voltage(reg), 900000);
++	KUNIT_EXPECT_EQ(test, regulator_set_voltage(reg, 1030000, 1150000), 0);
++	KUNIT_EXPECT_EQ(test, regulator_get_voltage(reg), 1030000);
++	KUNIT_EXPECT_EQ(test, regulator_set_voltage(reg, 900000, 1150000), 0);
++	KUNIT_EXPECT_EQ(test, regulator_get_voltage(reg), 900000);
++	KUNIT_EXPECT_EQ(test, regulator_set_voltage(reg, 975000, 1150000), 0);
++	KUNIT_EXPECT_EQ(test, regulator_get_voltage(reg), 980000);
++	KUNIT_EXPECT_EQ(test, ctx->largest, 10);
++}
++
++static void core_step_retry(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++	struct regulator *reg = ctx->supply.reg;
++
++	ctx->rdev->constraints->max_uV_step = 100000;
++	ctx->fail_at = 1;
++	KUNIT_EXPECT_EQ(test, regulator_set_voltage(reg, 900000, 1150000), -EIO);
++	KUNIT_EXPECT_EQ(test, ctx->writes, 1);
++	ctx->fail_at = ctx->writes + 2;
++	KUNIT_EXPECT_EQ(test, regulator_set_voltage(reg, 900000, 1150000), -EIO);
++	KUNIT_EXPECT_EQ(test, regulator_get_voltage(reg), 1050000);
++	KUNIT_EXPECT_EQ(test, regulator_set_voltage(reg, 900000, 1150000), 0);
++	KUNIT_EXPECT_EQ(test, regulator_get_voltage(reg), 900000);
++	KUNIT_EXPECT_LE(test, ctx->largest, 10);
++}
++
++static void core_step_floor(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++	struct regulator *other;
++
++	ctx->rdev->constraints->max_uV_step = 100000;
++	other = devm_regulator_get_optional(ctx->supply.dev, "core");
++	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, other);
++	KUNIT_ASSERT_EQ(test, regulator_set_voltage(other, 1100000, 1150000), 0);
++	KUNIT_EXPECT_LT(test, regulator_set_voltage(ctx->supply.reg, 900000, 900000), 0);
++	KUNIT_EXPECT_EQ(test, ctx->writes, 1);
++	KUNIT_EXPECT_EQ(test, tegra_core_apply(&ctx->supply, 900000), 0);
++	KUNIT_EXPECT_EQ(test, regulator_get_voltage(other), 1100000);
++	KUNIT_EXPECT_EQ(test, regulator_set_voltage(other, 900000, 1150000), 0);
++	KUNIT_EXPECT_EQ(test, regulator_get_voltage(other), 900000);
++	KUNIT_EXPECT_LE(test, ctx->largest, 10);
++}
++
++static void core_step_recover(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++
++	ctx->rdev->constraints->max_uV_step = 65000;
++	KUNIT_ASSERT_EQ(test, tegra_core_apply(&ctx->supply, 900000), 0);
++	KUNIT_EXPECT_EQ(test, ctx->writes, 5);
++	ctx->fail_at = ctx->writes + 2;
++	KUNIT_EXPECT_EQ(test, tegra_core_apply(&ctx->supply, 1130000), -EIO);
++	KUNIT_EXPECT_EQ(test, regulator_get_voltage(ctx->supply.reg), 1150000);
++	KUNIT_EXPECT_FALSE(test, core_faulted(ctx));
++	KUNIT_EXPECT_LE(test, ctx->largest, 6);
++}
++
++static void core_step_unknown(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++
++	ctx->rdev->constraints->max_uV_step = 65000;
++	ctx->unreadable = true;
++	KUNIT_EXPECT_EQ(test, tegra_core_apply(&ctx->supply, 900000), -ETIMEDOUT);
++	KUNIT_EXPECT_TRUE(test, core_faulted(ctx));
++	KUNIT_EXPECT_EQ(test, ctx->writes, 0);
++	scoped_guard(mutex, &ctx->supply.lock)
++		ctx->unreadable = false;
++	flush_delayed_work(&ctx->supply.recovery);
++	KUNIT_EXPECT_FALSE(test, core_faulted(ctx));
++}
++
++static void core_step_sync(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++	struct regulator *reg = ctx->supply.reg;
++
++	ctx->rdev->constraints->max_uV_step = 65000;
++	KUNIT_ASSERT_EQ(test, regulator_set_voltage(reg, 1150000, 1150000), 0);
++	/* Simulate a transfer that reached the device but lost its ACK. */
++	ctx->sel = 10;
++	KUNIT_EXPECT_EQ(test, regulator_sync_voltage(reg), 0);
++	KUNIT_EXPECT_EQ(test, regulator_get_voltage(reg), 1150000);
++	KUNIT_EXPECT_EQ(test, ctx->writes, 5);
++	KUNIT_EXPECT_LE(test, ctx->largest, 6);
++}
++
++static void core_step_exact(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++	struct regulator *reg = ctx->supply.reg;
++
++	ctx->rdev->constraints->max_uV_step = 100000;
++	KUNIT_ASSERT_EQ(test, regulator_set_voltage(reg, 900000, 900000), 0);
++	KUNIT_EXPECT_EQ(test, ctx->writes, 3);
++	ctx->sel = 35;
++	KUNIT_ASSERT_EQ(test, regulator_sync_voltage(reg), 0);
++	KUNIT_EXPECT_EQ(test, regulator_get_voltage(reg), 900000);
++	KUNIT_EXPECT_EQ(test, ctx->writes, 6);
++	KUNIT_EXPECT_EQ(test, ctx->delays, 6);
++
++	/* The second write took effect but the old, exact vote survived. */
++	ctx->lost_at = ctx->writes + 2;
++	KUNIT_ASSERT_EQ(test, regulator_set_voltage(reg, 1150000, 1150000),
++			-EREMOTEIO);
++	KUNIT_EXPECT_EQ(test, regulator_get_voltage(reg), 1100000);
++	KUNIT_ASSERT_EQ(test, regulator_sync_voltage(reg), 0);
++	KUNIT_EXPECT_EQ(test, regulator_get_voltage(reg), 900000);
++	KUNIT_EXPECT_EQ(test, ctx->writes, 10);
++	KUNIT_EXPECT_EQ(test, ctx->largest, 10);
++}
++
++static void core_step_disabled(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++	struct regulator *reg = ctx->supply.reg;
++
++	ctx->rdev->constraints->max_uV_step = 65000;
++	ctx->sel = 0;
++	KUNIT_EXPECT_EQ(test, regulator_set_voltage(reg, 900000, 900000), -EINVAL);
++	KUNIT_EXPECT_EQ(test, ctx->writes, 0);
++	ctx->disabled = true;
++	KUNIT_ASSERT_EQ(test, regulator_set_voltage(reg, 900000, 900000), 0);
++	KUNIT_EXPECT_EQ(test, regulator_get_voltage(reg), 900000);
++	KUNIT_EXPECT_EQ(test, ctx->writes, 1);
++}
++
++static void core_step_bounds(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++	struct regulator *reg = ctx->supply.reg;
++
++	ctx->rdev->constraints->max_uV_step = 5000;
++	KUNIT_EXPECT_LT(test, regulator_set_voltage(reg, 900000, 1150000), 0);
++	KUNIT_EXPECT_EQ(test, ctx->writes, 0);
++	ctx->rdev->constraints->max_uV_step = 100000;
++	KUNIT_EXPECT_LT(test, regulator_set_voltage(reg, 901000, 909000), 0);
++	KUNIT_EXPECT_EQ(test, ctx->writes, 0);
++	ctx->ignore_write = true;
++	KUNIT_EXPECT_LT(test, regulator_set_voltage(reg, 900000, 1150000), 0);
++	KUNIT_EXPECT_EQ(test, ctx->writes, 1);
++}
++
 +static struct kunit_case core_cases[] = {
++	KUNIT_CASE(core_short_step),
++	KUNIT_CASE(core_step_retry),
++	KUNIT_CASE(core_step_floor),
++	KUNIT_CASE(core_step_recover),
++	KUNIT_CASE(core_step_unknown),
++	KUNIT_CASE(core_step_sync),
++	KUNIT_CASE(core_step_exact),
++	KUNIT_CASE(core_step_disabled),
++	KUNIT_CASE(core_step_bounds),
 +	KUNIT_CASE(core_failed_drop),
 +	KUNIT_CASE(core_autonomous_restore),
 +	KUNIT_CASE(core_runtime_resume),

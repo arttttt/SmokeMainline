@@ -1,0 +1,205 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] regulator: core: Step between supported voltages on independent rails
+
+A consumer minimum need not be representable or win the aggregate vote.
+Comparing progress to a full step rejects the last short move. An
+identical retry can then succeed without touching the hardware. A sync
+can also bypass the step limit after a partially completed transaction.
+
+For independent rails opting into direct selector readback with a
+configured step limit, resolve the target from all votes and choose
+intermediate selectors within that limit. Check each write before
+taking another step and keep the previous request on failure.
+Use the same rule for sync.
+Leave coupled regulators and unconfigured rails on their existing paths.
+
+Assisted-by: LLM
+---
+ drivers/regulator/core.c         | 112 +++++++++++++++++++++++++++++++++++++--
+ include/linux/regulator/driver.h |   4 ++
+ 2 files changed, 112 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/regulator/core.c b/drivers/regulator/core.c
+index e20f00c..ade628c 100644
+--- a/drivers/regulator/core.c
++++ b/drivers/regulator/core.c
+@@ -4054,12 +4054,29 @@ static int regulator_get_voltage_delta(struct regulator_dev *rdev, int uV)
+ 	return abs(current_uV - uV);
+ }
+ 
++/* Only independent, directly readable selector rails can use this path. */
++static bool regulator_can_step_selectors(struct regulator_dev *rdev)
++{
++	const struct regulator_ops *ops = rdev->desc->ops;
++
++	return rdev->desc->vsel_readback && !rdev->desc->apply_bit &&
++	       rdev->constraints->max_uV_step > 0 &&
++	       rdev->coupling_desc.n_coupled == 1 &&
++	       !rdev->coupling_desc.coupler && !rdev->constraints->uV_offset &&
++	       !rdev->desc->vsel_step && !ops->get_bypass && !ops->set_voltage &&
++	       ops->get_voltage_sel && ops->set_voltage_sel && ops->list_voltage;
++}
++
++static int regulator_step_selectors(struct regulator_dev *rdev,
++				    int min_uV, int max_uV, bool sync);
++
+ static int regulator_set_voltage_unlocked(struct regulator *regulator,
+ 					  int min_uV, int max_uV,
+ 					  suspend_state_t state)
+ {
+ 	struct regulator_dev *rdev = regulator->rdev;
+ 	struct regulator_voltage *voltage = &regulator->voltage[state];
++	bool step = state == PM_SUSPEND_ON && regulator_can_step_selectors(rdev);
+ 	int ret = 0;
+ 	int current_uV, delta, new_delta;
+ 	int old_min_uV, old_max_uV;
+@@ -4068,7 +4085,7 @@ static int regulator_set_voltage_unlocked(struct regulator *regulator,
+ 	 * should be a noop (some cpufreq implementations use the same
+ 	 * voltage for multiple frequencies, for example).
+ 	 */
+-	if (voltage->min_uV == min_uV && voltage->max_uV == max_uV)
++	if (!step && voltage->min_uV == min_uV && voltage->max_uV == max_uV)
+ 		goto out;
+ 
+ 	/* If we're trying to set a range that overlaps the current voltage,
+@@ -4102,14 +4119,16 @@ static int regulator_set_voltage_unlocked(struct regulator *regulator,
+ 	voltage->min_uV = min_uV;
+ 	voltage->max_uV = max_uV;
+ 
+-	/* for not coupled regulators this will just set the voltage */
+-	ret = regulator_balance_voltage(rdev, state);
++	if (step)
++		ret = regulator_step_selectors(rdev, min_uV, max_uV, false);
++	else
++		ret = regulator_balance_voltage(rdev, state);
+ 	if (ret < 0) {
+ 		voltage->min_uV = old_min_uV;
+ 		voltage->max_uV = old_max_uV;
+ 	}
+ 
+-	if (rdev->constraints->max_uV_step > 0) {
++	if (!step && rdev->constraints->max_uV_step > 0) {
+ 		/* For regulators with a maximum voltage step, reaching the desired
+ 		 * voltage might take a few retries.
+ 		 */
+@@ -4215,6 +4234,86 @@ int regulator_set_voltage_rdev(struct regulator_dev *rdev, int min_uV,
+ }
+ EXPORT_SYMBOL_GPL(regulator_set_voltage_rdev);
+ 
++/*
++ * Resolve the aggregate request once, under the regulator lock. The
++ * consumer minimum may be unrepresentable or below another vote. Select
++ * actual intermediate voltages so rounding cannot exceed the step limit.
++ */
++static int regulator_step_selectors(struct regulator_dev *rdev,
++				    int min_uV, int max_uV, bool sync)
++{
++	const struct regulator_desc *desc = rdev->desc;
++	int limit = rdev->constraints->max_uV_step;
++	int ret, target, from, next;
++	unsigned int i;
++
++	ret = regulator_check_consumers(rdev, &min_uV, &max_uV, PM_SUSPEND_ON);
++	if (ret)
++		return ret;
++
++	ret = regulator_map_voltage(rdev, min_uV, max_uV);
++	if (ret < 0)
++		return ret;
++	target = desc->ops->list_voltage(rdev, ret);
++	if (target < min_uV || target > max_uV)
++		return -EINVAL;
++
++	ret = _regulator_is_enabled(rdev);
++	if (ret < 0)
++		return ret;
++	if (!ret) {
++		/* A disabled rail can have an unprogrammed selector. */
++		from = 0;
++		limit = INT_MAX;
++	} else {
++		from = regulator_get_voltage_rdev(rdev);
++		if (from <= 0)
++			return from ?: -EINVAL;
++	}
++
++	while (from != target) {
++		next = target;
++		if (abs(target - from) > limit) {
++			next = from;
++			for (i = 0; i < desc->n_voltages; i++) {
++				int uv = desc->ops->list_voltage(rdev, i);
++
++				if (uv <= 0 || abs(uv - from) > limit)
++					continue;
++				if ((target > from && uv > next) ||
++				    (target < from && uv < next))
++					next = uv;
++			}
++			/*
++			 * A new maximum can be below the first downward step.
++			 * Approach the aggregate target monotonically, staying
++			 * inside the board limits even when recovering from a
++			 * selector that no longer matches the cached request.
++			 */
++			if (next == from || next < rdev->constraints->min_uV ||
++			    next > rdev->constraints->max_uV)
++				return -EINVAL;
++		}
++
++		/* Sync holds only the local lock, as for a single write. */
++		if (sync)
++			ret = _regulator_do_set_voltage(rdev, next, next);
++		else
++			ret = regulator_set_voltage_rdev(rdev, next, next,
++							PM_SUSPEND_ON);
++		if (ret)
++			return ret;
++
++		from = regulator_get_voltage_rdev(rdev);
++		if (from < 0)
++			return from;
++		if (from != next)
++			return -EIO;
++	}
++
++	return 0;
++}
++
+ static int regulator_limit_voltage_step(struct regulator_dev *rdev,
+ 					int *current_uV, int *min_uV)
+ {
+@@ -4772,6 +4871,11 @@ int regulator_sync_voltage(struct regulator *regulator)
+ 	if (ret < 0)
+ 		goto out;
+ 
++	if (regulator_can_step_selectors(rdev)) {
++		ret = regulator_step_selectors(rdev, min_uV, max_uV, true);
++		goto out;
++	}
++
+ 	ret = regulator_check_consumers(rdev, &min_uV, &max_uV, 0);
+ 	if (ret < 0)
+ 		goto out;
+diff --git a/include/linux/regulator/driver.h b/include/linux/regulator/driver.h
+index cc6ce70..59ea214 100644
+--- a/include/linux/regulator/driver.h
++++ b/include/linux/regulator/driver.h
+@@ -318,6 +318,9 @@ enum regulator_type {
+  *	       set directly), if >0 then the regulator API will ramp the
+  *	       voltage up/down gradually each time increasing/decreasing the
+  *	       selector by the specified step value.
++ * @vsel_readback: get_voltage_sel reads the hardware selector directly even
++ *                 after a failed transfer. Writes need no separate apply
++ *                 command. Allows verified max_uV_step transitions.
+  * @csel_reg: Register for current limit selector using regmap set_current_limit
+  * @csel_mask: Mask for register bitfield used for current limit selector
+  * @apply_reg: Register for initiate voltage change on the output when
+@@ -404,6 +407,7 @@ struct regulator_desc {
+ 	unsigned int vsel_range_reg;
+ 	unsigned int vsel_range_mask;
+ 	bool range_applied_by_vsel;
++	bool vsel_readback;
+ 	unsigned int vsel_reg;
+ 	unsigned int vsel_mask;
+ 	unsigned int vsel_step;

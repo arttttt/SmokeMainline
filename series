@@ -438,5 +438,8 @@ patches/core-clients/0004-arm-mocha-display-core.patch
 
 patches/genpd-verify/0001-pmdomain-verify-cached-votes.patch
 
+patches/regulator-step/0001-regulator-core-step-selectors.patch
+patches/regulator-step/0002-regulator-palmas-smps7-readback.patch
+
 patches/core-supply/0001-soc-tegra-core-supply.patch
 patches/core-supply/0002-soc-tegra-core-supply-test.patch

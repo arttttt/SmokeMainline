@@ -1,0 +1,34 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] regulator: palmas: Allow verified steps on SMPS7
+
+The SMPS7 voltage selector is written directly, with no separate
+apply command. The Palmas MFD uses an uncached register map. Allow
+verified steps for externally controlled SMPS7. The regulator core
+treats this supply as enabled regardless of the active mode. Boards
+can specify regulator-max-step-microvolt and regulator-settling-time-us
+on the regulator node once both values are known.
+
+Assisted-by: LLM
+---
+ drivers/regulator/palmas-regulator.c | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/regulator/palmas-regulator.c b/drivers/regulator/palmas-regulator.c
+index f82618a7..fb8cec8 100644
+--- a/drivers/regulator/palmas-regulator.c
++++ b/drivers/regulator/palmas-regulator.c
+@@ -1234,10 +1234,12 @@ static int palmas_smps_registration(struct palmas_pmic *pmic,
+ 			else
+ 				desc->linear_ranges = smps_low_ranges;
+ 
+-			if (reg_init && reg_init->roof_floor)
++			if (reg_init && reg_init->roof_floor) {
+ 				desc->ops = &palmas_ops_ext_control_smps;
+-			else
++				desc->vsel_readback = id == PALMAS_REG_SMPS7;
++			} else {
+ 				desc->ops = &palmas_ops_smps;
++			}
+ 			desc->n_voltages = PALMAS_SMPS_NUM_VOLTAGES;
+ 			desc->vsel_reg = PALMAS_BASE_TO_REG(PALMAS_SMPS_BASE,
+ 							    rinfo->vsel_addr);

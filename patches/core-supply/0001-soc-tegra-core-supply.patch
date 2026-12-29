@@ -15,17 +15,17 @@ vote. No board connects a writable regulator yet.
 
 Assisted-by: LLM
 ---
- drivers/soc/tegra/core-supply.h | 171 ++++++++++++++++++++++++++++++++
- drivers/soc/tegra/pmc.c         |  42 +++-----
- 2 files changed, 183 insertions(+), 30 deletions(-)
+ drivers/soc/tegra/core-supply.h | 176 ++++++++++++++++++++++++++++++++++++++++
+ drivers/soc/tegra/pmc.c         |  42 +++-------
+ 2 files changed, 188 insertions(+), 30 deletions(-)
  create mode 100644 drivers/soc/tegra/core-supply.h
 
 diff --git a/drivers/soc/tegra/core-supply.h b/drivers/soc/tegra/core-supply.h
 new file mode 100644
-index 0000000..304b15d
+index 00000000..fd56f53
 --- /dev/null
 +++ b/drivers/soc/tegra/core-supply.h
-@@ -0,0 +1,171 @@
+@@ -0,0 +1,176 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#ifndef __TEGRA_CORE_SUPPLY_H__
 +#define __TEGRA_CORE_SUPPLY_H__
@@ -68,7 +68,8 @@ index 0000000..304b15d
 +/*
 + * The regulator core can restore its cached request after a write that
 + * reached the device. Synchronize even an identical nominal request.
-+ * This path requires a single-step, uncoupled supply.
++ * The independent regulator owns the configured step limit and the
++ * delay after each successful step, including during synchronization.
 + */
 +static inline int tegra_core_restore(struct tegra_core_supply *supply)
 +{
@@ -139,6 +140,10 @@ index 0000000..304b15d
 +	err = regulator_set_voltage(supply->reg, min_uv, nominal);
 +	if (!err)
 +		err = tegra_core_confirm(supply, min_uv);
++	else
++		/* Even a failed transfer may have selected a new voltage. */
++		fsleep(supply->settle_us);
++
 +	if (err && tegra_core_restore(supply)) {
 +		dev_err(supply->dev, "CORE voltage unknown, retrying nominal request\n");
 +		supply->retry_ms = 20;
