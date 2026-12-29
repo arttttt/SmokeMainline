@@ -1,0 +1,153 @@
+From 46bb726942340a6d879896779db234ba4b6d5a26 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Tue, 29 Dec 2026 16:24:27 +0200
+Subject: [PATCH] clk: tegra124: Share the EMC backup timing decision with the
+ memory driver
+
+Provide a read-only preview of the intermediate timing for estimating
+the voltage needed during a switch. Reuse the RAM code selection,
+PLL alias handling and rounded parent rate checks. The provider
+continues to resolve the route at execution time.
+
+Assisted-by: LLM
+---
+ drivers/clk/tegra/clk-tegra124-emc.c | 77 +++++++++++++++++++---------
+ include/linux/clk/tegra.h            |  9 ++++
+ 2 files changed, 62 insertions(+), 24 deletions(-)
+
+diff --git a/drivers/clk/tegra/clk-tegra124-emc.c b/drivers/clk/tegra/clk-tegra124-emc.c
+index 2e505a17bc67ae00468d978cc47bea57ec30e7ab..95b53d2ac3369eb7bc31e9c89ad38f933dc650ad 100644
+--- a/drivers/clk/tegra/clk-tegra124-emc.c
++++ b/drivers/clk/tegra/clk-tegra124-emc.c
+@@ -390,11 +390,55 @@ static struct emc_timing *get_backup_timing(struct tegra_clk_emc *tegra,
+ 	return NULL;
+ }
+ 
++/*
++ * Use the same physical PLL comparison for the preview and the switch.
++ * A preview is advisory. Recompute the route under the CCF prepare lock
++ * before changing a parent, since its rate may have changed.
++ */
++static int emc_plan_route(struct tegra_clk_emc *tegra, unsigned long rate,
++			  struct emc_timing **target, struct emc_timing **via)
++{
++	struct emc_timing *timing = emc_find_timing(tegra, rate);
++
++	if (!timing)
++		return -EINVAL;
++
++	*target = timing;
++	*via = NULL;
++	if (emc_parent_clk_sources[emc_get_parent(&tegra->hw)] ==
++	    emc_parent_clk_sources[timing->parent_index] &&
++	    clk_get_rate(timing->parent) != timing->parent_rate_actual) {
++		*via = get_backup_timing(tegra, timing - tegra->timings);
++		if (!*via)
++			return -EINVAL;
++	}
++
++	return 0;
++}
++
++/* Return the nominal backup timing in Hz, or zero for a direct switch. */
++int tegra124_clk_emc_backup_rate(struct clk *clk, unsigned long rate,
++				 unsigned long *backup)
++{
++	struct tegra_clk_emc *tegra = container_of(__clk_get_hw(clk),
++						  struct tegra_clk_emc, hw);
++	struct emc_timing *target, *via;
++	int err;
++
++	err = emc_plan_route(tegra, rate, &target, &via);
++	if (err)
++		return err;
++
++	*backup = via ? via->rate : 0;
++	return 0;
++}
++EXPORT_SYMBOL_GPL(tegra124_clk_emc_backup_rate);
++
+ static int emc_set_rate(struct clk_hw *hw, unsigned long rate,
+ 			unsigned long parent_rate)
+ {
+ 	struct tegra_clk_emc *tegra;
+-	struct emc_timing *timing;
++	struct emc_timing *timing, *backup;
+ 	int err;
+ 
+ 	tegra = container_of(hw, struct tegra_clk_emc, hw);
+@@ -413,32 +457,17 @@ static int emc_set_rate(struct clk_hw *hw, unsigned long rate,
+ 	if (tegra->changing_timing)
+ 		return 0;
+ 
+-	timing = emc_find_timing(tegra, rate);
+-	if (!timing) {
+-		pr_err("cannot switch to rate %ld without emc table\n", rate);
+-		return -EINVAL;
++	err = emc_plan_route(tegra, rate, &timing, &backup);
++	if (err) {
++		pr_err("no EMC route to %lu Hz\n", rate);
++		return err;
+ 	}
+ 
+-	if (emc_parent_clk_sources[emc_get_parent(hw)] ==
+-	    emc_parent_clk_sources[timing->parent_index] &&
+-	    clk_get_rate(timing->parent) != timing->parent_rate_actual) {
+-		/*
+-		 * Parent clock source not changed but parent rate has changed,
+-		 * need to temporarily switch to another parent
+-		 */
+-
+-		struct emc_timing *backup_timing;
+-
+-		backup_timing = get_backup_timing(tegra, timing - tegra->timings);
+-		if (!backup_timing) {
+-			pr_err("cannot find backup timing\n");
+-			return -EINVAL;
+-		}
+-
+-		pr_debug("using %ld as backup rate when going to %ld\n",
+-			 backup_timing->rate, rate);
++	if (backup) {
++		pr_debug("using %lu as backup rate when going to %lu\n",
++			 backup->rate, rate);
+ 
+-		err = emc_set_timing(tegra, backup_timing);
++		err = emc_set_timing(tegra, backup);
+ 		if (err) {
+ 			pr_err("cannot set backup timing: %d\n", err);
+ 			return err;
+diff --git a/include/linux/clk/tegra.h b/include/linux/clk/tegra.h
+index 725d2b7e33a29231fc984fbb862f1ff77c49e808..8adae402a3c4a1f607aa2f2a0277d1175757907b 100644
+--- a/include/linux/clk/tegra.h
++++ b/include/linux/clk/tegra.h
+@@ -8,6 +8,7 @@
+ 
+ #include <linux/types.h>
+ #include <linux/bug.h>
++#include <linux/errno.h>
+ 
+ /*
+  * Tegra CPU clock and reset control ops
+@@ -226,6 +227,8 @@ int tegra124_car_restore_context(void);
+ #ifdef CONFIG_TEGRA124_CLK_EMC
+ void tegra124_clk_set_emc_callbacks(tegra124_emc_prepare_timing_change_cb *prep_cb,
+ 				    tegra124_emc_complete_timing_change_cb *complete_cb);
++int tegra124_clk_emc_backup_rate(struct clk *clk, unsigned long rate,
++				 unsigned long *backup);
+ bool tegra124_clk_emc_matches(struct clk *clk, unsigned long rate);
+ #else
+ static inline void
+@@ -234,6 +237,12 @@ tegra124_clk_set_emc_callbacks(tegra124_emc_prepare_timing_change_cb *prep_cb,
+ {
+ }
+ 
++static inline int tegra124_clk_emc_backup_rate(struct clk *clk, unsigned long rate,
++					       unsigned long *backup)
++{
++	return -ENODEV;
++}
++
+ static inline bool tegra124_clk_emc_matches(struct clk *clk, unsigned long rate)
+ {
+ 	return false;
