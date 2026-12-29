@@ -1,23 +1,59 @@
+From 482b235e148a4871526ec0d5e8c8d87e59d12567 Mon Sep 17 00:00:00 2001
 From: arttttt <artem-bambalov@yandex.ru>
-Subject: [PATCH] regulator: palmas: Allow verified steps on SMPS7
+Date: Wed, 30 Dec 2026 00:15:58 +0200
+Subject: [PATCH] regulator: palmas: Verify the range and selector for SMPS7
+ steps
 
-The SMPS7 voltage selector is written directly, with no separate
-apply command. The Palmas MFD uses an uncached register map. Allow
-verified steps for externally controlled SMPS7. The regulator core
-treats this supply as enabled regardless of the active mode. Boards
-can specify regulator-max-step-microvolt and regulator-settling-time-us
-on the regulator node once both values are known.
+The externally controlled SMPS7 uses direct selector writes and an
+uncached regmap. Check RANGE and VSEL in the same sample so a lost
+range setting cannot be mistaken for a confirmed voltage request.
+Use the regulator step limit and settling properties on the board.
 
 Assisted-by: LLM
 ---
- drivers/regulator/palmas-regulator.c | 6 ++++--
- 1 file changed, 4 insertions(+), 2 deletions(-)
+ drivers/regulator/palmas-regulator.c | 28 +++++++++++++++++++++++++---
+ 1 file changed, 25 insertions(+), 3 deletions(-)
 
 diff --git a/drivers/regulator/palmas-regulator.c b/drivers/regulator/palmas-regulator.c
-index f82618a7..fb8cec8 100644
+index f82618a70106179506903e7db0f10d1eecc896b2..6c118fdc0489aaf621e86c399e1d00f1b2282161 100644
 --- a/drivers/regulator/palmas-regulator.c
 +++ b/drivers/regulator/palmas-regulator.c
-@@ -1234,10 +1234,12 @@ static int palmas_smps_registration(struct palmas_pmic *pmic,
+@@ -546,12 +546,32 @@ static const struct regulator_ops palmas_ops_smps = {
+ 	.set_voltage_time_sel	= regulator_set_voltage_time_sel,
+ 	.set_ramp_delay		= palmas_smps_set_ramp_delay,
+ };
+ 
++static int palmas_smps_get_voltage_sel(struct regulator_dev *rdev)
++{
++	unsigned int val;
++	int ret;
++
++	if (!rdev->desc->vsel_readback)
++		return regulator_get_voltage_sel_regmap(rdev);
++
++	ret = regmap_read(rdev->regmap, rdev->desc->vsel_reg, &val);
++	if (ret)
++		return ret;
++
++	/* A selector is meaningful only on the range chosen at probe. */
++	if (!!(val & PALMAS_SMPS12_VOLTAGE_RANGE) !=
++	    (rdev->desc->linear_ranges == smps_high_ranges))
++		return -EIO;
++
++	return val & PALMAS_SMPS12_VOLTAGE_VSEL_MASK;
++}
++
+ static const struct regulator_ops palmas_ops_ext_control_smps = {
+ 	.set_mode		= palmas_set_mode_smps,
+ 	.get_mode		= palmas_get_mode_smps,
+-	.get_voltage_sel	= regulator_get_voltage_sel_regmap,
++	.get_voltage_sel	= palmas_smps_get_voltage_sel,
+ 	.set_voltage_sel	= regulator_set_voltage_sel_regmap,
+ 	.list_voltage		= regulator_list_voltage_linear_range,
+ 	.map_voltage		= regulator_map_voltage_linear_range,
+ 	.set_voltage_time_sel	= regulator_set_voltage_time_sel,
+@@ -1233,12 +1253,14 @@ static int palmas_smps_registration(struct palmas_pmic *pmic,
+ 				desc->linear_ranges = smps_high_ranges;
  			else
  				desc->linear_ranges = smps_low_ranges;
  
@@ -32,3 +68,4 @@ index f82618a7..fb8cec8 100644
  			desc->n_voltages = PALMAS_SMPS_NUM_VOLTAGES;
  			desc->vsel_reg = PALMAS_BASE_TO_REG(PALMAS_SMPS_BASE,
  							    rinfo->vsel_addr);
+ 			desc->vsel_mask = PALMAS_SMPS12_VOLTAGE_VSEL_MASK;

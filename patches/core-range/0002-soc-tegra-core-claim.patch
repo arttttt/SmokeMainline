@@ -1,0 +1,369 @@
+From e8501c7d6eee88615dfa1fe991565a45fce4164f Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Wed, 30 Dec 2026 00:13:07 +0200
+Subject: [PATCH] soc: tegra: Claim the existing Tegra124 CORE setting at
+ supplier sync
+
+Register sleep and reboot handling before publishing the consumer.
+Avoid deferring the PMC on the PMIC that needs its IRQ controller.
+
+Acquire the supply only with a configured step limit. Verify the
+nominal voltage selection before and after the first request. Hold
+that minimum through runtime votes and use readback at PM boundaries
+without trying to reprogram a lost setting on an unqualified rail.
+
+Assisted-by: LLM
+---
+ drivers/soc/tegra/core-supply.h | 93 +++++++++++++++++++++++++++++----
+ drivers/soc/tegra/pmc.c         | 78 +++++++++++++++++++++++++++
+ 2 files changed, 160 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/soc/tegra/core-supply.h b/drivers/soc/tegra/core-supply.h
+index af1f295dec3f6753e046d0b1cf7069957346f1ca..9e5d71e53272690b25536ddfb8ee6ee9df720f6a 100644
+--- a/drivers/soc/tegra/core-supply.h
++++ b/drivers/soc/tegra/core-supply.h
+@@ -12,15 +12,16 @@
+ #include <linux/regulator/consumer.h>
+ #include <linux/suspend.h>
+ 
+ /*
+- * The domain lock serializes votes. Leave the regulator disconnected
+- * until the boot floor can be released and both settling times are known.
++ * The domain lock serializes votes. Publish the regulator only after the
++ * boot setting is confirmed. A nominal floor needs no voltage transitions.
+  */
+ struct tegra_core_supply {
+ 	struct device *dev;
+ 	struct regulator *reg;
+ 	unsigned int nominal_uv;
++	unsigned int minimum_uv;
+ 	unsigned int settle_us;
+ 	struct mutex lock; /* Serialize the provider with autonomous recovery. */
+ 	struct delayed_work recovery;
+ 	struct notifier_block reboot_nb;
+@@ -36,16 +37,44 @@ static inline int tegra_core_confirm(struct tegra_core_supply *supply,
+ 				     unsigned int min_uv)
+ {
+ 	int uv;
+ 
+-	fsleep(supply->settle_us);
++	if (supply->settle_us)
++		fsleep(supply->settle_us);
+ 	uv = regulator_get_voltage(supply->reg);
+ 	if (uv < 0)
+ 		return uv;
+ 
+ 	return uv >= min_uv && uv <= supply->nominal_uv ? 0 : -ERANGE;
+ }
+ 
++static inline int tegra_core_veto_write(struct notifier_block *nb,
++					unsigned long event, void *data)
++{
++	return event & REGULATOR_EVENT_PRE_VOLTAGE_CHANGE ? NOTIFY_BAD : NOTIFY_DONE;
++}
++
++/* A different second sample must not turn a reservation into a write. */
++static inline int tegra_core_pin(struct tegra_core_supply *supply)
++{
++	struct notifier_block veto = { .notifier_call = tegra_core_veto_write };
++	unsigned int nominal = supply->nominal_uv;
++	int err;
++
++	err = regulator_register_notifier(supply->reg, &veto);
++	if (err)
++		return err;
++
++	err = tegra_core_confirm(supply, nominal);
++	if (!err)
++		err = regulator_set_voltage(supply->reg, nominal, nominal);
++	if (!err)
++		err = tegra_core_confirm(supply, nominal);
++
++	regulator_unregister_notifier(supply->reg, &veto);
++	return err;
++}
++
+ /*
+  * The regulator core can restore its cached request after a write that
+  * reached the device. Synchronize even an identical nominal request.
+  * The independent regulator owns the configured step limit and the
+@@ -55,8 +84,14 @@ static inline int tegra_core_restore(struct tegra_core_supply *supply)
+ {
+ 	unsigned int nominal = supply->nominal_uv;
+ 	int err;
+ 
++	if (supply->minimum_uv == nominal) {
++		err = tegra_core_pin(supply);
++		supply->faulted = !!err;
++		return err;
++	}
++
+ 	err = regulator_set_voltage(supply->reg, nominal, nominal);
+ 	if (!err)
+ 		err = regulator_sync_voltage(supply->reg);
+ 	if (!err)
+@@ -129,9 +164,9 @@ static inline int tegra_core_sleep(struct notifier_block *nb,
+ 	if (supply->sleeping == prepare)
+ 		return NOTIFY_DONE;
+ 
+ 	if (supply->reg) {
+-		if (supply->faulted)
++		if (supply->faulted && supply->settle_us)
+ 			fsleep(supply->settle_us);
+ 		err = tegra_core_restore(supply);
+ 		if (err) {
+ 			supply->retry_ms = 20;
+@@ -179,20 +214,21 @@ static inline int tegra_core_reboot(struct notifier_block *nb,
+ 		if (supply->handoff)
+ 			return NOTIFY_DONE;
+ 
+ 		supply->handoff = true;
+-		if (supply->sleeping)
++		if (!supply->reg || supply->sleeping)
+ 			return NOTIFY_DONE; /* Already at nominal, adapter may be off. */
+ 		/* Recovery may just have lost an ACK, bypassing its backoff. */
+-		if (supply->faulted)
++		if (supply->faulted && supply->settle_us)
+ 			fsleep(supply->settle_us);
+ 
+ 		for (attempt = 0; attempt < 2; attempt++) {
+ 			err = tegra_core_restore(supply);
+ 			if (!err)
+ 				break;
+ 			/* A write with a lost ACK may still need to settle. */
+-			fsleep(supply->settle_us);
++			if (supply->settle_us)
++				fsleep(supply->settle_us);
+ 		}
+ 	}
+ 
+ 	/* A worker waiting on the same lock will now exit without I/O. */
+@@ -263,24 +299,59 @@ static inline int tegra_core_init_recovery(struct device *dev,
+ 	supply->reboot_nb.notifier_call = tegra_core_reboot;
+ 	return devm_register_reboot_notifier(dev, &supply->reboot_nb);
+ }
+ 
++/*
++ * Claim an already established nominal setting. An unknown boot level
++ * must not trigger a write or be treated as a successful transition.
++ * The provider may be synchronizing while consumers are already voting.
++ */
++static inline int tegra_core_claim(struct tegra_core_supply *supply,
++				   struct regulator *reg, unsigned int nominal)
++{
++	int err;
++
++	if (!nominal || nominal > INT_MAX)
++		return -EINVAL;
++
++	guard(mutex)(&supply->lock);
++	if (supply->sleeping)
++		return -EAGAIN;
++	if (supply->handoff || supply->reg)
++		return -EBUSY;
++
++	supply->minimum_uv = nominal;
++	supply->nominal_uv = nominal;
++	smp_store_release(&supply->reg, reg);
++	/* Readers seeing reg take this lock before checking the fault. */
++	err = tegra_core_restore(supply);
++	if (err) {
++		supply->retry_ms = 20;
++		tegra_core_queue_recovery(supply);
++	}
++
++	return err;
++}
++
+ static inline int tegra_core_apply(struct tegra_core_supply *supply,
+ 				   unsigned int min_uv)
+ {
+ 	unsigned int nominal = supply->nominal_uv;
+ 	int err;
+ 
+-	if (!supply->settle_us || !min_uv || min_uv > nominal || nominal > INT_MAX)
++	if (!min_uv || min_uv > nominal || nominal > INT_MAX ||
++	    supply->minimum_uv > nominal ||
++	    (!supply->settle_us && supply->minimum_uv != nominal))
+ 		return -EINVAL;
+ 
+ 	guard(mutex)(&supply->lock);
+ 	if (supply->faulted)
+ 		return -EIO;
+ 	/* The confirmed nominal setting covers every valid late vote. */
+-	if (supply->handoff || supply->sleeping)
++	if (supply->handoff || supply->sleeping || supply->minimum_uv == nominal)
+ 		return 0;
+ 
++	min_uv = max(min_uv, supply->minimum_uv);
+ 	if (supply->boot_pending)
+ 		min_uv = nominal;
+ 
+ 	err = regulator_set_voltage(supply->reg, min_uv, nominal);
+@@ -309,9 +380,9 @@ static inline int tegra_core_set_level(struct generic_pm_domain *pd,
+ 	unsigned long uv;
+ 
+ 	/* GENPD_FLAG_VERIFY_PSTATE must never replay a voltage request. */
+ 	if (level == pd->performance_state) {
+-		if (!supply->reg)
++		if (!smp_load_acquire(&supply->reg))
+ 			return 0;
+ 
+ 		guard(mutex)(&supply->lock);
+ 		return supply->faulted ? -EIO : 0;
+@@ -338,9 +409,9 @@ static inline int tegra_core_set_level(struct generic_pm_domain *pd,
+ 	if (!level || uv < level || uv > nominal)
+ 		return -EINVAL;
+ 
+ 	/* The PMC probes before the PMIC that uses its IRQ controller. */
+-	if (!supply->reg)
++	if (!smp_load_acquire(&supply->reg))
+ 		return uv == nominal ? 0 : -EINVAL;
+ 	if (nominal != supply->nominal_uv)
+ 		return -EINVAL;
+ 
+diff --git a/drivers/soc/tegra/pmc.c b/drivers/soc/tegra/pmc.c
+index a4fd6f0a6c9133b57e4090b55fd72f9c22406737..6074de414873b43c48fb2069082e48594c936202 100644
+--- a/drivers/soc/tegra/pmc.c
++++ b/drivers/soc/tegra/pmc.c
+@@ -287,8 +287,9 @@ struct tegra_core_client {
+ };
+ 
+ struct tegra_pmc_core_pd {
+ 	struct tegra_core_supply supply;
++	struct delayed_work claim;
+ 	struct notifier_block client_nb;
+ 	struct list_head clients;
+ 	bool emc_bound;
+ 	struct generic_pm_domain genpd;
+@@ -487,8 +488,9 @@ struct tegra_pmc_wake_bank {
+  * @domain: IRQ domain provided by the PMC
+  * @irq: chip implementation for the IRQ domain
+  * @clk_nb: pclk clock changes handler
+  * @core_domain_state_synced: flag marking the core domain's state as synced
++ * @core_pd: Tegra124 CORE domain waiting for its regulator
+  * @wake_type_level_map: Bitmap indicating level type for non-dual edge wakes
+  * @wake_type_dual_edge_map: Bitmap indicating if a wake is dual-edge or not
+  * @wake_sw_status_map: Bitmap to hold raw status of wakes without mask
+  * @wake_cntrl_level_map: Bitmap to hold wake levels to be programmed in
+@@ -543,8 +545,9 @@ struct tegra_pmc {
+ 
+ 	struct notifier_block clk_nb;
+ 
+ 	bool core_domain_state_synced;
++	struct tegra_pmc_core_pd *core_pd;
+ 
+ 	unsigned long *wake_type_level_map;
+ 	unsigned long *wake_type_dual_edge_map;
+ 	unsigned long *wake_sw_status_map;
+@@ -1771,8 +1774,12 @@ static int tegra124_core_watch(struct tegra_pmc_core_pd *pd, struct device_node
+ 		return -EINVAL;
+ 
+ 	pd->supply.dev = dev;
+ 	mutex_init(&pd->supply.lock);
++	err = tegra_core_init_recovery(dev, &pd->supply);
++	if (err)
++		return err;
++
+ 	err = tegra_core_register_sleep(&pd->supply);
+ 	if (err)
+ 		return err;
+ 
+@@ -1856,8 +1863,11 @@ static int tegra_pmc_core_pd_add(struct tegra_pmc *pmc, struct device_node *np,
+ 		goto remove_genpd;
+ 	}
+ 
+ 	*core = &pd->genpd;
++	if (pd->genpd.set_performance_state == tegra124_core_pd_set_level)
++		pmc->core_pd = pd;
++
+ 	return 0;
+ 
+ remove_genpd:
+ 	pm_genpd_remove(&pd->genpd);
+@@ -6067,8 +6077,65 @@ static const struct of_device_id tegra_pmc_match[] = {
+ 	{ .compatible = "nvidia,tegra20-pmc", .data = &tegra20_pmc_soc },
+ 	{ }
+ };
+ 
++/*
++ * The PMIC needs the PMC IRQ controller. Taking the regulator during
++ * provider probe would create a circular dependency. Sync is an
++ * opportunity to claim nominal, never permission to lower the rail.
++ */
++static void tegra124_core_sync(struct work_struct *work)
++{
++	struct tegra_pmc_core_pd *pd =
++		container_of(to_delayed_work(work), struct tegra_pmc_core_pd, claim);
++	struct device *dev = pd->pmc->dev;
++	struct device_node *node __free(device_node) =
++		of_parse_phandle(dev->of_node, "core-supply", 0);
++	unsigned int nominal = UINT_MAX;
++	struct regulator *reg;
++	struct dev_pm_opp *opp;
++	unsigned long uv;
++	u32 step;
++	int err;
++
++	if (!node || of_property_read_u32(node, "regulator-max-step-microvolt", &step) ||
++	    !step || step > INT_MAX)
++		return;
++
++	opp = dev_pm_opp_find_level_floor(&pd->genpd.dev, &nominal);
++	if (IS_ERR(opp))
++		return;
++	uv = dev_pm_opp_get_voltage(opp);
++	dev_pm_opp_put(opp);
++	if (!nominal || nominal > INT_MAX || nominal != uv)
++		return;
++
++	reg = devm_regulator_get_optional(dev, "core");
++	if (IS_ERR(reg)) {
++		if (PTR_ERR(reg) == -EPROBE_DEFER)
++			goto retry;
++		dev_warn(dev, "CORE supply unavailable at sync: %pe\n", reg);
++		return;
++	}
++
++	err = tegra_core_claim(&pd->supply, reg, nominal);
++	if (err && !smp_load_acquire(&pd->supply.reg)) {
++		devm_regulator_put(reg);
++		if (err == -EAGAIN)
++			goto retry;
++		return;
++	}
++
++	if (err)
++		dev_err(dev, "could not confirm CORE boot setting: %d\n", err);
++	else
++		dev_info(dev, "CORE regulator held at nominal %u uV\n", nominal);
++	return;
++
++retry:
++	queue_delayed_work(system_freezable_wq, &pd->claim, HZ);
++}
++
+ static void tegra_pmc_sync_state(struct device *dev)
+ {
+ 	struct tegra_pmc *pmc = dev_get_drvdata(dev);
+ 	struct device_node *np, *child;
+@@ -6089,8 +6156,19 @@ static void tegra_pmc_sync_state(struct device *dev)
+ 
+ 	of_genpd_sync_state(np);
+ 	of_node_put(np);
+ 
++	if (pmc->core_pd) {
++		struct delayed_work *claim = &pmc->core_pd->claim;
++
++		err = devm_delayed_work_autocancel(dev, claim, tegra124_core_sync);
++		if (err)
++			dev_err(dev, "cannot schedule CORE regulator sync: %d\n", err);
++		else
++			queue_delayed_work(system_freezable_wq, claim, 0);
++		return;
++	}
++
+ 	/*
+ 	 * Newer device-trees have power domains, but we need to prepare all
+ 	 * device drivers with runtime PM and OPP support first, otherwise
+ 	 * state syncing is unsafe.

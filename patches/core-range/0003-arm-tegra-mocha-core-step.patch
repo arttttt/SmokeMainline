@@ -1,0 +1,30 @@
+From 42b9aef23a5cfda4b260937b96b3712c25569b3c Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Wed, 30 Dec 2026 00:13:07 +0200
+Subject: [PATCH] ARM: dts: tegra: Limit Mocha CORE requests to one selector
+ per write
+
+Use the 10 mV selector spacing in the low range. This is a software
+limit. Neither a voltage change nor a settling time is implied by
+the step size. Leave all CORE operating points at nominal.
+
+Assisted-by: LLM
+---
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index 1eacf320954b30415351fdbde06f13f58f9f3118..3baad4d4416b2f6a54ce81073f380e7bf20f4b55 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -1569,8 +1569,10 @@
+ 					vdd_core: smps7 {
+ 						regulator-name = "vdd_core";
+ 						regulator-min-microvolt = <700000>;
+ 						regulator-max-microvolt = <1400000>;
++						/* One selector at RANGE=0. Hold nominal during use. */
++						regulator-max-step-microvolt = <10000>;
+ 						regulator-always-on;
+ 						regulator-boot-on;
+ 						ti,roof-floor = <3>;
+ 					};

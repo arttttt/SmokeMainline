@@ -1,0 +1,157 @@
+From d6e8ff72a36373e951196d910debffa6d8423d8e Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Wed, 30 Dec 2026 00:13:40 +0200
+Subject: [PATCH] soc: tegra: Exercise late CORE supply ownership and lost
+ settings
+
+Cover a late consumer during suspend, an unconfirmed inherited
+voltage, revalidation after resume and a recovery without writes.
+Check that changes in genpd votes do not poll I2C at a fixed floor.
+
+Assisted-by: LLM
+---
+ drivers/soc/tegra/core-supply-test.c | 110 +++++++++++++++++++++++++++
+ 1 file changed, 110 insertions(+)
+
+diff --git a/drivers/soc/tegra/core-supply-test.c b/drivers/soc/tegra/core-supply-test.c
+index 146985c616d174b4fa7a6501abb59bda61705735..680ec276feb0a9d2f1a0b0733cbc837d7f4182ae 100644
+--- a/drivers/soc/tegra/core-supply-test.c
++++ b/drivers/soc/tegra/core-supply-test.c
+@@ -22,8 +22,9 @@ struct core_test {
+ 	unsigned int fail_from, lost_at, delays;
+ 	bool disabled, unreadable, lost_ack, ignore_write;
+ 	bool fail_readback, fail_restore;
+ 	unsigned int reads, power_ons, starts, resumes;
++	unsigned int lose_setting_at;
+ 	unsigned int gate_level, gate_sel, gates;
+ 	int parent_error, child_error;
+ };
+ 
+@@ -31,8 +32,10 @@ static int core_get_sel(struct regulator_dev *rdev)
+ {
+ 	struct core_test *ctx = rdev_get_drvdata(rdev);
+ 
+ 	ctx->reads++;
++	if (ctx->lose_setting_at == ctx->reads)
++		ctx->sel--;
+ 	if (ctx->unreadable)
+ 		return -ETIMEDOUT;
+ 	if (ctx->fail_readback && ctx->writes) {
+ 		ctx->fail_readback = false;
+@@ -1250,9 +1253,116 @@ static void core_gate_release(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, ctx->sel, 10);
+ }
+ #endif
+ 
++static void core_claim_nominal(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++	struct tegra_core_supply *s = &ctx->supply;
++	struct regulator *reg = s->reg;
++	unsigned int reads;
++
++	ctx->rdev->constraints->max_uV_step = 10000;
++	s->reg = NULL;
++	s->settle_us = 0;
++	KUNIT_ASSERT_EQ(test, tegra_core_claim(s, reg, 1150000), 0);
++	KUNIT_EXPECT_EQ(test, tegra_core_claim(s, reg, 1150000), -EBUSY);
++	reads = ctx->reads;
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 900000), 0);
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->b, 1125000), 0);
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->b, 0), 0);
++	KUNIT_EXPECT_EQ(test, ctx->pd.performance_state, 900000);
++	KUNIT_EXPECT_EQ(test, ctx->reads, reads);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 35);
++	KUNIT_EXPECT_EQ(test, ctx->writes, 0);
++}
++
++static void core_claim_bad_boot(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++	struct tegra_core_supply *s = &ctx->supply;
++	struct regulator *reg = s->reg;
++
++	s->reg = NULL;
++	s->settle_us = 0;
++	ctx->sel = 30;
++	KUNIT_EXPECT_EQ(test, tegra_core_claim(s, reg, 1150000), -ERANGE);
++	cancel_delayed_work_sync(&s->recovery);
++	KUNIT_EXPECT_EQ(test, core_set_level(&ctx->pd, 0), -EIO);
++	KUNIT_EXPECT_EQ(test, core_set_level(&ctx->pd, 1150000), -EIO);
++	KUNIT_EXPECT_EQ(test, ctx->writes, 0);
++	ctx->sel = 35;
++	tegra_core_recover(&s->recovery.work);
++	KUNIT_EXPECT_EQ(test, core_set_level(&ctx->pd, 1150000), 0);
++	KUNIT_EXPECT_EQ(test, ctx->writes, 0);
++}
++
++static void core_claim_changed(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++	struct tegra_core_supply *s = &ctx->supply;
++	struct regulator *reg = s->reg;
++
++	ctx->rdev->constraints->max_uV_step = 10000;
++	s->reg = NULL;
++	s->settle_us = 0;
++	ctx->lose_setting_at = ctx->reads + 2;
++	KUNIT_EXPECT_LT(test, tegra_core_claim(s, reg, 1150000), 0);
++	cancel_delayed_work_sync(&s->recovery);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 34);
++	KUNIT_EXPECT_EQ(test, core_set_level(&ctx->pd, 0), -EIO);
++	KUNIT_EXPECT_EQ(test, ctx->writes, 0);
++}
++
++static void core_claim_unreadable(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++	struct tegra_core_supply *s = &ctx->supply;
++	struct regulator *reg = s->reg;
++
++	s->reg = NULL;
++	s->settle_us = 0;
++	ctx->unreadable = true;
++	KUNIT_EXPECT_EQ(test, tegra_core_claim(s, reg, 1150000), -ETIMEDOUT);
++	cancel_delayed_work_sync(&s->recovery);
++	KUNIT_EXPECT_EQ(test, core_set_level(&ctx->pd, 1150000), -EIO);
++	tegra_core_reboot(&s->reboot_nb, SYS_RESTART, NULL);
++	KUNIT_EXPECT_EQ(test, tegra_core_claim(s, reg, 1150000), -EBUSY);
++	KUNIT_EXPECT_EQ(test, ctx->writes, 0);
++}
++
++static void core_claim_sleep(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++	struct tegra_core_supply *s = &ctx->supply;
++	struct regulator *reg = s->reg;
++
++	ctx->rdev->constraints->max_uV_step = 10000;
++	s->reg = NULL;
++	s->settle_us = 0;
++	tegra_core_sleep(&s->sleep_nb, PM_SUSPEND_PREPARE, NULL);
++	KUNIT_EXPECT_EQ(test, tegra_core_claim(s, reg, 1150000), -EAGAIN);
++	tegra_core_sleep(&s->sleep_nb, PM_POST_SUSPEND, NULL);
++	KUNIT_ASSERT_EQ(test, tegra_core_claim(s, reg, 1150000), 0);
++	tegra_core_sleep(&s->sleep_nb, PM_SUSPEND_PREPARE, NULL);
++	KUNIT_ASSERT_TRUE(test, s->sleeping);
++	ctx->sel = 30;
++	tegra_core_sleep(&s->sleep_nb, PM_POST_SUSPEND, NULL);
++	KUNIT_EXPECT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 900000), -EIO);
++	KUNIT_EXPECT_EQ(test, ctx->writes, 0);
++	cancel_delayed_work_sync(&s->recovery);
++	ctx->sel = 35;
++	tegra_core_recover(&s->recovery.work);
++	KUNIT_EXPECT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 900000), 0);
++	KUNIT_EXPECT_EQ(test, ctx->writes, 0);
++}
++
+ static struct kunit_case core_cases[] = {
++	KUNIT_CASE(core_claim_nominal),
++	KUNIT_CASE(core_claim_bad_boot),
++	KUNIT_CASE(core_claim_changed),
++	KUNIT_CASE(core_claim_unreadable),
++	KUNIT_CASE(core_claim_sleep),
+ 	KUNIT_CASE(core_gate_runtime),
+ 	KUNIT_CASE(core_gate_lost_drop),
+ #ifdef CONFIG_PM_SLEEP
+ 	KUNIT_CASE(core_gate_sleep),

@@ -394,3 +394,18 @@ error. The result includes `source_tree` for comparing source contents and
 
 Run `python3 -B -m unittest discover -s tests -v` for the workflow tests.
 They use a small Git fixture and a stand-in for Kbuild.
+
+After changing CORE votes or memory timings, check the compiled board tree
+with `fdtget` from the device-tree-compiler tools. Pass the DTB from the
+specific build being tested.
+
+```sh
+python3 -B tests/test_core_dvfs.py output/<build>/tegra124-xiaomi-mocha.dtb
+```
+
+The test selects the speedo 0 EMC rows and matches each clock, MC and EMC
+timing by RAM code and rate. The reference minima are from the normal and
+derated Mocha 2 GiB tables in R24.1 `board-ardbeg-memory.c`. The driver in
+`drivers/platform/tegra/mc/tegra12_emc.c` replaces its generic frequency
+ladder with these values in `adjust_emc_dvfs_table()`. A table match does
+not establish the electrical settling time of SMPS7.

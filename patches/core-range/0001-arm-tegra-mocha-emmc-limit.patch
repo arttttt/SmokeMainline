@@ -1,0 +1,29 @@
+From e9c5ddef8e87833debb5b2f991503034afc7e969 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Wed, 30 Dec 2026 00:09:07 +0200
+Subject: [PATCH] ARM: dts: tegra: Bound Xiaomi Mi Pad eMMC requests to the
+ HS200 limit
+
+The Tegra124 SDMMC4 voltage table covers 200 MHz at the nominal
+CORE level. Other controllers have entries up to 204 MHz. Bound
+card clock requests independently of the achievable parent rates.
+
+Assisted-by: LLM
+---
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index 64ace7a69ee07e677bcc81f65ef9807a1c419ff5..1eacf320954b30415351fdbde06f13f58f9f3118 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -3695,8 +3695,9 @@
+ 	sdmmc4: mmc@700b0600 {
+ 		status = "okay";
+ 		power-domains = <&pd_core>;
+ 		required-opps = <&core_nominal>;
++		max-frequency = <200000000>;
+ 		bus-width = <8>;
+ 
+ 		mmc-hs200-1_8v;
+ 		non-removable;

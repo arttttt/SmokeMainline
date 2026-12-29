@@ -488,3 +488,8 @@ patches/pmc-topology/0002-soc-tegra-defer-attach.patch
 patches/pmc-clocks/0001-dt-bindings-transition-clocks.patch
 patches/pmc-clocks/0002-soc-tegra-preserve-clocks.patch
 patches/pmc-clocks/0003-arm-tegra-mocha-transition-clocks.patch
+
+patches/core-range/0001-arm-tegra-mocha-emmc-limit.patch
+patches/core-range/0002-soc-tegra-core-claim.patch
+patches/core-range/0003-arm-tegra-mocha-core-step.patch
+patches/core-range/0004-soc-tegra-core-claim-test.patch

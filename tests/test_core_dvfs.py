@@ -1,0 +1,170 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Check Mocha CORE votes against the final DTB, including both RAM codes."""
+
+from pathlib import Path
+import subprocess
+import sys
+import unittest
+
+PMC = "/pmc@7000e400"
+CORE = PMC + "/core-domain"
+SMPS7 = "/i2c@7000d000/pmic@58/pmic/regulators/smps7"
+EMC = "/external-memory-controller@7001b000"
+NOMINAL = 1150000
+# R24.1 board-ardbeg-memory.c, normal and derated Mocha 2 GiB tables.
+# Use frequency keys. Never index the original voltage ladder by a new row.
+RAM_FLOOR = dict.fromkeys((12750000, 20400000, 40800000, 68000000,
+                           102000000, 204000000), 800000)
+RAM_FLOOR.update({300000000: 820000, 396000000: 850000, 528000000: 880000,
+                  600000000: 910000, 792000000: 980000, 924000000: 1010000})
+
+
+def selector(minimum, maximum):
+    """SMPS7 RANGE=0, rising segment. Never round an upper cap up."""
+    first = (minimum + 9999) // 10000
+    last = maximum // 10000
+    if not 50 <= first <= min(last, 165):
+        raise ValueError("unrepresentable voltage interval")
+    return first * 10000
+
+
+def curve(levels, rates):
+    if (len(rates) != len(levels) or not levels or
+            any(a >= b for a, b in zip(levels, levels[1:])) or
+            any(a > b for a, b in zip(rates, rates[1:]))):
+        raise ValueError("misaligned or non-monotonic operating points")
+    return dict(zip(levels, rates))
+
+
+def processes(speedo):
+    # NVIDIA tegra12_speedo.c versus Linux speedo-tegra124.c for SKU 0x27.
+    return int(speedo >= 2061), int(speedo >= 2101)
+
+
+class Limits(unittest.TestCase):
+    def test_selectors(self):
+        self.assertEqual(selector(1125000, NOMINAL), 1130000)
+        self.assertEqual(selector(1100000, 1125000), 1100000)
+        for upper in (1125000, 1129999):
+            with self.assertRaises(ValueError):
+                selector(1125000, upper)
+
+    def test_speedo_boundary(self):
+        self.assertEqual(processes(2060), (0, 0))
+        for value in (2061, 2100):
+            self.assertEqual(processes(value), (1, 0))
+        for value in (2101, 2212):
+            self.assertEqual(processes(value), (1, 1))
+
+    def test_reject_bad_profiles(self):
+        for rates in ([480, 468, 528], [120, 112, 120], [480, 528]):
+            with self.assertRaises(ValueError):
+                curve([1100, 1125, 1150], rates)
+
+
+class Board:
+    def __init__(self, path):
+        self.path = path
+
+    def read(self, *args):
+        return subprocess.check_output(["fdtget", *args], text=True).split()
+
+    def children(self, node):
+        return [node + "/" + n for n in self.read("-l", self.path, node)]
+
+    def values(self, node, key):
+        return list(map(int, self.read("-t", "u", self.path, node, key)))
+
+    def cell(self, node, key):
+        value, = self.values(node, key)
+        return value
+
+
+class CompiledTree(unittest.TestCase):
+    def setUp(self):
+        if not hasattr(self, "tree"):
+            self.skipTest("run test_core_dvfs.py with a compiled Mocha DTB")
+        self.assertIn("xiaomi,mocha", self.tree.read("-t", "s", self.tree.path,
+                                                    "/", "compatible"))
+
+    def test_core(self):
+        dt = self.tree
+        self.assertEqual(dt.cell(PMC, "core-supply"), dt.cell(SMPS7, "phandle"))
+        self.assertEqual(dt.cell(SMPS7, "ti,roof-floor"), 3)
+        self.assertNotIn("ti,smps-range", dt.read("-p", dt.path, SMPS7))
+        self.assertEqual(dt.cell(SMPS7, "regulator-max-step-microvolt"), 10000)
+        self.assertEqual(dt.cell(CORE, "operating-points-v2"),
+                         dt.cell("/opp-table-core", "phandle"))
+        levels = {}
+        for node in dt.children("/opp-table-core"):
+            level = dt.cell(node, "opp-level")
+            self.assertEqual(node, f"/opp-table-core/opp-{level}")
+            target = dt.cell(node, "opp-microvolt")
+            self.assertNotIn(level, levels)
+            self.assertGreaterEqual(target, level)
+            self.assertEqual(selector(target, target), target)
+            self.assertEqual(target, NOMINAL)  # Hold until rail qualification.
+            levels[level] = target
+        self.assertEqual(max(levels), NOMINAL)
+        self.assertTrue({800000, 850000}.issubset(levels))
+        self.assertLessEqual(dt.cell(SMPS7, "regulator-min-microvolt"), min(levels.values()))
+        self.assertGreaterEqual(dt.cell(SMPS7, "regulator-max-microvolt"), NOMINAL)
+
+    def test_partition_and_storage_votes(self):
+        dt = self.tree
+        nominal = dt.cell("/opp-table-core/opp-1150000", "phandle")
+        self.assertEqual(dt.cell("/opp-table-core/opp-1150000", "opp-level"), NOMINAL)
+        root = dt.cell(CORE, "phandle")
+        gates = PMC + "/powergates/"
+        sor = dt.cell(gates + "sor", "phandle")
+        for gate in ("dis", "disb", "sor", "vic"):
+            self.assertEqual(dt.cell(gates + gate, "required-opps"), nominal)
+            parent = sor if gate in ("dis", "disb") else root
+            self.assertEqual(dt.cell(gates + gate, "power-domains"), parent)
+        for host in ("/mmc@700b0000", "/mmc@700b0400", "/mmc@700b0600"):
+            self.assertEqual(dt.cell(host, "power-domains"), root)
+            self.assertEqual(dt.cell(host, "required-opps"), nominal)
+        # SDMMC1 starts with a 204 MHz parent request even under an 82 MHz cap.
+        self.assertEqual(dt.cell("/mmc@700b0000", "assigned-clock-rates"), 204000000)
+        self.assertEqual(dt.cell("/mmc@700b0000", "max-frequency"), 82000000)
+        self.assertEqual(dt.cell("/mmc@700b0600", "max-frequency"), 200000000)
+
+    def test_emc(self):
+        dt = self.tree
+        self.assertEqual(dt.cell(EMC, "power-domains"), dt.cell(CORE, "phandle"))
+        self.assertEqual(dt.cell(EMC, "operating-points-v2"),
+                         dt.cell("/opp-table-emc", "phandle"))
+        # Select the actual T124 SoC speedo ID 0 profile, including shared rows.
+        active = {}
+        for node in dt.children("/opp-table-emc"):
+            if not dt.cell(node, "opp-supported-hw") & 1:
+                continue
+            high, rate = dt.values(node, "opp-hz")
+            self.assertEqual(high, 0)
+            self.assertNotIn(rate, active)
+            target, low, high = dt.values(node, "opp-microvolt")
+            self.assertLessEqual(low, target)
+            self.assertLessEqual(selector(target, high), NOMINAL)
+            active[rate] = target
+        rates = sorted(active)
+        curve(rates, [active[r] for r in rates])
+        for owner in ("/clock@60006000", "/memory-controller@70019000", EMC):
+            profiles = set()
+            for group in dt.children(owner):
+                if not group.split("/")[-1].startswith("emc-timings-"):
+                    continue
+                code = dt.cell(group, "nvidia,ram-code")
+                self.assertNotIn(code, profiles)
+                profiles.add(code)
+                clocks = [dt.cell(t, "clock-frequency") for t in dt.children(group)]
+                self.assertCountEqual(clocks, RAM_FLOOR.keys(), (group, code))
+                for rate in clocks:
+                    self.assertGreaterEqual(active[rate], RAM_FLOOR[rate], (group, rate))
+            self.assertEqual(profiles, {0, 3}, owner)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        sys.exit("Usage: test_core_dvfs.py tegra124-xiaomi-mocha.dtb")
+    CompiledTree.tree = Board(Path(sys.argv.pop()))
+    unittest.main(verbosity=2)
