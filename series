@@ -414,3 +414,5 @@ patches/emc-route/0001-clk-tegra124-preview-backup.patch
 
 patches/core-vote/0001-soc-tegra-core-vote.patch
 patches/core-vote/0002-soc-tegra-core-vote-test.patch
+
+patches/emc-core-trace/0001-memory-tegra124-trace-route.patch

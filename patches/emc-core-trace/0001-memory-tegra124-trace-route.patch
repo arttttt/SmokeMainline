@@ -1,0 +1,373 @@
+From fb53918d448f5b154c445312acbdd53b8f8fb75a Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Tue, 29 Dec 2026 16:26:02 +0200
+Subject: [PATCH] memory: tegra124-emc: Trace the planned CORE floor and
+ completed timing changes
+
+Compare the preview with the timings acknowledged by EMC, including
+the intermediate parent when PLLM must be retuned. Collect the CAR
+selector and parent rate from the existing verification. Keep the
+nominal timing separate from the rounded clock rate.
+
+Look up voltages only when the plan tracepoint is enabled. Missing
+data invalidates the estimate without affecting the rate change.
+No new regulator or clock requests are issued.
+
+Assisted-by: LLM
+---
+ drivers/clk/tegra/clk-tegra124-emc.c |  31 +++++---
+ drivers/memory/tegra/tegra124-emc.c  | 103 ++++++++++++++++++++++-----
+ include/linux/clk/tegra.h            |  11 ++-
+ include/trace/events/tegra124_emc.h  |  87 ++++++++++++++++++++++
+ 4 files changed, 204 insertions(+), 28 deletions(-)
+ create mode 100644 include/trace/events/tegra124_emc.h
+
+diff --git a/drivers/clk/tegra/clk-tegra124-emc.c b/drivers/clk/tegra/clk-tegra124-emc.c
+index 95b53d2ac3369eb7bc31e9c89ad38f933dc650ad..47132a1ffc47c610532b93a80dfdedb96055f195 100644
+--- a/drivers/clk/tegra/clk-tegra124-emc.c
++++ b/drivers/clk/tegra/clk-tegra124-emc.c
+@@ -225,24 +225,39 @@ static struct emc_timing *emc_find_timing(struct tegra_clk_emc *tegra,
+ 	return NULL;
+ }
+ 
+-static bool emc_timing_selected(struct tegra_clk_emc *tegra,
+-				const struct emc_timing *timing)
++static bool emc_timing_selected(u32 val, const struct emc_timing *timing)
+ {
+-	u32 val = readl(tegra->clk_regs + CLK_SOURCE_EMC);
+-
+ 	return (val >> CLK_SOURCE_EMC_EMC_2X_CLK_SRC_SHIFT) == timing->parent_index &&
+ 	       (val & CLK_SOURCE_EMC_EMC_2X_CLK_DIVISOR_MASK) == emc_timing_divisor(timing);
+ }
+ 
+ /* Called with the memory driver's rate requests serialized. */
+-bool tegra124_clk_emc_matches(struct clk *clk, unsigned long rate)
++bool tegra124_clk_emc_matches(struct clk *clk, unsigned long rate,
++			     struct tegra124_emc_readback *state)
+ {
+ 	struct tegra_clk_emc *tegra = container_of(__clk_get_hw(clk),
+ 						  struct tegra_clk_emc, hw);
+ 	struct emc_timing *timing = emc_find_timing(tegra, rate);
++	unsigned long parent_hz;
++	u32 source;
++
++	if (!timing)
++		return false;
++
++	source = readl(tegra->clk_regs + CLK_SOURCE_EMC);
++	if (!emc_timing_selected(source, timing))
++		return false;
++
++	parent_hz = clk_get_rate(timing->parent);
++	if (parent_hz != timing->parent_rate_actual)
++		return false;
++
++	if (state) {
++		state->source = source;
++		state->parent_hz = parent_hz;
++	}
+ 
+-	return timing && emc_timing_selected(tegra, timing) &&
+-	       clk_get_rate(timing->parent) == timing->parent_rate_actual;
++	return true;
+ }
+ EXPORT_SYMBOL_GPL(tegra124_clk_emc_matches);
+ 
+@@ -271,7 +286,7 @@ static int emc_set_timing(struct tegra_clk_emc *tegra,
+ 	}
+ 
+ 	/* Rewriting the same selector and divisor cannot start a handshake. */
+-	if (emc_timing_selected(tegra, timing))
++	if (emc_timing_selected(readl(tegra->clk_regs + CLK_SOURCE_EMC), timing))
+ 		return -EALREADY;
+ 
+ 	tegra->changing_timing = true;
+diff --git a/drivers/memory/tegra/tegra124-emc.c b/drivers/memory/tegra/tegra124-emc.c
+index 4a8ce571bb60cb58a9de350391e7f909972aa29a..2f4cde6dbd8f60b359a1e10839a4001bd9d6aeb9 100644
+--- a/drivers/memory/tegra/tegra124-emc.c
++++ b/drivers/memory/tegra/tegra124-emc.c
+@@ -28,10 +28,14 @@
+ 
+ #include <dt-bindings/memory/tegra124-mc.h>
+ 
++#include <soc/tegra/core-dvfs.h>
+ #include <soc/tegra/fuse.h>
+ #include <soc/tegra/mc.h>
+ #include <soc/tegra/pmc.h>
+ 
++#define CREATE_TRACE_POINTS
++#include <trace/events/tegra124_emc.h>
++
+ #include "mc.h"
+ #include "tegra-emc-common.h"
+ 
+@@ -1181,6 +1185,7 @@ static int tegra124_emc_complete_timing_change(struct tegra_emc *emc,
+ 					       unsigned long rate)
+ {
+ 	struct emc_timing *timing = tegra124_emc_find_timing(emc, rate);
++	struct tegra124_emc_readback state;
+ 	struct emc_timing *last = &emc->last_timing;
+ 	u32 val;
+ 	int err;
+@@ -1194,7 +1199,7 @@ static int tegra124_emc_complete_timing_change(struct tegra_emc *emc,
+ 					1, EMC_STATUS_UPDATE_TIMEOUT);
+ 	if (err)
+ 		return emc_timing_failed(emc, "clock change", err);
+-	if (!tegra124_clk_emc_matches(emc->clk, rate))
++	if (!tegra124_clk_emc_matches(emc->clk, rate, &state))
+ 		return emc_timing_failed(emc, "clock readback", -EIO);
+ 
+ 	/* Restore AUTO_CAL */
+@@ -1239,6 +1244,7 @@ static int tegra124_emc_complete_timing_change(struct tegra_emc *emc,
+ 		return err;
+ 
+ 	emc->last_timing = *timing;
++	trace_tegra124_emc_step(rate, state.source, state.parent_hz);
+ 
+ 	return 0;
+ }
+@@ -2151,27 +2157,60 @@ remove_nodes:
+ static bool tegra124_emc_timing_active(struct tegra_emc *emc, unsigned long rate)
+ {
+ 	return emc->last_timing.rate == rate &&
+-	       tegra124_clk_emc_matches(emc->clk, rate);
++	       tegra124_clk_emc_matches(emc->clk, rate, NULL);
+ }
+ 
+-static int tegra124_emc_config_clks(struct device *dev, struct opp_table *table,
+-				    struct dev_pm_opp *opp, void *data, bool scaling_down)
++/* Use the active speedo table and the same ceiling rule as OPP core. */
++static unsigned long tegra124_emc_opp_uv(struct device *dev, unsigned long rate)
+ {
+-	struct tegra_emc *emc = dev_get_drvdata(dev);
+-	unsigned long rate;
+-	int err;
++	struct dev_pm_opp *opp;
++	unsigned long uv;
+ 
+-	err = READ_ONCE(emc->reqs.rate_error);
+-	if (err)
+-		return err;
++	opp = dev_pm_opp_find_freq_ceil(dev, &rate);
++	if (IS_ERR(opp))
++		return 0;
+ 
+-	/* The requested timing may be below the OPP frequency ceiling. */
+-	if (data)
+-		rate = *(unsigned long *)data;
+-	else if (opp)
+-		rate = dev_pm_opp_get_freq(opp);
+-	else
+-		return -EINVAL;
++	uv = dev_pm_opp_get_voltage(opp);
++	dev_pm_opp_put(opp);
++
++	return uv;
++}
++
++/*
++ * Snapshot only. OPP lookup must stay outside the clock provider.
++ * Use the last nominal timing for a rounded PLL, but validate it
++ * against the mux, divider and parent before trusting the old point.
++ */
++static void tegra124_emc_trace_plan(struct tegra_emc *emc, unsigned long rate)
++{
++	unsigned long old = emc->last_timing.rate ?: clk_get_rate(emc->clk);
++	unsigned long old_uv = 0, target_uv = 0, via_uv = 0, via = 0;
++	struct tegra_core_vote vote = {};
++	int err = -ENODATA;
++
++	if (!tegra124_clk_emc_matches(emc->clk, old, NULL))
++		goto trace;
++
++	if (old != rate) {
++		err = tegra124_clk_emc_backup_rate(emc->clk, rate, &via);
++		if (err)
++			goto trace;
++	}
++
++	old_uv = tegra124_emc_opp_uv(emc->dev, old);
++	target_uv = tegra124_emc_opp_uv(emc->dev, rate);
++	if (via)
++		via_uv = tegra124_emc_opp_uv(emc->dev, via);
++
++	err = tegra_core_calc_vote(old_uv, target_uv, via ? &via_uv : NULL, &vote);
++trace:
++	trace_tegra124_emc_plan(old, via, rate, old_uv, via_uv, target_uv,
++				vote.hold_uv, err);
++}
++
++static int tegra124_emc_apply_rate(struct tegra_emc *emc, unsigned long rate)
++{
++	int err;
+ 
+ 	/* The initial voltage vote need not run a timing change at all. */
+ 	if ((!emc->last_timing.rate && clk_get_rate(emc->clk) == rate) ||
+@@ -2193,11 +2232,39 @@ static int tegra124_emc_config_clks(struct device *dev, struct opp_table *table,
+ 	if (tegra124_emc_timing_active(emc, rate))
+ 		return 0;
+ 
+-	dev_err_ratelimited(dev, "EMC timing %lu not applied (clock %lu, timing %lu)\n",
++	dev_err_ratelimited(emc->dev, "EMC timing %lu not applied (clock %lu, timing %lu)\n",
+ 			    rate, clk_get_rate(emc->clk), emc->last_timing.rate);
+ 	return -EIO;
+ }
+ 
++static int tegra124_emc_config_clks(struct device *dev, struct opp_table *table,
++				    struct dev_pm_opp *opp, void *data, bool scaling_down)
++{
++	struct tegra_emc *emc = dev_get_drvdata(dev);
++	unsigned long rate;
++	int err;
++
++	err = READ_ONCE(emc->reqs.rate_error);
++	if (err)
++		return err;
++
++	/* The requested timing may be below the OPP frequency ceiling. */
++	if (data)
++		rate = *(unsigned long *)data;
++	else if (opp)
++		rate = dev_pm_opp_get_freq(opp);
++	else
++		return -EINVAL;
++
++	if (trace_tegra124_emc_plan_enabled())
++		tegra124_emc_trace_plan(emc, rate);
++
++	err = tegra124_emc_apply_rate(emc, rate);
++	trace_tegra124_emc_result(rate, emc->last_timing.rate, err);
++
++	return err;
++}
++
+ static int tegra124_emc_opp_table_init(struct tegra_emc *emc)
+ {
+ 	static const char * const clk_names[] = { "emc", NULL };
+diff --git a/include/linux/clk/tegra.h b/include/linux/clk/tegra.h
+index 8adae402a3c4a1f607aa2f2a0277d1175757907b..cef057a0fa8385acbee452f43df414f7e0b18824 100644
+--- a/include/linux/clk/tegra.h
++++ b/include/linux/clk/tegra.h
+@@ -224,12 +224,18 @@ int tegra124_car_save_context(void);
+ void tegra124_car_discard_context(void);
+ int tegra124_car_restore_context(void);
+ 
++struct tegra124_emc_readback {
++	u32 source;
++	unsigned long parent_hz;
++};
++
+ #ifdef CONFIG_TEGRA124_CLK_EMC
+ void tegra124_clk_set_emc_callbacks(tegra124_emc_prepare_timing_change_cb *prep_cb,
+ 				    tegra124_emc_complete_timing_change_cb *complete_cb);
+ int tegra124_clk_emc_backup_rate(struct clk *clk, unsigned long rate,
+ 				 unsigned long *backup);
+-bool tegra124_clk_emc_matches(struct clk *clk, unsigned long rate);
++bool tegra124_clk_emc_matches(struct clk *clk, unsigned long rate,
++			     struct tegra124_emc_readback *state);
+ #else
+ static inline void
+ tegra124_clk_set_emc_callbacks(tegra124_emc_prepare_timing_change_cb *prep_cb,
+@@ -243,7 +249,8 @@ static inline int tegra124_clk_emc_backup_rate(struct clk *clk, unsigned long ra
+ 	return -ENODEV;
+ }
+ 
+-static inline bool tegra124_clk_emc_matches(struct clk *clk, unsigned long rate)
++static inline bool tegra124_clk_emc_matches(struct clk *clk, unsigned long rate,
++					   struct tegra124_emc_readback *state)
+ {
+ 	return false;
+ }
+diff --git a/include/trace/events/tegra124_emc.h b/include/trace/events/tegra124_emc.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..98792069c38736e42e85be529ff75b9ca0af358d
+--- /dev/null
++++ b/include/trace/events/tegra124_emc.h
+@@ -0,0 +1,87 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#undef TRACE_SYSTEM
++#define TRACE_SYSTEM tegra124_emc
++
++#if !defined(_TRACE_TEGRA124_EMC_H) || defined(TRACE_HEADER_MULTI_READ)
++#define _TRACE_TEGRA124_EMC_H
++
++#include <linux/tracepoint.h>
++
++/* Nominal timings and local OPP requirements, not regulator readings. */
++TRACE_EVENT(tegra124_emc_plan,
++	TP_PROTO(unsigned long old, unsigned long via, unsigned long target,
++		 unsigned long old_uv, unsigned long via_uv, unsigned long target_uv,
++		 unsigned long hold_uv, int err),
++	TP_ARGS(old, via, target, old_uv, via_uv, target_uv, hold_uv, err),
++
++	TP_STRUCT__entry(
++		__field(unsigned long, old)
++		__field(unsigned long, via)
++		__field(unsigned long, target)
++		__field(unsigned long, old_uv)
++		__field(unsigned long, via_uv)
++		__field(unsigned long, target_uv)
++		__field(unsigned long, hold_uv)
++		__field(int, err)
++	),
++
++	TP_fast_assign(
++		__entry->old = old;
++		__entry->via = via;
++		__entry->target = target;
++		__entry->old_uv = old_uv;
++		__entry->via_uv = via_uv;
++		__entry->target_uv = target_uv;
++		__entry->hold_uv = hold_uv;
++		__entry->err = err;
++	),
++
++	TP_printk("old=%lu via=%lu target=%lu old_uv=%lu via_uv=%lu target_uv=%lu hold_uv=%lu err=%d",
++		  __entry->old, __entry->via, __entry->target, __entry->old_uv,
++		  __entry->via_uv, __entry->target_uv, __entry->hold_uv, __entry->err)
++);
++
++/* Only emitted after EMC completion, clock readback and timing update. */
++TRACE_EVENT(tegra124_emc_step,
++	TP_PROTO(unsigned long rate, u32 source, unsigned long parent_hz),
++	TP_ARGS(rate, source, parent_hz),
++
++	TP_STRUCT__entry(
++		__field(unsigned long, rate)
++		__field(u32, source)
++		__field(unsigned long, parent_hz)
++	),
++
++	TP_fast_assign(
++		__entry->rate = rate;
++		__entry->source = source;
++		__entry->parent_hz = parent_hz;
++	),
++
++	TP_printk("rate=%lu source=%#010x parent_hz=%lu",
++		  __entry->rate, __entry->source, __entry->parent_hz)
++);
++
++/* Last completed timing can be zero at boot or stale after an error. */
++TRACE_EVENT(tegra124_emc_result,
++	TP_PROTO(unsigned long target, unsigned long last, int err),
++	TP_ARGS(target, last, err),
++
++	TP_STRUCT__entry(
++		__field(unsigned long, target)
++		__field(unsigned long, last)
++		__field(int, err)
++	),
++
++	TP_fast_assign(
++		__entry->target = target;
++		__entry->last = last;
++		__entry->err = err;
++	),
++
++	TP_printk("target=%lu last=%lu err=%d",
++		  __entry->target, __entry->last, __entry->err)
++);
++#endif
++
++#include <trace/define_trace.h>
