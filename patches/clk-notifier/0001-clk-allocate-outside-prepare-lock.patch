@@ -1,0 +1,92 @@
+From ffbbc635dc612eaff10e1e43533d925bb5494e7a Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Tue, 29 Dec 2026 16:58:52 +0200
+Subject: [PATCH] clk: Allocate notifier chains outside the prepare lock
+
+On Tegra124, lockdep reports a cycle between prepare_lock,
+fs_reclaim, icc_bw_lock and the EMC rate lock. Clock notifier
+registration allocates under prepare_lock, while reclaim can
+request bandwidth and reach clk_round_rate().
+
+Look up the existing chain first to keep registrations on an
+existing chain allocation-free. On a miss, drop the lock around
+both kzalloc and SRCU initialization. Repeat the lookup and
+dispose of a losing candidate after unlocking. Only count
+successful registrations, including when two callers race to
+register the same block.
+
+Link: https://lkml.iu.edu/hypermail/linux/kernel/2106.1/04734.html
+Assisted-by: LLM
+---
+ drivers/clk/clk.c | 39 +++++++++++++++++++++++++++------------
+ 1 file changed, 27 insertions(+), 12 deletions(-)
+
+diff --git a/drivers/clk/clk.c b/drivers/clk/clk.c
+index d045e8d3222b7bb2231f8c19c23a4c35bb518308..6804993355d12e6b98941b4c764e5bb4aa4146c6 100644
+--- a/drivers/clk/clk.c
++++ b/drivers/clk/clk.c
+@@ -4903,37 +4903,52 @@ void __clk_put(struct clk *clk)
+  */
+ int clk_notifier_register(struct clk *clk, struct notifier_block *nb)
+ {
+-	struct clk_notifier *cn;
+-	int ret = -ENOMEM;
++	struct clk_notifier *cn, *candidate = NULL;
++	int ret;
+ 
+ 	if (!clk || !nb)
+ 		return -EINVAL;
+ 
++retry:
+ 	clk_prepare_lock();
+ 
+-	/* search the list of notifiers for this clk */
+ 	list_for_each_entry(cn, &clk_notifier_list, node)
+ 		if (cn->clk == clk)
+ 			goto found;
+ 
+-	/* if clk wasn't in the notifier list, allocate new clk_notifier */
+-	cn = kzalloc_obj(*cn);
+-	if (!cn)
+-		goto out;
++	if (!candidate) {
++		/*
++		 * Reclaim can request a clock rate change through an
++		 * interconnect provider. Allocate both the notifier and
++		 * its SRCU state outside the prepare lock, then check
++		 * again in case another caller registered in the meantime.
++		 */
++		clk_prepare_unlock();
++		candidate = kzalloc_obj(*candidate);
++		if (!candidate)
++			return -ENOMEM;
+ 
+-	cn->clk = clk;
+-	srcu_init_notifier_head(&cn->notifier_head);
++		candidate->clk = clk;
++		srcu_init_notifier_head(&candidate->notifier_head);
++		goto retry;
++	}
+ 
++	cn = candidate;
++	candidate = NULL;
+ 	list_add(&cn->node, &clk_notifier_list);
+ 
+ found:
+ 	ret = srcu_notifier_chain_register(&cn->notifier_head, nb);
++	if (!ret)
++		clk->core->notifier_count++;
+ 
+-	clk->core->notifier_count++;
+-
+-out:
+ 	clk_prepare_unlock();
+ 
++	if (candidate) {
++		srcu_cleanup_notifier_head(&candidate->notifier_head);
++		kfree(candidate);
++	}
++
+ 	return ret;
+ }
+ EXPORT_SYMBOL_GPL(clk_notifier_register);

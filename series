@@ -419,3 +419,5 @@ patches/emc-core-trace/0001-memory-tegra124-trace-route.patch
 
 patches/i2c-recovery/0001-i2c-tegra-keep-input-rate.patch
 patches/i2c-recovery/0002-i2c-tegra-hold-reset.patch
+
+patches/clk-notifier/0001-clk-allocate-outside-prepare-lock.patch
