@@ -1,0 +1,260 @@
+From 28673613ac541b2c36ed027065cf4cf6c1d4201d Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Tue, 29 Dec 2026 22:05:12 +0200
+Subject: [PATCH] soc/tegra: Hold Tegra124 CORE at nominal while boot clients
+ bind
+
+Track completed platform binds for the mandatory EMC and devices
+requiring an OPP from the CORE table, including powergate children.
+Do not release the floor on a provisional request or forced sync.
+Restore it before a bound driver drops its requirements on unbind.
+Keep the aggregated genpd requests intact throughout.
+
+Assisted-by: LLM
+---
+ drivers/soc/tegra/core-supply-test.c |   1 +
+ drivers/soc/tegra/core-supply.h      |  46 ++++++++++-
+ drivers/soc/tegra/pmc.c              | 117 +++++++++++++++++++++++++++
+ 3 files changed, 163 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/soc/tegra/core-supply-test.c b/drivers/soc/tegra/core-supply-test.c
+index 0daa638ae4be4f01d379e997943d02f54f31c23f..73f53355ed0ea0aabbf74129f0c69ca586e50156 100644
+--- a/drivers/soc/tegra/core-supply-test.c
++++ b/drivers/soc/tegra/core-supply-test.c
+@@ -214,6 +214,7 @@ static int core_init(struct kunit *test)
+ 		return PTR_ERR(ctx->supply.reg);
+ 	ctx->supply.nominal_uv = 1150000;
+ 	ctx->supply.settle_us = 1;
++	mutex_init(&ctx->supply.lock);
+ 	err = tegra_core_init_recovery(dev, &ctx->supply);
+ 	if (err)
+ 		return err;
+diff --git a/drivers/soc/tegra/core-supply.h b/drivers/soc/tegra/core-supply.h
+index e17aba01b1fe4935c784fa1ba17c197ab9092545..6bf39ea3f41952ff64142a057ab4f77cad831f65 100644
+--- a/drivers/soc/tegra/core-supply.h
++++ b/drivers/soc/tegra/core-supply.h
+@@ -3,6 +3,7 @@
+ #define __TEGRA_CORE_SUPPLY_H__
+ 
+ #include <linux/delay.h>
++#include <linux/device/bus.h>
+ #include <linux/devm-helpers.h>
+ #include <linux/mutex.h>
+ #include <linux/pm_domain.h>
+@@ -23,6 +24,7 @@ struct tegra_core_supply {
+ 	struct delayed_work recovery;
+ 	struct notifier_block reboot_nb;
+ 	unsigned int retry_ms;
++	unsigned int boot_pending;
+ 	bool faulted;
+ 	bool handoff;
+ };
+@@ -125,6 +127,46 @@ static inline int tegra_core_reboot(struct notifier_block *nb,
+ 	return NOTIFY_DONE;
+ }
+ 
++/*
++ * Account only for completed bindings, never intermediate probe votes.
++ * The last bind permits the next change, without replaying a stale vote.
++ * Reclaim nominal before the driver can drop its vote during unbind.
++ */
++static inline int tegra_core_boot_event(struct tegra_core_supply *supply,
++					bool *bound, unsigned long event)
++{
++	bool ready = event == BUS_NOTIFY_BOUND_DRIVER;
++	int err;
++
++	if (!ready && event != BUS_NOTIFY_UNBIND_DRIVER)
++		return 0;
++
++	guard(mutex)(&supply->lock);
++	if (*bound == ready)
++		return 0;
++
++	*bound = ready;
++	if (ready) {
++		supply->boot_pending--;
++		if (!supply->boot_pending)
++			dev_info(supply->dev, "CORE boot clients bound\n");
++		return 0;
++	}
++
++	supply->boot_pending++;
++	if (supply->boot_pending != 1 || !supply->reg ||
++	    supply->handoff || supply->faulted)
++		return 0;
++
++	err = tegra_core_restore(supply);
++	if (err) {
++		supply->retry_ms = 20;
++		tegra_core_queue_recovery(supply);
++	}
++
++	return err;
++}
++
+ /*
+  * Register after the regulator and before admitting any variable votes.
+  * The PMIC bus must resume independently of the domain it supplies.
+@@ -135,7 +177,6 @@ static inline int tegra_core_init_recovery(struct device *dev,
+ 	int err;
+ 
+ 	supply->dev = dev;
+-	mutex_init(&supply->lock);
+ 	err = devm_delayed_work_autocancel(dev, &supply->recovery,
+ 					   tegra_core_recover);
+ 	if (err)
+@@ -161,6 +202,9 @@ static inline int tegra_core_apply(struct tegra_core_supply *supply,
+ 	if (supply->handoff)
+ 		return 0;
+ 
++	if (supply->boot_pending)
++		min_uv = nominal;
++
+ 	err = regulator_set_voltage(supply->reg, min_uv, nominal);
+ 	if (!err)
+ 		err = tegra_core_confirm(supply, min_uv);
+diff --git a/drivers/soc/tegra/pmc.c b/drivers/soc/tegra/pmc.c
+index 11d73c986e1756d57d513e44feba3a1884201daa..519e5ebabadf75c4d7446c1a0a527b0906c7b836 100644
+--- a/drivers/soc/tegra/pmc.c
++++ b/drivers/soc/tegra/pmc.c
+@@ -280,8 +280,17 @@ static const struct pmc_clk_init_data tegra_pmc_clks_data[] = {
+ 	},
+ };
+ 
++struct tegra_core_client {
++	struct list_head list;
++	struct device_node *np;
++	bool bound;
++};
++
+ struct tegra_pmc_core_pd {
+ 	struct tegra_core_supply supply;
++	struct notifier_block client_nb;
++	struct list_head clients;
++	bool emc_bound;
+ 	struct generic_pm_domain genpd;
+ 	struct tegra_pmc *pmc;
+ };
+@@ -1568,6 +1577,110 @@ static int tegra124_core_pd_set_level(struct generic_pm_domain *genpd,
+ 	return tegra_core_set_level(genpd, &pd->supply, level);
+ }
+ 
++static int tegra124_core_notify(struct notifier_block *nb, unsigned long event,
++				void *data)
++{
++	struct tegra_pmc_core_pd *pd = container_of(nb, struct tegra_pmc_core_pd, client_nb);
++	bool ready = event == BUS_NOTIFY_BOUND_DRIVER;
++	struct tegra_core_client *client;
++	struct device *dev = data;
++	bool *bound = NULL;
++	int err;
++
++	if (!dev->of_node || (!ready && event != BUS_NOTIFY_UNBIND_DRIVER))
++		return NOTIFY_DONE;
++
++	if (of_device_is_compatible(dev->of_node, "nvidia,tegra124-emc")) {
++		/* No timing table, no active request, or the wrong domain. */
++		if (ready && (dev->pm_domain != &pd->genpd.domain ||
++			      !READ_ONCE(dev_gpd_data(dev)->performance_state)))
++			return NOTIFY_DONE;
++		bound = &pd->emc_bound;
++	} else {
++		list_for_each_entry(client, &pd->clients, list) {
++			if (client->np != dev->of_node)
++				continue;
++			if (ready && (!dev->pm_domain ||
++				      dev->pm_domain->ops.runtime_suspend !=
++				      pd->genpd.domain.ops.runtime_suspend ||
++				      !dev_gpd_data(dev)->default_pstate))
++				return NOTIFY_DONE;
++			bound = &client->bound;
++			break;
++		}
++	}
++
++	if (bound) {
++		err = tegra_core_boot_event(&pd->supply, bound, event);
++		if (err)
++			dev_err(dev, "Cannot restore CORE before unbind: %d\n", err);
++	}
++	return NOTIFY_DONE;
++}
++
++static void tegra124_core_unwatch(void *data)
++{
++	struct tegra_pmc_core_pd *pd = data;
++
++	bus_unregister_notifier(&platform_bus_type, &pd->client_nb);
++}
++
++static void tegra124_core_put_client(void *data)
++{
++	of_node_put(data);
++}
++
++/*
++ * Even a forced sync_state cannot prove that a missing driver is safe.
++ * The EMC votes dynamically. Other clients declare a CORE OPP, including
++ * devices behind intermediate powergates. Discover them before publishing
++ * the domain so that no successful binding can be missed.
++ */
++static int tegra124_core_watch(struct tegra_pmc_core_pd *pd, struct device_node *np)
++{
++	struct device_node *table __free(device_node) =
++		of_parse_phandle(np, "operating-points-v2", 0);
++	struct device *dev = pd->pmc->dev;
++	struct device_node *node;
++	int err;
++
++	if (!table)
++		return -EINVAL;
++
++	pd->supply.dev = dev;
++	mutex_init(&pd->supply.lock);
++	pd->supply.boot_pending = 1; /* EMC is mandatory even if absent. */
++	INIT_LIST_HEAD(&pd->clients);
++	for_each_node_with_property(node, "required-opps") {
++		struct device_node *opp __free(device_node) =
++			of_parse_phandle(node, "required-opps", 0);
++		struct tegra_core_client *client;
++
++		if (!opp || opp->parent != table || !of_device_is_available(node))
++			continue;
++		client = devm_kzalloc(dev, sizeof(*client), GFP_KERNEL);
++		if (!client) {
++			of_node_put(node);
++			return -ENOMEM;
++		}
++		client->np = of_node_get(node);
++		err = devm_add_action_or_reset(dev, tegra124_core_put_client, client->np);
++		if (err) {
++			of_node_put(node);
++			return err;
++		}
++		list_add_tail(&client->list, &pd->clients);
++		pd->supply.boot_pending++;
++	}
++
++	pd->client_nb.notifier_call = tegra124_core_notify;
++	err = bus_register_notifier(&platform_bus_type, &pd->client_nb);
++	if (err)
++		return err;
++
++	return devm_add_action_or_reset(dev, tegra124_core_unwatch, pd);
++}
++
+ static int tegra_pmc_core_pd_add(struct tegra_pmc *pmc, struct device_node *np)
+ {
+ 	const char *rname[] = { "core", NULL};
+@@ -1583,6 +1696,10 @@ static int tegra_pmc_core_pd_add(struct tegra_pmc *pmc, struct device_node *np)
+ 	pd->pmc = pmc;
+ 
+ 	if (of_device_is_compatible(pmc->dev->of_node, "nvidia,tegra124-pmc")) {
++		err = tegra124_core_watch(pd, np);
++		if (err)
++			return err;
++
+ 		pd->genpd.flags |= GENPD_FLAG_ALWAYS_ON | GENPD_FLAG_VERIFY_PSTATE;
+ 		pd->genpd.set_performance_state = tegra124_core_pd_set_level;
+ 	} else {

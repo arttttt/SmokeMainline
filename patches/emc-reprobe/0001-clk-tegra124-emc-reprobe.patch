@@ -1,0 +1,144 @@
+From 89251d490328ec12d83c99165f6acbc931853278 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Tue, 29 Dec 2026 22:13:30 +0200
+Subject: [PATCH] clk: tegra124: Preserve failed EMC transitions across probe
+ retries
+
+Keep memory controller and clock provider failures in sync during
+guarded transitions. Latch prepare errors before an ICC provider
+can accept clients. Reject retries after a failed transaction
+because the old clock selection cannot prove an empty command FIFO.
+
+Assisted-by: LLM
+---
+ drivers/clk/tegra/clk-tegra124-emc.c | 18 +++++++++++++-----
+ drivers/memory/tegra/tegra124-emc.c  | 23 ++++++++++++++++++-----
+ include/linux/clk/tegra.h            |  9 +++++----
+ 3 files changed, 36 insertions(+), 14 deletions(-)
+
+diff --git a/drivers/clk/tegra/clk-tegra124-emc.c b/drivers/clk/tegra/clk-tegra124-emc.c
+index aa5dfb1512176c80f2d5d70a1b32a0eafc900ff7..8324ebc19cf5b9fa325657a89f5417238a52e18a 100644
+--- a/drivers/clk/tegra/clk-tegra124-emc.c
++++ b/drivers/clk/tegra/clk-tegra124-emc.c
+@@ -332,8 +332,8 @@ static int emc_set_timing(struct tegra_clk_emc *tegra,
+ 
+ 	err = tegra->prepare_timing_change(emc, timing->rate);
+ 	if (err) {
+-		/* Do not change another PLL after a stalled shadow update. */
+-		if (err == -ETIMEDOUT)
++		/* A guarded transition may already have queued CCFIFO writes. */
++		if (err == -ETIMEDOUT || tegra->check_route)
+ 			tegra->timing_failed = true;
+ 		goto unprepare;
+ 	}
+@@ -702,9 +702,9 @@ struct clk *tegra124_clk_register_emc(void __iomem *base, struct device_node *np
+ 	return clk;
+ };
+ 
+-void tegra124_clk_set_emc_callbacks(tegra124_emc_prepare_timing_change_cb *prep_cb,
+-				    tegra124_emc_complete_timing_change_cb *complete_cb,
+-				    tegra124_emc_check_route_cb *check_cb)
++int tegra124_clk_set_emc_callbacks(tegra124_emc_prepare_timing_change_cb *prep_cb,
++				   tegra124_emc_complete_timing_change_cb *complete_cb,
++				   tegra124_emc_check_route_cb *check_cb)
+ {
+ 	struct clk *clk = __clk_lookup("emc");
+ 	struct tegra_clk_emc *tegra;
+@@ -714,12 +714,20 @@ void tegra124_clk_set_emc_callbacks(tegra124_emc_prepare_timing_change_cb *prep_
+ 		hw = __clk_get_hw(clk);
+ 		tegra = container_of(hw, struct tegra_clk_emc, hw);
+ 
++		/* CAR outlives a failed memory driver probe. Never reset this latch. */
++		if (check_cb && tegra->timing_failed)
++			return -EIO;
++
+ 		tegra->check_route = check_cb;
+ 		tegra->prepare_timing_change = prep_cb;
+ 		tegra->complete_timing_change = complete_cb;
+ 		if (!prep_cb)
+ 			tegra->emc = NULL;
++	} else if (check_cb) {
++		return -EPROBE_DEFER;
+ 	}
++
++	return 0;
+ }
+ EXPORT_SYMBOL_GPL(tegra124_clk_set_emc_callbacks);
+ 
+diff --git a/drivers/memory/tegra/tegra124-emc.c b/drivers/memory/tegra/tegra124-emc.c
+index 3fccb3070ff4cb14e98cf00e7cb4ed8e0349cc28..b1c972410a3900470aeeb1334194675bacb541ce 100644
+--- a/drivers/memory/tegra/tegra124-emc.c
++++ b/drivers/memory/tegra/tegra124-emc.c
+@@ -997,8 +997,7 @@ static int emc_check_ready(struct tegra_emc *emc, const struct emc_timing *timin
+ 	return err ? emc_timing_failed(emc, "EMC readiness", err) : 0;
+ }
+ 
+-static int tegra124_emc_prepare_timing_change(struct tegra_emc *emc,
+-					      unsigned long rate)
++static int tegra124_emc_prepare(struct tegra_emc *emc, unsigned long rate)
+ {
+ 	struct emc_timing *timing = tegra124_emc_find_timing(emc, rate);
+ 	struct emc_timing *last = &emc->last_timing;
+@@ -1265,6 +1264,18 @@ static int tegra124_emc_prepare_timing_change(struct tegra_emc *emc,
+ 	return 0;
+ }
+ 
++static int tegra124_emc_prepare_timing_change(struct tegra_emc *emc,
++					      unsigned long rate)
++{
++	int err = tegra124_emc_prepare(emc, rate);
++
++	/* Mirror every guarded CAR failure, even if ICC ignores ->set(). */
++	if (err && emc->reqs.apply_rate && !READ_ONCE(emc->reqs.rate_error))
++		return emc_timing_failed(emc, "clock preparation", err);
++
++	return err;
++}
++
+ static int tegra124_emc_complete_timing_change(struct tegra_emc *emc,
+ 					       unsigned long rate)
+ {
+@@ -2664,9 +2675,11 @@ static int tegra124_emc_probe(struct platform_device *pdev)
+ 	    of_property_present(pdev->dev.of_node, "power-domains"))
+ 		emc->reqs.apply_rate = tegra124_emc_request;
+ 
+-	tegra124_clk_set_emc_callbacks(tegra124_emc_prepare_timing_change,
+-				       tegra124_emc_complete_timing_change,
+-				       emc->reqs.apply_rate ? tegra124_emc_check_route : NULL);
++	err = tegra124_clk_set_emc_callbacks(tegra124_emc_prepare_timing_change,
++					     tegra124_emc_complete_timing_change,
++					     emc->reqs.apply_rate ? tegra124_emc_check_route : NULL);
++	if (err)
++		return dev_err_probe(&pdev->dev, err, "cannot arm EMC clock changes\n");
+ 
+ 	err = devm_add_action_or_reset(&pdev->dev, devm_tegra124_emc_unset_callback,
+ 				       NULL);
+diff --git a/include/linux/clk/tegra.h b/include/linux/clk/tegra.h
+index 272fb807e928f23ad5c752d1a408304fca087635..9291f5426ebc37163b1715394de82a6df1fc3822 100644
+--- a/include/linux/clk/tegra.h
++++ b/include/linux/clk/tegra.h
+@@ -232,19 +232,20 @@ struct tegra124_emc_readback {
+ };
+ 
+ #ifdef CONFIG_TEGRA124_CLK_EMC
+-void tegra124_clk_set_emc_callbacks(tegra124_emc_prepare_timing_change_cb *prep_cb,
+-				    tegra124_emc_complete_timing_change_cb *complete_cb,
+-				    tegra124_emc_check_route_cb *check_cb);
++int tegra124_clk_set_emc_callbacks(tegra124_emc_prepare_timing_change_cb *prep_cb,
++				   tegra124_emc_complete_timing_change_cb *complete_cb,
++				   tegra124_emc_check_route_cb *check_cb);
+ int tegra124_clk_emc_backup_rate(struct clk *clk, unsigned long rate,
+ 				 unsigned long *backup);
+ bool tegra124_clk_emc_matches(struct clk *clk, unsigned long rate,
+ 			     struct tegra124_emc_readback *state);
+ #else
+-static inline void
++static inline int
+ tegra124_clk_set_emc_callbacks(tegra124_emc_prepare_timing_change_cb *prep_cb,
+ 			       tegra124_emc_complete_timing_change_cb *complete_cb,
+ 			       tegra124_emc_check_route_cb *check_cb)
+ {
++	return check_cb ? -ENODEV : 0;
+ }
+ 
+ static inline int tegra124_clk_emc_backup_rate(struct clk *clk, unsigned long rate,

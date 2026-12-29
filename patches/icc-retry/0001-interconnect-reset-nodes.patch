@@ -1,0 +1,75 @@
+From 1080df3b2c1083eb6cfcfa973870f392d3c7cc69 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Tue, 29 Dec 2026 22:10:19 +0200
+Subject: [PATCH] interconnect: Allow a failed provider probe to restore
+ placeholders
+
+Links from an already registered provider may point at placeholders
+created before their destination driver probes. Keep the node IDs
+and addresses stable on rollback. Leave normal provider removal
+unchanged.
+
+Assisted-by: LLM
+---
+ drivers/interconnect/core.c           | 27 +++++++++++++++++++++++++++
+ include/linux/interconnect-provider.h |  2 ++
+ 2 files changed, 29 insertions(+)
+
+diff --git a/drivers/interconnect/core.c b/drivers/interconnect/core.c
+index 4aa991a54101832c6126155196c0541edb0eb870..e036de751b615d49bdc4d6bf86778d26b334cba5 100644
+--- a/drivers/interconnect/core.c
++++ b/drivers/interconnect/core.c
+@@ -1142,6 +1142,33 @@ int icc_nodes_remove(struct icc_provider *provider)
+ }
+ EXPORT_SYMBOL_GPL(icc_nodes_remove);
+ 
++/**
++ * icc_nodes_reset() - roll back node additions without breaking incoming links
++ * @provider: unregistered provider with no live paths
++ *
++ * A neighbouring provider may have created a placeholder before probe.
++ * Keep node identities in the IDR and remove only the outgoing links and
++ * provider state. A subsequent probe can populate the same nodes again.
++ */
++void icc_nodes_reset(struct icc_provider *provider)
++{
++	struct icc_node *node, *tmp;
++
++	guard(mutex)(&icc_lock);
++	guard(mutex)(&icc_bw_lock);
++	if (WARN_ON(provider->users))
++		return;
++
++	list_for_each_entry_safe(node, tmp, &provider->nodes, node_list) {
++		list_del(&node->node_list);
++		kfree(node->links);
++		if (node->id >= ICC_DYN_ID_START)
++			kfree(node->name);
++		*node = (struct icc_node) { .id = node->id };
++	}
++}
++EXPORT_SYMBOL_GPL(icc_nodes_reset);
++
+ /**
+  * icc_provider_init() - initialize a new interconnect provider
+  * @provider: the interconnect provider to initialize
+diff --git a/include/linux/interconnect-provider.h b/include/linux/interconnect-provider.h
+index 8a2f652a05ff7d0746096fb8b81dc0b9557c9aae..1fb0336c3deedf279bca75059b5e003294549c56 100644
+--- a/include/linux/interconnect-provider.h
++++ b/include/linux/interconnect-provider.h
+@@ -125,6 +125,7 @@ int icc_link_create(struct icc_node *node, const int dst_id);
+ void icc_node_add(struct icc_node *node, struct icc_provider *provider);
+ void icc_node_del(struct icc_node *node);
+ int icc_nodes_remove(struct icc_provider *provider);
++void icc_nodes_reset(struct icc_provider *provider);
+ void icc_provider_init(struct icc_provider *provider);
+ int icc_provider_register(struct icc_provider *provider);
+ void icc_provider_deregister(struct icc_provider *provider);
+@@ -183,6 +184,7 @@ static inline int icc_nodes_remove(struct icc_provider *provider)
+ }
+ 
+ static inline void icc_provider_init(struct icc_provider *provider) { }
++static inline void icc_nodes_reset(struct icc_provider *provider) { }
+ 
+ static inline int icc_provider_register(struct icc_provider *provider)
+ {

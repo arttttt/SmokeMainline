@@ -1,0 +1,222 @@
+From 53a7439d0f20be9dc521ddeb60266bc912229d84 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Tue, 29 Dec 2026 22:06:15 +0200
+Subject: [PATCH] soc/tegra: Test CORE through failed, deferred and repeated
+ probes
+
+Drive platform bus notifications through the driver core. Inject
+failures before and after the first vote on a test supply. Exercise
+late binding behind a subdomain and the terminal reboot path.
+
+Assisted-by: LLM
+---
+ drivers/soc/tegra/core-supply-test.c | 186 +++++++++++++++++++++++++++
+ 1 file changed, 186 insertions(+)
+
+diff --git a/drivers/soc/tegra/core-supply-test.c b/drivers/soc/tegra/core-supply-test.c
+index 73f53355ed0ea0aabbf74129f0c69ca586e50156..918fedf23b4c9db8c47dfd31ca124cd4d389e47d 100644
+--- a/drivers/soc/tegra/core-supply-test.c
++++ b/drivers/soc/tegra/core-supply-test.c
+@@ -1,8 +1,11 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ #include <kunit/device.h>
++#include <kunit/platform_device.h>
+ #include <kunit/test.h>
+ #include <linux/delay.h>
++#include <linux/interconnect-provider.h>
+ #include <linux/module.h>
++#include <linux/platform_device.h>
+ #include <linux/pm_domain.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/regulator/driver.h>
+@@ -714,7 +717,190 @@ static void core_restart_unreadable(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 0), -EIO);
+ }
+ 
++struct core_boot_test {
++	struct platform_driver driver;
++	struct platform_device *pdev;
++	struct notifier_block nb;
++	struct core_test *ctx;
++	bool bound;
++	int error;
++};
++
++static void core_boot_drop(void *data)
++{
++	dev_pm_genpd_set_performance_state(data, 0);
++}
++
++static int core_boot_probe(struct platform_device *pdev)
++{
++	struct core_boot_test *boot = container_of(to_platform_driver(pdev->dev.driver),
++						  struct core_boot_test, driver);
++	struct device *voter = boot->ctx->a;
++	int err;
++
++	/* Model deferral and a failed second DLL check before the first vote. */
++	if (boot->error == -EPROBE_DEFER || boot->error == -ETIMEDOUT)
++		return boot->error;
++
++	err = dev_pm_genpd_set_performance_state(voter, 1000000);
++	if (err)
++		return err;
++	err = devm_add_action_or_reset(&pdev->dev, core_boot_drop, voter);
++	if (err)
++		return err;
++
++	/* An ICC registration failure unwinds the provisional vote. */
++	return boot->error;
++}
++
++static int core_boot_notify(struct notifier_block *nb, unsigned long event, void *data)
++{
++	struct core_boot_test *boot = container_of(nb, struct core_boot_test, nb);
++
++	if (data == &boot->pdev->dev)
++		tegra_core_boot_event(&boot->ctx->supply, &boot->bound, event);
++	return NOTIFY_DONE;
++}
++
++static void core_boot_unregister(void *data)
++{
++	bus_unregister_notifier(&platform_bus_type, data);
++}
++
++static void core_boot_probe_retry(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++	struct core_boot_test *boot;
++	struct device *dev;
++	int err;
++
++	boot = kunit_kzalloc(test, sizeof(*boot), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, boot);
++	boot->ctx = ctx;
++	ctx->supply.boot_pending = 1;
++	/* Different names prevent automatic matching during manual retries. */
++	boot->pdev = kunit_platform_device_alloc(test, "core-boot-test", PLATFORM_DEVID_NONE);
++	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, boot->pdev);
++	KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, boot->pdev), 0);
++	dev = &boot->pdev->dev;
++	boot->nb.notifier_call = core_boot_notify;
++	KUNIT_ASSERT_EQ(test, bus_register_notifier(&platform_bus_type, &boot->nb), 0);
++	err = kunit_add_action_or_reset(test, core_boot_unregister, &boot->nb);
++	KUNIT_ASSERT_EQ(test, err, 0);
++	boot->driver.driver.name = "core-boot-probe";
++	boot->driver.probe = core_boot_probe;
++	KUNIT_ASSERT_EQ(test, kunit_platform_driver_register(test, &boot->driver), 0);
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->b, 900000), 0);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 35);
++
++	boot->error = -EPROBE_DEFER;
++	KUNIT_EXPECT_EQ(test, device_driver_attach(&boot->driver.driver, dev), -EAGAIN);
++	boot->error = -ETIMEDOUT;
++	KUNIT_EXPECT_EQ(test, device_driver_attach(&boot->driver.driver, dev), -ETIMEDOUT);
++	boot->error = -ENOMEM;
++	KUNIT_EXPECT_EQ(test, device_driver_attach(&boot->driver.driver, dev), -ENOMEM);
++	KUNIT_EXPECT_EQ(test, dev_gpd_data(ctx->a)->performance_state, 0);
++	KUNIT_EXPECT_EQ(test, ctx->pd.performance_state, 900000);
++	KUNIT_EXPECT_FALSE(test, boot->bound);
++	KUNIT_EXPECT_EQ(test, ctx->supply.boot_pending, 1);
++	KUNIT_EXPECT_EQ(test, ctx->writes, 0);
++
++	boot->error = 0;
++	KUNIT_ASSERT_EQ(test, device_driver_attach(&boot->driver.driver, dev), 0);
++	KUNIT_ASSERT_TRUE(test, boot->bound);
++	KUNIT_EXPECT_EQ(test, ctx->writes, 0);
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->b, 1125000), 0);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 33);
++	device_release_driver(dev);
++	KUNIT_EXPECT_FALSE(test, boot->bound);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 35);
++	KUNIT_ASSERT_EQ(test, device_driver_attach(&boot->driver.driver, dev), 0);
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->b, 0), 0);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 20);
++}
++
++static void core_boot_missing_client(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++	struct tegra_core_supply *s = &ctx->supply;
++	bool emc = false, display = false;
++
++	s->boot_pending = 2;
++	tegra_core_boot_event(s, &emc, BUS_NOTIFY_BOUND_DRIVER);
++	tegra_core_boot_event(s, &emc, BUS_NOTIFY_BOUND_DRIVER);
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 900000), 0);
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->c, 1000000), 0);
++	KUNIT_EXPECT_EQ(test, ctx->writes, 0);
++	KUNIT_EXPECT_EQ(test, s->boot_pending, 1);
++	tegra_core_boot_event(s, &display, BUS_NOTIFY_BOUND_DRIVER);
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->c, 0), 0);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 10);
++	core_notify(test, SYS_RESTART);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 35);
++	tegra_core_boot_event(s, &display, BUS_NOTIFY_UNBIND_DRIVER);
++	tegra_core_boot_event(s, &display, BUS_NOTIFY_BOUND_DRIVER);
++	KUNIT_EXPECT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 1000000), 0);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 35);
++}
++
++#if IS_ENABLED(CONFIG_INTERCONNECT)
++static int core_icc_set(struct icc_node *src, struct icc_node *dst)
++{
++	return 0;
++}
++
++static void core_icc_free(void *data)
++{
++	struct icc_node *node = data;
++
++	if (node->provider)
++		icc_node_del(node);
++	icc_node_destroy(node->id);
++}
++
++static void core_icc_retry(struct kunit *test)
++{
++	struct icc_provider *mc, *emc;
++	struct icc_node *nodes[3];
++	int i, id;
++
++	mc = kunit_kzalloc(test, sizeof(*mc), GFP_KERNEL);
++	emc = kunit_kzalloc(test, sizeof(*emc), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, mc);
++	KUNIT_ASSERT_NOT_NULL(test, emc);
++	mc->set = core_icc_set;
++	emc->set = core_icc_set;
++	icc_provider_init(mc);
++	icc_provider_init(emc);
++	for (i = 0; i < ARRAY_SIZE(nodes); i++) {
++		nodes[i] = icc_node_create_dyn();
++		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, nodes[i]);
++		KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, core_icc_free, nodes[i]), 0);
++	}
++	id = nodes[1]->id;
++	icc_node_add(nodes[0], mc);
++	KUNIT_ASSERT_EQ(test, icc_link_nodes(nodes[0], &nodes[1]), 0);
++	for (i = 0; i < 2; i++) {
++		icc_node_add(nodes[1], emc);
++		KUNIT_ASSERT_EQ(test, icc_link_nodes(nodes[1], &nodes[2]), 0);
++		icc_node_add(nodes[2], emc);
++		KUNIT_EXPECT_EQ(test, nodes[1]->num_links, 1);
++		icc_nodes_reset(emc);
++		KUNIT_EXPECT_TRUE(test, list_empty(&emc->nodes));
++		KUNIT_EXPECT_PTR_EQ(test, nodes[0]->links[0], nodes[1]);
++		KUNIT_EXPECT_EQ(test, nodes[0]->links[0]->id, id);
++		KUNIT_EXPECT_PTR_EQ(test, nodes[1]->provider, NULL);
++		KUNIT_EXPECT_EQ(test, nodes[1]->num_links, 0);
++	}
++}
++#endif
++
+ static struct kunit_case core_cases[] = {
++#if IS_ENABLED(CONFIG_INTERCONNECT)
++	KUNIT_CASE(core_icc_retry),
++#endif
++	KUNIT_CASE(core_boot_probe_retry),
++	KUNIT_CASE(core_boot_missing_client),
+ 	KUNIT_CASE(core_restart),
+ 	KUNIT_CASE(core_halt_cached),
+ 	KUNIT_CASE(core_power_off_retry),

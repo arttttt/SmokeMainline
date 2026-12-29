@@ -1,0 +1,156 @@
+From 221086c12208eb83f005bd593e641db1f3791c29 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Tue, 29 Dec 2026 22:11:13 +0200
+Subject: [PATCH] memory: tegra124-emc: Check ICC setup and unwind a failed
+ probe
+
+Keep the memory controller link valid on a retry. The initial
+bandwidth request may latch a timing error even if node creation
+succeeds. Check this before publishing the provider. Unwind clocks,
+OPPs and the registered provider on a late failure.
+
+Assisted-by: LLM
+---
+ drivers/memory/tegra/tegra124-emc.c | 62 +++++++++++++++++++----------
+ 1 file changed, 42 insertions(+), 20 deletions(-)
+
+diff --git a/drivers/memory/tegra/tegra124-emc.c b/drivers/memory/tegra/tegra124-emc.c
+index 483faea1ad2b910277986303ff4cc35505ee78b4..3fccb3070ff4cb14e98cf00e7cb4ed8e0349cc28 100644
+--- a/drivers/memory/tegra/tegra124-emc.c
++++ b/drivers/memory/tegra/tegra124-emc.c
+@@ -2221,8 +2221,12 @@ static int tegra124_emc_interconnect_init(struct tegra_emc *emc)
+ 		return PTR_ERR(node);
+ 
+ 	node->name = "External Memory Controller";
+ 	icc_node_add(node, &emc->provider);
++	/* icc_node_add() cannot propagate a timing failure from ->set(). */
++	err = READ_ONCE(emc->reqs.rate_error);
++	if (err && emc->reqs.apply_rate)
++		goto remove_nodes;
+ 
+ 	/* link External Memory Controller to External Memory (DRAM) */
+ 	err = icc_link_create(node, TEGRA_ICC_EMEM);
+ 	if (err)
+@@ -2236,17 +2240,21 @@ static int tegra124_emc_interconnect_init(struct tegra_emc *emc)
+ 	}
+ 
+ 	node->name = "External Memory (DRAM)";
+ 	icc_node_add(node, &emc->provider);
++	err = READ_ONCE(emc->reqs.rate_error);
++	if (err && emc->reqs.apply_rate)
++		goto remove_nodes;
+ 
+ 	err = icc_provider_register(&emc->provider);
+ 	if (err)
+ 		goto remove_nodes;
+ 
+ 	return 0;
+ 
+ remove_nodes:
+-	icc_nodes_remove(&emc->provider);
++	/* MC can already have an incoming link to the EMC placeholder. */
++	icc_nodes_reset(&emc->provider);
+ 
+ 	return dev_err_probe(emc->dev, err, "failed to initialize ICC\n");
+ }
+ 
+@@ -2557,23 +2565,23 @@ static int tegra124_emc_opp_table_init(struct tegra_emc *emc)
+ 		.config_clks = tegra124_emc_config_clks,
+ 		.supported_hw = &hw_version,
+ 		.supported_hw_count = 1,
+ 	};
+-	int opp_token, err;
++	int err;
+ 
+-	opp_token = dev_pm_opp_set_config(emc->dev, &config);
+-	if (opp_token < 0)
+-		return dev_err_probe(emc->dev, opp_token, "failed to configure OPP table\n");
++	err = devm_pm_opp_set_config(emc->dev, &config);
++	if (err)
++		return dev_err_probe(emc->dev, err, "failed to configure OPP table\n");
+ 
+-	err = dev_pm_opp_of_add_table(emc->dev);
++	err = devm_pm_opp_of_add_table(emc->dev);
+ 	if (err) {
+ 		if (err == -ENODEV)
+ 			dev_err_probe(emc->dev, err,
+ 				      "OPP table not found, please update your device tree\n");
+ 		else
+ 			dev_err_probe(emc->dev, err, "failed to add OPP table\n");
+ 
+-		goto clear_config;
++		return err;
+ 	}
+ 
+ 	dev_info_once(emc->dev, "OPP HW ver. 0x%x, current clock rate %lu MHz\n",
+ 		      hw_version, clk_get_rate(emc->clk) / 1000000);
+@@ -2582,28 +2590,34 @@ static int tegra124_emc_opp_table_init(struct tegra_emc *emc)
+ 	if (emc->reqs.apply_rate)
+ 		err = tegra124_emc_boot_vote(emc);
+ 	else
+ 		err = dev_pm_opp_set_rate(emc->dev, clk_get_rate(emc->clk));
+-	if (err) {
+-		dev_err_probe(emc->dev, err, "failed to initialize OPP clock\n");
+-		goto remove_table;
+-	}
++	if (err)
++		return dev_err_probe(emc->dev, err, "failed to initialize OPP clock\n");
+ 
+ 	return 0;
+-
+-remove_table:
+-	dev_pm_opp_of_remove_table(emc->dev);
+-clear_config:
+-	dev_pm_opp_clear_config(opp_token);
+-
+-	return err;
+ }
+ 
+ static void devm_tegra124_emc_unset_callback(void *data)
+ {
+ 	tegra124_clk_set_emc_callbacks(NULL, NULL, NULL);
+ }
+ 
++static void tegra124_emc_unregister(void *data)
++{
++	struct tegra_emc *emc = data;
++
++#if defined(CONFIG_ARCH_TEGRA_124_SOC) && defined(CONFIG_PM_SLEEP) && \
++	defined(CONFIG_TEGRA124_EMC) && defined(CONFIG_TEGRA_IOMMU_SMMU)
++	lp0_emc = NULL;
++	lp0_boot.timing = NULL;
++#endif
++	debugfs_remove_recursive(emc->debugfs.root);
++	disable_delayed_work_sync(&emc->refresh.work);
++	icc_provider_deregister(&emc->provider);
++	icc_nodes_reset(&emc->provider);
++}
++
+ static int tegra124_emc_probe(struct platform_device *pdev)
+ {
+ 	struct device_node *np;
+ 	struct tegra_emc *emc;
+@@ -2677,13 +2691,21 @@ static int tegra124_emc_probe(struct platform_device *pdev)
+ 	err = tegra124_emc_opp_table_init(emc);
+ 	if (err)
+ 		return err;
+ 
++	/* A CORE client must not signal a successful bind without ICC. */
++	err = tegra124_emc_interconnect_init(emc);
++	if (err && emc->reqs.apply_rate)
++		return err;
++	if (!err) {
++		err = devm_add_action_or_reset(&pdev->dev, tegra124_emc_unregister, emc);
++		if (err)
++			return err;
++	}
++
+ 	if (IS_ENABLED(CONFIG_DEBUG_FS))
+ 		emc_debugfs_init(&pdev->dev, emc);
+ 
+-	tegra124_emc_interconnect_init(emc);
+-
+ 	if (emc->num_timings && emc->dram_type == DRAM_TYPE_LPDDR3) {
+ 		struct thermal_cooling_device *cd;
+ 
+ 		cd = devm_thermal_of_cooling_device_register(&pdev->dev, 0, "emc", emc,

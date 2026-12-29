@@ -449,3 +449,11 @@ patches/emc-ready/0002-memory-tegra124-emc-status.patch
 
 patches/core-handoff/0001-soc-tegra-core-handoff.patch
 patches/core-handoff/0002-soc-tegra-core-handoff-test.patch
+
+patches/icc-retry/0001-interconnect-reset-nodes.patch
+
+patches/core-boot/0001-memory-tegra124-emc-icc.patch
+patches/core-boot/0002-soc-tegra124-core-boot.patch
+patches/core-boot/0003-soc-tegra-core-boot-test.patch
+
+patches/emc-reprobe/0001-clk-tegra124-emc-reprobe.patch
