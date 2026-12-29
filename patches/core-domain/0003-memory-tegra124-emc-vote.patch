@@ -1,0 +1,401 @@
+From 01565ffafb65865452935633b2163c31046d998c Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Tue, 29 Dec 2026 17:49:52 +0200
+Subject: [PATCH] memory: tegra124-emc: Hold the CORE vote across the complete
+ OPP route
+
+Submit the peak request before entering OPP and let the clock
+provider validate the owner and backup under the prepare lock.
+Keep the peak on failure, including a failed second hop. Release
+only after checking the completed timing and reading back CAR.
+
+Keep the memory clock accounted for when the last bandwidth user
+goes idle. Leave other SoCs and old device trees on their original
+OPP path.
+
+Assisted-by: LLM
+---
+ drivers/memory/tegra/tegra-emc-common.c |   6 +-
+ drivers/memory/tegra/tegra-emc-common.h |   3 +
+ drivers/memory/tegra/tegra124-emc.c     | 238 ++++++++++++++++++++++--
+ include/trace/events/tegra124_emc.h     |  21 +++
+ 4 files changed, 247 insertions(+), 21 deletions(-)
+
+diff --git a/drivers/memory/tegra/tegra-emc-common.c b/drivers/memory/tegra/tegra-emc-common.c
+index 7af1203c9a6efecd199ab4b97b5860f0fa2841d3..d9dac2a0ad75fc7f0a929d1826f58d2492cb6922 100644
+--- a/drivers/memory/tegra/tegra-emc-common.c
++++ b/drivers/memory/tegra/tegra-emc-common.c
+@@ -24,6 +24,7 @@ void tegra_emc_rate_requests_init(struct tegra_emc_rate_requests *reqs,
+ 	mutex_init(&reqs->rate_lock);
+ 	reqs->dev = dev;
+ 	reqs->rate_error = 0;
++	reqs->apply_rate = NULL;
+ 
+ 	for (i = 0; i < TEGRA_EMC_RATE_TYPE_MAX; i++) {
+ 		reqs->requested_rate[i].min_rate = 0;
+@@ -71,7 +72,10 @@ static int tegra_emc_request_rate(struct tegra_emc_rate_requests *reqs,
+ 	 * EMC rate-changes should go via OPP API because it manages voltage
+ 	 * changes.
+ 	 */
+-	err = dev_pm_opp_set_rate(reqs->dev, min_rate);
++	if (reqs->apply_rate)
++		err = reqs->apply_rate(reqs, min_rate, max_rate);
++	else
++		err = dev_pm_opp_set_rate(reqs->dev, min_rate);
+ 	if (err)
+ 		return err;
+ 
+diff --git a/drivers/memory/tegra/tegra-emc-common.h b/drivers/memory/tegra/tegra-emc-common.h
+index d1797cd256591f16866c8e6ca8a6a156ec8f2160..2c9228385f32bf1d34492afc0d7a2f6137908fbc 100644
+--- a/drivers/memory/tegra/tegra-emc-common.h
++++ b/drivers/memory/tegra/tegra-emc-common.h
+@@ -34,6 +34,9 @@ struct tegra_emc_rate_requests {
+ 	struct device *dev;
+ 	/* Latched if the controller can no longer confirm its timings. */
+ 	int rate_error;
++	/* Optional transaction around OPP, including a zero floor. */
++	int (*apply_rate)(struct tegra_emc_rate_requests *reqs,
++			  unsigned long min_rate, unsigned long max_rate);
+ };
+ 
+ void tegra_emc_rate_requests_init(struct tegra_emc_rate_requests *reqs,
+diff --git a/drivers/memory/tegra/tegra124-emc.c b/drivers/memory/tegra/tegra124-emc.c
+index 48ac9e26ee86537616d84c8eee6c9e6e2488dd48..0af686b786e632c25fdc0f7a3bad137285fdf36b 100644
+--- a/drivers/memory/tegra/tegra124-emc.c
++++ b/drivers/memory/tegra/tegra124-emc.c
+@@ -20,7 +20,9 @@
+ #include <linux/of_address.h>
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_domain.h>
+ #include <linux/pm_opp.h>
++#include <linux/pm_runtime.h>
+ #include <linux/sort.h>
+ #include <linux/string.h>
+ #include <linux/thermal.h>
+@@ -520,6 +522,11 @@ struct tegra_emc {
+ 	struct icc_provider provider;
+ 
+ 	struct tegra_emc_rate_requests reqs;
++	unsigned long core_uv;
++	struct {
++		struct task_struct *owner;
++		unsigned long old, via, target;
++	} route;
+ 
+ 	struct {
+ 		struct delayed_work work;
+@@ -2176,36 +2183,171 @@ static unsigned long tegra124_emc_opp_uv(struct device *dev, unsigned long rate)
+ 	return uv;
+ }
+ 
+-/*
+- * Snapshot only. OPP lookup must stay outside the clock provider.
+- * Use the last nominal timing for a rounded PLL, but validate it
+- * against the mux, divider and parent before trusting the old point.
+- */
+-static void tegra124_emc_trace_plan(struct tegra_emc *emc, unsigned long rate)
++/* Resolve every timing before entering the clock provider. */
++static int tegra124_emc_plan(struct tegra_emc *emc, unsigned long old,
++			     unsigned long rate, unsigned long *via,
++			     struct tegra_core_vote *vote)
+ {
+-	unsigned long old = emc->last_timing.rate ?: clk_get_rate(emc->clk);
+-	unsigned long old_uv = 0, target_uv = 0, via_uv = 0, via = 0;
+-	struct tegra_core_vote vote = {};
++	unsigned long old_uv = 0, target_uv = 0, via_uv = 0;
+ 	int err = -ENODATA;
+ 
+ 	if (!tegra124_clk_emc_matches(emc->clk, old, NULL))
+ 		goto trace;
+ 
+ 	if (old != rate) {
+-		err = tegra124_clk_emc_backup_rate(emc->clk, rate, &via);
++		err = tegra124_clk_emc_backup_rate(emc->clk, rate, via);
+ 		if (err)
+ 			goto trace;
+ 	}
+ 
+ 	old_uv = tegra124_emc_opp_uv(emc->dev, old);
+ 	target_uv = tegra124_emc_opp_uv(emc->dev, rate);
+-	if (via)
+-		via_uv = tegra124_emc_opp_uv(emc->dev, via);
++	if (*via)
++		via_uv = tegra124_emc_opp_uv(emc->dev, *via);
+ 
+-	err = tegra_core_calc_vote(old_uv, target_uv, via ? &via_uv : NULL, &vote);
++	err = tegra_core_calc_vote(old_uv, target_uv, *via ? &via_uv : NULL, vote);
+ trace:
+-	trace_tegra124_emc_plan(old, via, rate, old_uv, via_uv, target_uv,
+-				vote.hold_uv, err);
++	trace_tegra124_emc_plan(old, *via, rate, old_uv, via_uv, target_uv,
++				vote->hold_uv, err);
++	return err;
++}
++
++/*
++ * The rate mutex serializes publishers. A foreign CCF caller may only
++ * inspect the owner, never the active request. No lock is taken here.
++ */
++static bool tegra124_emc_check_route(struct tegra_emc *emc, unsigned long via,
++				     unsigned long target)
++{
++	if (READ_ONCE(emc->route.owner) != current)
++		return false;
++
++	return via == emc->route.via && target == emc->route.target &&
++	       tegra124_clk_emc_matches(emc->clk, emc->route.old, NULL);
++}
++
++static int tegra124_emc_set_floor(struct tegra_emc *emc, unsigned long uv)
++{
++	int err;
++
++	/* An RPM-deferred request is not sufficient for a live DRAM clock. */
++	if (pm_runtime_suspended(emc->dev))
++		return -EAGAIN;
++
++	err = dev_pm_genpd_set_performance_state(emc->dev, uv);
++	if (!err)
++		emc->core_uv = uv;
++
++	trace_tegra124_emc_floor(uv, emc->core_uv, err);
++	return err;
++}
++
++static int tegra124_emc_switch(struct tegra_emc *emc, unsigned long old,
++			       unsigned long via, unsigned long target)
++{
++	int err;
++
++	emc->route.old = old;
++	emc->route.via = via;
++	emc->route.target = target;
++	WRITE_ONCE(emc->route.owner, current);
++	err = dev_pm_opp_set_rate(emc->dev, target);
++	WRITE_ONCE(emc->route.owner, NULL);
++	if (!err)
++		err = READ_ONCE(emc->reqs.rate_error);
++	if (err)
++		return err;
++
++	/* Even a cached OPP success must agree with the completed timing. */
++	if (!tegra124_emc_timing_active(emc, target))
++		return -EIO;
++
++	return 0;
++}
++
++/*
++ * A failed second hop may strand a client below its bandwidth floor.
++ * Only retry a direct return from an acknowledged backup. Never touch
++ * the PLLs after an ambiguous mux write or stalled timing update.
++ */
++static void tegra124_emc_restore(struct tegra_emc *emc, unsigned long via,
++				 unsigned long old)
++{
++	unsigned long backup;
++
++	if (!via || READ_ONCE(emc->reqs.rate_error) ||
++	    !tegra124_emc_timing_active(emc, via))
++		return;
++
++	if (tegra124_clk_emc_backup_rate(emc->clk, old, &backup) || backup ||
++	    tegra124_emc_switch(emc, via, 0, old))
++		dev_err_ratelimited(emc->dev, "failed to restore EMC rate %lu\n", old);
++}
++
++/*
++ * Zero releases the caller's constraint, never the live memory clock.
++ * Round up like OPP, preserving EMC's saturation at the top timing for
++ * bandwidth requests. A rounded rate must still respect the ceiling.
++ */
++static int tegra124_emc_request(struct tegra_emc_rate_requests *reqs,
++				unsigned long min_rate, unsigned long max_rate)
++{
++	struct tegra_emc *emc = container_of(reqs, struct tegra_emc, reqs);
++	unsigned long old = emc->last_timing.rate;
++	struct tegra_core_vote vote = {};
++	unsigned long target, via = 0;
++	long rounded;
++	int err;
++
++	lockdep_assert_held(&reqs->rate_lock);
++
++	if (!old) {
++		/* Preserve an unrecognized boot timing until a fresh boot. */
++		unsigned long live = clk_get_rate(emc->clk);
++
++		return live >= min_rate && live <= max_rate ? 0 : -ERANGE;
++	}
++
++	if (!min_rate && old <= max_rate) {
++		target = old;
++	} else {
++		rounded = clk_round_rate(emc->clk, min_rate ?: 1);
++		if (rounded <= 0)
++			return rounded ?: -ERANGE;
++
++		target = rounded;
++		if (target > max_rate)
++			return -ERANGE;
++	}
++
++	err = tegra124_emc_plan(emc, old, target, &via, &vote);
++	if (err)
++		goto result;
++
++	if (via > max_rate) {
++		err = -ERANGE;
++		goto result;
++	}
++
++	/* Preserve any higher floor retained after a partial transition. */
++	err = tegra124_emc_set_floor(emc, max(vote.hold_uv, emc->core_uv));
++	if (err)
++		goto result;
++
++	err = tegra124_emc_switch(emc, old, via, target);
++	if (err) {
++		tegra124_emc_restore(emc, via, old);
++		goto result;
++	}
++
++	/* A failed release keeps the larger genpd request. Retry next time. */
++	if (vote.final_uv != emc->core_uv &&
++	    tegra124_emc_set_floor(emc, vote.final_uv))
++		dev_warn_ratelimited(emc->dev, "retaining CORE floor %lu uV\n",
++				     emc->core_uv);
++result:
++	trace_tegra124_emc_result(target, emc->last_timing.rate, err);
++	return err;
+ }
+ 
+ static int tegra124_emc_apply_rate(struct tegra_emc *emc, unsigned long rate)
+@@ -2256,8 +2398,20 @@ static int tegra124_emc_config_clks(struct device *dev, struct opp_table *table,
+ 	else
+ 		return -EINVAL;
+ 
+-	if (trace_tegra124_emc_plan_enabled())
+-		tegra124_emc_trace_plan(emc, rate);
++	if (emc->reqs.apply_rate) {
++		if (READ_ONCE(emc->route.owner) != current || emc->route.target != rate)
++			return -EAGAIN;
++
++		return tegra124_emc_apply_rate(emc, rate);
++	}
++
++	if (trace_tegra124_emc_plan_enabled()) {
++		unsigned long old = emc->last_timing.rate ?: clk_get_rate(emc->clk);
++		struct tegra_core_vote vote = {};
++		unsigned long via = 0;
++
++		tegra124_emc_plan(emc, old, rate, &via, &vote);
++	}
+ 
+ 	err = tegra124_emc_apply_rate(emc, rate);
+ 	trace_tegra124_emc_result(rate, emc->last_timing.rate, err);
+@@ -2265,6 +2419,40 @@ static int tegra124_emc_config_clks(struct device *dev, struct opp_table *table,
+ 	return err;
+ }
+ 
++/*
++ * A PLL may round its frequency. Match the boot mux, divider and parent
++ * against the nominal timings instead of using the rounded Hz as a key.
++ * An unknown boot clock can still serve ICC clients at its current rate.
++ */
++static int tegra124_emc_boot_vote(struct tegra_emc *emc)
++{
++	unsigned long peak = 0;
++	unsigned int i;
++	int err;
++
++	for (i = 0; i < emc->num_timings; i++) {
++		unsigned long rate = emc->timings[i].rate;
++		unsigned long uv;
++
++		if (tegra124_clk_emc_matches(emc->clk, rate, NULL)) {
++			emc->last_timing.rate = rate;
++			mutex_lock(&emc->reqs.rate_lock);
++			err = tegra124_emc_request(&emc->reqs, 0, ULONG_MAX);
++			mutex_unlock(&emc->reqs.rate_lock);
++			return err;
++		}
++
++		uv = tegra124_emc_opp_uv(emc->dev, rate);
++		if (!uv)
++			return -ENODATA;
++		peak = max(peak, uv);
++	}
++
++	dev_warn(emc->dev, "unknown boot timing, keeping EMC at %lu Hz\n",
++		 clk_get_rate(emc->clk));
++	return tegra124_emc_set_floor(emc, peak);
++}
++
+ static int tegra124_emc_opp_table_init(struct tegra_emc *emc)
+ {
+ 	static const char * const clk_names[] = { "emc", NULL };
+@@ -2295,8 +2483,11 @@ static int tegra124_emc_opp_table_init(struct tegra_emc *emc)
+ 	dev_info_once(emc->dev, "OPP HW ver. 0x%x, current clock rate %lu MHz\n",
+ 		      hw_version, clk_get_rate(emc->clk) / 1000000);
+ 
+-	/* first dummy rate-set initializes voltage state */
+-	err = dev_pm_opp_set_rate(emc->dev, clk_get_rate(emc->clk));
++	/* Account for the boot clock before exposing any rate clients. */
++	if (emc->reqs.apply_rate)
++		err = tegra124_emc_boot_vote(emc);
++	else
++		err = dev_pm_opp_set_rate(emc->dev, clk_get_rate(emc->clk));
+ 	if (err) {
+ 		dev_err_probe(emc->dev, err, "failed to initialize OPP clock\n");
+ 		goto remove_table;
+@@ -2358,8 +2549,15 @@ static int tegra124_emc_probe(struct platform_device *pdev)
+ 	tegra_emc_rate_requests_init(&emc->reqs, &pdev->dev);
+ 	INIT_DELAYED_WORK(&emc->refresh.work, tegra124_emc_poll_refresh);
+ 
++	if (emc->num_timings &&
++	    of_device_is_compatible(pdev->dev.of_node, "nvidia,tegra124-emc") &&
++	    !of_device_is_compatible(pdev->dev.of_node, "nvidia,tegra132-emc") &&
++	    of_property_present(pdev->dev.of_node, "power-domains"))
++		emc->reqs.apply_rate = tegra124_emc_request;
++
+ 	tegra124_clk_set_emc_callbacks(tegra124_emc_prepare_timing_change,
+-				       tegra124_emc_complete_timing_change, NULL);
++				       tegra124_emc_complete_timing_change,
++				       emc->reqs.apply_rate ? tegra124_emc_check_route : NULL);
+ 
+ 	err = devm_add_action_or_reset(&pdev->dev, devm_tegra124_emc_unset_callback,
+ 				       NULL);
+diff --git a/include/trace/events/tegra124_emc.h b/include/trace/events/tegra124_emc.h
+index 98792069c38736e42e85be529ff75b9ca0af358d..f10f8bbb03301ef6e0f9986e26a381d66b6e1b9d 100644
+--- a/include/trace/events/tegra124_emc.h
++++ b/include/trace/events/tegra124_emc.h
+@@ -62,6 +62,27 @@ TRACE_EVENT(tegra124_emc_step,
+ 		  __entry->rate, __entry->source, __entry->parent_hz)
+ );
+ 
++/* Local genpd request in uV, independent of the rail's physical voltage. */
++TRACE_EVENT(tegra124_emc_floor,
++	TP_PROTO(unsigned long request, unsigned long held, int err),
++	TP_ARGS(request, held, err),
++
++	TP_STRUCT__entry(
++		__field(unsigned long, request)
++		__field(unsigned long, held)
++		__field(int, err)
++	),
++
++	TP_fast_assign(
++		__entry->request = request;
++		__entry->held = held;
++		__entry->err = err;
++	),
++
++	TP_printk("request=%lu held=%lu err=%d",
++		  __entry->request, __entry->held, __entry->err)
++);
++
+ /* Last completed timing can be zero at boot or stale after an error. */
+ TRACE_EVENT(tegra124_emc_result,
+ 	TP_PROTO(unsigned long target, unsigned long last, int err),

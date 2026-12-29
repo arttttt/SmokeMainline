@@ -1,0 +1,141 @@
+From 98289692c066dc1bffd60d46d237d07bce125151 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Tue, 29 Dec 2026 17:48:21 +0200
+Subject: [PATCH] clk: tegra124: Validate an EMC route before retuning its
+ parents
+
+A voltage request made outside the clock framework can become
+stale by the time the provider selects a backup timing. Allow the
+memory controller to reject an unexpected route before the first
+parent change. Do not acquire the rate mutex inside CCF.
+
+Assisted-by: LLM
+---
+ drivers/clk/tegra/clk-tegra124-emc.c | 13 ++++++++++++-
+ drivers/memory/tegra/tegra114-emc.c  |  4 ++--
+ drivers/memory/tegra/tegra124-emc.c  |  4 ++--
+ include/linux/clk/tegra.h            |  8 ++++++--
+ 4 files changed, 22 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/clk/tegra/clk-tegra124-emc.c b/drivers/clk/tegra/clk-tegra124-emc.c
+index 47132a1ffc47c610532b93a80dfdedb96055f195..9481535f38a9d52c2f85a12188fd0301b1ce27a8 100644
+--- a/drivers/clk/tegra/clk-tegra124-emc.c
++++ b/drivers/clk/tegra/clk-tegra124-emc.c
+@@ -83,6 +83,7 @@ struct tegra_clk_emc {
+ 	struct emc_timing *timings;
+ 	spinlock_t *lock;
+ 
++	tegra124_emc_check_route_cb *check_route;
+ 	tegra124_emc_prepare_timing_change_cb *prepare_timing_change;
+ 	tegra124_emc_complete_timing_change_cb *complete_timing_change;
+ };
+@@ -478,6 +479,14 @@ static int emc_set_rate(struct clk_hw *hw, unsigned long rate,
+ 		return err;
+ 	}
+ 
++	/* Recheck the authorized path under prepare_lock, before either PLL. */
++	if (tegra->check_route) {
++		struct tegra_emc *emc = emc_ensure_emc_driver(tegra);
++
++		if (!emc || !tegra->check_route(emc, backup ? backup->rate : 0, rate))
++			return -EAGAIN;
++	}
++
+ 	if (backup) {
+ 		pr_debug("using %lu as backup rate when going to %lu\n",
+ 			 backup->rate, rate);
+@@ -682,7 +691,8 @@ struct clk *tegra124_clk_register_emc(void __iomem *base, struct device_node *np
+ };
+ 
+ void tegra124_clk_set_emc_callbacks(tegra124_emc_prepare_timing_change_cb *prep_cb,
+-				    tegra124_emc_complete_timing_change_cb *complete_cb)
++				    tegra124_emc_complete_timing_change_cb *complete_cb,
++				    tegra124_emc_check_route_cb *check_cb)
+ {
+ 	struct clk *clk = __clk_lookup("emc");
+ 	struct tegra_clk_emc *tegra;
+@@ -692,6 +702,7 @@ void tegra124_clk_set_emc_callbacks(tegra124_emc_prepare_timing_change_cb *prep_
+ 		hw = __clk_get_hw(clk);
+ 		tegra = container_of(hw, struct tegra_clk_emc, hw);
+ 
++		tegra->check_route = check_cb;
+ 		tegra->prepare_timing_change = prep_cb;
+ 		tegra->complete_timing_change = complete_cb;
+ 		if (!prep_cb)
+diff --git a/drivers/memory/tegra/tegra114-emc.c b/drivers/memory/tegra/tegra114-emc.c
+index 679d44bd41ca9e872d245ab46f3624aeb12585f8..930af72beaf1922ac57e32443069c568059a98de 100644
+--- a/drivers/memory/tegra/tegra114-emc.c
++++ b/drivers/memory/tegra/tegra114-emc.c
+@@ -1241,7 +1241,7 @@ remove_nodes:
+ 
+ static void devm_tegra114_emc_unset_callback(void *data)
+ {
+-	tegra124_clk_set_emc_callbacks(NULL, NULL);
++	tegra124_clk_set_emc_callbacks(NULL, NULL, NULL);
+ }
+ 
+ static int tegra114_emc_probe(struct platform_device *pdev)
+@@ -1285,7 +1285,7 @@ static int tegra114_emc_probe(struct platform_device *pdev)
+ 	platform_set_drvdata(pdev, emc);
+ 
+ 	tegra124_clk_set_emc_callbacks(tegra114_emc_prepare_timing_change,
+-				       tegra114_emc_complete_timing_change);
++				       tegra114_emc_complete_timing_change, NULL);
+ 
+ 	err = devm_add_action_or_reset(dev, devm_tegra114_emc_unset_callback,
+ 				       NULL);
+diff --git a/drivers/memory/tegra/tegra124-emc.c b/drivers/memory/tegra/tegra124-emc.c
+index 2f4cde6dbd8f60b359a1e10839a4001bd9d6aeb9..48ac9e26ee86537616d84c8eee6c9e6e2488dd48 100644
+--- a/drivers/memory/tegra/tegra124-emc.c
++++ b/drivers/memory/tegra/tegra124-emc.c
+@@ -2314,7 +2314,7 @@ clear_config:
+ 
+ static void devm_tegra124_emc_unset_callback(void *data)
+ {
+-	tegra124_clk_set_emc_callbacks(NULL, NULL);
++	tegra124_clk_set_emc_callbacks(NULL, NULL, NULL);
+ }
+ 
+ static int tegra124_emc_probe(struct platform_device *pdev)
+@@ -2359,7 +2359,7 @@ static int tegra124_emc_probe(struct platform_device *pdev)
+ 	INIT_DELAYED_WORK(&emc->refresh.work, tegra124_emc_poll_refresh);
+ 
+ 	tegra124_clk_set_emc_callbacks(tegra124_emc_prepare_timing_change,
+-				       tegra124_emc_complete_timing_change);
++				       tegra124_emc_complete_timing_change, NULL);
+ 
+ 	err = devm_add_action_or_reset(&pdev->dev, devm_tegra124_emc_unset_callback,
+ 				       NULL);
+diff --git a/include/linux/clk/tegra.h b/include/linux/clk/tegra.h
+index cef057a0fa8385acbee452f43df414f7e0b18824..272fb807e928f23ad5c752d1a408304fca087635 100644
+--- a/include/linux/clk/tegra.h
++++ b/include/linux/clk/tegra.h
+@@ -153,6 +153,8 @@ typedef long (tegra20_clk_emc_round_cb)(unsigned long rate,
+ 					unsigned long min_rate,
+ 					unsigned long max_rate,
+ 					void *arg);
++typedef bool (tegra124_emc_check_route_cb)(struct tegra_emc *emc,
++					  unsigned long via, unsigned long target);
+ typedef int (tegra124_emc_prepare_timing_change_cb)(struct tegra_emc *emc,
+ 						    unsigned long rate);
+ typedef int (tegra124_emc_complete_timing_change_cb)(struct tegra_emc *emc,
+@@ -231,7 +233,8 @@ struct tegra124_emc_readback {
+ 
+ #ifdef CONFIG_TEGRA124_CLK_EMC
+ void tegra124_clk_set_emc_callbacks(tegra124_emc_prepare_timing_change_cb *prep_cb,
+-				    tegra124_emc_complete_timing_change_cb *complete_cb);
++				    tegra124_emc_complete_timing_change_cb *complete_cb,
++				    tegra124_emc_check_route_cb *check_cb);
+ int tegra124_clk_emc_backup_rate(struct clk *clk, unsigned long rate,
+ 				 unsigned long *backup);
+ bool tegra124_clk_emc_matches(struct clk *clk, unsigned long rate,
+@@ -239,7 +242,8 @@ bool tegra124_clk_emc_matches(struct clk *clk, unsigned long rate,
+ #else
+ static inline void
+ tegra124_clk_set_emc_callbacks(tegra124_emc_prepare_timing_change_cb *prep_cb,
+-			       tegra124_emc_complete_timing_change_cb *complete_cb)
++			       tegra124_emc_complete_timing_change_cb *complete_cb,
++			       tegra124_emc_check_route_cb *check_cb)
+ {
+ }
+ 

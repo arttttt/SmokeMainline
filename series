@@ -421,3 +421,8 @@ patches/i2c-recovery/0001-i2c-tegra-keep-input-rate.patch
 patches/i2c-recovery/0002-i2c-tegra-hold-reset.patch
 
 patches/clk-notifier/0001-clk-allocate-outside-prepare-lock.patch
+
+patches/core-domain/0001-soc-tegra124-fixed-core.patch
+patches/core-domain/0002-clk-tegra124-emc-route-guard.patch
+patches/core-domain/0003-memory-tegra124-emc-vote.patch
+patches/core-domain/0004-arm-tegra-mocha-core.patch

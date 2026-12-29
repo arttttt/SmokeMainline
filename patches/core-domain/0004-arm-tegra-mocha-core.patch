@@ -1,0 +1,56 @@
+From 2ac19815cca174e67c4d6b1598581934aac80b0f Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Tue, 29 Dec 2026 17:49:52 +0200
+Subject: [PATCH] ARM: tegra: Attach the Mi Pad EMC to CORE at the boot
+ operating point
+
+Describe only the board's nominal operating point. Memory can
+report its requirements without enabling voltage scaling while
+other clients still rely on the boot supply.
+
+Assisted-by: LLM
+---
+ .../boot/dts/nvidia/tegra124-xiaomi-mocha.dts    | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index e34dbe6e79e59bb83bf786302cb931aed4172743..9e7dea0c36545948cd12fd6e6c9803fd1ade1009 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -14,6 +14,15 @@
+ 	compatible = "xiaomi,mocha", "nvidia,tegra124";
+ 	chassis-type = "tablet";
+ 
++	core_opp_table: opp-table-core {
++		compatible = "operating-points-v2";
++
++		opp-1150000 {
++			opp-level = <1150000>;
++			opp-microvolt = <1150000>;
++		};
++	};
++
+ 	timer {
+ 		arm,no-tick-in-suspend;
+ 	};
+@@ -1679,6 +1688,11 @@
+ 		nvidia,sys-clock-req-active-high;
+ 		core-supply = <&vdd_core>;
+ 
++		pd_core: core-domain {
++			#power-domain-cells = <0>;
++			operating-points-v2 = <&core_opp_table>;
++		};
++
+ 		io-rails {
+ 			compatible = "nvidia,tegra124-pmc-io-rails";
+ 			sys-supply = <&vdd_1v8_vio>;
+@@ -2120,6 +2134,8 @@
+ 	};
+ 
+ 	external-memory-controller@7001b000 {
++		power-domains = <&pd_core>;
++
+ 		emc-timings-0 {
+ 			/* Hynix H9CKNNNBKTMTDR DDR3 924MHz */
+ 			nvidia,ram-code = <0>;
