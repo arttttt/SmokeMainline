@@ -1,0 +1,93 @@
+From 20f3db19b0ba425862934cad4dc8814bce905bc4 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Tue, 29 Dec 2026 23:13:22 +0200
+Subject: [PATCH] drm/tegra: reserve DC power before publishing a modeset
+
+Return a partition or CORE vote failure to userspace before the
+atomic helper can swap the state. Hold a runtime PM reference until
+the host1x client takes over in the commit tail. Do not pin the client
+itself across disables, as PLL_D must be programmed with the DC clock
+off. Unwind earlier reservations on any pre-swap error.
+
+Assisted-by: LLM
+---
+ drivers/gpu/drm/tegra/dc.c  |  3 +++
+ drivers/gpu/drm/tegra/drm.c | 44 ++++++++++++++++++++++++++++++++++++-
+ 2 files changed, 46 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/tegra/dc.c b/drivers/gpu/drm/tegra/dc.c
+index c02a03e5fa2144127d5282a091fe4d4e001a3a0d..7b9e5d760ae1b41be75456b7f35a93009edbb806 100644
+--- a/drivers/gpu/drm/tegra/dc.c
++++ b/drivers/gpu/drm/tegra/dc.c
+@@ -2282,8 +2282,11 @@ static void tegra_crtc_atomic_enable(struct drm_crtc *crtc,
+ 	/* apply PLL changes */
+ 	tegra_dc_set_clock_rate(dc, crtc_state);
+ 
+ 	err = host1x_client_resume(&dc->client);
++	/* Drop the temporary partition reference taken before the swap. */
++	if (dc->has_genpd_powergate)
++		pm_runtime_put_sync(dc->dev);
+ 	if (err < 0) {
+ 		dev_err(dc->dev, "failed to resume: %d\n", err);
+ 		return;
+ 	}
+diff --git a/drivers/gpu/drm/tegra/drm.c b/drivers/gpu/drm/tegra/drm.c
+index fd40507d6ff3a8e4b23c85c3a7fd23e9fe827f46..3a034da721c13c0bd0b89b2f085c411848b3598e 100644
+--- a/drivers/gpu/drm/tegra/drm.c
++++ b/drivers/gpu/drm/tegra/drm.c
+@@ -54,12 +54,54 @@ static int tegra_atomic_check(struct drm_device *drm,
+ 
+ 	return tegra_display_hub_atomic_check(drm, state);
+ }
+ 
++/*
++ * Request the power partition before publishing an active CRTC. The host1x
++ * client also enables the head clock, which has to wait until the old head
++ * has stopped and the PLL has been programmed in atomic_enable.
++ */
++static int tegra_atomic_commit(struct drm_device *drm,
++			       struct drm_atomic_commit *state, bool nonblock)
++{
++	struct drm_crtc_state *new;
++	struct drm_crtc *crtc;
++	u32 acquired = 0;
++	int i, err;
++
++	if (state->async_update)
++		return drm_atomic_helper_commit(drm, state, nonblock);
++
++	for_each_new_crtc_in_state(state, crtc, new, i) {
++		struct tegra_dc *dc = to_tegra_dc(crtc);
++
++		if (!dc->has_genpd_powergate || !new->active || !new->enable ||
++		    !drm_atomic_crtc_needs_modeset(new))
++			continue;
++
++		err = pm_runtime_resume_and_get(dc->dev);
++		if (err < 0)
++			goto put;
++
++		acquired |= drm_crtc_mask(crtc);
++	}
++
++	err = drm_atomic_helper_commit(drm, state, nonblock);
++	if (!err)
++		return 0; /* atomic_enable owns each reference, even if queued */
++
++put:
++	for_each_new_crtc_in_state(state, crtc, new, i)
++		if (acquired & drm_crtc_mask(crtc))
++			pm_runtime_put_sync(to_tegra_dc(crtc)->dev);
++
++	return err;
++}
++
+ static const struct drm_mode_config_funcs tegra_drm_mode_config_funcs = {
+ 	.fb_create = tegra_fb_create,
+ 	.atomic_check = tegra_atomic_check,
+-	.atomic_commit = drm_atomic_helper_commit,
++	.atomic_commit = tegra_atomic_commit,
+ };
+ 
+ static void tegra_atomic_post_commit(struct drm_device *drm,
+ 				     struct drm_atomic_commit *old_state)

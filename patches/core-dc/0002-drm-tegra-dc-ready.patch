@@ -1,0 +1,455 @@
+From f3dd99b72681ce24be4ae926820c82c13c4f83ea Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Tue, 29 Dec 2026 23:14:39 +0200
+Subject: [PATCH] drm/tegra: keep a failed display head out of the commit tail
+
+Track hardware readiness independently of the state published by DRM.
+On a late clock or reset failure complete pending events, keep the IRQ
+masked and skip DSI, plane, cursor and register accesses. Do not drop a
+host1x reference that was never acquired. Require a modeset on retry.
+Check completion of nonblocking tails before reading debug registers.
+
+Assisted-by: LLM
+---
+ drivers/gpu/drm/tegra/dc.c  | 131 ++++++++++++++++++++++++++----------
+ drivers/gpu/drm/tegra/dc.h  |  18 +++++
+ drivers/gpu/drm/tegra/drm.c |  12 +++-
+ drivers/gpu/drm/tegra/dsi.c |  14 ++--
+ 4 files changed, 135 insertions(+), 40 deletions(-)
+
+diff --git a/drivers/gpu/drm/tegra/dc.c b/drivers/gpu/drm/tegra/dc.c
+index 7b9e5d760ae1b41be75456b7f35a93009edbb806..130db0d58ff928f3fd543a88e06b431aa54705de 100644
+--- a/drivers/gpu/drm/tegra/dc.c
++++ b/drivers/gpu/drm/tegra/dc.c
+@@ -814,9 +814,9 @@ static void tegra_plane_atomic_disable(struct drm_plane *plane,
+ 	struct tegra_plane *p = to_tegra_plane(plane);
+ 	u32 value;
+ 
+ 	/* rien ne va plus */
+-	if (!old_state || !old_state->crtc)
++	if (!old_state || !old_state->crtc || !tegra_dc_ready(p->dc))
+ 		return;
+ 
+ 	value = tegra_plane_readl(p, DC_WIN_WIN_OPTIONS);
+ 	value &= ~WIN_ENABLE;
+@@ -834,9 +834,9 @@ static void tegra_plane_atomic_update(struct drm_plane *plane,
+ 	struct tegra_dc_window window;
+ 	unsigned int i;
+ 
+ 	/* rien ne va plus */
+-	if (!new_state->crtc || !new_state->fb)
++	if (!new_state->crtc || !new_state->fb || !tegra_dc_ready(p->dc))
+ 		return;
+ 
+ 	if (!new_state->visible)
+ 		return tegra_plane_atomic_disable(plane, state);
+@@ -1104,9 +1104,10 @@ static void tegra_cursor_atomic_update(struct drm_plane *plane,
+ 				       struct drm_atomic_commit *state)
+ {
+ 	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state, plane);
+ 
+-	__tegra_cursor_atomic_update(plane, new_state);
++	if (tegra_dc_ready(to_tegra_plane(plane)->dc))
++		__tegra_cursor_atomic_update(plane, new_state);
+ }
+ 
+ static void tegra_cursor_atomic_disable(struct drm_plane *plane,
+ 					struct drm_atomic_commit *state)
+@@ -1120,8 +1121,10 @@ static void tegra_cursor_atomic_disable(struct drm_plane *plane,
+ 	if (!old_state || !old_state->crtc)
+ 		return;
+ 
+ 	dc = to_tegra_dc(old_state->crtc);
++	if (!tegra_dc_ready(dc))
++		return;
+ 
+ 	value = tegra_dc_readl(dc, DC_DISP_DISP_WIN_OPTIONS);
+ 	value &= ~CURSOR_ENABLE;
+ 	tegra_dc_writel(dc, value, DC_DISP_DISP_WIN_OPTIONS);
+@@ -1175,9 +1178,9 @@ static void tegra_cursor_atomic_async_update(struct drm_plane *plane,
+ 	plane->state->src_y = new_state->src_y;
+ 	plane->state->crtc_x = new_state->crtc_x;
+ 	plane->state->crtc_y = new_state->crtc_y;
+ 
+-	if (new_state->visible) {
++	if (new_state->visible && tegra_dc_ready(dc)) {
+ 		struct tegra_plane *p = to_tegra_plane(plane);
+ 		u32 value;
+ 
+ 		__tegra_cursor_atomic_update(plane, new_state);
+@@ -1747,8 +1750,17 @@ static const struct debugfs_reg32 tegra_dc_regs[] = {
+ 	DEBUGFS_REG32(DC_WINBUF_BD_UFLOW_STATUS),
+ 	DEBUGFS_REG32(DC_WINBUF_CD_UFLOW_STATUS),
+ };
+ 
++/* The modeset lock excludes swaps, but a queued tail can still be running. */
++bool tegra_dc_debug_ready(struct drm_crtc *crtc)
++{
++	struct drm_crtc_commit *commit = crtc->state->commit;
++
++	return crtc->state->active && (!commit || completion_done(&commit->hw_done)) &&
++	       tegra_dc_ready(to_tegra_dc(crtc));
++}
++
+ static int tegra_dc_show_regs(struct seq_file *s, void *data)
+ {
+ 	struct drm_info_node *node = s->private;
+ 	struct tegra_dc *dc = node->info_ent->data;
+@@ -1756,9 +1768,9 @@ static int tegra_dc_show_regs(struct seq_file *s, void *data)
+ 	int err = 0;
+ 
+ 	drm_modeset_lock(&dc->base.mutex, NULL);
+ 
+-	if (!dc->base.state->active) {
++	if (!tegra_dc_debug_ready(&dc->base)) {
+ 		err = -EBUSY;
+ 		goto unlock;
+ 	}
+ 
+@@ -1782,9 +1794,9 @@ static int tegra_dc_show_crc(struct seq_file *s, void *data)
+ 	u32 value;
+ 
+ 	drm_modeset_lock(&dc->base.mutex, NULL);
+ 
+-	if (!dc->base.state->active) {
++	if (!tegra_dc_debug_ready(&dc->base)) {
+ 		err = -EBUSY;
+ 		goto unlock;
+ 	}
+ 
+@@ -1889,8 +1901,11 @@ static int tegra_dc_enable_vblank(struct drm_crtc *crtc)
+ {
+ 	struct tegra_dc *dc = to_tegra_dc(crtc);
+ 	u32 value;
+ 
++	if (!tegra_dc_ready(dc))
++		return -EIO;
++
+ 	value = tegra_dc_readl(dc, DC_CMD_INT_MASK);
+ 	value |= VBLANK_INT;
+ 	tegra_dc_writel(dc, value, DC_CMD_INT_MASK);
+ 
+@@ -1901,8 +1916,11 @@ static void tegra_dc_disable_vblank(struct drm_crtc *crtc)
+ {
+ 	struct tegra_dc *dc = to_tegra_dc(crtc);
+ 	u32 value;
+ 
++	if (!tegra_dc_ready(dc))
++		return;
++
+ 	value = tegra_dc_readl(dc, DC_CMD_INT_MASK);
+ 	value &= ~VBLANK_INT;
+ 	tegra_dc_writel(dc, value, DC_CMD_INT_MASK);
+ }
+@@ -2152,13 +2170,13 @@ tegra_crtc_update_memory_bandwidth(struct drm_crtc *crtc,
+ 		new_peak_bw = new_tegra_state->total_peak_memory_bandwidth;
+ 		old_peak_bw = old_tegra_state->total_peak_memory_bandwidth;
+ 
+ 		/*
+-		 * Re-enable requests released at CRTC disable even when
+-		 * DPMS preserved the plane state.
++		 * DPMS and failed enables can leave the same plane state
++		 * without a live reservation. Replay it on every modeset.
+ 		 */
+ 		if (new_avg_bw == old_avg_bw && new_peak_bw == old_peak_bw &&
+-		    old_crtc_state->active)
++		    old_crtc_state->active && !drm_atomic_crtc_needs_modeset(crtc->state))
+ 			continue;
+ 
+ 		window.src.h = drm_rect_height(&plane->state->src) >> 16;
+ 		window.dst.h = drm_rect_height(&plane->state->dst);
+@@ -2189,15 +2207,52 @@ tegra_crtc_update_memory_bandwidth(struct drm_crtc *crtc,
+ 			tegra_dc_set_bw(dc, tegra->icc_mem_vfilter, 0, 0);
+ 	}
+ }
+ 
++/* A full disable detaches the planes, so use the old scanout paths. */
++static void tegra_crtc_release_bandwidth(struct tegra_dc *dc,
++					 struct drm_atomic_commit *state)
++{
++	struct drm_crtc_state *old = drm_atomic_get_old_crtc_state(state, &dc->base);
++	struct drm_plane *plane;
++
++	if (dc->soc->has_nvdisplay || !old->active)
++		return;
++
++	drm_atomic_crtc_state_for_each_plane(plane, old) {
++		struct tegra_plane *tegra = to_tegra_plane(plane);
++
++		tegra_dc_set_bw(dc, tegra->icc_mem, 0, 0);
++		tegra_dc_set_bw(dc, tegra->icc_mem_vfilter, 0, 0);
++	}
++}
++
++static void tegra_crtc_finish_event(struct drm_crtc *crtc)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&crtc->dev->event_lock, flags);
++	if (crtc->state->event) {
++		drm_crtc_send_vblank_event(crtc, crtc->state->event);
++		crtc->state->event = NULL;
++	}
++	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
++}
++
+ static void tegra_crtc_atomic_disable(struct drm_crtc *crtc,
+ 				      struct drm_atomic_commit *state)
+ {
+ 	struct tegra_dc *dc = to_tegra_dc(crtc);
+ 	u32 value;
+ 	int err;
+ 
++	if (!tegra_dc_ready(dc)) {
++		if (!crtc->state->active)
++			tegra_crtc_finish_event(crtc);
++		WRITE_ONCE(dc->hw_state, TEGRA_DC_OFF);
++		return;
++	}
++
+ 	if (!tegra_dc_idle(dc)) {
+ 		tegra_dc_stop(dc);
+ 
+ 		/*
+@@ -2232,36 +2287,21 @@ static void tegra_crtc_atomic_disable(struct drm_crtc *crtc,
+ 
+ 	tegra_dc_stats_reset(&dc->stats);
+ 	drm_crtc_vblank_off(crtc);
+ 
+-	spin_lock_irq(&crtc->dev->event_lock);
+-
+-	if (crtc->state->event) {
+-		drm_crtc_send_vblank_event(crtc, crtc->state->event);
+-		crtc->state->event = NULL;
++	/* A replacement modeset still owes the new frame's vblank. */
++	if (!crtc->state->active || !dc->has_genpd_powergate)
++		tegra_crtc_finish_event(crtc);
++	if (dc->has_genpd_powergate) {
++		disable_irq(dc->irq);
++		WRITE_ONCE(dc->hw_state, TEGRA_DC_OFF);
+ 	}
+ 
+-	spin_unlock_irq(&crtc->dev->event_lock);
+-
+ 	err = host1x_client_suspend(&dc->client);
+-	if (err < 0) {
++	if (err < 0)
+ 		dev_err(dc->dev, "failed to suspend: %d\n", err);
+-	} else if (!dc->soc->has_nvdisplay && !crtc->state->active) {
+-		struct drm_crtc_state *old = drm_atomic_get_old_crtc_state(state, crtc);
+-		struct drm_plane *plane;
+-
+-		/*
+-		 * Scanout has stopped. A full disable detaches all planes
+-		 * before this callback, whereas DPMS can keep them attached.
+-		 * Release the paths of the old scanout in both cases.
+-		 */
+-		drm_atomic_crtc_state_for_each_plane(plane, old) {
+-			struct tegra_plane *tegra = to_tegra_plane(plane);
+-
+-			tegra_dc_set_bw(dc, tegra->icc_mem, 0, 0);
+-			tegra_dc_set_bw(dc, tegra->icc_mem_vfilter, 0, 0);
+-		}
+-	}
++	else if (!crtc->state->active)
++		tegra_crtc_release_bandwidth(dc, state);
+ 
+ 	if (dc->has_opp_table) {
+ 		err = dev_pm_genpd_set_performance_state(dc->dev, 0);
+ 		if (err)
+@@ -2286,12 +2326,23 @@ static void tegra_crtc_atomic_enable(struct drm_crtc *crtc,
+ 	/* Drop the temporary partition reference taken before the swap. */
+ 	if (dc->has_genpd_powergate)
+ 		pm_runtime_put_sync(dc->dev);
+ 	if (err < 0) {
++		if (dc->has_genpd_powergate) {
++			WRITE_ONCE(dc->hw_state, TEGRA_DC_FAILED);
++			tegra_crtc_release_bandwidth(dc, state);
++			if (dc->has_opp_table)
++				dev_pm_genpd_set_performance_state(dc->dev, 0);
++		}
+ 		dev_err(dc->dev, "failed to resume: %d\n", err);
+ 		return;
+ 	}
+ 
++	if (dc->has_genpd_powergate) {
++		WRITE_ONCE(dc->hw_state, TEGRA_DC_RUNNING);
++		enable_irq(dc->irq);
++	}
++
+ 	/*
+ 	 * The RPM commit tail enables the CRTC and encoders before
+ 	 * atomic_begin. Reserve scanout bandwidth before starting DC.
+ 	 */
+@@ -2414,8 +2465,13 @@ static void tegra_crtc_atomic_begin(struct drm_crtc *crtc,
+ 				    struct drm_atomic_commit *state)
+ {
+ 	unsigned long flags;
+ 
++	if (!tegra_dc_ready(to_tegra_dc(crtc))) {
++		tegra_crtc_finish_event(crtc);
++		return;
++	}
++
+ 	if (!drm_atomic_crtc_needs_modeset(crtc->state))
+ 		tegra_crtc_update_memory_bandwidth(crtc, state, true);
+ 
+ 	if (crtc->state->event) {
+@@ -2440,8 +2496,11 @@ static void tegra_crtc_atomic_flush(struct drm_crtc *crtc,
+ 	struct tegra_dc_state *dc_state = to_dc_state(crtc_state);
+ 	struct tegra_dc *dc = to_tegra_dc(crtc);
+ 	u32 value;
+ 
++	if (!tegra_dc_ready(dc))
++		return;
++
+ 	value = dc_state->planes << 8 | GENERAL_UPDATE;
+ 	tegra_dc_writel(dc, value, DC_CMD_STATE_CONTROL);
+ 	value = tegra_dc_readl(dc, DC_CMD_STATE_CONTROL);
+ 
+@@ -2644,9 +2703,10 @@ void tegra_crtc_atomic_post_commit(struct drm_crtc *crtc,
+ 	 * Display bandwidth is allowed to go down only once hardware state
+ 	 * is known to be armed, i.e. state was committed and VBLANK event
+ 	 * received.
+ 	 */
+-	tegra_crtc_update_memory_bandwidth(crtc, state, false);
++	if (tegra_dc_ready(to_tegra_dc(crtc)))
++		tegra_crtc_update_memory_bandwidth(crtc, state, false);
+ }
+ 
+ static const struct drm_crtc_helper_funcs tegra_crtc_helper_funcs = {
+ 	.atomic_check = tegra_crtc_atomic_check,
+@@ -2826,9 +2886,10 @@ static int tegra_dc_init(struct host1x_client *client)
+ 		dev_err(dc->dev, "failed to initialize RGB output: %d\n", err);
+ 		goto cleanup;
+ 	}
+ 
+-	err = devm_request_irq(dc->dev, dc->irq, tegra_dc_irq, 0,
++	err = devm_request_irq(dc->dev, dc->irq, tegra_dc_irq,
++			       dc->has_genpd_powergate ? IRQF_NO_AUTOEN : 0,
+ 			       dev_name(dc->dev), dc);
+ 	if (err < 0) {
+ 		dev_err(dc->dev, "failed to request IRQ#%u: %d\n", dc->irq,
+ 			err);
+diff --git a/drivers/gpu/drm/tegra/dc.h b/drivers/gpu/drm/tegra/dc.h
+index 626e2615dd660f335c12410b72f0b5d676f38ad7..162569ac084750880616be2385e57ed0c78041ad 100644
+--- a/drivers/gpu/drm/tegra/dc.h
++++ b/drivers/gpu/drm/tegra/dc.h
+@@ -107,8 +107,16 @@ struct tegra_dc {
+ 
+ 	/* a generic power domain controls the power partition and its reset */
+ 	bool has_genpd_powergate;
+ 
++	/* A swapped, active DRM state does not guarantee a live controller. */
++	enum {
++		TEGRA_DC_OFF,
++		TEGRA_DC_RUNNING,
++		TEGRA_DC_FAILED,
++		TEGRA_DC_OUTPUT_FAILED, /* head running, encoder not prepared */
++	} hw_state;
++
+ 	u64 *cmu_output_lut;
+ 	dma_addr_t cmu_output_lut_phys;
+ };
+ 
+@@ -122,8 +130,18 @@ static inline struct tegra_dc *to_tegra_dc(struct drm_crtc *crtc)
+ {
+ 	return crtc ? container_of(crtc, struct tegra_dc, base) : NULL;
+ }
+ 
++static inline bool tegra_dc_ready(struct tegra_dc *dc)
++{
++	unsigned int state = READ_ONCE(dc->hw_state);
++
++	return !dc->has_genpd_powergate || state == TEGRA_DC_RUNNING ||
++	       state == TEGRA_DC_OUTPUT_FAILED;
++}
++
++bool tegra_dc_debug_ready(struct drm_crtc *crtc);
++
+ static inline void tegra_dc_writel(struct tegra_dc *dc, u32 value,
+ 				   unsigned int offset)
+ {
+ 	trace_dc_writel(dc->dev, offset, value);
+diff --git a/drivers/gpu/drm/tegra/drm.c b/drivers/gpu/drm/tegra/drm.c
+index 3a034da721c13c0bd0b89b2f085c411848b3598e..5d80879cef25e0a3794b04dc263b1db55f5079f3 100644
+--- a/drivers/gpu/drm/tegra/drm.c
++++ b/drivers/gpu/drm/tegra/drm.c
+@@ -45,9 +45,19 @@
+ 
+ static int tegra_atomic_check(struct drm_device *drm,
+ 			      struct drm_atomic_commit *state)
+ {
+-	int err;
++	struct drm_crtc_state *new;
++	struct drm_crtc *crtc;
++	int i, err;
++
++	/* A plane-only update cannot recover a failed head or output. */
++	for_each_new_crtc_in_state(state, crtc, new, i) {
++		unsigned int hw = READ_ONCE(to_tegra_dc(crtc)->hw_state);
++
++		if (new->active && (hw == TEGRA_DC_FAILED || hw == TEGRA_DC_OUTPUT_FAILED))
++			new->mode_changed = true;
++	}
+ 
+ 	err = drm_atomic_helper_check(drm, state);
+ 	if (err < 0)
+ 		return err;
+diff --git a/drivers/gpu/drm/tegra/dsi.c b/drivers/gpu/drm/tegra/dsi.c
+index 74efa44b3e48587cb21ac3252272ba981bfb7055..ae8cb940dd3fcf03c55b589cd8ad74f0ff6be1ba 100644
+--- a/drivers/gpu/drm/tegra/dsi.c
++++ b/drivers/gpu/drm/tegra/dsi.c
+@@ -211,16 +211,17 @@ static const struct debugfs_reg32 tegra_dsi_regs[] = {
+ static int tegra_dsi_show_regs(struct seq_file *s, void *data)
+ {
+ 	struct drm_info_node *node = s->private;
+ 	struct tegra_dsi *dsi = node->info_ent->data;
+-	struct drm_crtc *crtc = dsi->output.encoder.crtc;
++	struct drm_crtc *crtc;
+ 	struct drm_device *drm = node->minor->dev;
+ 	unsigned int i;
+ 	int err = 0;
+ 
+ 	drm_modeset_lock_all(drm);
+ 
+-	if (!crtc || !crtc->state->active) {
++	crtc = dsi->output.encoder.crtc;
++	if (!crtc || !tegra_dc_debug_ready(crtc) || !READ_ONCE(dsi->prepared)) {
+ 		err = -EBUSY;
+ 		goto unlock;
+ 	}
+ 
+@@ -870,9 +871,9 @@ static void tegra_dsi_encoder_disable(struct drm_encoder *encoder)
+ 	/* The hosts have no clocks if they could not be prepared. */
+ 	if (!dsi->prepared)
+ 		return;
+ 
+-	dsi->prepared = false;
++	WRITE_ONCE(dsi->prepared, false);
+ 
+ 	if (output->panel)
+ 		drm_panel_disable(output->panel);
+ 
+@@ -944,15 +945,20 @@ static void tegra_dsi_encoder_enable(struct drm_encoder *encoder)
+ 	struct tegra_dsi *link;
+ 	u32 value;
+ 	int err;
+ 
++	if (!tegra_dc_ready(dc))
++		return;
++
+ 	err = tegra_dsi_prepare(dsi);
+ 	if (err < 0) {
++		if (dc->has_genpd_powergate)
++			WRITE_ONCE(dc->hw_state, TEGRA_DC_OUTPUT_FAILED);
+ 		dev_err(dsi->dev, "failed to prepare: %d\n", err);
+ 		return;
+ 	}
+ 
+-	dsi->prepared = true;
++	WRITE_ONCE(dsi->prepared, true);
+ 
+ 	/* If the bootloader enabled DSI it needs to be disabled
+ 	 * in order for the panel initialization commands to be
+ 	 * properly sent.

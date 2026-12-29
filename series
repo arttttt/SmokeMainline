@@ -470,3 +470,6 @@ patches/core-sor/0001-dt-bindings-pmc-transition.patch
 patches/core-sor/0002-soc-tegra-sor-transition.patch
 patches/core-sor/0003-arm-tegra-mocha-sor-transition.patch
 patches/core-sor/0004-soc-tegra-sor-test.patch
+
+patches/core-dc/0001-drm-tegra-reserve-dc.patch
+patches/core-dc/0002-drm-tegra-dc-ready.patch
