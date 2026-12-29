@@ -1,0 +1,361 @@
+From 617e7f0e05faae3e5332ed3b87278af15f4f4ebf Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Tue, 29 Dec 2026 19:53:17 +0200
+Subject: [PATCH] soc/tegra: Exercise CORE transitions with genpd and a test
+ regulator
+
+Use an isolated regulator with selector readback to exercise two
+active consumers, rounded levels, failed writes and confirmation.
+Keep delayed kobject release off for the embedded test domain.
+
+Assisted-by: LLM
+---
+ drivers/soc/Makefile                 |   1 +
+ drivers/soc/tegra/Kconfig            |  12 ++
+ drivers/soc/tegra/core-supply-test.c | 305 +++++++++++++++++++++++++++
+ 3 files changed, 318 insertions(+)
+ create mode 100644 drivers/soc/tegra/core-supply-test.c
+
+diff --git a/drivers/soc/Makefile b/drivers/soc/Makefile
+index c9e6890..e08d7ac 100644
+--- a/drivers/soc/Makefile
++++ b/drivers/soc/Makefile
+@@ -32,6 +32,7 @@ obj-$(CONFIG_SOC_SAMSUNG)	+= samsung/
+ obj-y				+= sophgo/
+ obj-y				+= sunxi/
+ obj-$(CONFIG_ARCH_TEGRA)	+= tegra/
++obj-$(CONFIG_TEGRA_CORE_SUPPLY_KUNIT_TEST) += tegra/core-supply-test.o
+ obj-y				+= ti/
+ obj-$(CONFIG_ARCH_U8500)	+= ux500/
+ obj-y				+= versatile/
+diff --git a/drivers/soc/tegra/Kconfig b/drivers/soc/tegra/Kconfig
+index b7a1912..8e8aeb2 100644
+--- a/drivers/soc/tegra/Kconfig
++++ b/drivers/soc/tegra/Kconfig
+@@ -207,3 +207,15 @@ config TEGRA_CORE_VOTE_KUNIT_TEST
+ 	  without accessing clocks, regulators or memory controller registers.
+ 	  The tests also check that an incomplete request preserves the
+ 	  previous vote. If unsure, say N.
++
++config TEGRA_CORE_SUPPLY_KUNIT_TEST
++	tristate "Tegra CORE supply tests" if !KUNIT_ALL_TESTS
++	depends on KUNIT && PM && REGULATOR && !DEBUG_KOBJECT_RELEASE
++	select PM_GENERIC_DOMAINS
++	select PM_OPP
++	default KUNIT_ALL_TESTS
++	help
++	  Exercise Tegra CORE requests through a power domain, dynamic
++	  OPPs and a test regulator. Check arbitration, voltage readback
++	  and recovery after a failed transfer. No Tegra hardware is
++	  required. If unsure, say N.
+diff --git a/drivers/soc/tegra/core-supply-test.c b/drivers/soc/tegra/core-supply-test.c
+new file mode 100644
+index 0000000..ca96677
+--- /dev/null
++++ b/drivers/soc/tegra/core-supply-test.c
+@@ -0,0 +1,305 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#include <kunit/device.h>
++#include <kunit/test.h>
++#include <linux/delay.h>
++#include <linux/module.h>
++#include <linux/pm_domain.h>
++#include <linux/pm_runtime.h>
++#include <linux/regulator/driver.h>
++#include <linux/regulator/machine.h>
++
++#include "core-supply.h"
++
++struct core_test {
++	struct generic_pm_domain pd;
++	struct tegra_core_supply supply;
++	struct device *a, *b;
++	unsigned int sel, writes;
++	bool lost_ack, ignore_write, fail_readback, fail_restore;
++};
++
++static int core_get_sel(struct regulator_dev *rdev)
++{
++	struct core_test *ctx = rdev_get_drvdata(rdev);
++
++	if (ctx->fail_readback && ctx->writes) {
++		ctx->fail_readback = false;
++		return -ETIMEDOUT;
++	}
++	return ctx->sel;
++}
++
++static int core_set_sel(struct regulator_dev *rdev, unsigned int sel)
++{
++	struct core_test *ctx = rdev_get_drvdata(rdev);
++
++	ctx->writes++;
++	if (ctx->fail_restore && ctx->writes > 1)
++		return -EIO;
++	if (!ctx->ignore_write)
++		ctx->sel = sel;
++	if (ctx->lost_ack) {
++		ctx->lost_ack = false;
++		return -EREMOTEIO;
++	}
++	return 0;
++}
++
++static const struct regulator_ops core_ops = {
++	.list_voltage = regulator_list_voltage_linear,
++	.set_voltage_time_sel = regulator_set_voltage_time_sel,
++	.get_voltage_sel = core_get_sel,
++	.set_voltage_sel = core_set_sel,
++};
++
++static const struct regulator_desc core_desc = {
++	.name = "tegra-test-core",
++	.type = REGULATOR_VOLTAGE,
++	.owner = THIS_MODULE,
++	.ops = &core_ops,
++	.min_uV = 800000,
++	.uV_step = 10000,
++	.n_voltages = 36,
++};
++
++static int core_set_level(struct generic_pm_domain *pd, unsigned int level)
++{
++	struct core_test *ctx = container_of(pd, struct core_test, pd);
++
++	return tegra_core_set_level(&pd->dev, &ctx->supply, level);
++}
++
++static void core_remove(void *data)
++{
++	struct generic_pm_domain *pd = data;
++
++	dev_pm_opp_remove_all_dynamic(&pd->dev);
++	WARN_ON(pm_genpd_remove(pd));
++}
++
++static void core_detach(void *data)
++{
++	int err;
++
++	/* System sleep may have prepared another client of this domain. */
++	while ((err = pm_genpd_remove_device(data)) == -EAGAIN)
++		msleep(20);
++	WARN_ON(err);
++}
++
++static void core_unregister(void *data)
++{
++	root_device_unregister(data);
++}
++
++static int core_attach(struct kunit *test, struct device *dev)
++{
++	struct core_test *ctx = test->priv;
++	int err;
++
++	if (IS_ERR(dev))
++		return PTR_ERR(dev);
++	err = kunit_add_action_or_reset(test, core_unregister, dev);
++	if (err)
++		return err;
++	err = pm_runtime_set_active(dev);
++	if (err)
++		return err;
++	err = pm_genpd_add_device(&ctx->pd, dev);
++	if (err)
++		return err;
++	return kunit_add_action_or_reset(test, core_detach, dev);
++}
++
++static int core_init(struct kunit *test)
++{
++	struct regulator_consumer_supply map = REGULATOR_SUPPLY("core", NULL);
++	struct regulator_init_data init = {
++		.constraints = {
++			.min_uV = 800000,
++			.max_uV = 1150000,
++			.valid_ops_mask = REGULATOR_CHANGE_VOLTAGE,
++		},
++		.consumer_supplies = &map,
++		.num_consumer_supplies = 1,
++	};
++	struct regulator_config cfg = { .init_data = &init };
++	struct dev_pm_opp_data opps[] = {
++		{ .freq = 1, .level = 900000, .u_volt = 900000 },
++		{ .freq = 2, .level = 950000, .u_volt = 940000 },
++		{ .freq = 3, .level = 1000000, .u_volt = 1000000 },
++		{ .freq = 4, .level = 1125000, .u_volt = 1130000 },
++		{ .freq = 5, .level = 1150000, .u_volt = 1150000 },
++	};
++	struct regulator_dev *rdev;
++	struct core_test *ctx;
++	struct device *dev;
++	int i, err;
++
++	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
++	if (!ctx)
++		return -ENOMEM;
++	test->priv = ctx;
++	ctx->pd.name = "tegra-test-pd";
++	ctx->pd.flags = GENPD_FLAG_ALWAYS_ON;
++	ctx->pd.set_performance_state = core_set_level;
++	err = pm_genpd_init(&ctx->pd, NULL, false);
++	if (err)
++		return err;
++	err = kunit_add_action_or_reset(test, core_remove, &ctx->pd);
++	if (err)
++		return err;
++	for (i = 0; i < ARRAY_SIZE(opps); i++) {
++		err = dev_pm_opp_add_dynamic(&ctx->pd.dev, &opps[i]);
++		if (err)
++			return err;
++	}
++
++	dev = kunit_device_register(test, "tegra-test-reg");
++	if (IS_ERR(dev))
++		return PTR_ERR(dev);
++	cfg.dev = dev;
++	cfg.driver_data = ctx;
++	map.dev_name = dev_name(dev);
++	ctx->sel = 35;
++	rdev = devm_regulator_register(dev, &core_desc, &cfg);
++	if (IS_ERR(rdev))
++		return PTR_ERR(rdev);
++	ctx->supply.reg = devm_regulator_get_optional(dev, "core");
++	if (IS_ERR(ctx->supply.reg))
++		return PTR_ERR(ctx->supply.reg);
++	ctx->supply.nominal_uv = 1150000;
++	ctx->supply.settle_us = 1;
++
++	ctx->a = root_device_register("tegra-core-test-a");
++	err = core_attach(test, ctx->a);
++	if (err)
++		return err;
++	ctx->b = root_device_register("tegra-core-test-b");
++	return core_attach(test, ctx->b);
++}
++
++static void core_votes(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 990000), 0);
++	KUNIT_EXPECT_EQ(test, regulator_get_voltage(ctx->supply.reg), 1000000);
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->b, 1125000), 0);
++	KUNIT_EXPECT_EQ(test, regulator_get_voltage(ctx->supply.reg), 1130000);
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 900000), 0);
++	KUNIT_EXPECT_EQ(test, ctx->writes, 2);
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->b, 0), 0);
++	KUNIT_EXPECT_EQ(test, regulator_get_voltage(ctx->supply.reg), 900000);
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 0), 0);
++	KUNIT_EXPECT_EQ(test, regulator_get_voltage(ctx->supply.reg), 1150000);
++}
++
++static void core_reject(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++
++	KUNIT_EXPECT_LT(test, core_set_level(&ctx->pd, 1150001), 0);
++	KUNIT_EXPECT_EQ(test, core_set_level(&ctx->pd, 950000), -EINVAL);
++	ctx->supply.settle_us = 0;
++	KUNIT_EXPECT_EQ(test, core_set_level(&ctx->pd, 900000), -EINVAL);
++	ctx->supply.reg = NULL;
++	KUNIT_EXPECT_EQ(test, core_set_level(&ctx->pd, 900000), -EINVAL);
++	KUNIT_EXPECT_EQ(test, core_set_level(&ctx->pd, 1150000), 0);
++	KUNIT_EXPECT_EQ(test, ctx->writes, 0);
++}
++
++static void core_retry(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 1150000), 0);
++	KUNIT_ASSERT_EQ(test, ctx->writes, 0);
++	ctx->lost_ack = true;
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 900000),
++			-EREMOTEIO);
++	KUNIT_EXPECT_EQ(test, ctx->pd.performance_state, 1150000);
++	KUNIT_EXPECT_EQ(test, ctx->writes, 2);
++	KUNIT_EXPECT_EQ(test, regulator_get_voltage(ctx->supply.reg), 1150000);
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 900000), 0);
++	KUNIT_EXPECT_EQ(test, regulator_get_voltage(ctx->supply.reg), 900000);
++}
++
++static void core_mismatch(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 900000), 0);
++	ctx->ignore_write = true;
++	KUNIT_EXPECT_EQ(test, dev_pm_genpd_set_performance_state(ctx->b, 1125000),
++			-ERANGE);
++	KUNIT_EXPECT_EQ(test, ctx->pd.performance_state, 900000);
++	KUNIT_EXPECT_TRUE(test, ctx->supply.faulted);
++}
++
++static void core_readback(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++
++	ctx->fail_readback = true;
++	KUNIT_EXPECT_EQ(test, core_set_level(&ctx->pd, 1000000), -ETIMEDOUT);
++	KUNIT_EXPECT_EQ(test, regulator_get_voltage(ctx->supply.reg), 1150000);
++	KUNIT_EXPECT_FALSE(test, ctx->supply.faulted);
++}
++
++static void core_failed_restore(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 1150000), 0);
++	ctx->lost_ack = true;
++	ctx->fail_restore = true;
++	KUNIT_EXPECT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 1000000),
++			-EREMOTEIO);
++	KUNIT_ASSERT_TRUE(test, ctx->supply.faulted);
++	KUNIT_EXPECT_EQ(test, ctx->pd.performance_state, 1150000);
++	KUNIT_EXPECT_EQ(test, regulator_get_voltage(ctx->supply.reg), 1000000);
++	KUNIT_EXPECT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 1000000),
++			-EIO);
++	ctx->fail_restore = false;
++	KUNIT_EXPECT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 1000000),
++			-EAGAIN);
++	KUNIT_ASSERT_FALSE(test, ctx->supply.faulted);
++	KUNIT_EXPECT_EQ(test, regulator_get_voltage(ctx->supply.reg), 1150000);
++	KUNIT_EXPECT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 1000000), 0);
++	KUNIT_EXPECT_EQ(test, regulator_get_voltage(ctx->supply.reg), 1000000);
++}
++
++static void core_failed_raise(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 900000), 0);
++	ctx->lost_ack = true;
++	KUNIT_EXPECT_EQ(test, dev_pm_genpd_set_performance_state(ctx->b, 1000000),
++			-EREMOTEIO);
++	KUNIT_EXPECT_EQ(test, ctx->pd.performance_state, 900000);
++	KUNIT_EXPECT_EQ(test, regulator_get_voltage(ctx->supply.reg), 1150000);
++	KUNIT_EXPECT_EQ(test, dev_pm_genpd_set_performance_state(ctx->b, 1000000), 0);
++	KUNIT_EXPECT_EQ(test, regulator_get_voltage(ctx->supply.reg), 1000000);
++}
++
++static struct kunit_case core_cases[] = {
++	KUNIT_CASE(core_votes),
++	KUNIT_CASE(core_reject),
++	KUNIT_CASE(core_retry),
++	KUNIT_CASE(core_mismatch),
++	KUNIT_CASE(core_readback),
++	KUNIT_CASE(core_failed_restore),
++	KUNIT_CASE(core_failed_raise),
++	{}
++};
++
++static struct kunit_suite core_suite = {
++	.name = "tegra-core-supply",
++	.init = core_init,
++	.test_cases = core_cases,
++};
++kunit_test_suite(core_suite);
++
++MODULE_LICENSE("GPL");
