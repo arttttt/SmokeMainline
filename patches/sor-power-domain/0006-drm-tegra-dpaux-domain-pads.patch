@@ -1,0 +1,99 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] drm/tegra: dpaux: Keep unused pads off when the domain comes on
+
+The DPAUX pads are powered after reset. A board without DisplayPort can turn
+them off, and the driver then suspends the device. DPAUX shares its power
+domain with the other display outputs. The domain resets it each time the
+display is turned on, and the pads would be powered from then on.
+
+Turn them off again when the domain comes on. NVIDIA R24.1 also does this each
+time it enables a display controller.
+
+Assisted-by: LLM
+
+
+--- a/drivers/gpu/drm/tegra/dpaux.c
++++ b/drivers/gpu/drm/tegra/dpaux.c
+@@ -13,6 +13,7 @@
+ #include <linux/pinctrl/pinctrl.h>
+ #include <linux/pinctrl/pinmux.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_domain.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/reset.h>
+@@ -53,6 +54,7 @@
+ 
+ 	struct regulator *vdd;
+ 
++	struct notifier_block genpd_nb;
+ 	bool pads_off;
+ 	bool unused;
+ 
+@@ -486,6 +488,45 @@
+ };
+ #endif
+ 
++/*
++ * The power domain resets the device each time it is turned on, and this
++ * powers up the pads. The display uses the same domain, so it can come on
++ * without this device. Called with the lock of the domain held.
++ */
++static int tegra_dpaux_genpd_notify(struct notifier_block *nb,
++				    unsigned long action, void *data)
++{
++	struct tegra_dpaux *dpaux = container_of(nb, struct tegra_dpaux,
++						 genpd_nb);
++	int err;
++
++	if (action != GENPD_NOTIFY_ON || !READ_ONCE(dpaux->unused))
++		return NOTIFY_OK;
++
++	/*
++	 * Registers are not accessible without host1x. This is the case early
++	 * during system resume, tegra_dpaux_system_resume() does it then.
++	 */
++	if (pm_runtime_status_suspended(dpaux->dev->parent))
++		return NOTIFY_OK;
++
++	err = clk_prepare_enable(dpaux->clk);
++	if (err < 0) {
++		dev_err(dpaux->dev, "failed to enable clock: %d\n", err);
++		return NOTIFY_OK;
++	}
++
++	tegra_dpaux_pad_power_down(dpaux);
++	clk_disable_unprepare(dpaux->clk);
++
++	return NOTIFY_OK;
++}
++
++static void tegra_dpaux_remove_notifier(void *data)
++{
++	dev_pm_genpd_remove_notifier(data);
++}
++
+ static int tegra_dpaux_probe(struct platform_device *pdev)
+ {
+ 	struct tegra_dpaux *dpaux;
+@@ -549,6 +590,20 @@
+ 		dpaux->vdd = NULL;
+ 	}
+ 
++	if (pdev->dev.pm_domain) {
++		dpaux->genpd_nb.notifier_call = tegra_dpaux_genpd_notify;
++
++		err = dev_pm_genpd_add_notifier(&pdev->dev, &dpaux->genpd_nb);
++		if (err < 0)
++			return err;
++
++		err = devm_add_action_or_reset(&pdev->dev,
++					       tegra_dpaux_remove_notifier,
++					       &pdev->dev);
++		if (err < 0)
++			return err;
++	}
++
+ 	platform_set_drvdata(pdev, dpaux);
+ 	pm_runtime_enable(&pdev->dev);
+ 	pm_runtime_get_sync(&pdev->dev);

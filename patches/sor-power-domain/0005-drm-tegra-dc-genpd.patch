@@ -1,0 +1,197 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] drm/tegra: dc: Support a generic power domain for the partition
+
+On Tegra124 the partition of the display outputs (SOR) must be on whenever
+the partition of a display controller (DIS, DISB) is on. The driver controls
+DIS and DISB by the legacy PMC functions, which know nothing about that, so
+SOR can never be turned off.
+
+If the device tree describes the partition as a power domain of the PMC, let
+the domain control it. The parent of the domain is then turned on first and
+turned off last. The domain also flushes the memory client before the reset,
+as the TRM requires (5.6.6.7, 5.6.6.8). The legacy functions do not do that.
+
+Such a domain shares the reset with the driver, so request it released and own
+it only for a moment. The driver needs it in two places. In probe it stops a
+display that the bootloader has left running, as before, and then cycles the
+domain to leave no trace of that state. On resume it gives the controller a
+known state even if the domain has stayed on, which happens if system suspend
+is aborted.
+
+The core power domain of Tegra20, Tegra30 and Tegra114 does not control the
+partition. Nothing changes for them.
+
+Assisted-by: LLM
+
+
+--- a/drivers/gpu/drm/tegra/dc.c
++++ b/drivers/gpu/drm/tegra/dc.c
+@@ -2894,6 +2894,10 @@
+ 	struct device *dev = client->dev;
+ 	int err;
+ 
++	/* The power domain flushes the memory client before the reset. */
++	if (dc->has_genpd_powergate)
++		goto disable_clk;
++
+ 	err = reset_control_assert(dc->rst);
+ 	if (err < 0) {
+ 		dev_err(dev, "failed to assert reset: %d\n", err);
+@@ -2903,12 +2907,28 @@
+ 	if (dc->soc->has_powergate)
+ 		tegra_pmc_powergate_power_off(dc->pmc, dc->powergate);
+ 
++disable_clk:
+ 	clk_disable_unprepare(dc->clk);
+ 	pm_runtime_put_sync(dev);
+ 
+ 	return 0;
+ }
+ 
++/* The power domain uses the reset too, so own it only for a moment. */
++static int tegra_dc_reset(struct tegra_dc *dc)
++{
++	int err;
++
++	err = reset_control_acquire(dc->rst);
++	if (err < 0)
++		return err;
++
++	err = reset_control_reset(dc->rst);
++	reset_control_release(dc->rst);
++
++	return err;
++}
++
+ static int tegra_dc_runtime_resume(struct host1x_client *client)
+ {
+ 	struct tegra_dc *dc = host1x_client_to_dc(client);
+@@ -2921,7 +2941,23 @@
+ 		return err;
+ 	}
+ 
+-	if (dc->soc->has_powergate) {
++	if (dc->has_genpd_powergate) {
++		err = clk_prepare_enable(dc->clk);
++		if (err < 0) {
++			dev_err(dev, "failed to enable clock: %d\n", err);
++			goto put_rpm;
++		}
++
++		/*
++		 * The domain can stay on between two uses, for example if
++		 * system suspend is aborted. Start from a known state anyway.
++		 */
++		err = tegra_dc_reset(dc);
++		if (err < 0) {
++			dev_err(dev, "failed to reset: %d\n", err);
++			goto disable_clk;
++		}
++	} else if (dc->soc->has_powergate) {
+ 		err = tegra_pmc_powergate_sequence_power_up(dc->pmc,
+ 							    dc->powergate,
+ 							    dc->clk, dc->rst);
+@@ -3292,6 +3328,24 @@
+ 		dc->has_opp_table = true;
+ 
+ 	return 0;
++}
++
++/* The power domain can also be the core domain, which has no reset. */
++static bool tegra_dc_has_genpd_powergate(struct device *dev)
++{
++	struct device_node *np, *parent;
++	bool ret;
++
++	if (!dev->pm_domain)
++		return false;
++
++	np = of_parse_phandle(dev->of_node, "power-domains", 0);
++	parent = of_get_parent(np);
++	ret = of_node_name_eq(parent, "powergates");
++	of_node_put(parent);
++	of_node_put(np);
++
++	return ret;
+ }
+ 
+ static int tegra_dc_probe(struct platform_device *pdev)
+@@ -3329,7 +3383,14 @@
+ 		return PTR_ERR(dc->clk);
+ 	}
+ 
+-	dc->rst = devm_reset_control_get(&pdev->dev, "dc");
++	dc->has_genpd_powergate = tegra_dc_has_genpd_powergate(&pdev->dev);
++
++	if (dc->has_genpd_powergate)
++		dc->rst = devm_reset_control_get_exclusive_released(&pdev->dev,
++								    "dc");
++	else
++		dc->rst = devm_reset_control_get(&pdev->dev, "dc");
++
+ 	if (IS_ERR(dc->rst)) {
+ 		dev_err(&pdev->dev, "failed to get reset\n");
+ 		return PTR_ERR(dc->rst);
+@@ -3342,7 +3403,18 @@
+ 
+ 	usleep_range(2000, 4000);
+ 
++	err = reset_control_acquire(dc->rst);
++	if (err < 0) {
++		clk_disable_unprepare(dc->clk);
++		return err;
++	}
++
+ 	err = reset_control_assert(dc->rst);
++
++	/* The power domain needs the reset whenever it is switched. */
++	if (dc->has_genpd_powergate)
++		reset_control_release(dc->rst);
++
+ 	if (err < 0) {
+ 		clk_disable_unprepare(dc->clk);
+ 		return err;
+@@ -3352,7 +3424,7 @@
+ 
+ 	clk_disable_unprepare(dc->clk);
+ 
+-	if (dc->soc->has_powergate) {
++	if (dc->soc->has_powergate && !dc->has_genpd_powergate) {
+ 		dc->pmc = devm_tegra_pmc_get(dc->dev);
+ 		if (IS_ERR(dc->pmc))
+ 			return dev_err_probe(dc->dev, PTR_ERR(dc->pmc),
+@@ -3405,6 +3477,22 @@
+ 	platform_set_drvdata(pdev, dc);
+ 	pm_runtime_enable(&pdev->dev);
+ 
++	/*
++	 * The bootloader may have left the display controller running, and it
++	 * is held in reset since then. Cycle the power domain to bring it into
++	 * a known state before the first use.
++	 */
++	if (dc->has_genpd_powergate) {
++		err = pm_runtime_resume_and_get(&pdev->dev);
++		if (err < 0) {
++			dev_err(&pdev->dev, "failed to get runtime PM: %d\n",
++				err);
++			goto disable_pm;
++		}
++
++		pm_runtime_put_sync(&pdev->dev);
++	}
++
+ 	INIT_LIST_HEAD(&dc->client.list);
+ 	dc->client.ops = &dc_client_ops;
+ 	dc->client.dev = &pdev->dev;
+--- a/drivers/gpu/drm/tegra/dc.h
++++ b/drivers/gpu/drm/tegra/dc.h
+@@ -105,6 +105,9 @@
+ 
+ 	bool has_opp_table;
+ 
++	/* a generic power domain controls the power partition and its reset */
++	bool has_genpd_powergate;
++
+ 	u64 *cmu_output_lut;
+ 	dma_addr_t cmu_output_lut_phys;
+ };

@@ -1,0 +1,129 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] gpu: host1x: mipi: Add runtime PM support
+
+The MIPI calibration block is part of the power partition of the display
+outputs, but the driver has no runtime PM. A generic power domain cannot be
+turned off while such a device is attached to it, so the partition would stay
+on even with the display off.
+
+Keep the device active while its pads are enabled and while a calibration is
+running. Nothing has to be saved: the driver writes the settings each time the
+pads are enabled and calibrated. The one field that it keeps for the DSI pads
+of Tegra124, the pull-down reference, is 0 after reset, and so is the value
+that the bootloader leaves on the Mi Pad.
+
+If the device cannot be enabled, do not count the user. The DSI driver ignores
+this error and disables the device later. Remember which users have enabled
+it, so that this does not take away the reference of another one.
+
+Assisted-by: LLM
+
+
+--- a/drivers/gpu/host1x/tegra114-mipi.c
++++ b/drivers/gpu/host1x/tegra114-mipi.c
+@@ -26,6 +26,7 @@
+ #include <linux/iopoll.h>
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
+ #include <linux/slab.h>
+ #include <linux/tegra-mipi-cal.h>
+ 
+@@ -211,9 +212,22 @@
+ 
+ 	mutex_lock(&mipi->lock);
+ 
+-	if (mipi->usage_count++ == 0)
++	if (mipi->usage_count == 0) {
++		err = pm_runtime_resume_and_get(mipi->dev);
++		if (err < 0)
++			goto unlock;
++
+ 		err = tegra114_mipi_power_up(mipi);
++		if (err < 0) {
++			pm_runtime_put(mipi->dev);
++			goto unlock;
++		}
++	}
+ 
++	mipi->usage_count++;
++	mipidev->enabled = true;
++
++unlock:
+ 	mutex_unlock(&mipi->lock);
+ 
+ 	return err;
+@@ -226,9 +240,18 @@
+ 
+ 	mutex_lock(&mipi->lock);
+ 
+-	if (--mipi->usage_count == 0)
++	/* Users call this even if they failed to enable the device. */
++	if (!mipidev->enabled)
++		goto unlock;
++
++	mipidev->enabled = false;
++
++	if (--mipi->usage_count == 0) {
+ 		err = tegra114_mipi_power_down(mipi);
++		pm_runtime_put_sync(mipi->dev);
++	}
+ 
++unlock:
+ 	mutex_unlock(&mipi->lock);
+ 
+ 	return err;
+@@ -247,6 +270,7 @@
+ 					 250000);
+ 	mutex_unlock(&mipi->lock);
+ 	clk_disable(mipi->clk);
++	pm_runtime_put(mipi->dev);
+ 
+ 	return err;
+ }
+@@ -259,9 +283,15 @@
+ 	u32 value;
+ 	int err;
+ 
+-	err = clk_enable(mipi->clk);
++	err = pm_runtime_resume_and_get(mipi->dev);
+ 	if (err < 0)
++		return err;
++
++	err = clk_enable(mipi->clk);
++	if (err < 0) {
++		pm_runtime_put(mipi->dev);
+ 		return err;
++	}
+ 
+ 	mutex_lock(&mipi->lock);
+ 
+@@ -472,6 +502,7 @@
+ {
+ 	const struct of_device_id *match;
+ 	struct tegra_mipi *mipi;
++	int err;
+ 
+ 	match = of_match_node(tegra_mipi_of_match, pdev->dev.of_node);
+ 	if (!match)
+@@ -498,6 +529,10 @@
+ 
+ 	platform_set_drvdata(pdev, mipi);
+ 
++	err = devm_pm_runtime_enable(&pdev->dev);
++	if (err < 0)
++		return err;
++
+ 	return devm_tegra_mipi_add_provider(&pdev->dev, pdev->dev.of_node,
+ 					    &tegra114_mipi_ops);
+ }
+--- a/include/linux/tegra-mipi-cal.h
++++ b/include/linux/tegra-mipi-cal.h
+@@ -7,6 +7,7 @@
+ 	const struct tegra_mipi_ops *ops;
+ 	struct platform_device *pdev;
+ 	unsigned long pads;
++	bool enabled;
+ };
+ 
+ /**

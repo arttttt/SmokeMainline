@@ -1,0 +1,127 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] ARM: tegra: mocha: Add the power domains of the display
+
+Nothing turns off the partition of the display outputs (SOR), it stays on
+even with the display off.
+
+Describe SOR, DIS and DISB. According to the TRM (5.6.6.7 to 5.6.6.9), SOR may
+only be off while both DIS and DISB are, and VENC needs DIS, so nest the
+domains in this way.
+
+The HDMI and HDA drivers request their resets exclusively, which conflicts with
+a domain that lists them. The Mi Pad uses neither, so keep the domains in its
+device tree.
+
+Assisted-by: LLM
+
+
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -60,10 +60,20 @@
+ 	};
+ 
+ 	host1x@50000000 {
++		dc@54200000 {
++			power-domains = <&pd_dis>;
++		};
++
++		dc@54240000 {
++			power-domains = <&pd_disb>;
++		};
++
+ 		/* Not connected. The pads are powered after reset, so turn them off. */
+ 		dpaux@545c0000 {
+ 			status = "okay";
+ 
++			power-domains = <&pd_sor>;
++
+ 			pinctrl-names = "default";
+ 			pinctrl-0 = <&dpaux_off>;
+ 
+@@ -76,6 +86,8 @@
+ 		dsia: dsi@54300000 {
+ 			status = "okay";
+ 
++			power-domains = <&pd_sor>;
++
+ 			avdd-dsi-csi-supply = <&avdd_dsi_csi>;
+ 			nvidia,ganged-mode = <&dsib>;
+ 
+@@ -125,6 +137,8 @@
+ 		dsib: dsi@54400000 {
+ 			status = "okay";
+ 
++			power-domains = <&pd_sor>;
++
+ 			avdd-dsi-csi-supply = <&avdd_dsi_csi>;
+ 
+ 			port {
+@@ -1694,7 +1708,9 @@
+ 		 * off until it gets a consumer. The host part of XUSB needs the
+ 		 * PCIe domain, so PCIe goes last.
+ 		 *
+-		 * TODO: VENC needs DIS as its parent before it gets a consumer.
++		 * The display is different: it may be running at that time, and
++		 * the driver turns it off. SOR holds all display outputs. It has
++		 * to be on whenever DIS or DISB is on, and DIS whenever VENC is.
+ 		 */
+ 		powergates {
+ 			sata {
+@@ -1719,6 +1735,46 @@
+ 					 <&tegra_car TEGRA124_CLK_ISPB>,
+ 					 <&tegra_car 20 /* VI */>,
+ 					 <&tegra_car TEGRA124_CLK_CSI>;
++				power-domains = <&pd_dis>;
++				#power-domain-cells = <0>;
++			};
++
++			pd_dis: dis {
++				clocks = <&tegra_car TEGRA124_CLK_DISP1>;
++				resets = <&mc TEGRA124_MC_RESET_DC>,
++					 <&tegra_car 27 /* DISP1 */>;
++				power-domains = <&pd_sor>;
++				#power-domain-cells = <0>;
++			};
++
++			pd_disb: disb {
++				clocks = <&tegra_car TEGRA124_CLK_DISP2>;
++				resets = <&mc TEGRA124_MC_RESET_DCB>,
++					 <&tegra_car 26 /* DISP2 */>;
++				power-domains = <&pd_sor>;
++				#power-domain-cells = <0>;
++			};
++
++			pd_sor: sor {
++				clocks = <&tegra_car TEGRA124_CLK_MIPI_CAL>,
++					 <&tegra_car TEGRA124_CLK_DPAUX>,
++					 <&tegra_car TEGRA124_CLK_SOR0>,
++					 <&tegra_car TEGRA124_CLK_HDMI>,
++					 <&tegra_car TEGRA124_CLK_HDMI_AUDIO>,
++					 <&tegra_car TEGRA124_CLK_DSIA>,
++					 <&tegra_car TEGRA124_CLK_DSIB>,
++					 <&tegra_car TEGRA124_CLK_DSIALP>,
++					 <&tegra_car TEGRA124_CLK_DSIBLP>,
++					 <&tegra_car TEGRA124_CLK_DP2>,
++					 <&tegra_car TEGRA124_CLK_HDA2HDMI>;
++				resets = <&tegra_car 56 /* MIPI_CAL */>,
++					 <&tegra_car 181 /* DPAUX */>,
++					 <&tegra_car 182 /* SOR0 */>,
++					 <&tegra_car 51 /* HDMI */>,
++					 <&tegra_car 48 /* DSIA */>,
++					 <&tegra_car 82 /* DSIB */>,
++					 <&tegra_car 152 /* DP2 */>,
++					 <&tegra_car 128 /* HDA2HDMI */>;
+ 				#power-domain-cells = <0>;
+ 			};
+ 
+@@ -3589,6 +3645,10 @@
+ 
+ 		vmmc-supply = <&vdd_hv_sdmmc>;
+ 		vqmmc-supply = <&vdd_1v8_vio>;
++	};
++
++	mipi@700e3000 {
++		power-domains = <&pd_sor>;
+ 	};
+ 
+ 	/* CPU DFLL clock */

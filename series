@@ -396,3 +396,17 @@ patches/usb-ahb-flush/0004-usb-chipidea-tegra-ahb-flush.patch
 patches/usb-ahb-flush/0005-arm-dts-tegra124-ahb-flush.patch
 
 patches/mc-flush-error/0001-memory-tegra-flush-error.patch
+
+patches/sor-power-domain/0001-dt-bindings-tegra-pmc-sor-clocks.patch
+
+patches/sor-power-domain/0002-dt-bindings-tegra-dc-power-domain.patch
+
+patches/sor-power-domain/0003-gpu-host1x-mipi-runtime-pm.patch
+
+patches/sor-power-domain/0004-soc-tegra-pmc-boot-on-powergates.patch
+
+patches/sor-power-domain/0005-drm-tegra-dc-genpd.patch
+
+patches/sor-power-domain/0006-drm-tegra-dpaux-domain-pads.patch
+
+patches/sor-power-domain/0007-arm-tegra-mocha-sor-power-domain.patch

@@ -1,0 +1,99 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] soc/tegra: pmc: Do not turn off a running display on Tegra124
+
+The driver turns off each power domain of the device tree when it registers
+it, to have the clocks and resets in a known state. The bootloader can leave
+the display running at that time. The display controller still reads the
+framebuffer then, so the flush of its memory client may not complete. That
+error makes the probe of the whole PMC driver fail. The driver would also
+change the rate of the PLL that feeds the panel.
+
+Register the domains of the display as turned on if they are on. Take their
+devices out of reset, as after a regular power up. The domains are turned off
+once their drivers have stopped the hardware and have become idle. Do not wait
+for the sync_state callback: the outputs have to be reset before their first
+use, and only the domain can do that. This relies on the display driver being
+built in: the core turns off domains without devices at the end of the boot.
+
+Assisted-by: LLM
+
+
+--- a/drivers/soc/tegra/pmc.c
++++ b/drivers/soc/tegra/pmc.c
+@@ -427,6 +427,9 @@
+ 	bool has_lp0_banks;
+ 	bool has_single_mmio_aperture;
+ 	bool needs_vdec_in_lp0;
++
++	/* partitions that the bootloader may leave in use, by ID */
++	u32 boot_on_powergates;
+ };
+ 
+ /* Two 32-bit LP0 banks. IRQ callbacks only change the requested policy. */
+@@ -1388,7 +1391,7 @@
+ 	struct device *dev = pmc->dev;
+ 	struct tegra_powergate *pg;
+ 	int id, err = 0;
+-	bool off;
++	bool off, keep;
+ 
+ 	pg = kzalloc_obj(*pg);
+ 	if (!pg)
+@@ -1415,6 +1418,7 @@
+ 	pg->pmc = pmc;
+ 
+ 	off = !tegra_powergate_is_powered(pmc, pg->id);
++	keep = !off && (pmc->soc->boot_on_powergates & BIT(id));
+ 
+ 	err = tegra_powergate_of_get_clks(pg, np);
+ 	if (err < 0) {
+@@ -1433,8 +1437,23 @@
+ 	 * If the power-domain is on, then power down to ensure that when is
+ 	 * it turned on the power-domain, clocks and resets are all in the
+ 	 * expected state.
++	 *
++	 * The bootloader can leave the display running. Its memory client
++	 * cannot be flushed safely and its PLL cannot be changed until the
++	 * driver has stopped it. Leave such a power-domain on, it is turned
++	 * off as soon as its devices are idle.
+ 	 */
+-	if (off) {
++	if (keep) {
++		err = reset_control_deassert(pg->reset);
++		if (err) {
++			dev_err(dev, "failed to deassert resets for %pOFn: %d\n",
++				np, err);
++			goto remove_resets;
++		}
++
++		reset_control_release(pg->reset);
++		pg->genpd.flags |= GENPD_FLAG_NO_STAY_ON;
++	} else if (off) {
+ 		err = reset_control_assert(pg->reset);
+ 		if (err) {
+ 			pr_err("failed to assert resets: %d\n", err);
+@@ -1454,11 +1473,12 @@
+ 	 * the domain and skip the genpd registration.
+ 	 */
+ 	if (!IS_ENABLED(CONFIG_PM_GENERIC_DOMAINS)) {
+-		WARN_ON(tegra_powergate_power_up(pg, true));
++		if (!keep)
++			WARN_ON(tegra_powergate_power_up(pg, true));
+ 		goto remove_resets;
+ 	}
+ 
+-	err = pm_genpd_init(&pg->genpd, NULL, true);
++	err = pm_genpd_init(&pg->genpd, NULL, !keep);
+ 	if (err < 0) {
+ 		dev_err(dev, "failed to initialise PM domain %pOFn: %d\n", np,
+ 		       err);
+@@ -4610,6 +4630,9 @@
+ 	.has_usb_sleepwalk = true,
+ 	.has_single_mmio_aperture = true,
+ 	.needs_vdec_in_lp0 = true,
++	.boot_on_powergates = BIT(TEGRA_POWERGATE_DIS) |
++			      BIT(TEGRA_POWERGATE_DISB) |
++			      BIT(TEGRA_POWERGATE_SOR),
+ };
+ 
+ static const char * const tegra210_powergates[] = {

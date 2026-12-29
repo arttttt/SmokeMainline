@@ -1,0 +1,20 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] dt-bindings: display: tegra: Describe the partition of a display controller
+
+A display controller of Tegra124 has its own power partition. The PMC node can
+describe it as a power domain, and the display controller then belongs to it.
+
+Assisted-by: LLM
+
+--- a/Documentation/devicetree/bindings/display/tegra/nvidia,tegra20-dc.yaml
++++ b/Documentation/devicetree/bindings/display/tegra/nvidia,tegra20-dc.yaml
+@@ -63,7 +63,8 @@
+ 
+   power-domains:
+     items:
+-      - description: phandle to the core power domain
++      - description: phandle to the core power domain, or to the power
++          domain of the DIS or DISB partition if the PMC node describes it
+ 
+   memory-region: true
+ 

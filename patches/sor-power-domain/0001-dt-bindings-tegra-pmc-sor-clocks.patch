@@ -1,0 +1,21 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] dt-bindings: tegra: pmc: Allow 11 clocks for a powergate
+
+The SOR partition of Tegra124 holds all display outputs. To power it down, the
+clocks of all of them have to be controlled. According to the TRM (5.6.6.9)
+these are MIPI_CAL, DPAUX, SOR0, HDMI, HDMI_AUDIO, DSIA, DSIB, DSIA_LP,
+DSIB_LP, DP2 and HDA2HDMICODEC.
+
+Assisted-by: LLM
+
+--- a/Documentation/devicetree/bindings/soc/tegra/nvidia,tegra20-pmc.yaml
++++ b/Documentation/devicetree/bindings/soc/tegra/nvidia,tegra20-pmc.yaml
+@@ -276,7 +276,7 @@
+         properties:
+           clocks:
+             minItems: 1
+-            maxItems: 10
++            maxItems: 11
+ 
+           resets:
+             minItems: 1

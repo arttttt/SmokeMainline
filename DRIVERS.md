@@ -35,7 +35,7 @@ them, so they cannot use deep sleep. See [memory variants](#memory-variants).
 
 | Hardware | Status | What to expect |
 | --- | --- | --- |
-| Display and backlight | ✅ Working | The Sharp panel displays 1536 × 2048 at 60 Hz across both halves. Brightness is adjustable. |
+| Display and backlight | ✅ Working | The Sharp panel displays 1536 × 2048 at 60 Hz across both halves. Brightness is adjustable. The display controllers and the panel outputs of the SoC lose power while the screen is off. |
 | 3D graphics · GK20A | ✅ Working | Nouveau and [SmokeMesa](https://github.com/arttttt/SmokeMesa) accelerate GNOME on Wayland and OpenGL ES apps. The GPU supply turns off after one second without work and stays off in every sleep mode. Sleep is canceled if the GPU is still busy after three seconds. |
 | Touch · Atmel mXT1664T | ✅ Working | Gestures work on the `no_dummy` variant (firmware `1.0.AA`, user ID `0x00`). The controller sleeps while the screen is off. |
 | Video compositor · VIC | ⚪ Unverified | The driver loads. Hardware frame processing remains untested. |
