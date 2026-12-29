@@ -1,0 +1,144 @@
+From 493880214599947028a1212a8675791c93a09700 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Tue, 29 Dec 2026 21:41:27 +0200
+Subject: [PATCH] soc/tegra: Test CORE handoff and late votes with a fake
+ regulator
+
+Exercise restart, halt and power-off without changing system state.
+Cover a stale selector, a lost acknowledgment, persistent errors
+and pending recovery at shutdown.
+
+Assisted-by: LLM
+---
+ drivers/soc/tegra/core-supply-test.c | 104 ++++++++++++++++++++++++++-
+ 1 file changed, 101 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/soc/tegra/core-supply-test.c b/drivers/soc/tegra/core-supply-test.c
+index be5dce1fb612b7f29ac3a2c265955bdf8d4f591f..0daa638ae4be4f01d379e997943d02f54f31c23f 100644
+--- a/drivers/soc/tegra/core-supply-test.c
++++ b/drivers/soc/tegra/core-supply-test.c
+@@ -263,15 +263,16 @@ static void core_votes(struct kunit *test)
+ 
+ static void core_reject(struct kunit *test)
+ {
++	struct tegra_core_supply fixed = {};
+ 	struct core_test *ctx = test->priv;
+ 
+ 	KUNIT_EXPECT_LT(test, core_set_level(&ctx->pd, 1150001), 0);
+ 	KUNIT_EXPECT_EQ(test, core_set_level(&ctx->pd, 950000), -EINVAL);
+ 	ctx->supply.settle_us = 0;
+ 	KUNIT_EXPECT_EQ(test, core_set_level(&ctx->pd, 900000), -EINVAL);
+-	ctx->supply.reg = NULL;
+-	KUNIT_EXPECT_EQ(test, core_set_level(&ctx->pd, 900000), -EINVAL);
+-	KUNIT_EXPECT_EQ(test, core_set_level(&ctx->pd, 1150000), 0);
++	ctx->supply.settle_us = 1;
++	KUNIT_EXPECT_EQ(test, tegra_core_set_level(&ctx->pd, &fixed, 900000), -EINVAL);
++	KUNIT_EXPECT_EQ(test, tegra_core_set_level(&ctx->pd, &fixed, 1150000), 0);
+ 	KUNIT_EXPECT_EQ(test, ctx->writes, 0);
+ }
+ 
+@@ -620,7 +621,104 @@ static void core_step_bounds(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, ctx->writes, 1);
+ }
+ 
++static void core_notify(struct kunit *test, unsigned long action)
++{
++	struct core_test *ctx = test->priv;
++	struct notifier_block *nb = &ctx->supply.reboot_nb;
++
++	KUNIT_EXPECT_EQ(test, nb->notifier_call(nb, action, NULL), NOTIFY_DONE);
++}
++
++static void core_restart(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++	unsigned int writes;
++
++	ctx->rdev->constraints->max_uV_step = 100000;
++	core_notify(test, 0);
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 900000), 0);
++	KUNIT_ASSERT_EQ(test, ctx->sel, 10);
++	core_notify(test, SYS_RESTART);
++	KUNIT_ASSERT_EQ(test, ctx->sel, 35);
++	KUNIT_EXPECT_LE(test, ctx->largest, 10);
++	writes = ctx->writes;
++
++	/* A consumer may still change or drop its vote in device_shutdown(). */
++	KUNIT_EXPECT_EQ(test, dev_pm_genpd_set_performance_state(ctx->b, 1000000), 0);
++	KUNIT_EXPECT_EQ(test, dev_pm_genpd_set_performance_state(ctx->b, 0), 0);
++	KUNIT_EXPECT_LT(test, core_set_level(&ctx->pd, 1150001), 0);
++	core_notify(test, SYS_RESTART);
++	KUNIT_EXPECT_EQ(test, ctx->writes, writes);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 35);
++}
++
++static void core_halt_cached(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 1150000), 0);
++	ctx->sel = 10;
++	core_notify(test, SYS_HALT);
++	KUNIT_EXPECT_FALSE(test, core_faulted(ctx));
++	KUNIT_EXPECT_EQ(test, ctx->sel, 35);
++}
++
++static void core_power_off_retry(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 900000), 0);
++	ctx->lost_ack = true;
++	core_notify(test, SYS_POWER_OFF);
++	KUNIT_EXPECT_FALSE(test, core_faulted(ctx));
++	KUNIT_EXPECT_EQ(test, ctx->sel, 35);
++	KUNIT_EXPECT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 0), 0);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 35);
++}
++
++static void core_restart_fault(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++	struct tegra_core_supply *supply = &ctx->supply;
++	unsigned int writes;
++
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 900000), 0);
++	scoped_guard(mutex, &supply->lock) {
++		ctx->fail_restore = true;
++		supply->faulted = true;
++		/* Only the handoff should remove this pending retry. */
++		queue_delayed_work(system_freezable_wq, &supply->recovery,
++				   MAX_JIFFY_OFFSET);
++	}
++	writes = ctx->writes;
++	core_notify(test, SYS_RESTART);
++	KUNIT_EXPECT_TRUE(test, core_faulted(ctx));
++	KUNIT_EXPECT_EQ(test, ctx->writes, writes + 2);
++	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&supply->recovery));
++	ctx->fail_restore = false;
++	KUNIT_EXPECT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 900000), -EIO);
++	KUNIT_EXPECT_EQ(test, dev_pm_genpd_set_performance_state(ctx->b, 1150000), -EIO);
++	KUNIT_EXPECT_EQ(test, ctx->writes, writes + 2);
++}
++
++static void core_restart_unreadable(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 1150000), 0);
++	ctx->unreadable = true;
++	core_notify(test, SYS_RESTART);
++	KUNIT_EXPECT_TRUE(test, core_faulted(ctx));
++	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&ctx->supply.recovery));
++	KUNIT_EXPECT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 0), -EIO);
++}
++
+ static struct kunit_case core_cases[] = {
++	KUNIT_CASE(core_restart),
++	KUNIT_CASE(core_halt_cached),
++	KUNIT_CASE(core_power_off_retry),
++	KUNIT_CASE(core_restart_fault),
++	KUNIT_CASE(core_restart_unreadable),
+ 	KUNIT_CASE(core_short_step),
+ 	KUNIT_CASE(core_step_retry),
+ 	KUNIT_CASE(core_step_floor),

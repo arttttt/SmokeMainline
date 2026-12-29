@@ -1,0 +1,126 @@
+From 007f76847cc50da43674e17a6e7bff2a926e851d Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Tue, 29 Dec 2026 21:39:24 +0200
+Subject: [PATCH] soc/tegra: Hold CORE at nominal before device shutdown
+
+Restore the nominal request while the PMIC bus can still sleep.
+Serialize handoff with votes and recovery, then drain the worker.
+Retry once after an uncertain transfer. Reject further votes if
+readback fails without stopping other shutdown notifiers.
+
+Register only with a writable supply. The fixed domain has no
+voltage changes to undo.
+
+Assisted-by: LLM
+---
+ drivers/soc/tegra/core-supply.h | 58 +++++++++++++++++++++++++++++++--
+ 1 file changed, 55 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/soc/tegra/core-supply.h b/drivers/soc/tegra/core-supply.h
+index fd56f539c1bbdae14b566e23f4fde906de63412b..e17aba01b1fe4935c784fa1ba17c197ab9092545 100644
+--- a/drivers/soc/tegra/core-supply.h
++++ b/drivers/soc/tegra/core-supply.h
+@@ -7,6 +7,7 @@
+ #include <linux/mutex.h>
+ #include <linux/pm_domain.h>
+ #include <linux/pm_opp.h>
++#include <linux/reboot.h>
+ #include <linux/regulator/consumer.h>
+ 
+ /*
+@@ -20,8 +21,10 @@ struct tegra_core_supply {
+ 	unsigned int settle_us;
+ 	struct mutex lock; /* Serialize the provider with autonomous recovery. */
+ 	struct delayed_work recovery;
++	struct notifier_block reboot_nb;
+ 	unsigned int retry_ms;
+ 	bool faulted;
++	bool handoff;
+ };
+ 
+ static inline int tegra_core_confirm(struct tegra_core_supply *supply,
+@@ -74,7 +77,7 @@ static inline void tegra_core_recover(struct work_struct *work)
+ 
+ 	/* Never acquire the domain lock from the recovery path. */
+ 	guard(mutex)(&supply->lock);
+-	if (!supply->faulted)
++	if (supply->handoff || !supply->faulted)
+ 		return;
+ 
+ 	if (tegra_core_restore(supply))
+@@ -83,6 +86,45 @@ static inline void tegra_core_recover(struct work_struct *work)
+ 		dev_info(supply->dev, "CORE nominal setting restored\n");
+ }
+ 
++/* The bus is still available here, before device_shutdown(). */
++static inline int tegra_core_reboot(struct notifier_block *nb,
++				    unsigned long action, void *data)
++{
++	struct tegra_core_supply *supply;
++	int attempt, err;
++
++	if (action != SYS_RESTART && action != SYS_HALT && action != SYS_POWER_OFF)
++		return NOTIFY_DONE;
++
++	supply = container_of(nb, struct tegra_core_supply, reboot_nb);
++	scoped_guard(mutex, &supply->lock) {
++		if (supply->handoff)
++			return NOTIFY_DONE;
++
++		supply->handoff = true;
++		/* Recovery may just have lost an ACK, bypassing its backoff. */
++		if (supply->faulted)
++			fsleep(supply->settle_us);
++
++		for (attempt = 0; attempt < 2; attempt++) {
++			err = tegra_core_restore(supply);
++			if (!err)
++				break;
++			/* A write with a lost ACK may still need to settle. */
++			fsleep(supply->settle_us);
++		}
++	}
++
++	/* A worker waiting on the same lock will now exit without I/O. */
++	cancel_delayed_work_sync(&supply->recovery);
++	if (err)
++		dev_crit(supply->dev, "Cannot confirm CORE at %u uV before shutdown: %d\n",
++			 supply->nominal_uv, err);
++
++	/* The reboot chain cannot veto shutdown. Keep other notifiers running. */
++	return NOTIFY_DONE;
++}
++
+ /*
+  * Register after the regulator and before admitting any variable votes.
+  * The PMIC bus must resume independently of the domain it supplies.
+@@ -90,10 +132,17 @@ static inline void tegra_core_recover(struct work_struct *work)
+ static inline int tegra_core_init_recovery(struct device *dev,
+ 					   struct tegra_core_supply *supply)
+ {
++	int err;
++
+ 	supply->dev = dev;
+ 	mutex_init(&supply->lock);
+-	return devm_delayed_work_autocancel(dev, &supply->recovery,
+-					    tegra_core_recover);
++	err = devm_delayed_work_autocancel(dev, &supply->recovery,
++					   tegra_core_recover);
++	if (err)
++		return err;
++
++	supply->reboot_nb.notifier_call = tegra_core_reboot;
++	return devm_register_reboot_notifier(dev, &supply->reboot_nb);
+ }
+ 
+ static inline int tegra_core_apply(struct tegra_core_supply *supply,
+@@ -108,6 +157,9 @@ static inline int tegra_core_apply(struct tegra_core_supply *supply,
+ 	guard(mutex)(&supply->lock);
+ 	if (supply->faulted)
+ 		return -EIO;
++	/* The confirmed nominal setting covers every valid late vote. */
++	if (supply->handoff)
++		return 0;
+ 
+ 	err = regulator_set_voltage(supply->reg, min_uv, nominal);
+ 	if (!err)

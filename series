@@ -446,3 +446,6 @@ patches/core-supply/0002-soc-tegra-core-supply-test.patch
 
 patches/emc-ready/0001-clk-tegra124-emc-parent.patch
 patches/emc-ready/0002-memory-tegra124-emc-status.patch
+
+patches/core-handoff/0001-soc-tegra-core-handoff.patch
+patches/core-handoff/0002-soc-tegra-core-handoff-test.patch
