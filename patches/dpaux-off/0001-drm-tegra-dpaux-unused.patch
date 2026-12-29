@@ -16,20 +16,31 @@ the list if probe fails.
 
 --- a/drivers/gpu/drm/tegra/dpaux.c
 +++ b/drivers/gpu/drm/tegra/dpaux.c
-@@ -53,6 +53,9 @@
+@@ -52,6 +52,9 @@
+ 	struct clk *clk;
  
  	struct regulator *vdd;
- 
++
 +	bool pads_off;
 +	bool unused;
-+
+ 
  	struct completion complete;
  	struct work_struct work;
- 	struct list_head list;
-@@ -322,7 +325,26 @@
+@@ -322,7 +325,39 @@
  
  	tegra_dpaux_writel(dpaux, value, DPAUX_HYBRID_SPARE);
  }
++
++/* enable and clear all interrupts */
++static void tegra_dpaux_enable_interrupts(struct tegra_dpaux *dpaux)
++{
++	u32 value;
+ 
++	value = DPAUX_INTR_AUX_DONE | DPAUX_INTR_IRQ_EVENT |
++		DPAUX_INTR_UNPLUG_EVENT | DPAUX_INTR_PLUG_EVENT;
++	tegra_dpaux_writel(dpaux, value, DPAUX_INTR_EN_AUX);
++	tegra_dpaux_writel(dpaux, value, DPAUX_INTR_AUX);
++}
 +
 +/* Take back the reference that probe drops if the pads are off. */
 +static int tegra_dpaux_use(struct tegra_dpaux *dpaux)
@@ -40,11 +51,13 @@ the list if probe fails.
 +
 +	if (!dpaux->unused)
 +		return 0;
- 
++
 +	err = pm_runtime_resume_and_get(dpaux->dev);
 +	if (err < 0)
 +		return err;
 +
++	/* The settings are lost if the SoC was in LP0 meanwhile. */
++	tegra_dpaux_enable_interrupts(dpaux);
 +	dpaux->unused = false;
 +
 +	return 0;
@@ -53,7 +66,7 @@ the list if probe fails.
  static int tegra_dpaux_pad_config(struct tegra_dpaux *dpaux, unsigned function)
  {
  	u32 value;
-@@ -347,6 +369,7 @@
+@@ -347,6 +382,7 @@
  
  	case DPAUX_PADCTL_FUNC_OFF:
  		tegra_dpaux_pad_power_down(dpaux);
@@ -61,7 +74,7 @@ the list if probe fails.
  		return 0;
  
  	default:
-@@ -355,6 +378,7 @@
+@@ -355,6 +391,7 @@
  
  	tegra_dpaux_writel(dpaux, value, DPAUX_HYBRID_PADCTL);
  	tegra_dpaux_pad_power_up(dpaux);
@@ -69,7 +82,7 @@ the list if probe fails.
  
  	return 0;
  }
-@@ -432,7 +456,12 @@
+@@ -432,7 +469,12 @@
  			       unsigned int function, unsigned int group)
  {
  	struct tegra_dpaux *dpaux = pinctrl_dev_get_drvdata(pinctrl);
@@ -82,20 +95,35 @@ the list if probe fails.
  	return tegra_dpaux_pad_config(dpaux, function);
  }
  
-@@ -560,15 +589,23 @@
- 	tegra_dpaux_writel(dpaux, value, DPAUX_INTR_EN_AUX);
- 	tegra_dpaux_writel(dpaux, value, DPAUX_INTR_AUX);
+@@ -447,7 +489,6 @@
+ static int tegra_dpaux_probe(struct platform_device *pdev)
+ {
+ 	struct tegra_dpaux *dpaux;
+-	u32 value;
+ 	int err;
  
+ 	dpaux = devm_kzalloc(&pdev->dev, sizeof(*dpaux), GFP_KERNEL);
+@@ -554,15 +595,7 @@
+ 		goto err_pm_disable;
+ 	}
+ #endif
+-	/* enable and clear all interrupts */
+-	value = DPAUX_INTR_AUX_DONE | DPAUX_INTR_IRQ_EVENT |
+-		DPAUX_INTR_UNPLUG_EVENT | DPAUX_INTR_PLUG_EVENT;
+-	tegra_dpaux_writel(dpaux, value, DPAUX_INTR_EN_AUX);
+-	tegra_dpaux_writel(dpaux, value, DPAUX_INTR_AUX);
+-
 -	mutex_lock(&dpaux_lock);
 -	list_add_tail(&dpaux->list, &dpaux_list);
 -	mutex_unlock(&dpaux_lock);
--
++	tegra_dpaux_enable_interrupts(dpaux);
+ 
  	err = devm_of_dp_aux_populate_ep_devices(&dpaux->aux);
  	if (err < 0) {
- 		dev_err(dpaux->dev, "failed to populate AUX bus: %d\n", err);
+@@ -570,6 +603,18 @@
  		goto err_pm_disable;
-+	}
-+
+ 	}
+ 
 +	/*
 +	 * If the board turns the pads off by a pin control state of this
 +	 * device, nothing needs the clocks until somebody asks for the pads.
@@ -104,13 +132,14 @@ the list if probe fails.
 +	if (dpaux->pads_off) {
 +		dpaux->unused = true;
 +		pm_runtime_put_sync(&pdev->dev);
- 	}
++	}
 +	list_add_tail(&dpaux->list, &dpaux_list);
 +	mutex_unlock(&dpaux_lock);
- 
++
  	return 0;
  
-@@ -584,10 +621,12 @@
+ err_pm_disable:
+@@ -584,10 +629,12 @@
  
  	cancel_work_sync(&dpaux->work);
  
@@ -126,7 +155,7 @@ the list if probe fails.
  	pm_runtime_disable(&pdev->dev);
  
  	mutex_lock(&dpaux_lock);
-@@ -600,7 +639,8 @@
+@@ -600,7 +647,8 @@
  	struct tegra_dpaux *dpaux = dev_get_drvdata(dev);
  	int err = 0;
  
@@ -136,7 +165,7 @@ the list if probe fails.
  		err = reset_control_assert(dpaux->rst);
  		if (err < 0) {
  			dev_err(dev, "failed to assert reset: %d\n", err);
-@@ -652,10 +692,32 @@
+@@ -652,10 +700,32 @@
  disable_clk:
  	clk_disable_unprepare(dpaux->clk);
  	return err;
@@ -169,7 +198,7 @@ the list if probe fails.
  };
  
  static const struct tegra_dpaux_soc tegra124_dpaux_soc = {
-@@ -718,6 +780,10 @@
+@@ -718,6 +788,10 @@
  	unsigned long timeout;
  	int err;
  
