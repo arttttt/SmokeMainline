@@ -1,0 +1,115 @@
+From 12e20e6eff9e2580907a79269464caf0583af20c Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Tue, 29 Dec 2026 18:48:44 +0200
+Subject: [PATCH] pmdomain: core: fail runtime resume if the performance vote
+ fails
+
+Restore the deferred requirement under the domain lock before enabling
+the domain and starting the device. Preserve the cached request for a
+retry. If power-on fails, restore the previous vote and report a failed
+rollback without hiding the original error.
+
+Assisted-by: LLM
+---
+ drivers/pmdomain/core.c   | 41 +++++++++++++++++++++++++++++----------
+ include/linux/pm_domain.h |  1 +
+ 2 files changed, 32 insertions(+), 10 deletions(-)
+
+diff --git a/drivers/pmdomain/core.c b/drivers/pmdomain/core.c
+index 8a389f6656d81fd2ce967f23042c55838f755925..e0eafb513d56f4707da27b17706ea953df85cae7 100644
+--- a/drivers/pmdomain/core.c
++++ b/drivers/pmdomain/core.c
+@@ -534,28 +534,25 @@ static int genpd_drop_performance_state(struct device *dev)
+ 
+ 	return 0;
+ }
+ 
+-static void genpd_restore_performance_state(struct device *dev,
+-					    unsigned int state)
+-{
+-	if (state)
+-		genpd_set_performance_state(dev, state);
+-}
+-
+ static int genpd_dev_pm_set_performance_state(struct device *dev,
+ 					      unsigned int state)
+ {
+ 	struct generic_pm_domain *genpd = dev_to_genpd(dev);
+ 	int ret = 0;
+ 
+ 	genpd_lock(genpd);
+ 	if (pm_runtime_suspended(dev)) {
++		/* Zero explicitly cancels a vote, even after a failed rollback. */
+ 		dev_gpd_data(dev)->rpm_pstate = state;
++		dev_gpd_data(dev)->rpm_pstate_pending = true;
+ 	} else {
+ 		ret = genpd_set_performance_state(dev, state);
+-		if (!ret)
++		if (!ret) {
+ 			dev_gpd_data(dev)->rpm_pstate = 0;
++			dev_gpd_data(dev)->rpm_pstate_pending = false;
++		}
+ 	}
+ 	genpd_unlock(genpd);
+ 
+ 	return ret;
+@@ -1273,8 +1270,31 @@ static int genpd_runtime_suspend(struct device *dev)
+ 
+ 	return 0;
+ }
+ 
++/* Called with the domain lock held, before starting any device clocks. */
++static int genpd_runtime_power_on(struct generic_pm_domain *genpd,
++				  struct device *dev)
++{
++	struct generic_pm_domain_data *data = dev_gpd_data(dev);
++	unsigned int old = data->performance_state;
++	int ret;
++
++	if (!data->rpm_pstate && !data->rpm_pstate_pending)
++		return genpd_power_on(genpd, 0);
++
++	ret = genpd_set_performance_state(dev, data->rpm_pstate);
++	if (ret)
++		return ret;
++
++	ret = genpd_power_on(genpd, 0);
++	if (ret && genpd_set_performance_state(dev, old))
++		dev_err_ratelimited(dev, "failed to restore performance state %u\n",
++				    old);
++
++	return ret;
++}
++
+ /**
+  * genpd_runtime_resume - Resume a device belonging to I/O PM domain.
+  * @dev: Device to resume.
+  *
+@@ -1305,10 +1325,11 @@ static int genpd_runtime_resume(struct device *dev)
+ 	if (irq_safe_dev_in_sleep_domain(dev, genpd))
+ 		goto out;
+ 
+ 	genpd_lock(genpd);
+-	genpd_restore_performance_state(dev, gpd_data->rpm_pstate);
+-	ret = genpd_power_on(genpd, 0);
++	ret = genpd_runtime_power_on(genpd, dev);
++	if (!ret)
++		gpd_data->rpm_pstate_pending = false;
+ 	genpd_unlock(genpd);
+ 
+ 	if (ret)
+ 		return ret;
+diff --git a/include/linux/pm_domain.h b/include/linux/pm_domain.h
+index f925614aebdbc9146c05ac834894ef42a43376b7..3e32435d2a2e867bcecde88688d7d2c2796fc42c 100644
+--- a/include/linux/pm_domain.h
++++ b/include/linux/pm_domain.h
+@@ -294,8 +294,9 @@ struct generic_pm_domain_data {
+ 	unsigned int rpm_pstate;
+ 	unsigned int opp_token;
+ 	bool hw_mode;
+ 	bool rpm_always_on;
++	bool rpm_pstate_pending;
+ 	void *data;
+ };
+ 
+ #ifdef CONFIG_PM_GENERIC_DOMAINS

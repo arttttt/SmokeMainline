@@ -1,30 +1,28 @@
-From 395f6c1a3af53cbe1b1a316aa682f40ebe851442 Mon Sep 17 00:00:00 2001
+From 4aa0e16b2a146dbea3d7229ea29c21152a39812b Mon Sep 17 00:00:00 2001
 From: arttttt <artem-bambalov@yandex.ru>
-Date: Tue, 29 Dec 2026 18:33:29 +0200
+Date: Tue, 29 Dec 2026 18:48:56 +0200
 Subject: [PATCH] pmdomain: core: allow leaf domains to defer an idle probe
  vote
 
-Some drivers enable runtime PM already suspended. No suspend callback
-runs until the first job, so the attach vote can outlive the powered
-domain. Allow a leaf provider to opt in to releasing that vote after
-power-off. Track it under the domain lock independently of later
-deferred votes, including an explicit cancellation. Require successful
-restoration before power-on and roll back on power-on failure.
+If a driver enables runtime PM already suspended, no runtime suspend
+callback drops the probe requirement. Allow a leaf provider to opt in
+to releasing the default vote after power-off. Track it separately
+from deferred requests, including explicit cancellation.
 
 Enable this for Tegra124 VIC, which may remain unused indefinitely.
 
 Assisted-by: LLM
 ---
- drivers/pmdomain/core.c   | 70 ++++++++++++++++++++++++++++++---------
- drivers/soc/tegra/pmc.c   |  3 ++
- include/linux/pm_domain.h |  6 ++++
- 3 files changed, 63 insertions(+), 16 deletions(-)
+ drivers/pmdomain/core.c   | 50 +++++++++++++++++++++++++++++++--------
+ drivers/soc/tegra/pmc.c   |  3 +++
+ include/linux/pm_domain.h |  6 +++++
+ 3 files changed, 49 insertions(+), 10 deletions(-)
 
 diff --git a/drivers/pmdomain/core.c b/drivers/pmdomain/core.c
-index 8a389f6656d81fd2ce967f23042c55838f755925..c7646d776989cd088f00133b33203e7d6a2701f4 100644
+index e0eafb513d56f4707da27b17706ea953df85cae7..39fd4fa3a81d1c3432baacb3660985c76a007baa 100644
 --- a/drivers/pmdomain/core.c
 +++ b/drivers/pmdomain/core.c
-@@ -528,40 +528,46 @@ static int genpd_set_performance_state(struct device *dev, unsigned int state)
+@@ -528,37 +528,48 @@ static int genpd_set_performance_state(struct device *dev, unsigned int state)
  static int genpd_drop_performance_state(struct device *dev)
  {
  	unsigned int prev_state = dev_gpd_data(dev)->performance_state;
@@ -38,13 +36,6 @@ index 8a389f6656d81fd2ce967f23042c55838f755925..c7646d776989cd088f00133b33203e7d
  	return 0;
  }
  
--static void genpd_restore_performance_state(struct device *dev,
--					    unsigned int state)
--{
--	if (state)
--		genpd_set_performance_state(dev, state);
--}
--
 -static int genpd_dev_pm_set_performance_state(struct device *dev,
 -					      unsigned int state)
 +static int genpd_set_device_pstate(struct device *dev, unsigned int state,
@@ -56,18 +47,22 @@ index 8a389f6656d81fd2ce967f23042c55838f755925..c7646d776989cd088f00133b33203e7d
  
  	genpd_lock(genpd);
  	if (pm_runtime_suspended(dev)) {
+-		/* Zero explicitly cancels a vote, even after a failed rollback. */
 -		dev_gpd_data(dev)->rpm_pstate = state;
+-		dev_gpd_data(dev)->rpm_pstate_pending = true;
 +		/* A deferred request, including zero, replaces the default. */
 +		data->rpm_pstate = state;
++		data->rpm_pstate_pending = true;
  	} else {
  		ret = genpd_set_performance_state(dev, state);
--		if (!ret)
+ 		if (!ret) {
 -			dev_gpd_data(dev)->rpm_pstate = 0;
-+		if (!ret) {
+-			dev_gpd_data(dev)->rpm_pstate_pending = false;
++			data->rpm_pstate_pending = false;
 +			data->initial_pstate = initial &&
 +				(genpd->flags & GENPD_FLAG_RPM_DEFAULT_PSTATE);
 +			data->rpm_pstate = data->initial_pstate ? state : 0;
-+		}
+ 		}
  	}
  	genpd_unlock(genpd);
  
@@ -84,7 +79,7 @@ index 8a389f6656d81fd2ce967f23042c55838f755925..c7646d776989cd088f00133b33203e7d
   * dev_pm_genpd_set_performance_state- Set performance state of device's power
   * domain.
   *
-@@ -1018,8 +1024,25 @@ static void genpd_power_off(struct generic_pm_domain *genpd, bool one_dev_on,
+@@ -1015,8 +1026,25 @@ static void genpd_power_off(struct generic_pm_domain *genpd, bool one_dev_on,
  	genpd->status = GENPD_STATE_OFF;
  	genpd_update_accounting(genpd);
  	genpd->states[genpd->state_idx].usage++;
@@ -110,35 +105,21 @@ index 8a389f6656d81fd2ce967f23042c55838f755925..c7646d776989cd088f00133b33203e7d
  		genpd_sd_counter_dec(link->parent);
  		genpd_lock_nested(link->parent, depth + 1);
  		genpd_power_off(link->parent, false, depth + 1);
-@@ -1305,10 +1328,25 @@ static int genpd_runtime_resume(struct device *dev)
- 	if (irq_safe_dev_in_sleep_domain(dev, genpd))
+@@ -1326,10 +1354,12 @@ static int genpd_runtime_resume(struct device *dev)
  		goto out;
  
  	genpd_lock(genpd);
--	genpd_restore_performance_state(dev, gpd_data->rpm_pstate);
--	ret = genpd_power_on(genpd, 0);
-+	if ((genpd->flags & GENPD_FLAG_RPM_DEFAULT_PSTATE) &&
-+	    (gpd_data->initial_pstate || gpd_data->rpm_pstate)) {
-+		unsigned int old = gpd_data->performance_state;
-+
-+		ret = genpd_set_performance_state(dev, gpd_data->rpm_pstate);
-+		if (!ret) {
-+			ret = genpd_power_on(genpd, 0);
-+			if (ret)
-+				genpd_set_performance_state(dev, old);
-+			else
-+				gpd_data->initial_pstate = false;
-+		}
-+	} else {
-+		if (gpd_data->rpm_pstate)
-+			genpd_set_performance_state(dev, gpd_data->rpm_pstate);
-+		ret = genpd_power_on(genpd, 0);
+ 	ret = genpd_runtime_power_on(genpd, dev);
+-	if (!ret)
++	if (!ret) {
+ 		gpd_data->rpm_pstate_pending = false;
++		gpd_data->initial_pstate = false;
 +	}
  	genpd_unlock(genpd);
  
  	if (ret)
  		return ret;
-@@ -3351,9 +3389,9 @@ static int genpd_set_required_opp(struct device *dev, unsigned int index)
+@@ -3372,9 +3402,9 @@ static int genpd_set_required_opp(struct device *dev, unsigned int index)
  	if (pstate < 0 && pstate != -ENODEV && pstate != -EOPNOTSUPP) {
  		ret = pstate;
  		goto err;
@@ -150,7 +131,7 @@ index 8a389f6656d81fd2ce967f23042c55838f755925..c7646d776989cd088f00133b33203e7d
  		dev_gpd_data(dev)->default_pstate = pstate;
  	}
 diff --git a/drivers/soc/tegra/pmc.c b/drivers/soc/tegra/pmc.c
-index 1854bd9901b11806545c9e196ccbc87dd22f6a93..94dc46beb27f6e47cf48b7de2d6f7fb55db0eacc 100644
+index 15168c57b26429021d0fe4b6d5ee74fb80733c04..91e3709cb764878714816f88b9b6c5fcd9b973eb 100644
 --- a/drivers/soc/tegra/pmc.c
 +++ b/drivers/soc/tegra/pmc.c
 @@ -1412,8 +1412,11 @@ static int tegra_powergate_add(struct tegra_pmc *pmc, struct device_node *np)
@@ -166,7 +147,7 @@ index 1854bd9901b11806545c9e196ccbc87dd22f6a93..94dc46beb27f6e47cf48b7de2d6f7fb5
  	pg->pmc = pmc;
  
 diff --git a/include/linux/pm_domain.h b/include/linux/pm_domain.h
-index f925614aebdbc9146c05ac834894ef42a43376b7..d990165ea25ea8f7a1611e6fb94f05627b7ec5d0 100644
+index 3e32435d2a2e867bcecde88688d7d2c2796fc42c..1955dbb88c274d4dd41063ed0660f346acf85631 100644
 --- a/include/linux/pm_domain.h
 +++ b/include/linux/pm_domain.h
 @@ -120,8 +120,12 @@ struct dev_pm_domain_list {
@@ -177,7 +158,7 @@ index f925614aebdbc9146c05ac834894ef42a43376b7..d990165ea25ea8f7a1611e6fb94f0562
 + * GENPD_FLAG_RPM_DEFAULT_PSTATE: Leaf domains may defer the default OPP
 + *				after probe and power-off if
 + *				the driver enabled runtime PM while suspended.
-+ *				Restore it before powering the domain on.
++ *				Restore it before runtime power-on.
   */
  #define GENPD_FLAG_PM_CLK	 (1U << 0)
  #define GENPD_FLAG_IRQ_SAFE	 (1U << 1)
@@ -192,11 +173,11 @@ index f925614aebdbc9146c05ac834894ef42a43376b7..d990165ea25ea8f7a1611e6fb94f0562
  enum gpd_status {
  	GENPD_STATE_ON = 0,	/* PM domain is on */
  	GENPD_STATE_OFF,	/* PM domain is off */
-@@ -294,8 +299,9 @@ struct generic_pm_domain_data {
- 	unsigned int rpm_pstate;
+@@ -295,8 +300,9 @@ struct generic_pm_domain_data {
  	unsigned int opp_token;
  	bool hw_mode;
  	bool rpm_always_on;
+ 	bool rpm_pstate_pending;
 +	bool initial_pstate;
  	void *data;
  };

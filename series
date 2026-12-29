@@ -427,6 +427,8 @@ patches/core-domain/0002-clk-tegra124-emc-route-guard.patch
 patches/core-domain/0003-memory-tegra124-emc-vote.patch
 patches/core-domain/0004-arm-tegra-mocha-core.patch
 
+patches/genpd-resume/0001-pmdomain-check-performance-before-power-on.patch
+
 patches/genpd-idle-vote/0001-pmdomain-defer-idle-default.patch
 
 patches/core-clients/0001-dt-bindings-tegra-required-opps.patch
