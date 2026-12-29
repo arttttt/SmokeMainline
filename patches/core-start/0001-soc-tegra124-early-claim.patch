@@ -1,0 +1,302 @@
+From 414a3f373100ab8da7133a3c95c5ad3e8288e71c Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Wed, 30 Dec 2026 00:48:44 +0200
+Subject: [PATCH] soc: tegra: Reserve nominal CORE before probing direct boot
+ voters
+
+Defer direct clients until the regulator provider has bound and the PMC has confirmed nominal. Let the existing supply worker handle acquisition outside genpd locks and revisit deferred clients after recovery. Keep voltage reductions disabled until provider sync.
+
+Assisted-by: LLM
+---
+ drivers/soc/tegra/pmc.c | 182 ++++++++++++++++++++++++++++++----------
+ 1 file changed, 140 insertions(+), 42 deletions(-)
+
+diff --git a/drivers/soc/tegra/pmc.c b/drivers/soc/tegra/pmc.c
+index 5dcaf397e8b40588f758d57194395891d551b274..ab479d64d7e658a342e3e7d662dbfdbbb2d24c90 100644
+--- a/drivers/soc/tegra/pmc.c
++++ b/drivers/soc/tegra/pmc.c
+@@ -283,16 +283,20 @@ static const struct pmc_clk_init_data tegra_pmc_clks_data[] = {
+ struct tegra_core_client {
+ 	struct list_head list;
+ 	struct device_node *np;
+ 	bool bound;
++	bool pending;
+ };
+ 
+ struct tegra_pmc_core_pd {
+ 	struct tegra_core_supply supply;
+ 	struct delayed_work claim;
+ 	struct notifier_block client_nb;
+ 	struct list_head clients;
+ 	bool emc_bound;
++	bool synced;
++	bool claimed_at_nominal;
++	bool range_checked;
+ 	struct generic_pm_domain genpd;
+ 	struct tegra_pmc *pmc;
+ };
+ 
+@@ -1457,9 +1461,33 @@ static int tegra_powergate_attach(struct generic_pm_domain *pd, struct device *d
+ }
+ 
+ static int tegra_core_attach(struct generic_pm_domain *pd, struct device *dev)
+ {
+-	return smp_load_acquire(&to_core_pd(pd)->pmc->domains_ready) ? 0 : -EPROBE_DEFER;
++	struct tegra_pmc_core_pd *core = to_core_pd(pd);
++	struct tegra_core_client *client;
++
++	if (!smp_load_acquire(&core->pmc->domains_ready))
++		return -EPROBE_DEFER;
++
++	/* Keep the PMIC bus and its prerequisites out of this dependency. */
++	if (!of_property_present(core->pmc->dev->of_node, "core-supply"))
++		return 0;
++
++	list_for_each_entry(client, &core->clients, list) {
++		if (client->np != dev->of_node)
++			continue;
++		guard(mutex)(&core->supply.lock);
++		if (core->supply.reg && !core->supply.faulted) {
++			client->pending = false;
++			return 0;
++		}
++		client->pending = true;
++		if (!core->supply.handoff)
++			mod_delayed_work(system_freezable_wq, &core->claim, 0);
++		return -EPROBE_DEFER;
++	}
++
++	return 0;
+ }
+ 
+ static bool tegra124_powergate_has_opp(struct tegra_pmc *pmc, struct device_node *np)
+ {
+@@ -1755,8 +1783,10 @@ static void tegra124_core_put_client(void *data)
+ {
+ 	of_node_put(data);
+ }
+ 
++static void tegra124_core_sync(struct work_struct *work);
++
+ /*
+  * Even a forced sync_state cannot prove that a missing driver is safe.
+  * The EMC votes dynamically. Other clients declare a CORE OPP, including
+  * devices behind intermediate powergates. Discover them before publishing
+@@ -1811,8 +1841,12 @@ static int tegra124_core_watch(struct tegra_pmc_core_pd *pd, struct device_node
+ 		list_add_tail(&client->list, &pd->clients);
+ 		pd->supply.boot_pending++;
+ 	}
+ 
++	err = devm_delayed_work_autocancel(dev, &pd->claim, tegra124_core_sync);
++	if (err)
++		return err;
++
+ 	pd->client_nb.notifier_call = tegra124_core_notify;
+ 	err = bus_register_notifier(&platform_bus_type, &pd->client_nb);
+ 	if (err)
+ 		return err;
+@@ -6078,65 +6112,134 @@ static const struct of_device_id tegra_pmc_match[] = {
+ 	{ }
+ };
+ 
+ /*
+- * The PMIC needs the PMC IRQ controller. Taking the regulator during
+- * provider probe would create a circular dependency. Sync is an
+- * opportunity to claim nominal. Only a later vote can lower the rail.
++ * A supply can be visible while the regulator provider is still
++ * registering its other rails. Never keep a reference across failed
++ * probe. Resolve the provider of the regulator bank outside genpd locks.
++ */
++static int tegra124_core_acquire(struct tegra_pmc_core_pd *pd,
++				 struct device_node *node)
++{
++	struct device *dev = pd->pmc->dev;
++	struct device_node *bank __free(device_node) = of_get_parent(node);
++	struct platform_device *pdev;
++	unsigned int nominal = UINT_MAX;
++	struct regulator *reg;
++	struct dev_pm_opp *opp;
++	unsigned long uv;
++	int err = -EPROBE_DEFER;
++
++	if (!bank || !bank->parent)
++		return -EINVAL;
++
++	opp = dev_pm_opp_find_level_floor(&pd->genpd.dev, &nominal);
++	if (IS_ERR(opp))
++		return PTR_ERR(opp);
++	uv = dev_pm_opp_get_voltage(opp);
++	dev_pm_opp_put(opp);
++	if (!nominal || nominal > INT_MAX || nominal != uv)
++		return -EINVAL;
++
++	pdev = of_find_device_by_node(bank->parent);
++	if (!pdev)
++		return -EPROBE_DEFER;
++
++	device_lock(&pdev->dev);
++	if (!device_is_bound(&pdev->dev))
++		goto out;
++
++	reg = devm_regulator_get_optional(dev, "core");
++	if (IS_ERR(reg)) {
++		err = PTR_ERR(reg);
++		goto out;
++	}
++
++	err = tegra_core_claim(&pd->supply, reg, nominal);
++	if (err) {
++		if (!pd->supply.reg)
++			devm_regulator_put(reg);
++		else
++			dev_err(dev, "could not confirm CORE boot setting: %d\n", err);
++	} else {
++		pd->claimed_at_nominal = true;
++		dev_info(dev, "CORE regulator claimed at %u uV\n", nominal);
++	}
++out:
++	device_unlock(&pdev->dev);
++	put_device(&pdev->dev);
++	return err;
++}
++
++/*
++ * The PMIC depends on the PMC IRQ controller. Direct clients need
++ * nominal before probe, but only sync_state may admit later reductions.
++ * A successful provider probe can wake the deferred queue before our
++ * worker runs. Retry just the devices we held back, without genpd or
++ * supply locks. device_attach() leaves already bound devices alone.
+  */
+ static void tegra124_core_sync(struct work_struct *work)
+ {
+ 	struct tegra_pmc_core_pd *pd =
+ 		container_of(to_delayed_work(work), struct tegra_pmc_core_pd, claim);
+ 	struct device *dev = pd->pmc->dev;
+ 	struct device_node *node __free(device_node) =
+ 		of_parse_phandle(dev->of_node, "core-supply", 0);
+-	unsigned int nominal = UINT_MAX, first = 0, ram;
+-	struct regulator *reg;
++	struct tegra_core_client *client;
++	unsigned int first = 0, ram;
+ 	struct dev_pm_opp *opp;
+ 	unsigned long uv;
+ 	u32 step, delay;
+ 	int err;
+ 
++	if (!node)
++		return;
+ 	scoped_guard(mutex, &pd->supply.lock) {
+ 		if (pd->supply.handoff)
+ 			return;
+ 	}
+ 
+-	if (!node || of_property_read_u32(node, "regulator-max-step-microvolt", &step) ||
+-	    !step || step > INT_MAX)
+-		return;
+-
+-	opp = dev_pm_opp_find_level_floor(&pd->genpd.dev, &nominal);
+-	if (IS_ERR(opp))
+-		return;
+-	uv = dev_pm_opp_get_voltage(opp);
+-	dev_pm_opp_put(opp);
+-	if (!nominal || nominal > INT_MAX || nominal != uv)
+-		return;
+-
+-	reg = devm_regulator_get_optional(dev, "core");
+-	if (IS_ERR(reg)) {
+-		if (PTR_ERR(reg) == -EPROBE_DEFER)
++	if (!pd->supply.reg) {
++		err = tegra124_core_acquire(pd, node);
++		if (err == -EPROBE_DEFER || err == -EAGAIN)
+ 			goto retry;
+-		dev_warn(dev, "CORE supply unavailable at sync: %pe\n", reg);
+-		return;
++		if (err && !pd->supply.reg) {
++			dev_err(dev, "CORE supply unavailable: %d\n", err);
++			return;
++		}
+ 	}
+ 
+-	err = tegra_core_claim(&pd->supply, reg, nominal);
+-	if (err && !smp_load_acquire(&pd->supply.reg)) {
+-		devm_regulator_put(reg);
+-		if (err == -EAGAIN)
+-			goto retry;
+-		return;
++	list_for_each_entry(client, &pd->clients, list) {
++		struct platform_device *pdev;
++		bool pending;
++
++		scoped_guard(mutex, &pd->supply.lock) {
++			if (pd->supply.handoff)
++				return;
++			if (pd->supply.faulted || pd->supply.sleeping)
++				goto retry;
++			pending = client->pending;
++			client->pending = false;
++		}
++
++		if (!pending)
++			continue;
++		pdev = of_find_device_by_node(client->np);
++		if (!pdev)
++			continue;
++		err = device_attach(&pdev->dev);
++		if (err < 0 && err != -EPROBE_DEFER)
++			dev_warn(&pdev->dev, "CORE attach retry: %d\n", err);
++		put_device(&pdev->dev);
+ 	}
+ 
+-	if (err) {
+-		dev_err(dev, "could not confirm CORE boot setting: %d\n", err);
++	if (!READ_ONCE(pd->synced) || !pd->claimed_at_nominal || pd->range_checked)
++		return;
++	pd->range_checked = true;
++	if (of_property_read_u32(node, "regulator-max-step-microvolt", &step) ||
++	    !step || step > INT_MAX)
+ 		return;
+-	}
+ 
+-	dev_info(dev, "CORE regulator claimed at %u uV\n", nominal);
+ 	ram = (tegra_read_straps() >> 4) & 0xf;
+ 	if (!tegra124_core_bin(&tegra_sku_info, ram))
+ 		return;
+ 
+@@ -6144,17 +6247,17 @@ static void tegra124_core_sync(struct work_struct *work)
+ 	if (IS_ERR(opp))
+ 		return;
+ 	uv = dev_pm_opp_get_voltage(opp);
+ 	dev_pm_opp_put(opp);
+-	if (!first || uv < first || uv >= nominal ||
++	if (!first || uv < first || uv >= pd->supply.nominal_uv ||
+ 	    of_property_read_u32(node, "regulator-settling-time-us", &delay))
+ 		return;
+ 
+ 	err = tegra124_core_range(&pd->supply, uv, step, delay);
+ 	if (err)
+ 		dev_warn(dev, "keeping nominal CORE setting: %d\n", err);
+ 	else
+-		dev_info(dev, "CORE active range %lu-%u uV\n", uv, nominal);
++		dev_info(dev, "CORE active range %lu-%u uV\n", uv, pd->supply.nominal_uv);
+ 	return;
+ 
+ retry:
+ 	scoped_guard(mutex, &pd->supply.lock) {
+@@ -6185,15 +6288,10 @@ static void tegra_pmc_sync_state(struct device *dev)
+ 	of_genpd_sync_state(np);
+ 	of_node_put(np);
+ 
+ 	if (pmc->core_pd) {
+-		struct delayed_work *claim = &pmc->core_pd->claim;
+-
+-		err = devm_delayed_work_autocancel(dev, claim, tegra124_core_sync);
+-		if (err)
+-			dev_err(dev, "cannot schedule CORE regulator sync: %d\n", err);
+-		else
+-			queue_delayed_work(system_freezable_wq, claim, 0);
++		WRITE_ONCE(pmc->core_pd->synced, true);
++		mod_delayed_work(system_freezable_wq, &pmc->core_pd->claim, 0);
+ 		return;
+ 	}
+ 
+ 	/*

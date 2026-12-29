@@ -124,8 +124,23 @@ class CompiledTree(unittest.TestCase):
         for host in ("/mmc@700b0000", "/mmc@700b0400", "/mmc@700b0600"):
             self.assertEqual(dt.cell(host, "power-domains"), root)
             self.assertEqual(dt.cell(host, "required-opps"), nominal)
-        # SDMMC1 starts with a 204 MHz parent request even under an 82 MHz cap.
-        self.assertEqual(dt.cell("/mmc@700b0000", "assigned-clock-rates"), 204000000)
+        # Platform clock defaults precede the required performance state.
+        car = "/clock@60006000"
+        provider = dt.cell(car, "phandle")
+        wlan, emmc = "/mmc@700b0000", "/mmc@700b0600"
+        # clk-conf prefers the 64-bit property over assigned-clock-rates.
+        for node in (car, wlan, emmc):
+            self.assertNotIn("assigned-clock-rates-u64", dt.read("-p", dt.path, node))
+        # CAR sets the divider first. The host then selects PLL_P.
+        for node in (car, wlan):
+            self.assertEqual(dt.values(node, "assigned-clocks"), [provider, 14])
+        self.assertEqual(dt.cell(car, "assigned-clock-rates"), 2400000)
+        self.assertNotIn("assigned-clock-parents", dt.read("-p", dt.path, car))
+        self.assertEqual(dt.values(wlan, "assigned-clock-parents"), [provider, 211])
+        self.assertNotIn("assigned-clock-rates", dt.read("-p", dt.path, wlan))
+        self.assertEqual(dt.values(emmc, "assigned-clocks"), [provider, 15])
+        self.assertEqual(dt.cell(emmc, "assigned-clock-rates"), 51000000)
+        self.assertNotIn("assigned-clock-parents", dt.read("-p", dt.path, emmc))
         self.assertEqual(dt.cell("/mmc@700b0000", "max-frequency"), 82000000)
         self.assertEqual(dt.cell("/mmc@700b0600", "max-frequency"), 200000000)
 

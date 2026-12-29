@@ -498,3 +498,7 @@ patches/core-range/0004-soc-tegra-core-claim-test.patch
 patches/core-window/0001-soc-tegra124-corner.patch
 patches/core-window/0002-soc-tegra124-upper-band.patch
 patches/core-window/0003-soc-tegra124-upper-band-test.patch
+
+patches/core-start/0001-soc-tegra124-early-claim.patch
+patches/core-start/0002-dt-bindings-clock-tegra124-inputs.patch
+patches/core-start/0003-arm-tegra-mocha-sdmmc-clocks.patch
