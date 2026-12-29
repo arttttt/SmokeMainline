@@ -1,4 +1,4 @@
-From e8501c7d6eee88615dfa1fe991565a45fce4164f Mon Sep 17 00:00:00 2001
+From 65e430a09a2965f3e0b3a62a43b20007059b83b6 Mon Sep 17 00:00:00 2001
 From: arttttt <artem-bambalov@yandex.ru>
 Date: Wed, 30 Dec 2026 00:13:07 +0200
 Subject: [PATCH] soc: tegra: Claim the existing Tegra124 CORE setting at
@@ -15,8 +15,8 @@ without trying to reprogram a lost setting on an unqualified rail.
 Assisted-by: LLM
 ---
  drivers/soc/tegra/core-supply.h | 93 +++++++++++++++++++++++++++++----
- drivers/soc/tegra/pmc.c         | 78 +++++++++++++++++++++++++++
- 2 files changed, 160 insertions(+), 11 deletions(-)
+ drivers/soc/tegra/pmc.c         | 86 ++++++++++++++++++++++++++++++
+ 2 files changed, 168 insertions(+), 11 deletions(-)
 
 diff --git a/drivers/soc/tegra/core-supply.h b/drivers/soc/tegra/core-supply.h
 index af1f295dec3f6753e046d0b1cf7069957346f1ca..9e5d71e53272690b25536ddfb8ee6ee9df720f6a 100644
@@ -223,7 +223,7 @@ index af1f295dec3f6753e046d0b1cf7069957346f1ca..9e5d71e53272690b25536ddfb8ee6ee9
  		return -EINVAL;
  
 diff --git a/drivers/soc/tegra/pmc.c b/drivers/soc/tegra/pmc.c
-index a4fd6f0a6c9133b57e4090b55fd72f9c22406737..6074de414873b43c48fb2069082e48594c936202 100644
+index a4fd6f0a6c9133b57e4090b55fd72f9c22406737..67e6771b82c2e6ddb524a5b4fa22fa9b98af03dc 100644
 --- a/drivers/soc/tegra/pmc.c
 +++ b/drivers/soc/tegra/pmc.c
 @@ -287,8 +287,9 @@ struct tegra_core_client {
@@ -281,7 +281,7 @@ index a4fd6f0a6c9133b57e4090b55fd72f9c22406737..6074de414873b43c48fb2069082e4859
  
  remove_genpd:
  	pm_genpd_remove(&pd->genpd);
-@@ -6067,8 +6077,65 @@ static const struct of_device_id tegra_pmc_match[] = {
+@@ -6067,8 +6077,73 @@ static const struct of_device_id tegra_pmc_match[] = {
  	{ .compatible = "nvidia,tegra20-pmc", .data = &tegra20_pmc_soc },
  	{ }
  };
@@ -304,6 +304,11 @@ index a4fd6f0a6c9133b57e4090b55fd72f9c22406737..6074de414873b43c48fb2069082e4859
 +	unsigned long uv;
 +	u32 step;
 +	int err;
++
++	scoped_guard(mutex, &pd->supply.lock) {
++		if (pd->supply.handoff)
++			return;
++	}
 +
 +	if (!node || of_property_read_u32(node, "regulator-max-step-microvolt", &step) ||
 +	    !step || step > INT_MAX)
@@ -340,14 +345,17 @@ index a4fd6f0a6c9133b57e4090b55fd72f9c22406737..6074de414873b43c48fb2069082e4859
 +	return;
 +
 +retry:
-+	queue_delayed_work(system_freezable_wq, &pd->claim, HZ);
++	scoped_guard(mutex, &pd->supply.lock) {
++		if (!pd->supply.handoff)
++			queue_delayed_work(system_freezable_wq, &pd->claim, HZ);
++	}
 +}
 +
  static void tegra_pmc_sync_state(struct device *dev)
  {
  	struct tegra_pmc *pmc = dev_get_drvdata(dev);
  	struct device_node *np, *child;
-@@ -6089,8 +6156,19 @@ static void tegra_pmc_sync_state(struct device *dev)
+@@ -6089,8 +6164,19 @@ static void tegra_pmc_sync_state(struct device *dev)
  
  	of_genpd_sync_state(np);
  	of_node_put(np);

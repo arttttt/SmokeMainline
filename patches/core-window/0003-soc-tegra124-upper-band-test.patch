@@ -1,0 +1,201 @@
+From 3b5e1ce6deb9cc2598313882ef7360bcd967db7b Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Wed, 30 Dec 2026 00:29:58 +0200
+Subject: [PATCH] soc: tegra: Exercise CORE operating range and selector limits
+
+Cover full RAM straps, speedo boundaries, missing settling data, interleaved votes and recovery across an unacknowledged transfer.
+
+Assisted-by: LLM
+---
+ drivers/soc/tegra/core-supply-test.c | 166 ++++++++++++++++++++++++++-
+ 1 file changed, 165 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/soc/tegra/core-supply-test.c b/drivers/soc/tegra/core-supply-test.c
+index 680ec276feb0a9d2f1a0b0733cbc837d7f4182ae..2b610fcb67c634e70bb68fbbb755304952840288 100644
+--- a/drivers/soc/tegra/core-supply-test.c
++++ b/drivers/soc/tegra/core-supply-test.c
+@@ -10,9 +10,9 @@
+ #include <linux/pm_runtime.h>
+ #include <linux/regulator/driver.h>
+ #include <linux/regulator/machine.h>
+ 
+-#include "core-supply.h"
++#include "core-range.h"
+ 
+ struct core_test {
+ 	struct generic_pm_domain pd, child;
+ 	struct tegra_core_supply supply;
+@@ -1355,9 +1355,173 @@ static void core_claim_sleep(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 900000), 0);
+ 	KUNIT_EXPECT_EQ(test, ctx->writes, 0);
+ }
+ 
++static void core_range_bin(struct kunit *test)
++{
++	struct tegra_sku_info sku = {
++		.revision = TEGRA_REVISION_A01, .sku_id = 0x27,
++		.soc_speedo_id = 0, .soc_process_id = 1, .soc_speedo_value = 2212,
++	};
++	unsigned int ram;
++
++	for (ram = 0; ram < 16; ram++)
++		KUNIT_EXPECT_EQ(test, tegra124_core_bin(&sku, ram), ram == 3);
++	sku.soc_speedo_value = 2061;
++	KUNIT_EXPECT_FALSE(test, tegra124_core_bin(&sku, 3));
++	sku.soc_speedo_value = 2100;
++	KUNIT_EXPECT_FALSE(test, tegra124_core_bin(&sku, 3));
++	sku.soc_speedo_value = 2101;
++	KUNIT_EXPECT_TRUE(test, tegra124_core_bin(&sku, 3));
++	sku.soc_process_id = 0;
++	KUNIT_EXPECT_FALSE(test, tegra124_core_bin(&sku, 3));
++	sku.soc_process_id = 1;
++	sku.sku_id = 0;
++	KUNIT_EXPECT_FALSE(test, tegra124_core_bin(&sku, 3));
++	sku.sku_id = 0x27;
++	sku.revision = TEGRA_REVISION_UNKNOWN;
++	KUNIT_EXPECT_FALSE(test, tegra124_core_bin(&sku, 3));
++}
++
++static void core_range_reject(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++	struct tegra_core_supply *s = &ctx->supply;
++	struct regulator *reg = s->reg;
++
++	ctx->rdev->constraints->max_uV_step = 10000;
++	s->reg = NULL;
++	s->settle_us = 0;
++	KUNIT_ASSERT_EQ(test, tegra_core_claim(s, reg, 1150000), 0);
++	ctx->rdev->constraints->max_uV_step = 0;
++	KUNIT_EXPECT_EQ(test, tegra124_core_range(s, 1140000, 10000, 1), -EOPNOTSUPP);
++	ctx->rdev->constraints->max_uV_step = 10000;
++	KUNIT_EXPECT_LT(test, tegra124_core_range(s, 1090000, 60000, 1), 0);
++	KUNIT_EXPECT_LT(test, tegra124_core_range(s, 1130000, 10000, 1), 0);
++	KUNIT_EXPECT_LT(test, tegra124_core_range(s, 1145000, 10000, 1), 0);
++	KUNIT_EXPECT_LT(test, tegra124_core_range(s, 1140000, 10000, 0), 0);
++	KUNIT_EXPECT_LT(test, tegra124_core_range(s, 1140000, 10000, 2), 0);
++	ctx->rdev->constraints->settling_time = 0;
++	ctx->rdev->constraints->settling_time_up = 1;
++	KUNIT_EXPECT_LT(test, tegra124_core_range(s, 1140000, 10000, 1), 0);
++	KUNIT_EXPECT_EQ(test, s->minimum_uv, 1150000);
++	KUNIT_EXPECT_EQ(test, ctx->writes, 0);
++	KUNIT_EXPECT_EQ(test, s->settle_us, 0);
++}
++
++static void core_range_votes(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++	struct tegra_core_supply *s = &ctx->supply;
++	struct regulator *reg = s->reg;
++	bool bound = false;
++
++	ctx->rdev->constraints->max_uV_step = 10000;
++	s->reg = NULL;
++	s->settle_us = 0;
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 1125000), 0);
++	KUNIT_EXPECT_EQ(test, ctx->pd.performance_state, 1125000);
++	KUNIT_ASSERT_EQ(test, tegra_core_claim(s, reg, 1150000), 0);
++	KUNIT_ASSERT_EQ(test, tegra124_core_range(s, 1140000, 10000, 1), 0);
++	s->boot_pending = 1;
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 900000), 0);
++	KUNIT_ASSERT_EQ(test, tegra_core_boot_event(s, &bound, BUS_NOTIFY_BOUND_DRIVER), 0);
++	KUNIT_EXPECT_EQ(test, ctx->writes, 0);
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 1000000), 0);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 34);
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->b, 1150000), 0);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 35);
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->b, 0), 0);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 34);
++	KUNIT_ASSERT_EQ(test, tegra_core_boot_event(s, &bound, BUS_NOTIFY_UNBIND_DRIVER), 0);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 35);
++	KUNIT_EXPECT_EQ(test, ctx->largest, 1);
++	KUNIT_EXPECT_EQ(test, ctx->writes, 4);
++}
++
++static void core_range_late_fault(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++	struct tegra_core_supply *s = &ctx->supply;
++	struct regulator *reg = s->reg;
++
++	ctx->rdev->constraints->max_uV_step = 10000;
++	s->reg = NULL;
++	s->settle_us = 0;
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 1125000), 0);
++	ctx->sel = 34;
++	KUNIT_EXPECT_EQ(test, tegra_core_claim(s, reg, 1150000), -ERANGE);
++	cancel_delayed_work_sync(&s->recovery);
++	KUNIT_EXPECT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 1125000), -EIO);
++	KUNIT_EXPECT_EQ(test, ctx->writes, 0);
++	KUNIT_EXPECT_EQ(test, tegra124_core_range(s, 1140000, 10000, 1), -EBUSY);
++}
++
++static void core_range_lost_selector(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++	struct tegra_core_supply *s = &ctx->supply;
++	struct regulator *reg = s->reg;
++
++	ctx->rdev->constraints->max_uV_step = 10000;
++	s->reg = NULL;
++	s->settle_us = 0;
++	KUNIT_ASSERT_EQ(test, tegra_core_claim(s, reg, 1150000), 0);
++	KUNIT_ASSERT_EQ(test, tegra124_core_range(s, 1140000, 10000, 1), 0);
++	tegra_core_sleep(&s->sleep_nb, PM_SUSPEND_PREPARE, NULL);
++	KUNIT_ASSERT_TRUE(test, s->sleeping);
++	ctx->sel = 30;
++	tegra_core_sleep(&s->sleep_nb, PM_POST_SUSPEND, NULL);
++	cancel_delayed_work_sync(&s->recovery);
++	KUNIT_EXPECT_TRUE(test, s->faulted);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 30);
++	KUNIT_EXPECT_EQ(test, ctx->writes, 0);
++	KUNIT_EXPECT_EQ(test, tegra_core_apply(s, 1140000), -EIO);
++	/* The next selector is allowed but the starting point is not. */
++	ctx->sel = 33;
++	tegra_core_recover(&s->recovery.work);
++	cancel_delayed_work_sync(&s->recovery);
++	KUNIT_EXPECT_TRUE(test, s->faulted);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 33);
++	KUNIT_EXPECT_EQ(test, ctx->writes, 0);
++	ctx->sel = 35;
++	tegra_core_recover(&s->recovery.work);
++	KUNIT_EXPECT_FALSE(test, s->faulted);
++	KUNIT_EXPECT_EQ(test, ctx->writes, 0);
++}
++
++static void core_range_lost_ack(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++	struct tegra_core_supply *s = &ctx->supply;
++	struct regulator *reg = s->reg;
++
++	ctx->rdev->constraints->max_uV_step = 10000;
++	s->reg = NULL;
++	s->settle_us = 0;
++	KUNIT_ASSERT_EQ(test, tegra_core_claim(s, reg, 1150000), 0);
++	KUNIT_ASSERT_EQ(test, tegra124_core_range(s, 1140000, 10000, 1), 0);
++	ctx->lost_ack = true;
++	KUNIT_EXPECT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 900000),
++			-EREMOTEIO);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 35);
++	KUNIT_EXPECT_EQ(test, ctx->pd.performance_state, 0);
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 900000), 0);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 34);
++	tegra_core_reboot(&s->reboot_nb, SYS_RESTART, NULL);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 35);
++	KUNIT_EXPECT_TRUE(test, s->handoff);
++	KUNIT_EXPECT_LT(test, tegra124_core_range(s, 1140000, 10000, 1), 0);
++	KUNIT_EXPECT_EQ(test, ctx->largest, 1);
++}
++
+ static struct kunit_case core_cases[] = {
++	KUNIT_CASE(core_range_bin),
++	KUNIT_CASE(core_range_reject),
++	KUNIT_CASE(core_range_votes),
++	KUNIT_CASE(core_range_lost_ack),
++	KUNIT_CASE(core_range_lost_selector),
++	KUNIT_CASE(core_range_late_fault),
+ 	KUNIT_CASE(core_claim_nominal),
+ 	KUNIT_CASE(core_claim_bad_boot),
+ 	KUNIT_CASE(core_claim_changed),
+ 	KUNIT_CASE(core_claim_unreadable),

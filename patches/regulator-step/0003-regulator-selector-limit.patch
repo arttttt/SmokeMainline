@@ -1,0 +1,76 @@
+From c31864bdde43c3d23bd707cc4acd931ae65013c5 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Wed, 30 Dec 2026 00:32:19 +0200
+Subject: [PATCH] regulator: Expose the effective limit for readback-checked
+ selector steps
+
+A voltage table and an advertised settling time alone do not identify a rail with independent selector readback. Let consumers that require both check the selected regulator implementation before admitting transitions.
+
+Assisted-by: LLM
+---
+ drivers/regulator/core.c           | 21 +++++++++++++++++++++
+ include/linux/regulator/consumer.h |  6 ++++++
+ 2 files changed, 27 insertions(+)
+
+diff --git a/drivers/regulator/core.c b/drivers/regulator/core.c
+index ade628cb5a6c15ec0cd4f3323b57b46dcf9342cd..6705a93f97599ca7efe7ccc40311b09e3df763b5 100644
+--- a/drivers/regulator/core.c
++++ b/drivers/regulator/core.c
+@@ -4066,8 +4066,29 @@ static bool regulator_can_step_selectors(struct regulator_dev *rdev)
+ 	       !rdev->desc->vsel_step && !ops->get_bypass && !ops->set_voltage &&
+ 	       ops->get_voltage_sel && ops->set_voltage_sel && ops->list_voltage;
+ }
+ 
++/**
++ * regulator_get_max_selector_step - query the checked selector path
++ * @regulator: supply whose transitions must be bounded and read back
++ *
++ * Return: maximum step in microvolts, or zero when selector readback
++ * and bounded independent stepping are not available together.
++ */
++unsigned int regulator_get_max_selector_step(struct regulator *regulator)
++{
++	struct regulator_dev *rdev = regulator->rdev;
++	unsigned int step = 0;
++
++	regulator_lock(rdev);
++	if (regulator_can_step_selectors(rdev))
++		step = rdev->constraints->max_uV_step;
++	regulator_unlock(rdev);
++
++	return step;
++}
++EXPORT_SYMBOL_GPL(regulator_get_max_selector_step);
++
+ static int regulator_step_selectors(struct regulator_dev *rdev,
+ 				    int min_uV, int max_uV, bool sync);
+ 
+ static int regulator_set_voltage_unlocked(struct regulator *regulator,
+diff --git a/include/linux/regulator/consumer.h b/include/linux/regulator/consumer.h
+index 56fe2693d9b2284d04ebae50165f9aa7b1b3fee4..4ae3a4c03da0428e89330ae266edaffd2a7768c0 100644
+--- a/include/linux/regulator/consumer.h
++++ b/include/linux/regulator/consumer.h
+@@ -224,8 +224,9 @@ int regulator_count_voltages(struct regulator *regulator);
+ int regulator_list_voltage(struct regulator *regulator, unsigned selector);
+ int regulator_is_supported_voltage(struct regulator *regulator,
+ 				   int min_uV, int max_uV);
+ unsigned int regulator_get_linear_step(struct regulator *regulator);
++unsigned int regulator_get_max_selector_step(struct regulator *regulator);
+ int regulator_set_voltage(struct regulator *regulator, int min_uV, int max_uV);
+ int regulator_set_voltage_time(struct regulator *regulator,
+ 			       int old_uV, int new_uV);
+ int regulator_get_voltage(struct regulator *regulator);
+@@ -503,8 +504,13 @@ static inline int regulator_get_voltage(struct regulator *regulator)
+ {
+ 	return -EINVAL;
+ }
+ 
++static inline unsigned int regulator_get_max_selector_step(struct regulator *regulator)
++{
++	return 0;
++}
++
+ static inline int regulator_sync_voltage(struct regulator *regulator)
+ {
+ 	return -EINVAL;
+ }

@@ -1,0 +1,251 @@
+From ca56444c3a73474a55d98a7288b7a913e8a10d65 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Wed, 30 Dec 2026 00:29:23 +0200
+Subject: [PATCH] soc: tegra: Qualify the upper CORE operating range at
+ regulator sync
+
+Keep the nominal vote until the first subsequent change on a matching Tegra124 bin. Use only a single step with timing supplied by the regulator in both directions. The minimum covers LP, cold operation and thermal sensing even before samples become valid. A fixed operating table or missing timing leaves the original reservation in place.
+
+Assisted-by: LLM
+---
+ drivers/soc/tegra/core-range.h  | 88 +++++++++++++++++++++++++++++++++
+ drivers/soc/tegra/core-supply.h | 19 +++++--
+ drivers/soc/tegra/pmc.c         | 32 +++++++++---
+ 3 files changed, 130 insertions(+), 9 deletions(-)
+ create mode 100644 drivers/soc/tegra/core-range.h
+
+diff --git a/drivers/soc/tegra/core-range.h b/drivers/soc/tegra/core-range.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..8041bb114553c1adbd17909f4deb68549ce41999
+--- /dev/null
++++ b/drivers/soc/tegra/core-range.h
+@@ -0,0 +1,88 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __TEGRA124_CORE_RANGE_H__
++#define __TEGRA124_CORE_RANGE_H__
++
++#include <soc/tegra/fuse.h>
++
++#include "core-supply.h"
++
++/*
++ * The upper T124 speedo-0 bin covers LP at 408 MHz, the cold floor
++ * and both temperature channels without switching to substitute sensors.
++ * It does not cover the fastest SDMMC rates. Those paths vote nominal.
++ */
++static inline bool tegra124_core_bin(const struct tegra_sku_info *sku,
++				     unsigned int ram)
++{
++	/* Compare the complete strap, not the two-bit EMC table index. */
++	return sku->revision == TEGRA_REVISION_A01 && sku->sku_id == 0x27 &&
++	       sku->soc_speedo_id == 0 && sku->soc_process_id == 1 &&
++	       sku->soc_speedo_value >= 2101 && ram == 3;
++}
++
++/*
++ * Recovery may encounter a lost setting, including after suspend. Do not
++ * walk from an unknown selector through intermediate voltages. Both
++ * endpoints are immutable after registration. The caller can hold the
++ * supply mutex and the regulator lock here.
++ */
++static inline int tegra124_core_guard(struct notifier_block *nb,
++				       unsigned long event, void *data)
++{
++	struct tegra_core_supply *s = container_of(nb, struct tegra_core_supply,
++						  range_nb);
++	const struct pre_voltage_change_data *v = data;
++
++	if (!(event & REGULATOR_EVENT_PRE_VOLTAGE_CHANGE))
++		return NOTIFY_DONE;
++	if (!v || (v->old_uV != s->nominal_uv && v->old_uV != s->minimum_uv) ||
++	    v->min_uV != v->max_uV ||
++	    (v->min_uV != s->nominal_uv && v->min_uV != s->minimum_uv))
++		return NOTIFY_BAD;
++
++	return NOTIFY_OK;
++}
++
++/*
++ * Admit only a single board-defined step with an explicit settling time
++ * in both directions. The normal regulator path must account for the
++ * delay itself, including on a nominal recovery. Never lower on attach.
++ */
++static inline int tegra124_core_range(struct tegra_core_supply *supply,
++				      unsigned long floor_uv, u32 step, u32 delay)
++{
++	unsigned int top = supply->nominal_uv;
++	struct regulator *reg = supply->reg;
++	int up, down, err;
++
++	if (top != TEGRA124_CORE_NOMINAL_UV || floor_uv < TEGRA124_CORE_UPPER_UV ||
++	    floor_uv >= top || top - floor_uv > step)
++		return -ERANGE;
++	if (!delay || delay > INT_MAX || !reg)
++		return -EINVAL;
++
++	guard(mutex)(&supply->lock);
++	if (supply->sleeping || supply->handoff || supply->faulted ||
++	    supply->minimum_uv != top)
++		return -EBUSY;
++	if (regulator_get_max_selector_step(reg) != step)
++		return -EOPNOTSUPP;
++
++	up = regulator_set_voltage_time(reg, floor_uv, top);
++	down = regulator_set_voltage_time(reg, top, floor_uv);
++	if (up < 0 || down < 0 || up != delay || down != delay)
++		return -EINVAL;
++
++	supply->minimum_uv = floor_uv;
++	supply->range_nb.notifier_call = tegra124_core_guard;
++	err = devm_regulator_register_notifier(reg, &supply->range_nb);
++	if (err) {
++		supply->minimum_uv = top;
++		return err;
++	}
++
++	supply->settle_us = delay;
++	return 0;
++}
++
++#endif
+diff --git a/drivers/soc/tegra/core-supply.h b/drivers/soc/tegra/core-supply.h
+index 9e5d71e53272690b25536ddfb8ee6ee9df720f6a..1d973b8280bf97a42598c9a6010d94596b938e1f 100644
+--- a/drivers/soc/tegra/core-supply.h
++++ b/drivers/soc/tegra/core-supply.h
+@@ -11,8 +11,12 @@
+ #include <linux/reboot.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/suspend.h>
+ 
++/* Upper Tegra124 CORE band. Only SDMMC needs the top end on this bin. */
++#define TEGRA124_CORE_UPPER_UV	1100000
++#define TEGRA124_CORE_NOMINAL_UV	1150000
++
+ /*
+  * The domain lock serializes votes. Publish the regulator only after the
+  * boot setting is confirmed. A nominal floor needs no voltage transitions.
+  */
+@@ -25,8 +29,9 @@ struct tegra_core_supply {
+ 	struct mutex lock; /* Serialize the provider with autonomous recovery. */
+ 	struct delayed_work recovery;
+ 	struct notifier_block reboot_nb;
+ 	struct notifier_block sleep_nb;
++	struct notifier_block range_nb;
+ 	unsigned int retry_ms;
+ 	unsigned int boot_pending;
+ 	bool faulted;
+ 	bool handoff;
+@@ -337,14 +342,14 @@ static inline int tegra_core_apply(struct tegra_core_supply *supply,
+ {
+ 	unsigned int nominal = supply->nominal_uv;
+ 	int err;
+ 
++	guard(mutex)(&supply->lock);
+ 	if (!min_uv || min_uv > nominal || nominal > INT_MAX ||
+ 	    supply->minimum_uv > nominal ||
+ 	    (!supply->settle_us && supply->minimum_uv != nominal))
+ 		return -EINVAL;
+ 
+-	guard(mutex)(&supply->lock);
+ 	if (supply->faulted)
+ 		return -EIO;
+ 	/* The confirmed nominal setting covers every valid late vote. */
+ 	if (supply->handoff || supply->sleeping || supply->minimum_uv == nominal)
+@@ -408,11 +413,19 @@ static inline int tegra_core_set_level(struct generic_pm_domain *pd,
+ 	dev_pm_opp_put(opp);
+ 	if (!level || uv < level || uv > nominal)
+ 		return -EINVAL;
+ 
+-	/* The PMC probes before the PMIC that uses its IRQ controller. */
+-	if (!smp_load_acquire(&supply->reg))
++	/*
++	 * The PMC probes before the PMIC that uses its IRQ controller.
++	 * While probing, the provider keeps the boot setting even if the
++	 * selected OPP will permit a lower voltage after ownership passes.
++	 */
++	if (!smp_load_acquire(&supply->reg)) {
++		if (nominal == TEGRA124_CORE_NOMINAL_UV &&
++		    uv >= TEGRA124_CORE_UPPER_UV)
++			return 0;
+ 		return uv == nominal ? 0 : -EINVAL;
++	}
+ 	if (nominal != supply->nominal_uv)
+ 		return -EINVAL;
+ 
+ 	return tegra_core_apply(supply, uv);
+diff --git a/drivers/soc/tegra/pmc.c b/drivers/soc/tegra/pmc.c
+index 67e6771b82c2e6ddb524a5b4fa22fa9b98af03dc..5dcaf397e8b40588f758d57194395891d551b274 100644
+--- a/drivers/soc/tegra/pmc.c
++++ b/drivers/soc/tegra/pmc.c
+@@ -56,9 +56,9 @@
+ #include <soc/tegra/common.h>
+ #include <soc/tegra/fuse.h>
+ #include <soc/tegra/pmc.h>
+ 
+-#include "core-supply.h"
++#include "core-range.h"
+ 
+ #include <dt-bindings/interrupt-controller/arm-gic.h>
+ #include <dt-bindings/pinctrl/pinctrl-tegra-io-pad.h>
+ #include <dt-bindings/gpio/tegra-gpio.h>
+@@ -6080,22 +6080,22 @@ static const struct of_device_id tegra_pmc_match[] = {
+ 
+ /*
+  * The PMIC needs the PMC IRQ controller. Taking the regulator during
+  * provider probe would create a circular dependency. Sync is an
+- * opportunity to claim nominal, never permission to lower the rail.
++ * opportunity to claim nominal. Only a later vote can lower the rail.
+  */
+ static void tegra124_core_sync(struct work_struct *work)
+ {
+ 	struct tegra_pmc_core_pd *pd =
+ 		container_of(to_delayed_work(work), struct tegra_pmc_core_pd, claim);
+ 	struct device *dev = pd->pmc->dev;
+ 	struct device_node *node __free(device_node) =
+ 		of_parse_phandle(dev->of_node, "core-supply", 0);
+-	unsigned int nominal = UINT_MAX;
++	unsigned int nominal = UINT_MAX, first = 0, ram;
+ 	struct regulator *reg;
+ 	struct dev_pm_opp *opp;
+ 	unsigned long uv;
+-	u32 step;
++	u32 step, delay;
+ 	int err;
+ 
+ 	scoped_guard(mutex, &pd->supply.lock) {
+ 		if (pd->supply.handoff)
+@@ -6129,12 +6129,32 @@ static void tegra124_core_sync(struct work_struct *work)
+ 			goto retry;
+ 		return;
+ 	}
+ 
+-	if (err)
++	if (err) {
+ 		dev_err(dev, "could not confirm CORE boot setting: %d\n", err);
++		return;
++	}
++
++	dev_info(dev, "CORE regulator claimed at %u uV\n", nominal);
++	ram = (tegra_read_straps() >> 4) & 0xf;
++	if (!tegra124_core_bin(&tegra_sku_info, ram))
++		return;
++
++	opp = dev_pm_opp_find_level_ceil(&pd->genpd.dev, &first);
++	if (IS_ERR(opp))
++		return;
++	uv = dev_pm_opp_get_voltage(opp);
++	dev_pm_opp_put(opp);
++	if (!first || uv < first || uv >= nominal ||
++	    of_property_read_u32(node, "regulator-settling-time-us", &delay))
++		return;
++
++	err = tegra124_core_range(&pd->supply, uv, step, delay);
++	if (err)
++		dev_warn(dev, "keeping nominal CORE setting: %d\n", err);
+ 	else
+-		dev_info(dev, "CORE regulator held at nominal %u uV\n", nominal);
++		dev_info(dev, "CORE active range %lu-%u uV\n", uv, nominal);
+ 	return;
+ 
+ retry:
+ 	scoped_guard(mutex, &pd->supply.lock) {

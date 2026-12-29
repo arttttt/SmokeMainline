@@ -440,6 +440,7 @@ patches/genpd-verify/0001-pmdomain-verify-cached-votes.patch
 
 patches/regulator-step/0001-regulator-core-step-selectors.patch
 patches/regulator-step/0002-regulator-palmas-smps7-readback.patch
+patches/regulator-step/0003-regulator-selector-limit.patch
 
 patches/core-supply/0001-soc-tegra-core-supply.patch
 patches/core-supply/0002-soc-tegra-core-supply-test.patch
@@ -493,3 +494,7 @@ patches/core-range/0001-arm-tegra-mocha-emmc-limit.patch
 patches/core-range/0002-soc-tegra-core-claim.patch
 patches/core-range/0003-arm-tegra-mocha-core-step.patch
 patches/core-range/0004-soc-tegra-core-claim-test.patch
+
+patches/core-window/0001-soc-tegra124-corner.patch
+patches/core-window/0002-soc-tegra124-upper-band.patch
+patches/core-window/0003-soc-tegra124-upper-band-test.patch
