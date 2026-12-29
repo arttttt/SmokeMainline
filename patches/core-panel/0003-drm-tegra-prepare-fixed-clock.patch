@@ -1,0 +1,201 @@
+From 9e92981764f643f1addcb25e1293476661c2c9f0 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Tue, 29 Dec 2026 23:45:38 +0200
+Subject: [PATCH] drm/tegra: prepare fixed ganged clocks before publishing the
+ new mode
+
+For a power-gated head with a static performance request, check both
+links and the PLL under the partition reference. Report errors while
+the old DRM state is still current. Do not change clocks on a running
+head. Hold the source across a queued commit and unwind both references
+on failure. Leave controllers with dynamic OPPs on their own path.
+
+Assisted-by: LLM
+---
+ drivers/gpu/drm/tegra/dc.c  | 62 +++++++++++++++++++++++++++++++++++--
+ drivers/gpu/drm/tegra/dc.h  |  1 +
+ drivers/gpu/drm/tegra/drm.c | 16 ++++++++--
+ drivers/gpu/drm/tegra/dsi.c |  4 +--
+ 4 files changed, 76 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/gpu/drm/tegra/dc.c b/drivers/gpu/drm/tegra/dc.c
+index b9b88286424e0e308956b0c2e20cdc937acb04be..abc183175b09e543271f88dd5cccbb53f8d110d0 100644
+--- a/drivers/gpu/drm/tegra/dc.c
++++ b/drivers/gpu/drm/tegra/dc.c
+@@ -2085,8 +2085,57 @@ static void tegra_dc_set_clock_rate(struct tegra_dc *dc,
+ 
+ 	tegra_dc_update_voltage_state(dc, state);
+ }
+ 
++static bool tegra_dc_fixed_clock_matches(struct tegra_dc *dc,
++					 struct tegra_dc_state *state)
++{
++	return clk_is_match(clk_get_parent(dc->clk), state->clk) &&
++	       clk_get_rate(state->clk) == state->pclk &&
++	       clk_get_rate(dc->clk) == state->pclk &&
++	       clk_get_rate(state->links[0]) == state->pclk &&
++	       clk_get_rate(state->links[1]) == state->pclk;
++}
++
++/*
++ * The partition reference covers the clock change. A fixed panel never
++ * needs to retune a live head. On a stopped head, check every clock before
++ * the state swap, while a failure can still be returned to userspace.
++ */
++int tegra_dc_prepare_fixed_clock(struct tegra_dc *dc, struct tegra_dc_state *state)
++{
++	int err;
++
++	if (!tegra_dc_fixed_clock_matches(dc, state)) {
++		if (tegra_dc_ready(dc))
++			return -EBUSY;
++
++		err = clk_set_parent(dc->clk, state->clk);
++		if (err)
++			return err;
++
++		err = clk_set_rate(state->clk, state->pclk);
++		if (err)
++			return err;
++
++		err = clk_set_rate(dc->clk, state->pclk);
++		if (err)
++			return err;
++	}
++
++	/* Hold the source until the head clock takes over in atomic_enable. */
++	err = clk_prepare_enable(state->clk);
++	if (err)
++		return err;
++
++	if (!tegra_dc_fixed_clock_matches(dc, state)) {
++		clk_disable_unprepare(state->clk);
++		return -EIO;
++	}
++
++	return 0;
++}
++
+ static void tegra_dc_stop(struct tegra_dc *dc)
+ {
+ 	u32 value;
+ 
+@@ -2321,12 +2370,19 @@ static void tegra_crtc_atomic_enable(struct drm_crtc *crtc,
+ 	struct tegra_dc *dc = to_tegra_dc(crtc);
+ 	u32 value;
+ 	int err;
+ 
+-	/* apply PLL changes */
+-	tegra_dc_set_clock_rate(dc, crtc_state);
++	if (crtc_state->links[0]) {
++		if (!tegra_dc_fixed_clock_matches(dc, crtc_state))
++			err = -EIO;
++		else
++			err = host1x_client_resume(&dc->client);
++		clk_disable_unprepare(crtc_state->clk);
++	} else {
++		tegra_dc_set_clock_rate(dc, crtc_state);
++		err = host1x_client_resume(&dc->client);
++	}
+ 
+-	err = host1x_client_resume(&dc->client);
+ 	/* Drop the temporary partition reference taken before the swap. */
+ 	if (dc->has_genpd_powergate)
+ 		pm_runtime_put_sync(dc->dev);
+ 	if (err < 0) {
+diff --git a/drivers/gpu/drm/tegra/dc.h b/drivers/gpu/drm/tegra/dc.h
+index 73d2b12f05cb99a63d38ed0a03a2988f76b70108..22c5e8737d8ced32b8ff1ff6b254c535c0764ebe 100644
+--- a/drivers/gpu/drm/tegra/dc.h
++++ b/drivers/gpu/drm/tegra/dc.h
+@@ -185,8 +185,9 @@ struct tegra_dc_window {
+ 
+ /* from dc.c */
+ bool tegra_dc_has_output(struct tegra_dc *dc, struct device *dev);
+ void tegra_dc_commit(struct tegra_dc *dc);
++int tegra_dc_prepare_fixed_clock(struct tegra_dc *dc, struct tegra_dc_state *state);
+ int tegra_dc_state_setup_clock(struct tegra_dc *dc,
+ 			       struct drm_crtc_state *crtc_state,
+ 			       struct clk *clk, unsigned long pclk,
+ 			       unsigned int div);
+diff --git a/drivers/gpu/drm/tegra/drm.c b/drivers/gpu/drm/tegra/drm.c
+index 5d80879cef25e0a3794b04dc263b1db55f5079f3..0e18f357da21e78d29f4bd7866acae2fb156be95 100644
+--- a/drivers/gpu/drm/tegra/drm.c
++++ b/drivers/gpu/drm/tegra/drm.c
+@@ -5,8 +5,9 @@
+  */
+ 
+ #include <linux/aperture.h>
+ #include <linux/bitops.h>
++#include <linux/clk.h>
+ #include <linux/host1x.h>
+ #include <linux/idr.h>
+ #include <linux/iommu.h>
+ #include <linux/module.h>
+@@ -74,9 +75,9 @@ static int tegra_atomic_commit(struct drm_device *drm,
+ 			       struct drm_atomic_commit *state, bool nonblock)
+ {
+ 	struct drm_crtc_state *new;
+ 	struct drm_crtc *crtc;
+-	u32 acquired = 0;
++	u32 acquired = 0, clocks = 0;
+ 	int i, err;
+ 
+ 	if (state->async_update)
+ 		return drm_atomic_helper_commit(drm, state, nonblock);
+@@ -92,18 +93,29 @@ static int tegra_atomic_commit(struct drm_device *drm,
+ 		if (err < 0)
+ 			goto put;
+ 
+ 		acquired |= drm_crtc_mask(crtc);
++
++		if (to_dc_state(new)->links[0]) {
++			err = tegra_dc_prepare_fixed_clock(dc, to_dc_state(new));
++			if (err)
++				goto put;
++
++			clocks |= drm_crtc_mask(crtc);
++		}
+ 	}
+ 
+ 	err = drm_atomic_helper_commit(drm, state, nonblock);
+ 	if (!err)
+ 		return 0; /* atomic_enable owns each reference, even if queued */
+ 
+ put:
+-	for_each_new_crtc_in_state(state, crtc, new, i)
++	for_each_new_crtc_in_state(state, crtc, new, i) {
++		if (clocks & drm_crtc_mask(crtc))
++			clk_disable_unprepare(to_dc_state(new)->clk);
+ 		if (acquired & drm_crtc_mask(crtc))
+ 			pm_runtime_put_sync(to_tegra_dc(crtc)->dev);
++	}
+ 
+ 	return err;
+ }
+ 
+diff --git a/drivers/gpu/drm/tegra/dsi.c b/drivers/gpu/drm/tegra/dsi.c
+index 4a3db0351a169c3753f39bdd2dd4998234581031..8f8e51b776eac3a590a06bdfd068adafab64b93c 100644
+--- a/drivers/gpu/drm/tegra/dsi.c
++++ b/drivers/gpu/drm/tegra/dsi.c
+@@ -1173,9 +1173,9 @@ tegra_dsi_encoder_atomic_check(struct drm_encoder *encoder,
+ 	 * frequencies sufficiently high.
+ 	 */
+ 	scdiv = (8 * state->mul) / denom - 2;
+ 
+-	if (fixed && dc->has_genpd_powergate) {
++	if (fixed && dc->has_genpd_powergate && !dc->has_opp_table) {
+ 		long rounded = clk_round_rate(dsi->clk_parent, plld);
+ 
+ 		if (rounded <= 0 || rounded != plld || (8 * state->mul) % denom)
+ 			return -ERANGE;
+@@ -1187,9 +1187,9 @@ tegra_dsi_encoder_atomic_check(struct drm_encoder *encoder,
+ 		dev_err(output->dev, "failed to setup CRTC state: %d\n", err);
+ 		return err;
+ 	}
+ 
+-	if (fixed && dc->has_genpd_powergate) {
++	if (fixed && dc->has_genpd_powergate && !dc->has_opp_table) {
+ 		struct tegra_dc_state *head = to_dc_state(crtc_state);
+ 
+ 		head->links[0] = dsi->clk;
+ 		head->links[1] = dsi->slave->clk;

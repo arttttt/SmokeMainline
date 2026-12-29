@@ -1,0 +1,58 @@
+From 39163fde7da1f7e9cd6524ad0f5e309203ea5adb Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Tue, 29 Dec 2026 23:56:42 +0200
+Subject: [PATCH] dt-bindings: soc: tegra: Describe transition levels for
+ display heads and VIC
+
+Tegra124 can hold the CORE level for a partition while switching
+power, including when SOR is between a display head and CORE.
+Describe the clocks covered by the level.
+
+Assisted-by: LLM
+---
+ .../bindings/soc/tegra/nvidia,tegra20-pmc.yaml       | 12 +++++++-----
+ 1 file changed, 7 insertions(+), 5 deletions(-)
+
+diff --git a/Documentation/devicetree/bindings/soc/tegra/nvidia,tegra20-pmc.yaml b/Documentation/devicetree/bindings/soc/tegra/nvidia,tegra20-pmc.yaml
+index 8f92bd2b8c134a4ee30d95bed804452afd72bc6c..330ad3f5b570fd5714f18c3b637aefcd6a2e9e13 100644
+--- a/Documentation/devicetree/bindings/soc/tegra/nvidia,tegra20-pmc.yaml
++++ b/Documentation/devicetree/bindings/soc/tegra/nvidia,tegra20-pmc.yaml
+@@ -269,9 +269,9 @@ properties:
+         xusbb    USB Partition B               Tegra114/124/210
+         xusbc    USB Partition C               Tegra114/124/210
+ 
+     patternProperties:
+-      '^(?!sor$)[a-z0-9]+$':
++      '^(?!(sor|dis|disb|vic)$)[a-z0-9]+$':
+         type: object
+         properties:
+           required-opps: false
+ 
+@@ -292,10 +292,11 @@ properties:
+ 
+           required-opps:
+             maxItems: 1
+             description:
+-              Minimum parent operating point for the clocks used when
+-              switching the partition on or off.
++              Minimum CORE operating point covering the partition clocks
++              at their configured rates during power up and power down.
++              DIS and DISB pass the level through their SOR parent.
+ 
+           '#power-domain-cells':
+             const: 0
+             description: Must be 0.
+@@ -396,10 +397,11 @@ allOf:
+     then:
+       properties:
+         io-rails: false
+         powergates:
+-          properties:
+-            sor:
++          patternProperties:
++            '^(sor|dis|disb|vic)$':
++              type: object
+               properties:
+                 required-opps: false
+ 
+   - if:

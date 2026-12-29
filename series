@@ -476,3 +476,15 @@ patches/core-dc/0002-drm-tegra-dc-ready.patch
 
 patches/mmc-claim/0001-mmc-core-claim-pm.patch
 patches/mmc-claim/0002-sdhci-remove-suspended.patch
+
+patches/core-panel/0001-drm-panel-sharp-timing.patch
+patches/core-panel/0002-drm-tegra-dsi-fixed-clock.patch
+patches/core-panel/0003-drm-tegra-prepare-fixed-clock.patch
+patches/core-panel/0004-clk-tegra124-plld-lock.patch
+
+patches/pmc-topology/0001-pmdomain-attach-error.patch
+patches/pmc-topology/0002-soc-tegra-defer-attach.patch
+
+patches/pmc-clocks/0001-dt-bindings-transition-clocks.patch
+patches/pmc-clocks/0002-soc-tegra-preserve-clocks.patch
+patches/pmc-clocks/0003-arm-tegra-mocha-transition-clocks.patch

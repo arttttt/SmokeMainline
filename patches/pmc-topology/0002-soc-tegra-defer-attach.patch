@@ -1,0 +1,271 @@
+From dfe925c81f28041aa10addf7e9f99eee8d7178bb Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Tue, 29 Dec 2026 23:56:07 +0200
+Subject: [PATCH] soc: tegra: Defer Tegra124 consumers until the PMC hierarchy
+ is ready
+
+The first vote can otherwise predate the DIS to SOR link when a
+consumer probes between the two registration passes. Do not let the
+unused-domain sweep operate on the partial hierarchy either.
+
+Check local parent chains for loops. On a probe error remove links
+in child-first order regardless of DT order, and release saved rates
+and the CORE node reference on retry.
+
+Assisted-by: LLM
+---
+ drivers/soc/tegra/pmc.c | 93 +++++++++++++++++++++++++++++++++++------
+ 1 file changed, 80 insertions(+), 13 deletions(-)
+
+diff --git a/drivers/soc/tegra/pmc.c b/drivers/soc/tegra/pmc.c
+index 76cc19dbcd92d922601ec7248da453fdd3fc090b..0719bdd5ab3caeaaee73b7138ee6a7594b3512e5 100644
+--- a/drivers/soc/tegra/pmc.c
++++ b/drivers/soc/tegra/pmc.c
+@@ -478,8 +478,9 @@ struct tegra_pmc_wake_bank {
+  * @lp0_vec_phys: physical base address of the LP0 warm boot code
+  * @lp0_vec_size: size of the LP0 warm boot code
+  * @invert_irq: polarity of the PMU IRQ is inverted
+  * @powergates_available: Bitmap of available power gates
++ * @domains_ready: Power domain topology is complete and probe cannot unwind it
+  * @powergates_lock: mutex for power gate register access
+  * @vdec: video decoder domain if it has to be on during LP0
+  * @vdec_on_for_lp0: whether the domain was turned on only for LP0
+  * @pctl_dev: pin controller exposed by the PMC
+@@ -527,8 +528,9 @@ struct tegra_pmc {
+ 	u32 lp0_vec_size;
+ 	bool invert_irq;
+ 
+ 	DECLARE_BITMAP(powergates_available, TEGRA_POWERGATE_MAX);
++	bool domains_ready;
+ 
+ 	struct mutex powergates_lock;
+ 
+ 	struct tegra_powergate *vdec;
+@@ -1012,8 +1014,11 @@ static int tegra_genpd_power_on(struct generic_pm_domain *domain)
+ 	struct tegra_powergate *pg = to_powergate(domain);
+ 	struct device *dev = pg->pmc->dev;
+ 	int err;
+ 
++	if (domain->attach_dev && !smp_load_acquire(&pg->pmc->domains_ready))
++		return -EAGAIN;
++
+ 	err = tegra_powergate_power_up(pg, true);
+ 	if (err) {
+ 		dev_err(dev, "failed to turn on PM domain %s: %d\n",
+ 			pg->genpd.name, err);
+@@ -1031,8 +1036,12 @@ static int tegra_genpd_power_off(struct generic_pm_domain *domain)
+ 	struct tegra_powergate *pg = to_powergate(domain);
+ 	struct device *dev = pg->pmc->dev;
+ 	int err;
+ 
++	/* Disabling unused domains can race with a deferred PMC probe. */
++	if (domain->attach_dev && !smp_load_acquire(&pg->pmc->domains_ready))
++		return -EAGAIN;
++
+ 	/*
+ 	 * A failed DIS power-up can leave the partition on, e.g. if
+ 	 * restoring its clocks fails after reset was deasserted. Keep
+ 	 * its parent powered even if genpd unwound the child reference.
+@@ -1415,8 +1424,19 @@ static int tegra_powergate_of_get_resets(struct tegra_powergate *pg,
+ 
+ 	return err;
+ }
+ 
++/* Providers are needed for OF lookup while wiring up the second pass. */
++static int tegra_powergate_attach(struct generic_pm_domain *pd, struct device *dev)
++{
++	return smp_load_acquire(&to_powergate(pd)->pmc->domains_ready) ? 0 : -EPROBE_DEFER;
++}
++
++static int tegra_core_attach(struct generic_pm_domain *pd, struct device *dev)
++{
++	return smp_load_acquire(&to_core_pd(pd)->pmc->domains_ready) ? 0 : -EPROBE_DEFER;
++}
++
+ static bool tegra124_sor_has_opp(struct tegra_pmc *pmc, struct device_node *np)
+ {
+ 	return of_node_name_eq(np, "sor") &&
+ 	       of_device_is_compatible(pmc->dev->of_node, "nvidia,tegra124-pmc") &&
+@@ -1479,8 +1499,10 @@ static int tegra_powergate_add(struct tegra_pmc *pmc, struct device_node *np,
+ 
+ 	pg->id = id;
+ 	pg->genpd.name = np->name;
+ 	pg->genpd.flags = GENPD_FLAG_NO_SYNC_STATE;
++	if (of_device_is_compatible(pmc->dev->of_node, "nvidia,tegra124-pmc"))
++		pg->genpd.attach_dev = tegra_powergate_attach;
+ 	/* These clients restore their runtime votes after the noirq phase. */
+ 	if (of_device_is_compatible(pmc->dev->of_node, "nvidia,tegra124-pmc") &&
+ 	    (id == TEGRA_POWERGATE_SOR || id == TEGRA_POWERGATE_DIS ||
+ 	     id == TEGRA_POWERGATE_DISB || id == TEGRA_POWERGATE_VIC))
+@@ -1570,9 +1592,9 @@ static int tegra_powergate_add(struct tegra_pmc *pmc, struct device_node *np,
+ 		       err);
+ 		goto remove_resets;
+ 	}
+ 
+-	/* A consumer may attach as soon as the provider becomes visible. */
++	/* Link the transition vote before exposing the partition. */
+ 	if (pg->genpd.transition_pstate) {
+ 		err = pm_genpd_add_subdomain(core, &pg->genpd);
+ 		if (err)
+ 			goto remove_genpd;
+@@ -1603,8 +1625,9 @@ remove_resets:
+ remove_clks:
+ 	while (pg->num_clks--)
+ 		clk_put(pg->clks[pg->num_clks]);
+ 
++	kfree(pg->clk_rates);
+ 	kfree(pg->clks);
+ 
+ set_available:
+ 	set_bit(id, pmc->powergates_available);
+@@ -1787,8 +1810,9 @@ static int tegra_pmc_core_pd_add(struct tegra_pmc *pmc, struct device_node *np,
+ 		if (err)
+ 			return err;
+ 
+ 		pd->genpd.flags |= GENPD_FLAG_ALWAYS_ON | GENPD_FLAG_VERIFY_PSTATE;
++		pd->genpd.attach_dev = tegra_core_attach;
+ 		pd->genpd.set_performance_state = tegra124_core_pd_set_level;
+ 	} else {
+ 		pd->genpd.set_performance_state = tegra_pmc_core_pd_set_performance_state;
+ 		err = devm_pm_opp_set_regulators(pmc->dev, rname);
+@@ -1817,8 +1841,28 @@ remove_genpd:
+ 
+ 	return err;
+ }
+ 
++/* Count only links between sibling partitions, stopping at CORE or an external provider. */
++static unsigned int tegra_powergate_depth(struct device_node *np)
++{
++	struct device_node *node = of_node_get(np);
++	unsigned int depth = 0;
++
++	while (depth < TEGRA_POWERGATE_MAX) {
++		struct device_node *parent = of_parse_phandle(node, "power-domains", 0);
++
++		of_node_put(node);
++		node = parent;
++		if (!node || node->parent != np->parent)
++			break;
++		depth++;
++	}
++
++	of_node_put(node);
++	return depth;
++}
++
+ static int tegra_powergate_init(struct tegra_pmc *pmc,
+ 				struct device_node *parent)
+ {
+ 	struct of_phandle_args child_args, parent_args;
+@@ -1842,8 +1886,13 @@ static int tegra_powergate_init(struct tegra_pmc *pmc,
+ 	if (!np)
+ 		return 0;
+ 
+ 	for_each_child_of_node_scoped(np, child) {
++		if (tegra_powergate_depth(child) == TEGRA_POWERGATE_MAX) {
++			err = -ELOOP;
++			goto put;
++		}
++
+ 		err = tegra_powergate_add(pmc, child, core);
+ 		if (err < 0)
+ 			goto put;
+ 	}
+@@ -1854,10 +1903,15 @@ static int tegra_powergate_init(struct tegra_pmc *pmc,
+ 			continue;
+ 
+ 		if (of_parse_phandle_with_args(child, "power-domains",
+ 					       "#power-domain-cells",
+-					       0, &parent_args))
++					       0, &parent_args)) {
++			if (of_property_present(child, "power-domains")) {
++				err = -EINVAL;
++				goto put;
++			}
+ 			continue;
++		}
+ 
+ 		child_args.np = child;
+ 		child_args.args_count = 0;
+ 
+@@ -1881,8 +1935,9 @@ static void tegra_powergate_remove(struct generic_pm_domain *genpd)
+ 
+ 	while (pg->num_clks--)
+ 		clk_put(pg->clks[pg->num_clks]);
+ 
++	kfree(pg->clk_rates);
+ 	kfree(pg->clks);
+ 
+ 	set_bit(pg->id, pg->pmc->powergates_available);
+ 
+@@ -1893,25 +1948,33 @@ static void tegra_powergate_remove_all(struct device_node *parent)
+ {
+ 	struct of_phandle_args child_args, parent_args;
+ 	struct generic_pm_domain *genpd;
+ 	struct device_node *np, *child;
++	int depth = 0;
+ 
+ 	np = of_get_child_by_name(parent, "powergates");
+ 	if (!np)
+-		return;
++		goto remove_core;
+ 
+-	/* A parent powergate cannot be removed while it has subdomains. */
+-	for_each_child_of_node(np, child) {
+-		if (of_parse_phandle_with_args(child, "power-domains",
+-					       "#power-domain-cells",
+-					       0, &parent_args))
+-			continue;
++	/* Remove leaf links first even if DT lists parents before children. */
++	for_each_child_of_node(np, child)
++		depth = max_t(int, depth, tegra_powergate_depth(child));
+ 
+-		child_args.np = child;
+-		child_args.args_count = 0;
++	for (; depth >= 0; depth--) {
++		for_each_child_of_node(np, child) {
++			if (tegra_powergate_depth(child) != depth)
++				continue;
+ 
+-		of_genpd_remove_subdomain(&parent_args, &child_args);
+-		of_node_put(parent_args.np);
++			if (of_parse_phandle_with_args(child, "power-domains",
++						       "#power-domain-cells",
++						       0, &parent_args))
++				continue;
++
++			child_args.np = child;
++			child_args.args_count = 0;
++			of_genpd_remove_subdomain(&parent_args, &child_args);
++			of_node_put(parent_args.np);
++		}
+ 	}
+ 
+ 	for_each_child_of_node(np, child) {
+ 		of_genpd_del_provider(child);
+@@ -1924,12 +1987,14 @@ static void tegra_powergate_remove_all(struct device_node *parent)
+ 	}
+ 
+ 	of_node_put(np);
+ 
++remove_core:
+ 	np = of_get_child_by_name(parent, "core-domain");
+ 	if (np) {
+ 		of_genpd_del_provider(np);
+ 		of_genpd_remove_last(np);
++		of_node_put(np);
+ 	}
+ }
+ 
+ static const struct tegra_io_pad_soc *
+@@ -3628,8 +3693,10 @@ static int tegra_pmc_probe(struct platform_device *pdev)
+ 
+ 	tegra_pmc_clock_register(pmc, pdev->dev.of_node);
+ 	platform_set_drvdata(pdev, pmc);
+ 	tegra_pm_init_suspend();
++	/* Attach can now propagate the first vote through every parent. */
++	smp_store_release(&pmc->domains_ready, true);
+ 
+ 	/* Some wakes require specific filter configuration */
+ 	if (pmc->soc->set_wake_filters)
+ 		pmc->soc->set_wake_filters(pmc);

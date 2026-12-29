@@ -1,0 +1,38 @@
+From 542fe74b2b3022e9914ef71a4f055fea881b6c30 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Tue, 29 Dec 2026 23:55:07 +0200
+Subject: [PATCH] pmdomain: core: Keep failed attach diagnostics under the
+ domain list lock
+
+After an unsuccessful attach the device does not keep a reference
+to the domain. A provider unwinding probe can free it as soon as the
+list lock is dropped. Use its name while it is still protected.
+
+Assisted-by: LLM
+---
+ drivers/pmdomain/core.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/pmdomain/core.c b/drivers/pmdomain/core.c
+index f138c4bbe250a4db55e6b66fe39ce4eb42c972ff..c3f32dd3ff1c47446056999128a3a350fbaaa32b 100644
+--- a/drivers/pmdomain/core.c
++++ b/drivers/pmdomain/core.c
+@@ -3563,14 +3563,17 @@ static int __genpd_dev_pm_attach(struct device *dev, struct device *base_dev,
+ 	}
+ 
+ 	dev_dbg(dev, "adding to PM domain %s\n", pd->name);
+ 
+ 	ret = genpd_add_device(pd, dev, base_dev);
++	/* A failed attach does not pin the provider beyond gpd_list_lock. */
++	if (ret < 0)
++		dev_err_probe(dev, ret, "failed to add to PM domain %s\n", pd->name);
+ 	mutex_unlock(&gpd_list_lock);
+ 
+ 	if (ret < 0)
+-		return dev_err_probe(dev, ret, "failed to add to PM domain %s\n", pd->name);
++		return ret;
+ 
+ 	dev->pm_domain->detach = genpd_dev_pm_detach;
+ 	dev->pm_domain->sync = genpd_dev_pm_sync;
+ 
+ 	/*

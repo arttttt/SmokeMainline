@@ -1,0 +1,58 @@
+From 6ec8b03ac8cb93d211bc1dc33a71d5d7a3d139ed Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Tue, 29 Dec 2026 23:57:13 +0200
+Subject: [PATCH] ARM: dts: tegra: Cover display and VIC partition clocks on
+ Xiaomi Mi Pad
+
+Use the nominal CORE level during the short PMC sequences. The
+partition can clock inactive outputs or a previous configuration
+for which the runtime pixel rate alone is not a sufficient bound.
+Keep the independent runtime floors unchanged.
+
+Assisted-by: LLM
+---
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index d5a32f2822aee2cded6f75678a413ed185e8ed49..64ace7a69ee07e677bcc81f65ef9807a1c419ff5 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -1754,8 +1754,9 @@
+ 		 */
+ 		powergates {
+ 			vic {
+ 				power-domains = <&pd_core>;
++				required-opps = <&core_nominal>;
+ 			};
+ 
+ 			sata {
+ 				clocks = <&tegra_car TEGRA124_CLK_SATA>,
+@@ -1787,23 +1788,25 @@
+ 				clocks = <&tegra_car TEGRA124_CLK_DISP1>;
+ 				resets = <&mc TEGRA124_MC_RESET_DC>,
+ 					 <&tegra_car 27 /* DISP1 */>;
+ 				power-domains = <&pd_sor>;
++				required-opps = <&core_nominal>;
+ 				#power-domain-cells = <0>;
+ 			};
+ 
+ 			pd_disb: disb {
+ 				clocks = <&tegra_car TEGRA124_CLK_DISP2>;
+ 				resets = <&mc TEGRA124_MC_RESET_DCB>,
+ 					 <&tegra_car 26 /* DISP2 */>;
+ 				power-domains = <&pd_sor>;
++				required-opps = <&core_nominal>;
+ 				#power-domain-cells = <0>;
+ 			};
+ 
+ 			pd_sor: sor {
+ 				power-domains = <&pd_core>;
+-				/* The partition sequence clocks HDMI even with DSI only. */
+-				required-opps = <&core_850>;
++				/* Also covers the inactive outputs clocked during reset. */
++				required-opps = <&core_nominal>;
+ 				clocks = <&tegra_car TEGRA124_CLK_MIPI_CAL>,
+ 					 <&tegra_car TEGRA124_CLK_DPAUX>,
+ 					 <&tegra_car TEGRA124_CLK_SOR0>,
+ 					 <&tegra_car TEGRA124_CLK_HDMI>,

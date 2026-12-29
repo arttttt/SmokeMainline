@@ -1,0 +1,383 @@
+From 8705e3e6522d1420d6632c825919be7e55fa3aa1 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Tue, 29 Dec 2026 23:44:58 +0200
+Subject: [PATCH] drm/tegra: validate the fixed DSI pixel clock before atomic
+ commit
+
+Check the panel timing in the atomic path as well as during probing.
+Compute the lane rate without overflowing on ARM and ask the same
+parent for the rounded rate that will actually be programmed.
+Keep both link clocks in the checked head state for commit.
+
+Assisted-by: LLM
+---
+ drivers/gpu/drm/tegra/dc.c  |   3 +
+ drivers/gpu/drm/tegra/dc.h  |   1 +
+ drivers/gpu/drm/tegra/dsi.c | 157 ++++++++++++++++++++++++++++++++----
+ 3 files changed, 146 insertions(+), 15 deletions(-)
+
+diff --git a/drivers/gpu/drm/tegra/dc.c b/drivers/gpu/drm/tegra/dc.c
+index 130db0d58ff928f3fd543a88e06b431aa54705de..b9b88286424e0e308956b0c2e20cdc937acb04be 100644
+--- a/drivers/gpu/drm/tegra/dc.c
++++ b/drivers/gpu/drm/tegra/dc.c
+@@ -1520,10 +1520,11 @@ tegra_crtc_atomic_duplicate_state(struct drm_crtc *crtc)
+ 
+ 	__drm_atomic_helper_crtc_duplicate_state(crtc, &copy->base);
+ 	copy->clk = state->clk;
+ 	copy->pclk = state->pclk;
+ 	copy->div = state->div;
++	memcpy(copy->links, state->links, sizeof(copy->links));
+ 	copy->planes = state->planes;
+ 
+ 	return &copy->base;
+ }
+ 
+@@ -1994,10 +1995,12 @@ int tegra_dc_state_setup_clock(struct tegra_dc *dc,
+ 		return -EINVAL;
+ 
+ 	state->clk = clk;
+ 	state->pclk = pclk;
+ 	state->div = div;
++	state->links[0] = NULL;
++	state->links[1] = NULL;
+ 
+ 	return 0;
+ }
+ 
+ static void tegra_dc_update_voltage_state(struct tegra_dc *dc,
+diff --git a/drivers/gpu/drm/tegra/dc.h b/drivers/gpu/drm/tegra/dc.h
+index 162569ac084750880616be2385e57ed0c78041ad..73d2b12f05cb99a63d38ed0a03a2988f76b70108 100644
+--- a/drivers/gpu/drm/tegra/dc.h
++++ b/drivers/gpu/drm/tegra/dc.h
+@@ -21,10 +21,11 @@ struct tegra_dc_state {
+ 	struct drm_crtc_state base;
+ 
+ 	struct clk *clk;
+ 	unsigned long pclk;
+ 	unsigned int div;
++	struct clk *links[2]; /* Fixed ganged DSI clocks, if present */
+ 
+ 	u32 planes;
+ };
+ 
+ static inline struct tegra_dc_state *to_dc_state(struct drm_crtc_state *state)
+diff --git a/drivers/gpu/drm/tegra/dsi.c b/drivers/gpu/drm/tegra/dsi.c
+index ae8cb940dd3fcf03c55b589cd8ad74f0ff6be1ba..4a3db0351a169c3753f39bdd2dd4998234581031 100644
+--- a/drivers/gpu/drm/tegra/dsi.c
++++ b/drivers/gpu/drm/tegra/dsi.c
+@@ -6,18 +6,21 @@
+ #include <linux/clk.h>
+ #include <linux/debugfs.h>
+ #include <linux/delay.h>
+ #include <linux/host1x.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/of_platform.h>
++#include <linux/overflow.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/reset.h>
+ #include <linux/tegra-mipi-cal.h>
+ 
++#include <video/display_timing.h>
+ #include <video/mipi_display.h>
+ 
+ #include <drm/drm_atomic_helper.h>
+ #include <drm/drm_debugfs.h>
+ #include <drm/drm_file.h>
+@@ -86,10 +89,14 @@ struct tegra_dsi {
+ 	unsigned int host_fifo_depth;
+ 
+ 	/* the output is enabled, set on the master only */
+ 	bool prepared;
+ 
++	/* Serialize attachment and mode checks, primary before secondary. */
++	struct mutex link_lock;
++	bool attached;
++
+ 	/* for ganged-mode support */
+ 	struct tegra_dsi *master;
+ 	struct tegra_dsi *slave;
+ 
+ 	const struct tegra_dsi_config *config;
+@@ -829,14 +836,61 @@ static const struct drm_connector_funcs tegra_dsi_connector_funcs = {
+ 	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
+ 	.late_register = tegra_dsi_late_register,
+ 	.early_unregister = tegra_dsi_early_unregister,
+ };
+ 
++/* A timing range is not a fixed mode. */
++static bool tegra_dsi_fixed_timing(struct tegra_dsi *dsi, struct display_timing *t)
++{
++	struct drm_panel *panel = dsi->output.panel;
++
++	if (!dsi->slave || !panel || !panel->funcs->get_timings)
++		return false;
++
++	if (panel->funcs->get_timings(panel, 1, t) != 1)
++		return false;
++
++	return t->pixelclock.typ && t->pixelclock.min == t->pixelclock.max &&
++	       t->hactive.min == t->hactive.max && t->vactive.min == t->vactive.max &&
++	       t->hfront_porch.min == t->hfront_porch.max &&
++	       t->hback_porch.min == t->hback_porch.max &&
++	       t->hsync_len.min == t->hsync_len.max &&
++	       t->vfront_porch.min == t->vfront_porch.max &&
++	       t->vback_porch.min == t->vback_porch.max &&
++	       t->vsync_len.min == t->vsync_len.max;
++}
++
++static bool tegra_dsi_timing_matches(const struct drm_display_mode *m,
++				     const struct display_timing *t)
++{
++	return (u64)m->clock * 1000 == t->pixelclock.typ &&
++	       m->hdisplay == t->hactive.typ && m->vdisplay == t->vactive.typ &&
++	       m->hsync_start - m->hdisplay == t->hfront_porch.typ &&
++	       m->hsync_end - m->hsync_start == t->hsync_len.typ &&
++	       m->htotal - m->hsync_end == t->hback_porch.typ &&
++	       m->vsync_start - m->vdisplay == t->vfront_porch.typ &&
++	       m->vsync_end - m->vsync_start == t->vsync_len.typ &&
++	       m->vtotal - m->vsync_end == t->vback_porch.typ &&
++	       m->vscan <= 1 && !(m->flags & (DRM_MODE_FLAG_INTERLACE |
++					      DRM_MODE_FLAG_DBLSCAN |
++					      DRM_MODE_FLAG_DBLCLK |
++					      DRM_MODE_FLAG_CLKDIV2 |
++					      DRM_MODE_FLAG_3D_MASK));
++}
++
+ static enum drm_mode_status
+ tegra_dsi_connector_mode_valid(struct drm_connector *connector,
+ 			       const struct drm_display_mode *mode)
+ {
++	struct tegra_dsi *dsi = to_dsi(connector_to_output(connector));
++	struct display_timing timing = {};
++
++	guard(mutex)(&dsi->link_lock);
++	if (tegra_dsi_fixed_timing(dsi, &timing) &&
++	    !tegra_dsi_timing_matches(mode, &timing))
++		return MODE_PANEL;
++
+ 	return MODE_OK;
+ }
+ 
+ static const struct drm_connector_helper_funcs tegra_dsi_connector_helper_funcs = {
+ 	.get_modes = tegra_output_connector_get_modes,
+@@ -1011,42 +1065,87 @@ tegra_dsi_encoder_atomic_check(struct drm_encoder *encoder,
+ {
+ 	struct tegra_output *output = encoder_to_output(encoder);
+ 	struct tegra_dsi_state *state = to_dsi_state(conn_state);
+ 	struct tegra_dc *dc = to_tegra_dc(conn_state->crtc);
+ 	struct tegra_dsi *dsi = to_dsi(output);
+-	unsigned int scdiv;
++	struct display_timing timing = {};
++	bool fixed;
++	unsigned int scdiv, denom;
+ 	unsigned long plld;
++	u64 rate;
+ 	int err;
+ 
+-	state->pclk = crtc_state->mode.clock * 1000;
++	guard(mutex)(&dsi->link_lock);
++	if (dsi->slave && (!dsi->attached || (!output->panel && !output->bridge)))
++		return -ENODEV;
++
++	fixed = tegra_dsi_fixed_timing(dsi, &timing);
++
++	/* Connector mode_valid is not called for atomic user modes. */
++	if (crtc_state->mode.clock <= 0 ||
++	    check_mul_overflow((unsigned long)crtc_state->mode.clock, 1000UL,
++			       &state->pclk))
++		return -EINVAL;
++
++	if (fixed && !tegra_dsi_timing_matches(&crtc_state->mode, &timing))
++		return -EINVAL;
+ 
+ 	err = tegra_dsi_get_muldiv(dsi->format, &state->mul, &state->div);
+ 	if (err < 0)
+ 		return err;
+ 
+-	state->lanes = tegra_dsi_get_lanes(dsi);
++	if (fixed) {
++		struct tegra_dsi *slave = dsi->slave;
++
++		mutex_lock_nested(&slave->link_lock, SINGLE_DEPTH_NESTING);
++		if (!slave->attached || slave->lanes != dsi->lanes ||
++		    slave->format != dsi->format) {
++			mutex_unlock(&slave->link_lock);
++			return -EINVAL;
++		}
++		state->lanes = tegra_dsi_get_lanes(dsi);
++		mutex_unlock(&slave->link_lock);
++	} else {
++		state->lanes = tegra_dsi_get_lanes(dsi);
++	}
+ 
+ 	err = tegra_dsi_get_format(dsi->format, &state->format);
+ 	if (err < 0)
+ 		return err;
+ 
+ 	state->vrefresh = drm_mode_vrefresh(&crtc_state->mode);
++	if (!state->vrefresh)
++		return -EINVAL;
++
++	/* Keep intermediate rates wide on 32-bit Tegra. */
++	denom = state->div * state->lanes;
++	if (!denom || denom * 2 > 8 * state->mul)
++		return -EINVAL;
+ 
+-	/* compute byte clock */
+-	state->bclk = (state->pclk * state->mul) / (state->div * state->lanes);
++	rate = div_u64((u64)state->pclk * state->mul, denom);
++	if (!rate || rate > U32_MAX / 8)
++		return -ERANGE;
++
++	state->bclk = rate;
+ 
+ 	DRM_DEBUG_KMS("mul: %u, div: %u, lanes: %u\n", state->mul, state->div,
+ 		      state->lanes);
+ 	DRM_DEBUG_KMS("format: %u, vrefresh: %u\n", state->format,
+ 		      state->vrefresh);
+ 	DRM_DEBUG_KMS("bclk: %lu\n", state->bclk);
+ 
+ 	/*
+ 	 * Compute bit clock and round up to the next MHz.
+ 	 */
+-	plld = DIV_ROUND_UP(state->bclk * 8, USEC_PER_SEC) * USEC_PER_SEC;
++	rate = DIV_ROUND_UP_ULL(rate * 8, USEC_PER_SEC) * USEC_PER_SEC;
++	if (rate > U32_MAX)
++		return -ERANGE;
++
++	plld = rate;
+ 	state->period = DIV_ROUND_CLOSEST(NSEC_PER_SEC, plld);
++	if (!state->period)
++		return -ERANGE;
+ 
+ 	err = mipi_dphy_timing_get_default(&state->timing, state->period);
+ 	if (err < 0)
+ 		return err;
+ 
+@@ -1071,20 +1170,34 @@ tegra_dsi_encoder_atomic_check(struct drm_encoder *encoder,
+ 	 *
+ 	 * It's not clear exactly why this is necessary, but the display is
+ 	 * not working properly otherwise. Perhaps the PLLs cannot generate
+ 	 * frequencies sufficiently high.
+ 	 */
+-	scdiv = ((8 * state->mul) / (state->div * state->lanes)) - 2;
++	scdiv = (8 * state->mul) / denom - 2;
++
++	if (fixed && dc->has_genpd_powergate) {
++		long rounded = clk_round_rate(dsi->clk_parent, plld);
++
++		if (rounded <= 0 || rounded != plld || (8 * state->mul) % denom)
++			return -ERANGE;
++	}
+ 
+ 	err = tegra_dc_state_setup_clock(dc, crtc_state, dsi->clk_parent,
+ 					 plld, scdiv);
+ 	if (err < 0) {
+ 		dev_err(output->dev, "failed to setup CRTC state: %d\n", err);
+ 		return err;
+ 	}
+ 
+-	return err;
++	if (fixed && dc->has_genpd_powergate) {
++		struct tegra_dc_state *head = to_dc_state(crtc_state);
++
++		head->links[0] = dsi->clk;
++		head->links[1] = dsi->slave->clk;
++	}
++
++	return 0;
+ }
+ 
+ static const struct drm_encoder_helper_funcs tegra_dsi_encoder_helper_funcs = {
+ 	.disable = tegra_dsi_encoder_disable,
+ 	.enable = tegra_dsi_encoder_enable,
+@@ -1560,14 +1673,11 @@ static int tegra_dsi_ganged_setup(struct tegra_dsi *dsi)
+ 
+ static int tegra_dsi_host_attach(struct mipi_dsi_host *host,
+ 				 struct mipi_dsi_device *device)
+ {
+ 	struct tegra_dsi *dsi = host_to_tegra(host);
+-
+-	dsi->flags = device->mode_flags;
+-	dsi->format = device->format;
+-	dsi->lanes = device->lanes;
++	bool notify = false;
+ 
+ 	if (dsi->slave) {
+ 		int err;
+ 
+ 		dev_dbg(dsi->dev, "attaching dual-channel device %s\n",
+@@ -1579,10 +1689,16 @@ static int tegra_dsi_host_attach(struct mipi_dsi_host *host,
+ 				err);
+ 			return err;
+ 		}
+ 	}
+ 
++	mutex_lock(&dsi->link_lock);
++	dsi->flags = device->mode_flags;
++	dsi->format = device->format;
++	dsi->lanes = device->lanes;
++	dsi->attached = true;
++
+ 	/*
+ 	 * Slaves don't have a panel associated with them, so they provide
+ 	 * merely the second channel.
+ 	 */
+ 	if (!dsi->master) {
+@@ -1594,27 +1710,37 @@ static int tegra_dsi_host_attach(struct mipi_dsi_host *host,
+ 		 */
+ 		output->panel = of_drm_find_panel(device->dev.of_node);
+ 		if (IS_ERR(output->panel))
+ 			output->panel = NULL;
+ 
+-		if (output->panel && output->connector.dev)
+-			drm_helper_hpd_irq_event(output->connector.dev);
++		notify = output->panel && output->connector.dev;
+ 	}
++	mutex_unlock(&dsi->link_lock);
++
++	if (notify)
++		drm_helper_hpd_irq_event(dsi->output.connector.dev);
+ 
+ 	return 0;
+ }
+ 
+ static int tegra_dsi_host_detach(struct mipi_dsi_host *host,
+ 				 struct mipi_dsi_device *device)
+ {
+ 	struct tegra_dsi *dsi = host_to_tegra(host);
+ 	struct tegra_output *output = &dsi->output;
++	struct drm_panel *panel = NULL;
+ 
++	mutex_lock(&dsi->link_lock);
++	dsi->attached = false;
+ 	if (output->panel && &device->dev == output->panel->dev) {
+-		drm_panel_put(output->panel);
++		panel = output->panel;
+ 		output->panel = NULL;
++	}
++	mutex_unlock(&dsi->link_lock);
+ 
++	if (panel) {
++		drm_panel_put(panel);
+ 		if (output->connector.dev)
+ 			drm_helper_hpd_irq_event(output->connector.dev);
+ 	}
+ 
+ 	return 0;
+@@ -1659,10 +1785,11 @@ static int tegra_dsi_probe(struct platform_device *pdev)
+ 
+ 	dsi->config = device_get_match_data(&pdev->dev);
+ 	if (!dsi->config)
+ 		return -ENODEV;
+ 
++	mutex_init(&dsi->link_lock);
+ 	dsi->output.dev = dsi->dev = &pdev->dev;
+ 	dsi->video_fifo_depth = 1920;
+ 	dsi->host_fifo_depth = 64;
+ 
+ 	err = tegra_dsi_ganged_probe(dsi);

@@ -1,0 +1,81 @@
+From 195179b8bd448219fda2d3dccd7396c9d37bdabe Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Tue, 29 Dec 2026 23:44:29 +0200
+Subject: [PATCH] drm/panel: sharp-lq079l1sx01: expose the fixed timing to the
+ DSI host
+
+Derive timings from the existing mode so the host can validate userspace
+clocks without walking a mutable connector mode list. Attach the second
+link first so hotplug on the primary always sees a complete pair.
+
+Assisted-by: LLM
+---
+ .../gpu/drm/panel/panel-sharp-lq079l1sx01.c   | 31 ++++++++++++++++++-
+ 1 file changed, 30 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/panel/panel-sharp-lq079l1sx01.c b/drivers/gpu/drm/panel/panel-sharp-lq079l1sx01.c
+index 9f71f15afe7a6d2390b3d9fb21ee548d5b124ed0..fa24dbdfb919c3ddb00f3c4ae7aa9da9fd62ac53 100644
+--- a/drivers/gpu/drm/panel/panel-sharp-lq079l1sx01.c
++++ b/drivers/gpu/drm/panel/panel-sharp-lq079l1sx01.c
+@@ -10,8 +10,9 @@
+ #include <linux/of.h>
+ #include <linux/of_graph.h>
+ #include <linux/regulator/consumer.h>
+ 
++#include <video/display_timing.h>
+ #include <video/mipi_display.h>
+ 
+ #include <drm/drm_connector.h>
+ #include <drm/drm_crtc.h>
+@@ -246,12 +247,39 @@ static int sharp_panel_get_modes(struct drm_panel *panel,
+ {
+ 	return drm_connector_helper_get_modes_fixed(connector, &default_mode);
+ }
+ 
++static struct timing_entry sharp_fixed(unsigned int value)
++{
++	return (struct timing_entry) { value, value, value };
++}
++
++static int sharp_panel_get_timings(struct drm_panel *panel, unsigned int count,
++				   struct display_timing *timings)
++{
++	const struct drm_display_mode *m = &default_mode;
++
++	if (count && timings)
++		*timings = (struct display_timing) {
++			.pixelclock = sharp_fixed(m->clock * 1000),
++			.hactive = sharp_fixed(m->hdisplay),
++			.hfront_porch = sharp_fixed(m->hsync_start - m->hdisplay),
++			.hsync_len = sharp_fixed(m->hsync_end - m->hsync_start),
++			.hback_porch = sharp_fixed(m->htotal - m->hsync_end),
++			.vactive = sharp_fixed(m->vdisplay),
++			.vfront_porch = sharp_fixed(m->vsync_start - m->vdisplay),
++			.vsync_len = sharp_fixed(m->vsync_end - m->vsync_start),
++			.vback_porch = sharp_fixed(m->vtotal - m->vsync_end),
++		};
++
++	return 1;
++}
++
+ static const struct drm_panel_funcs sharp_panel_funcs = {
+ 	.unprepare = sharp_panel_unprepare,
+ 	.prepare = sharp_panel_prepare,
+ 	.get_modes = sharp_panel_get_modes,
++	.get_timings = sharp_panel_get_timings,
+ };
+ 
+ static int sharp_panel_probe(struct mipi_dsi_device *dsi)
+ {
+@@ -301,9 +329,10 @@ static int sharp_panel_probe(struct mipi_dsi_device *dsi)
+ 		return dev_err_probe(dev, ret, "Failed to get backlight\n");
+ 
+ 	drm_panel_add(&sharp->panel);
+ 
+-	for (i = 0; i < ARRAY_SIZE(sharp->dsi); i++) {
++	/* Primary attachment can synchronously trigger a modeset. */
++	for (i = ARRAY_SIZE(sharp->dsi) - 1; i >= 0; i--) {
+ 		if (!sharp->dsi[i])
+ 			continue;
+ 
+ 		sharp->dsi[i]->lanes = 4;
