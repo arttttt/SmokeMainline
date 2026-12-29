@@ -12,6 +12,7 @@ patches/usb-vbus/0003-arm-tegra-mocha-pmu-vbus.patch
 
 patches/dual-dsi/0001-drm-tegra-ganged-panel-probe.patch
 patches/dual-dsi/0002-host1x-tegra124-dsi-pad-calibration.patch
+patches/dual-dsi/0003-drm-tegra-dsi-ganged-prepare.patch
 
 patches/dsi-read/0001-drm-tegra-dsi-short-response.patch
 
@@ -29,8 +30,6 @@ patches/gk20a-power/0001-arm-tegra-mocha-gpu-supply.patch
 patches/gk20a-power/0002-arm-tegra-mocha-gk20a.patch
 
 patches/fbcon-font/0001-arm-mocha-console-font.patch
-
-patches/dsi-handoff/0001-drm-tegra-dsi-firmware-stream.patch
 
 patches/prime-import/0001-drm-tegra-prime-reservation.patch
 
