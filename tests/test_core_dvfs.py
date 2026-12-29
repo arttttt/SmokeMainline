@@ -11,6 +11,7 @@ CORE = PMC + "/core-domain"
 SMPS7 = "/i2c@7000d000/pmic@58/pmic/regulators/smps7"
 EMC = "/external-memory-controller@7001b000"
 NOMINAL = 1150000
+UPPER_BAND = "patches/optional/core-upper-band.patch"
 # R24.1 board-ardbeg-memory.c, normal and derated Mocha 2 GiB tables.
 # Use frequency keys. Never index the original voltage ladder by a new row.
 RAM_FLOOR = dict.fromkeys((12750000, 20400000, 40800000, 68000000,
@@ -103,10 +104,20 @@ class CompiledTree(unittest.TestCase):
             self.assertNotIn(level, levels)
             self.assertGreaterEqual(target, level)
             self.assertEqual(selector(target, target), target)
-            self.assertEqual(target, NOMINAL)  # Hold until rail qualification.
             levels[level] = target
-        self.assertEqual(max(levels), NOMINAL)
-        self.assertTrue({800000, 850000}.issubset(levels))
+        # Check the image against the requested series, not its own contents.
+        series = (Path(__file__).resolve().parents[1] / "series").read_text()
+        automatic = UPPER_BAND in {line.strip() for line in series.splitlines()}
+        if automatic:
+            self.assertEqual(levels, {800000: 1140000, 850000: 1140000,
+                                      1100000: 1140000, NOMINAL: NOMINAL})
+            self.assertEqual(dt.cell(SMPS7, "regulator-settling-time-us"), 1000)
+            for key in ("regulator-settling-time-up-us", "regulator-settling-time-down-us",
+                        "regulator-ramp-delay"):
+                self.assertNotIn(key, dt.read("-p", dt.path, SMPS7))
+        else:
+            self.assertEqual(levels, {800000: NOMINAL, 850000: NOMINAL, NOMINAL: NOMINAL})
+            self.assertNotIn("regulator-settling-time-us", dt.read("-p", dt.path, SMPS7))
         self.assertLessEqual(dt.cell(SMPS7, "regulator-min-microvolt"), min(levels.values()))
         self.assertGreaterEqual(dt.cell(SMPS7, "regulator-max-microvolt"), NOMINAL)
 

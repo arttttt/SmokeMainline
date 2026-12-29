@@ -1,0 +1,339 @@
+From 1bd48076b7766e3cdbcd6dd02be37bf1ef9fe661 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Wed, 30 Dec 2026 01:20:08 +0200
+Subject: [PATCH] soc: tegra: Release the CORE regulator before its provider
+ unbinds
+
+The PMC outlives the regulator bank. Drain requests under the supply lock before the managed regulators go away, restore nominal while possible and refuse new votes until a fresh claim succeeds. After removal of an active bank keep the replacement at nominal for this boot.
+
+Assisted-by: LLM
+---
+ drivers/soc/tegra/core-range.h  | 11 ++--
+ drivers/soc/tegra/core-supply.h | 90 ++++++++++++++++++++++++++-------
+ drivers/soc/tegra/pmc.c         | 34 +++++++++++--
+ 3 files changed, 109 insertions(+), 26 deletions(-)
+
+diff --git a/drivers/soc/tegra/core-range.h b/drivers/soc/tegra/core-range.h
+index 8041bb114553c1adbd17909f4deb68549ce41999..e60b89c4192c6e8f3c32567e33520ebb4d7f1b8f 100644
+--- a/drivers/soc/tegra/core-range.h
++++ b/drivers/soc/tegra/core-range.h
+@@ -50,21 +50,23 @@ static inline int tegra124_core_guard(struct notifier_block *nb,
+  */
+ static inline int tegra124_core_range(struct tegra_core_supply *supply,
+ 				      unsigned long floor_uv, u32 step, u32 delay)
+ {
+-	unsigned int top = supply->nominal_uv;
+-	struct regulator *reg = supply->reg;
++	unsigned int top;
++	struct regulator *reg;
+ 	int up, down, err;
+ 
++	guard(mutex)(&supply->lock);
++	top = supply->nominal_uv;
++	reg = supply->reg;
+ 	if (top != TEGRA124_CORE_NOMINAL_UV || floor_uv < TEGRA124_CORE_UPPER_UV ||
+ 	    floor_uv >= top || top - floor_uv > step)
+ 		return -ERANGE;
+ 	if (!delay || delay > INT_MAX || !reg)
+ 		return -EINVAL;
+ 
+-	guard(mutex)(&supply->lock);
+ 	if (supply->sleeping || supply->handoff || supply->faulted ||
+-	    supply->minimum_uv != top)
++	    supply->disconnected || supply->minimum_uv != top)
+ 		return -EBUSY;
+ 	if (regulator_get_max_selector_step(reg) != step)
+ 		return -EOPNOTSUPP;
+ 
+@@ -80,8 +82,9 @@ static inline int tegra124_core_range(struct tegra_core_supply *supply,
+ 		supply->minimum_uv = top;
+ 		return err;
+ 	}
+ 
++	supply->step_uv = step;
+ 	supply->settle_us = delay;
+ 	return 0;
+ }
+ 
+diff --git a/drivers/soc/tegra/core-supply.h b/drivers/soc/tegra/core-supply.h
+index 1d973b8280bf97a42598c9a6010d94596b938e1f..de477436585905c90886d5fc9f2d134cd205d71b 100644
+--- a/drivers/soc/tegra/core-supply.h
++++ b/drivers/soc/tegra/core-supply.h
+@@ -16,16 +16,17 @@
+ #define TEGRA124_CORE_UPPER_UV	1100000
+ #define TEGRA124_CORE_NOMINAL_UV	1150000
+ 
+ /*
+- * The domain lock serializes votes. Publish the regulator only after the
+- * boot setting is confirmed. A nominal floor needs no voltage transitions.
++ * The domain lock serializes votes. The supply lock also protects the
++ * regulator lifetime across provider removal and recovery.
+  */
+ struct tegra_core_supply {
+ 	struct device *dev;
+ 	struct regulator *reg;
+ 	unsigned int nominal_uv;
+ 	unsigned int minimum_uv;
++	unsigned int step_uv;
+ 	unsigned int settle_us;
+ 	struct mutex lock; /* Serialize the provider with autonomous recovery. */
+ 	struct delayed_work recovery;
+ 	struct notifier_block reboot_nb;
+@@ -33,8 +34,9 @@ struct tegra_core_supply {
+ 	struct notifier_block range_nb;
+ 	unsigned int retry_ms;
+ 	unsigned int boot_pending;
+ 	bool faulted;
++	bool disconnected;
+ 	bool handoff;
+ 	bool sleeping;
+ };
+ 
+@@ -121,9 +123,9 @@ static inline void tegra_core_recover(struct work_struct *work)
+ 			      recovery);
+ 
+ 	/* Never acquire the domain lock from the recovery path. */
+ 	guard(mutex)(&supply->lock);
+-	if (supply->handoff || supply->sleeping || !supply->faulted)
++	if (!supply->reg || supply->handoff || supply->sleeping || !supply->faulted)
+ 		return;
+ 
+ 	if (tegra_core_restore(supply))
+ 		tegra_core_queue_recovery(supply);
+@@ -167,8 +169,10 @@ static inline int tegra_core_sleep(struct notifier_block *nb,
+ 	if (supply->handoff)
+ 		return prepare ? notifier_from_errno(-ESHUTDOWN) : NOTIFY_DONE;
+ 	if (supply->sleeping == prepare)
+ 		return NOTIFY_DONE;
++	if (prepare && !supply->reg && supply->faulted)
++		return notifier_from_errno(-ENODEV);
+ 
+ 	if (supply->reg) {
+ 		if (supply->faulted && supply->settle_us)
+ 			fsleep(supply->settle_us);
+@@ -323,12 +327,30 @@ static inline int tegra_core_claim(struct tegra_core_supply *supply,
+ 		return -EAGAIN;
+ 	if (supply->handoff || supply->reg)
+ 		return -EBUSY;
+ 
+-	supply->minimum_uv = nominal;
++	if (supply->nominal_uv && supply->nominal_uv != nominal)
++		return -EINVAL;
++	if (supply->disconnected && supply->step_uv) {
++		/*
++		 * Only a previously qualified provider may need to recover
++		 * from the low selector. Verify the replacement before
++		 * allowing even an upward write, and never lower again.
++		 */
++		if (regulator_get_max_selector_step(reg) != supply->step_uv ||
++		    regulator_set_voltage_time(reg, supply->minimum_uv, nominal) !=
++		    supply->settle_us ||
++		    regulator_set_voltage_time(reg, nominal, supply->minimum_uv) !=
++		    supply->settle_us)
++			return -EOPNOTSUPP;
++		err = devm_regulator_register_notifier(reg, &supply->range_nb);
++		if (err)
++			return err;
++	} else {
++		supply->minimum_uv = nominal;
++	}
+ 	supply->nominal_uv = nominal;
+-	smp_store_release(&supply->reg, reg);
+-	/* Readers seeing reg take this lock before checking the fault. */
++	WRITE_ONCE(supply->reg, reg);
+ 	err = tegra_core_restore(supply);
+ 	if (err) {
+ 		supply->retry_ms = 20;
+ 		tegra_core_queue_recovery(supply);
+@@ -336,24 +358,55 @@ static inline int tegra_core_claim(struct tegra_core_supply *supply,
+ 
+ 	return err;
+ }
+ 
++/* Called before the bank releases its managed regulators. */
++static inline int tegra_core_disconnect(struct tegra_core_supply *supply)
++{
++	struct regulator *reg;
++	int err = 0;
++
++	scoped_guard(mutex, &supply->lock) {
++		reg = supply->reg;
++		if (!reg)
++			return 0;
++		if (!supply->handoff && !supply->sleeping) {
++			if (supply->faulted && supply->settle_us)
++				fsleep(supply->settle_us);
++			err = tegra_core_restore(supply);
++		}
++		if (supply->step_uv)
++			devm_regulator_unregister_notifier(reg, &supply->range_nb);
++		supply->disconnected = true;
++		supply->faulted = true;
++		WRITE_ONCE(supply->reg, NULL);
++	}
++
++	cancel_delayed_work_sync(&supply->recovery);
++	devm_regulator_put(reg);
++	return err;
++}
++
+ static inline int tegra_core_apply(struct tegra_core_supply *supply,
+ 				   unsigned int min_uv)
+ {
+-	unsigned int nominal = supply->nominal_uv;
++	unsigned int nominal;
+ 	int err;
+ 
+ 	guard(mutex)(&supply->lock);
++	if (!supply->reg)
++		return -EIO;
++	nominal = supply->nominal_uv;
+ 	if (!min_uv || min_uv > nominal || nominal > INT_MAX ||
+ 	    supply->minimum_uv > nominal ||
+ 	    (!supply->settle_us && supply->minimum_uv != nominal))
+ 		return -EINVAL;
+ 
+ 	if (supply->faulted)
+ 		return -EIO;
+ 	/* The confirmed nominal setting covers every valid late vote. */
+-	if (supply->handoff || supply->sleeping || supply->minimum_uv == nominal)
++	if (supply->handoff || supply->sleeping || supply->disconnected ||
++	    supply->minimum_uv == nominal)
+ 		return 0;
+ 
+ 	min_uv = max(min_uv, supply->minimum_uv);
+ 	if (supply->boot_pending)
+@@ -385,11 +438,8 @@ static inline int tegra_core_set_level(struct generic_pm_domain *pd,
+ 	unsigned long uv;
+ 
+ 	/* GENPD_FLAG_VERIFY_PSTATE must never replay a voltage request. */
+ 	if (level == pd->performance_state) {
+-		if (!smp_load_acquire(&supply->reg))
+-			return 0;
+-
+ 		guard(mutex)(&supply->lock);
+ 		return supply->faulted ? -EIO : 0;
+ 	}
+ 
+@@ -418,16 +468,20 @@ static inline int tegra_core_set_level(struct generic_pm_domain *pd,
+ 	 * The PMC probes before the PMIC that uses its IRQ controller.
+ 	 * While probing, the provider keeps the boot setting even if the
+ 	 * selected OPP will permit a lower voltage after ownership passes.
+ 	 */
+-	if (!smp_load_acquire(&supply->reg)) {
+-		if (nominal == TEGRA124_CORE_NOMINAL_UV &&
+-		    uv >= TEGRA124_CORE_UPPER_UV)
+-			return 0;
+-		return uv == nominal ? 0 : -EINVAL;
++	scoped_guard(mutex, &supply->lock) {
++		if (!supply->reg) {
++			if (supply->faulted)
++				return -EIO;
++			if (nominal == TEGRA124_CORE_NOMINAL_UV &&
++			    uv >= TEGRA124_CORE_UPPER_UV)
++				return 0;
++			return uv == nominal ? 0 : -EINVAL;
++		}
++		if (nominal != supply->nominal_uv)
++			return -EINVAL;
+ 	}
+-	if (nominal != supply->nominal_uv)
+-		return -EINVAL;
+ 
+ 	return tegra_core_apply(supply, uv);
+ }
+ 
+diff --git a/drivers/soc/tegra/pmc.c b/drivers/soc/tegra/pmc.c
+index ab479d64d7e658a342e3e7d662dbfdbbb2d24c90..6a0fe73789793b754faa8c5720fe0934cd42ea0d 100644
+--- a/drivers/soc/tegra/pmc.c
++++ b/drivers/soc/tegra/pmc.c
+@@ -288,8 +288,10 @@ struct tegra_core_client {
+ };
+ 
+ struct tegra_pmc_core_pd {
+ 	struct tegra_core_supply supply;
++	struct device *bank;
++	bool retry_on_bind;
+ 	struct delayed_work claim;
+ 	struct notifier_block client_nb;
+ 	struct list_head clients;
+ 	bool emc_bound;
+@@ -1743,8 +1745,28 @@ static int tegra124_core_notify(struct notifier_block *nb, unsigned long event,
+ 
+ 	if (!dev->of_node || (!ready && event != BUS_NOTIFY_UNBIND_DRIVER))
+ 		return NOTIFY_DONE;
+ 
++	/* Both the claim and UNBIND run with the bank device locked. */
++	if (ready && READ_ONCE(pd->retry_on_bind)) {
++		struct device_node *rail __free(device_node) =
++			of_parse_phandle(pd->pmc->dev->of_node, "core-supply", 0);
++
++		if (rail && rail->parent && rail->parent->parent == dev->of_node) {
++			mod_delayed_work(system_freezable_wq, &pd->claim, 0);
++			return NOTIFY_DONE;
++		}
++	}
++
++	if (!ready && READ_ONCE(pd->bank) == dev) {
++		WRITE_ONCE(pd->bank, NULL);
++		err = tegra_core_disconnect(&pd->supply);
++		if (err)
++			dev_err(dev, "Failed to confirm CORE on disconnect: %d\n", err);
++		mod_delayed_work(system_freezable_wq, &pd->claim, HZ);
++		return NOTIFY_DONE;
++	}
++
+ 	if (of_device_is_compatible(dev->of_node, "nvidia,tegra124-emc")) {
+ 		/* No timing table, no active request, or the wrong domain. */
+ 		if (ready && (dev->pm_domain != &pd->genpd.domain ||
+ 			      !READ_ONCE(dev_gpd_data(dev)->performance_state)))
+@@ -6154,8 +6176,10 @@ static int tegra124_core_acquire(struct tegra_pmc_core_pd *pd,
+ 		goto out;
+ 	}
+ 
+ 	err = tegra_core_claim(&pd->supply, reg, nominal);
++	if (pd->supply.reg == reg)
++		WRITE_ONCE(pd->bank, &pdev->dev);
+ 	if (err) {
+ 		if (!pd->supply.reg)
+ 			devm_regulator_put(reg);
+ 		else
+@@ -6164,8 +6188,10 @@ static int tegra124_core_acquire(struct tegra_pmc_core_pd *pd,
+ 		pd->claimed_at_nominal = true;
+ 		dev_info(dev, "CORE regulator claimed at %u uV\n", nominal);
+ 	}
+ out:
++	/* A replacement bank may support a claim rejected by this one. */
++	WRITE_ONCE(pd->retry_on_bind, !pd->supply.reg);
+ 	device_unlock(&pdev->dev);
+ 	put_device(&pdev->dev);
+ 	return err;
+ }
+@@ -6197,13 +6223,13 @@ static void tegra124_core_sync(struct work_struct *work)
+ 		if (pd->supply.handoff)
+ 			return;
+ 	}
+ 
+-	if (!pd->supply.reg) {
++	if (!READ_ONCE(pd->supply.reg)) {
+ 		err = tegra124_core_acquire(pd, node);
+-		if (err == -EPROBE_DEFER || err == -EAGAIN)
++		if (err == -EPROBE_DEFER || err == -EAGAIN || err == -ENOMEM)
+ 			goto retry;
+-		if (err && !pd->supply.reg) {
++		if (err && !READ_ONCE(pd->supply.reg)) {
+ 			dev_err(dev, "CORE supply unavailable: %d\n", err);
+ 			return;
+ 		}
+ 	}
+@@ -6247,9 +6273,9 @@ static void tegra124_core_sync(struct work_struct *work)
+ 	if (IS_ERR(opp))
+ 		return;
+ 	uv = dev_pm_opp_get_voltage(opp);
+ 	dev_pm_opp_put(opp);
+-	if (!first || uv < first || uv >= pd->supply.nominal_uv ||
++	if (!first || uv < first || uv >= TEGRA124_CORE_NOMINAL_UV ||
+ 	    of_property_read_u32(node, "regulator-settling-time-us", &delay))
+ 		return;
+ 
+ 	err = tegra124_core_range(&pd->supply, uv, step, delay);

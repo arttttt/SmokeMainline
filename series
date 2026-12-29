@@ -502,3 +502,7 @@ patches/core-window/0003-soc-tegra124-upper-band-test.patch
 patches/core-start/0001-soc-tegra124-early-claim.patch
 patches/core-start/0002-dt-bindings-clock-tegra124-inputs.patch
 patches/core-start/0003-arm-tegra-mocha-sdmmc-clocks.patch
+
+patches/core-recovery/0001-soc-tegra-core-disconnect.patch
+patches/core-recovery/0002-i2c-tegra-retry-resume.patch
+patches/core-recovery/0003-soc-tegra-core-recovery-test.patch

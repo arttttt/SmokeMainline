@@ -1,0 +1,236 @@
+From f28fef0d775c61c5e5925627e360b08b49aa8a0d Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Wed, 30 Dec 2026 01:20:15 +0200
+Subject: [PATCH] i2c: tegra: Retry an incomplete noirq resume with transfers
+ blocked
+
+A transient error bringing up clocks or configuring the controller leaves the adapter suspended. No later transfer can repair this. Retry at normal resume and keep the suspend reference for delayed recovery if needed. Stop recovery before another suspend, removal or shutdown.
+
+Assisted-by: LLM
+---
+ drivers/i2c/busses/i2c-tegra.c | 96 ++++++++++++++++++++++++++++++----
+ 1 file changed, 85 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/i2c/busses/i2c-tegra.c b/drivers/i2c/busses/i2c-tegra.c
+index 3dcadcb0bc2c13791ef6ca515da8192808245a19..b715bbbb557fbb173c68c6a05c198e6b486ec518 100644
+--- a/drivers/i2c/busses/i2c-tegra.c
++++ b/drivers/i2c/busses/i2c-tegra.c
+@@ -26,8 +26,9 @@
+ #include <linux/pinctrl/consumer.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/reset.h>
++#include <linux/workqueue.h>
+ 
+ #define BYTES_PER_FIFO_WORD 4
+ 
+ #define I2C_CNFG_DEBOUNCE_CNT			GENMASK(14, 12)
+@@ -429,8 +430,11 @@ struct tegra_i2c_hw_feature {
+  * @rst: dedicated controller reset, if described by the device tree
+  * @div_clk: clock reference for div clock of I2C controller
+  * @clocks: array of I2C controller clocks
+  * @nclocks: number of clocks in the array
++ * @clocks_enabled: runtime resume acquired a clock reference
++ * @resume_pending: system sleep has not yet restored the adapter
++ * @resume_work: retry a failed system resume with transfers still blocked
+  * @base: ioremapped registers cookie
+  * @base_phys: physical base address of the I2C controller
+  * @cont_id: I2C controller ID, used for packet header
+  * @irq: IRQ number of transfer complete interrupt
+@@ -464,8 +468,11 @@ struct tegra_i2c_dev {
+ 	void __iomem *base;
+ 
+ 	struct clk_bulk_data clocks[2];
+ 	unsigned int nclocks;
++	bool clocks_enabled;
++	bool resume_pending;
++	struct delayed_work resume_work;
+ 
+ 	struct reset_control *rst;
+ 	struct clk *div_clk;
+ 	struct i2c_timings timings;
+@@ -2282,8 +2289,10 @@ static int tegra_i2c_init_hardware(struct tegra_i2c_dev *i2c_dev)
+ 
+ 	return ret;
+ }
+ 
++static void tegra_i2c_resume_work(struct work_struct *work);
++
+ static int tegra_i2c_probe(struct platform_device *pdev)
+ {
+ 	struct tegra_i2c_dev *i2c_dev;
+ 	struct resource *res;
+@@ -2293,8 +2302,9 @@ static int tegra_i2c_probe(struct platform_device *pdev)
+ 	if (!i2c_dev)
+ 		return -ENOMEM;
+ 
+ 	platform_set_drvdata(pdev, i2c_dev);
++	INIT_DELAYED_WORK(&i2c_dev->resume_work, tegra_i2c_resume_work);
+ 
+ 	init_completion(&i2c_dev->msg_complete);
+ 	init_completion(&i2c_dev->dma_complete);
+ 
+@@ -2396,12 +2406,38 @@ release_clocks:
+ 
+ 	return err;
+ }
+ 
++static int tegra_i2c_resume_noirq(struct device *dev);
++
++static void tegra_i2c_stop_retry(struct platform_device *pdev, bool shutdown)
++{
++	struct tegra_i2c_dev *i2c_dev = platform_get_drvdata(pdev);
++	int err;
++
++	cancel_delayed_work_sync(&i2c_dev->resume_work);
++	if (i2c_dev->resume_pending) {
++		/* A PMIC may still need this adapter in power_off_prepare. */
++		if (shutdown) {
++			err = tegra_i2c_resume_noirq(i2c_dev->dev);
++			if (err)
++				dev_err(i2c_dev->dev, "shutdown resume failed: %d\n", err);
++		}
++		i2c_dev->resume_pending = false;
++		pm_runtime_put_noidle(i2c_dev->dev);
++	}
++}
++
++static void tegra_i2c_shutdown(struct platform_device *pdev)
++{
++	tegra_i2c_stop_retry(pdev, true);
++}
++
+ static void tegra_i2c_remove(struct platform_device *pdev)
+ {
+ 	struct tegra_i2c_dev *i2c_dev = platform_get_drvdata(pdev);
+ 
++	tegra_i2c_stop_retry(pdev, false);
+ 	i2c_del_adapter(&i2c_dev->adapter);
+ 	pm_runtime_force_suspend(i2c_dev->dev);
+ 
+ 	tegra_i2c_release_dma(i2c_dev);
+@@ -2431,8 +2467,9 @@ static int __maybe_unused tegra_i2c_runtime_resume(struct device *dev)
+ 		if (err)
+ 			goto disable_clocks;
+ 	}
+ 
++	i2c_dev->clocks_enabled = true;
+ 	return 0;
+ 
+ disable_clocks:
+ 	clk_bulk_disable(i2c_dev->nclocks, i2c_dev->clocks);
+@@ -2443,15 +2480,25 @@ disable_clocks:
+ static int __maybe_unused tegra_i2c_runtime_suspend(struct device *dev)
+ {
+ 	struct tegra_i2c_dev *i2c_dev = dev_get_drvdata(dev);
+ 
+-	clk_bulk_disable(i2c_dev->nclocks, i2c_dev->clocks);
++	if (i2c_dev->clocks_enabled) {
++		clk_bulk_disable(i2c_dev->nclocks, i2c_dev->clocks);
++		i2c_dev->clocks_enabled = false;
++	}
+ 
+ 	return pinctrl_pm_select_idle_state(dev);
+ }
+ 
+ static int __maybe_unused tegra_i2c_suspend(struct device *dev)
+ {
++	struct tegra_i2c_dev *i2c_dev = dev_get_drvdata(dev);
++
++	/* A pending retry still owns the previous suspend reference. */
++	cancel_delayed_work_sync(&i2c_dev->resume_work);
++	if (i2c_dev->resume_pending)
++		return 0;
++
+ 	/*
+ 	 * Bring the controller up and hold a usage count so it stays
+ 	 * available until the noirq phase.
+ 	 */
+@@ -2462,8 +2509,9 @@ static int __maybe_unused tegra_i2c_suspend_noirq(struct device *dev)
+ {
+ 	struct tegra_i2c_dev *i2c_dev = dev_get_drvdata(dev);
+ 
+ 	i2c_mark_adapter_suspended(&i2c_dev->adapter);
++	i2c_dev->resume_pending = true;
+ 
+ 	/*
+ 	 * Runtime PM is already disabled at this point, so invoke the
+ 	 * runtime_suspend callback directly to put the controller down.
+@@ -2476,32 +2524,57 @@ static int __maybe_unused tegra_i2c_resume_noirq(struct device *dev)
+ 	struct tegra_i2c_dev *i2c_dev = dev_get_drvdata(dev);
+ 	int err;
+ 
+ 	/*
+-	 * Runtime PM is still disabled at this point, so invoke the
+-	 * runtime_resume callback directly to bring the controller back up
+-	 * before re-initializing the hardware. The adapter is then marked
+-	 * resumed so that consumers can issue transfers from their own
+-	 * resume_noirq() handlers and onwards.
++	 * Runtime PM is disabled during noirq. The suspend reference also
++	 * keeps runtime suspend away on later retries. A failed controller
++	 * init can leave clocks enabled, so only acquire them once.
+ 	 */
+-	err = tegra_i2c_runtime_resume(dev);
+-	if (err)
+-		return err;
++	if (!i2c_dev->clocks_enabled) {
++		err = tegra_i2c_runtime_resume(dev);
++		if (err)
++			return err;
++	}
+ 
+ 	err = tegra_i2c_init(i2c_dev, TEGRA_I2C_INIT);
+ 	if (err)
+ 		return err;
+ 
+ 	i2c_mark_adapter_resumed(&i2c_dev->adapter);
++	i2c_dev->resume_pending = false;
+ 
+ 	return 0;
+ }
+ 
+ static int __maybe_unused tegra_i2c_resume(struct device *dev)
+ {
+-	pm_runtime_put(dev);
++	struct tegra_i2c_dev *i2c_dev = dev_get_drvdata(dev);
++	int err = 0;
+ 
+-	return 0;
++	/*
++	 * A failed noirq callback leaves transfers blocked, so no client
++	 * can recover the controller by retrying a transfer. Retry here
++	 * before consumers resume. On failure pass the suspend reference
++	 * to the worker until success, a new suspend or teardown.
++	 * This also handles unwind after a failed suspend_noirq.
++	 */
++	if (i2c_dev->resume_pending)
++		err = tegra_i2c_resume_noirq(dev);
++	if (err)
++		queue_delayed_work(system_freezable_wq, &i2c_dev->resume_work, HZ);
++	else
++		pm_runtime_put(dev);
++
++	return err;
++}
++
++static void tegra_i2c_resume_work(struct work_struct *work)
++{
++	struct tegra_i2c_dev *i2c_dev =
++		container_of(to_delayed_work(work), struct tegra_i2c_dev, resume_work);
++
++	if (!tegra_i2c_resume(i2c_dev->dev))
++		dev_info(i2c_dev->dev, "adapter recovered after resume\n");
+ }
+ 
+ static const struct dev_pm_ops tegra_i2c_pm = {
+ 	SET_SYSTEM_SLEEP_PM_OPS(tegra_i2c_suspend, tegra_i2c_resume)
+@@ -2522,8 +2595,9 @@ MODULE_DEVICE_TABLE(acpi, tegra_i2c_acpi_match);
+ 
+ static struct platform_driver tegra_i2c_driver = {
+ 	.probe = tegra_i2c_probe,
+ 	.remove = tegra_i2c_remove,
++	.shutdown = tegra_i2c_shutdown,
+ 	.driver = {
+ 		.name = "tegra-i2c",
+ 		.of_match_table = tegra_i2c_of_match,
+ 		.acpi_match_table = tegra_i2c_acpi_match,

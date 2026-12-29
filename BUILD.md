@@ -409,3 +409,16 @@ derated Mocha 2 GiB tables in R24.1 `board-ardbeg-memory.c`. The driver in
 `drivers/platform/tegra/mc/tegra12_emc.c` replaces its generic frequency
 ladder with these values in `adjust_emc_dvfs_table()`. A table match does
 not establish the electrical settling time of SMPS7.
+
+The standard Mocha DT keeps every CORE level at 1150 mV. For a qualified
+development tablet only, append `patches/optional/core-upper-band.patch`
+to `series` on a temporary branch and commit the selection before building.
+Run the DTB check above on that build. The selection applies to every
+tablet booting this DTB. It does not check the serial number.
+
+The development DT allows the shared domain to request 1140 mV when all
+active clients permit it. Fast eMMC, suspend and orderly restart require
+1150 mV. The 1000 µs delay is a software setting. Register readback
+cannot confirm electrical settling, and an unexpected reset can bypass
+the restart notifier. Keep this DT out of distribution builds. To return
+to fixed operation, boot the previous standard kernel with its matching DTB.
