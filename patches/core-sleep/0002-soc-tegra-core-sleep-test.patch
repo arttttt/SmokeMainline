@@ -1,0 +1,233 @@
+From 59643d07409048373e99a247e990a10f0f6906e6 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Tue, 29 Dec 2026 22:29:04 +0200
+Subject: [PATCH] soc: tegra: test CORE sleep handoff and genpd noirq failures
+
+Assisted-by: LLM
+---
+ drivers/soc/tegra/core-supply-test.c | 194 +++++++++++++++++++++++++++
+ 1 file changed, 194 insertions(+)
+
+diff --git a/drivers/soc/tegra/core-supply-test.c b/drivers/soc/tegra/core-supply-test.c
+index 918fedf23b4c9db8c47dfd31ca124cd4d389e47d..a9812fe05f44432ac363f094080dfca8e3ff29ff 100644
+--- a/drivers/soc/tegra/core-supply-test.c
++++ b/drivers/soc/tegra/core-supply-test.c
+@@ -21,14 +21,17 @@ struct core_test {
+ 	unsigned int sel, writes, fail_at, largest;
+ 	unsigned int lost_at, delays;
+ 	bool disabled, unreadable, lost_ack, ignore_write;
+ 	bool fail_readback, fail_restore;
++	unsigned int reads, power_ons, starts, resumes;
++	int parent_error, child_error;
+ };
+ 
+ static int core_get_sel(struct regulator_dev *rdev)
+ {
+ 	struct core_test *ctx = rdev_get_drvdata(rdev);
+ 
++	ctx->reads++;
+ 	if (ctx->unreadable)
+ 		return -ETIMEDOUT;
+ 	if (ctx->fail_readback && ctx->writes) {
+ 		ctx->fail_readback = false;
+@@ -894,9 +897,200 @@ static void core_icc_retry(struct kunit *test)
+ 	}
+ }
+ #endif
+ 
++static int core_sleep_event(struct core_test *ctx, unsigned long event)
++{
++	return notifier_to_errno(tegra_core_sleep(&ctx->supply.sleep_nb, event, NULL));
++}
++
++static void core_sleep_abort(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++	unsigned int reads, writes;
++	bool bound = true;
++
++	ctx->rdev->constraints->max_uV_step = 100000;
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 900000), 0);
++	KUNIT_ASSERT_EQ(test, core_sleep_event(ctx, PM_SUSPEND_PREPARE), 0);
++	KUNIT_ASSERT_EQ(test, ctx->sel, 35);
++	KUNIT_EXPECT_LE(test, ctx->largest, 10);
++	reads = ctx->reads;
++	writes = ctx->writes;
++	ctx->unreadable = true;
++	KUNIT_EXPECT_EQ(test, tegra_core_boot_event(&ctx->supply, &bound,
++						   BUS_NOTIFY_UNBIND_DRIVER), 0);
++	KUNIT_EXPECT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 1000000), 0);
++	KUNIT_EXPECT_EQ(test, tegra_core_boot_event(&ctx->supply, &bound,
++						   BUS_NOTIFY_BOUND_DRIVER), 0);
++	KUNIT_EXPECT_EQ(test, ctx->reads, reads);
++	KUNIT_EXPECT_EQ(test, ctx->writes, writes);
++	ctx->unreadable = false;
++	KUNIT_ASSERT_EQ(test, core_sleep_event(ctx, PM_POST_SUSPEND), 0);
++	KUNIT_EXPECT_GT(test, ctx->reads, reads);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 35);
++	KUNIT_EXPECT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 900000), 0);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 10);
++}
++
++static void core_sleep_retry(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 900000), 0);
++	ctx->unreadable = true;
++	KUNIT_EXPECT_LT(test, core_sleep_event(ctx, PM_SUSPEND_PREPARE), 0);
++	KUNIT_EXPECT_FALSE(test, ctx->supply.sleeping);
++	KUNIT_EXPECT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 1000000), -EIO);
++	scoped_guard(mutex, &ctx->supply.lock)
++		ctx->unreadable = false;
++	KUNIT_ASSERT_EQ(test, core_sleep_event(ctx, PM_SUSPEND_PREPARE), 0);
++	flush_delayed_work(&ctx->supply.recovery);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 35);
++	ctx->unreadable = true;
++	KUNIT_EXPECT_EQ(test, core_sleep_event(ctx, PM_POST_SUSPEND), 0);
++	KUNIT_EXPECT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 900000), -EIO);
++	scoped_guard(mutex, &ctx->supply.lock)
++		ctx->unreadable = false;
++	flush_delayed_work(&ctx->supply.recovery);
++	KUNIT_EXPECT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 1000000), 0);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 20);
++}
++
++#ifdef CONFIG_PM_SLEEP
++static void core_sleep_deferred(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++	struct device *dev = ctx->c;
++	unsigned int reads, writes;
++
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 900000), 0);
++	KUNIT_ASSERT_EQ(test, pm_runtime_set_suspended(dev), 0);
++	pm_runtime_get_noresume(dev);
++	pm_runtime_enable(dev);
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(dev, 1125000), 0);
++	KUNIT_ASSERT_EQ(test, core_sleep_event(ctx, PM_SUSPEND_PREPARE), 0);
++	reads = ctx->reads;
++	writes = ctx->writes;
++	KUNIT_ASSERT_EQ(test, dev->pm_domain->ops.suspend_noirq(dev), 0);
++	KUNIT_ASSERT_EQ(test, dev->pm_domain->ops.resume_noirq(dev), 0);
++	KUNIT_EXPECT_EQ(test, ctx->child.performance_state, 0);
++	KUNIT_EXPECT_EQ(test, pm_runtime_resume(dev), 0);
++	pm_runtime_disable(dev);
++	pm_runtime_put_noidle(dev);
++	KUNIT_EXPECT_EQ(test, ctx->child.performance_state, 1125000);
++	KUNIT_EXPECT_EQ(test, ctx->reads, reads);
++	KUNIT_EXPECT_EQ(test, ctx->writes, writes);
++	KUNIT_EXPECT_EQ(test, core_sleep_event(ctx, PM_POST_SUSPEND), 0);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 35);
++	KUNIT_EXPECT_EQ(test, dev_pm_genpd_set_performance_state(dev, 0), 0);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 10);
++}
++
++static int core_parent_on(struct generic_pm_domain *pd)
++{
++	return container_of(pd, struct core_test, pd)->parent_error;
++}
++
++static int core_child_on(struct generic_pm_domain *pd)
++{
++	struct core_test *ctx = container_of(pd, struct core_test, child);
++
++	ctx->power_ons++;
++	return ctx->child_error;
++}
++
++static int core_test_stop(struct device *dev)
++{
++	return 0;
++}
++
++static int core_test_start(struct device *dev)
++{
++	struct core_test *ctx = dev_get_drvdata(dev);
++
++	ctx->starts++;
++	return 0;
++}
++
++static int core_test_resume(struct device *dev)
++{
++	struct core_test *ctx = dev_get_drvdata(dev);
++
++	ctx->resumes++;
++	return 0;
++}
++
++static const struct dev_pm_ops core_test_pm = {
++	.resume_noirq = core_test_resume,
++};
++
++static void core_noirq_errors(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++	struct generic_pm_domain *pd = &ctx->pd, *child = &ctx->child;
++	struct platform_device *pdev;
++	struct platform_driver *drv;
++	struct device *dev;
++	int i, ret;
++
++	drv = kunit_kzalloc(test, sizeof(*drv), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, drv);
++	drv->driver.name = "core-noirq-test";
++	drv->driver.pm = &core_test_pm;
++	pdev = kunit_platform_device_alloc(test, drv->driver.name, PLATFORM_DEVID_NONE);
++	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pdev);
++	KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, pdev), 0);
++	dev = &pdev->dev;
++	KUNIT_ASSERT_EQ(test, pm_runtime_set_active(dev), 0);
++	scoped_guard(device, dev)
++		ret = pm_genpd_add_device(child, dev);
++	KUNIT_ASSERT_EQ(test, ret, 0);
++	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, core_detach, dev), 0);
++	KUNIT_ASSERT_EQ(test, kunit_platform_driver_register(test, drv), 0);
++	KUNIT_ASSERT_PTR_EQ(test, dev->driver, &drv->driver);
++	dev_set_drvdata(dev, ctx);
++	dev_set_drvdata(ctx->c, ctx);
++	pd->flags = child->flags = GENPD_FLAG_CHECK_NOIRQ;
++	pd->power_on = core_parent_on;
++	child->power_on = core_child_on;
++	child->dev_ops.stop = core_test_stop;
++	child->dev_ops.start = core_test_start;
++
++	for (i = 0; i < 3; i++) {
++		int err = i == 0 ? -EIO : i == 1 ? -ETIMEDOUT : 0;
++
++		ctx->parent_error = i == 0 ? err : 0;
++		ctx->child_error = i == 1 ? err : 0;
++		KUNIT_ASSERT_EQ(test, child->domain.ops.suspend_noirq(ctx->c), 0);
++		KUNIT_ASSERT_EQ(test, child->domain.ops.suspend_noirq(dev), 0);
++		KUNIT_ASSERT_EQ(test, pd->domain.ops.suspend_noirq(ctx->a), 0);
++		KUNIT_ASSERT_EQ(test, pd->domain.ops.suspend_noirq(ctx->b), 0);
++		KUNIT_EXPECT_EQ(test, pd->status, GENPD_STATE_OFF);
++		KUNIT_EXPECT_EQ(test, child->domain.ops.resume_noirq(dev), err);
++		KUNIT_EXPECT_EQ(test, child->domain.ops.resume_noirq(ctx->c), err);
++		KUNIT_EXPECT_EQ(test, child->suspended_count, 0);
++		KUNIT_EXPECT_EQ(test, pd->status, err ? GENPD_STATE_OFF : GENPD_STATE_ON);
++		KUNIT_EXPECT_EQ(test, atomic_read(&pd->sd_count), err ? 0 : 1);
++		KUNIT_EXPECT_EQ(test, child->status, err ? GENPD_STATE_OFF : GENPD_STATE_ON);
++		KUNIT_EXPECT_EQ(test, ctx->power_ons, i == 0 ? 0 : i + 1);
++		KUNIT_EXPECT_EQ(test, ctx->starts, err ? 0 : 2);
++		KUNIT_EXPECT_EQ(test, ctx->resumes, err ? 0 : 1);
++		ctx->parent_error = 0;
++		KUNIT_ASSERT_EQ(test, pd->domain.ops.resume_noirq(ctx->a), 0);
++		KUNIT_ASSERT_EQ(test, pd->domain.ops.resume_noirq(ctx->b), 0);
++		KUNIT_EXPECT_EQ(test, pd->suspended_count, 0);
++	}
++}
++#endif
++
+ static struct kunit_case core_cases[] = {
++	KUNIT_CASE(core_sleep_abort),
++	KUNIT_CASE(core_sleep_retry),
++#ifdef CONFIG_PM_SLEEP
++	KUNIT_CASE(core_sleep_deferred),
++	KUNIT_CASE(core_noirq_errors),
++#endif
+ #if IS_ENABLED(CONFIG_INTERCONNECT)
+ 	KUNIT_CASE(core_icc_retry),
+ #endif
+ 	KUNIT_CASE(core_boot_probe_retry),

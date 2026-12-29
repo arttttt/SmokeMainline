@@ -1,0 +1,270 @@
+From 9608592dfc5a84ea4f244a75ac1205f1054770ca Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Tue, 29 Dec 2026 22:28:03 +0200
+Subject: [PATCH] soc: tegra: hold the CORE active setting across system sleep
+
+Confirm nominal before the I2C controller suspends. Keep accepting
+votes under the same lock without touching the regulator while
+powergates and runtime PM clients resume. Revalidate at POST, including
+the abort path. Never veto another POST callback or replay old votes.
+
+Opt the Tegra124 display and VIC partitions into checked noirq resume.
+The fixed provider leaves the regulator disconnected and LP0 continues
+to control the physical rail through CORE_PWR_REQ.
+
+Assisted-by: LLM
+---
+ drivers/soc/tegra/core-supply.h | 84 +++++++++++++++++++++++++++++++--
+ drivers/soc/tegra/pmc.c         | 41 +++++++++++++---
+ 2 files changed, 115 insertions(+), 10 deletions(-)
+
+diff --git a/drivers/soc/tegra/core-supply.h b/drivers/soc/tegra/core-supply.h
+index 6bf39ea3f41952ff64142a057ab4f77cad831f65..af1f295dec3f6753e046d0b1cf7069957346f1ca 100644
+--- a/drivers/soc/tegra/core-supply.h
++++ b/drivers/soc/tegra/core-supply.h
+@@ -9,8 +9,9 @@
+ #include <linux/pm_domain.h>
+ #include <linux/pm_opp.h>
+ #include <linux/reboot.h>
+ #include <linux/regulator/consumer.h>
++#include <linux/suspend.h>
+ 
+ /*
+  * The domain lock serializes votes. Leave the regulator disconnected
+  * until the boot floor can be released and both settling times are known.
+@@ -22,12 +23,14 @@ struct tegra_core_supply {
+ 	unsigned int settle_us;
+ 	struct mutex lock; /* Serialize the provider with autonomous recovery. */
+ 	struct delayed_work recovery;
+ 	struct notifier_block reboot_nb;
++	struct notifier_block sleep_nb;
+ 	unsigned int retry_ms;
+ 	unsigned int boot_pending;
+ 	bool faulted;
+ 	bool handoff;
++	bool sleeping;
+ };
+ 
+ static inline int tegra_core_confirm(struct tegra_core_supply *supply,
+ 				     unsigned int min_uv)
+@@ -78,17 +81,90 @@ static inline void tegra_core_recover(struct work_struct *work)
+ 			      recovery);
+ 
+ 	/* Never acquire the domain lock from the recovery path. */
+ 	guard(mutex)(&supply->lock);
+-	if (supply->handoff || !supply->faulted)
++	if (supply->handoff || supply->sleeping || !supply->faulted)
+ 		return;
+ 
+ 	if (tegra_core_restore(supply))
+ 		tegra_core_queue_recovery(supply);
+ 	else
+ 		dev_info(supply->dev, "CORE nominal setting restored\n");
+ }
+ 
++/*
++ * PREPARE runs before freezing tasks and suspending the PMIC adapter.
++ * Cover the whole device transition, including async noirq power-on and
++ * the gap before force_resume restores deferred runtime votes. This is
++ * the active voltage setting, not a request to keep CORE on in LP0.
++ *
++ * A failed PREPARE gets no matching POST. On success POST also covers
++ * aborts. Never replay a pre-suspend aggregate after device resume.
++ */
++static inline int tegra_core_sleep(struct notifier_block *nb,
++				   unsigned long event, void *data)
++{
++	struct tegra_core_supply *supply =
++		container_of(nb, struct tegra_core_supply, sleep_nb);
++	bool prepare;
++	int err = 0;
++
++	switch (event) {
++	case PM_SUSPEND_PREPARE:
++	case PM_HIBERNATION_PREPARE:
++	case PM_RESTORE_PREPARE:
++		prepare = true;
++		break;
++	case PM_POST_SUSPEND:
++	case PM_POST_HIBERNATION:
++	case PM_POST_RESTORE:
++		prepare = false;
++		break;
++	default:
++		return NOTIFY_DONE;
++	}
++
++	guard(mutex)(&supply->lock);
++	if (supply->handoff)
++		return prepare ? notifier_from_errno(-ESHUTDOWN) : NOTIFY_DONE;
++	if (supply->sleeping == prepare)
++		return NOTIFY_DONE;
++
++	if (supply->reg) {
++		if (supply->faulted)
++			fsleep(supply->settle_us);
++		err = tegra_core_restore(supply);
++		if (err) {
++			supply->retry_ms = 20;
++			tegra_core_queue_recovery(supply);
++			dev_err(supply->dev, "CORE sleep %s failed: %d\n",
++				prepare ? "prepare" : "restore", err);
++		}
++	}
++
++	supply->sleeping = prepare && !err;
++	/* Never stop the POST chain, even if recovery has to run later. */
++	return prepare ? notifier_from_errno(err) : NOTIFY_OK;
++}
++
++static inline void tegra_core_unregister_sleep(void *data)
++{
++	unregister_pm_notifier(data);
++}
++
++static inline int tegra_core_register_sleep(struct tegra_core_supply *supply)
++{
++	int err;
++
++	supply->sleep_nb.notifier_call = tegra_core_sleep;
++	err = register_pm_notifier(&supply->sleep_nb);
++	if (err)
++		return err;
++
++	return devm_add_action_or_reset(supply->dev, tegra_core_unregister_sleep,
++					&supply->sleep_nb);
++}
++
+ /* The bus is still available here, before device_shutdown(). */
+ static inline int tegra_core_reboot(struct notifier_block *nb,
+ 				    unsigned long action, void *data)
+ {
+@@ -103,8 +179,10 @@ static inline int tegra_core_reboot(struct notifier_block *nb,
+ 		if (supply->handoff)
+ 			return NOTIFY_DONE;
+ 
+ 		supply->handoff = true;
++		if (supply->sleeping)
++			return NOTIFY_DONE; /* Already at nominal, adapter may be off. */
+ 		/* Recovery may just have lost an ACK, bypassing its backoff. */
+ 		if (supply->faulted)
+ 			fsleep(supply->settle_us);
+ 
+@@ -154,9 +232,9 @@ static inline int tegra_core_boot_event(struct tegra_core_supply *supply,
+ 	}
+ 
+ 	supply->boot_pending++;
+ 	if (supply->boot_pending != 1 || !supply->reg ||
+-	    supply->handoff || supply->faulted)
++	    supply->handoff || supply->sleeping || supply->faulted)
+ 		return 0;
+ 
+ 	err = tegra_core_restore(supply);
+ 	if (err) {
+@@ -198,9 +276,9 @@ static inline int tegra_core_apply(struct tegra_core_supply *supply,
+ 	guard(mutex)(&supply->lock);
+ 	if (supply->faulted)
+ 		return -EIO;
+ 	/* The confirmed nominal setting covers every valid late vote. */
+-	if (supply->handoff)
++	if (supply->handoff || supply->sleeping)
+ 		return 0;
+ 
+ 	if (supply->boot_pending)
+ 		min_uv = nominal;
+diff --git a/drivers/soc/tegra/pmc.c b/drivers/soc/tegra/pmc.c
+index 519e5ebabadf75c4d7446c1a0a527b0906c7b836..8caee12dffc6aef5f40fcf6ce88665c9984bc7b0 100644
+--- a/drivers/soc/tegra/pmc.c
++++ b/drivers/soc/tegra/pmc.c
+@@ -845,17 +845,20 @@ out:
+ 
+ static int tegra_powergate_unprepare_clocks(struct tegra_powergate *pg)
+ {
+ 	unsigned int i;
+-	int err;
++	int err, first = 0;
+ 
+ 	for (i = 0; i < pg->num_clks; i++) {
+ 		err = clk_set_rate(pg->clks[i], pg->clk_rates[i]);
+-		if (err)
+-			return err;
++		if (err && !first) {
++			if (!(pg->genpd.flags & GENPD_FLAG_CHECK_NOIRQ))
++				return err;
++			first = err;
++		}
+ 	}
+ 
+-	return 0;
++	return first;
+ }
+ 
+ static void tegra_powergate_disable_clocks(struct tegra_powergate *pg)
+ {
+@@ -979,12 +982,16 @@ static int tegra_powergate_power_down(struct tegra_powergate *pg)
+ 	if (err)
+ 		goto assert_resets;
+ 
+ 	err = tegra_powergate_unprepare_clocks(pg);
+-	if (err)
+-		return err;
++	if (err && (pg->genpd.flags & GENPD_FLAG_CHECK_NOIRQ)) {
++		/* Power is already off. Reporting ON would skip the next power-up. */
++		dev_err(pg->pmc->dev, "%s powered off but clock restore failed: %d\n",
++			pg->genpd.name, err);
++		return 0;
++	}
+ 
+-	return 0;
++	return err;
+ 
+ assert_resets:
+ 	tegra_powergate_enable_clocks(pg);
+ 	usleep_range(10, 20);
+@@ -1024,8 +1031,19 @@ static int tegra_genpd_power_off(struct generic_pm_domain *domain)
+ 	struct tegra_powergate *pg = to_powergate(domain);
+ 	struct device *dev = pg->pmc->dev;
+ 	int err;
+ 
++	/*
++	 * A failed DIS power-up can leave the partition on, e.g. if
++	 * restoring its clocks fails after reset was deasserted. Keep
++	 * its parent powered even if genpd unwound the child reference.
++	 */
++	if ((domain->flags & GENPD_FLAG_CHECK_NOIRQ) &&
++	    pg->id == TEGRA_POWERGATE_SOR &&
++	    (tegra_powergate_state(pg->pmc, TEGRA_POWERGATE_DIS) ||
++	     tegra_powergate_state(pg->pmc, TEGRA_POWERGATE_DISB)))
++		return -EBUSY;
++
+ 	err = reset_control_acquire(pg->reset);
+ 	if (err < 0) {
+ 		dev_err(dev, "failed to acquire resets for PM domain %s: %d\n",
+ 			pg->genpd.name, err);
+@@ -1424,8 +1442,13 @@ static int tegra_powergate_add(struct tegra_pmc *pmc, struct device_node *np)
+ 
+ 	pg->id = id;
+ 	pg->genpd.name = np->name;
+ 	pg->genpd.flags = GENPD_FLAG_NO_SYNC_STATE;
++	/* These clients restore their runtime votes after the noirq phase. */
++	if (of_device_is_compatible(pmc->dev->of_node, "nvidia,tegra124-pmc") &&
++	    (id == TEGRA_POWERGATE_SOR || id == TEGRA_POWERGATE_DIS ||
++	     id == TEGRA_POWERGATE_DISB || id == TEGRA_POWERGATE_VIC))
++		pg->genpd.flags |= GENPD_FLAG_CHECK_NOIRQ;
+ 	if (of_device_is_compatible(pmc->dev->of_node, "nvidia,tegra124-pmc") &&
+ 	    of_property_present(np, "power-domains"))
+ 		pg->genpd.flags |= GENPD_FLAG_VERIFY_PSTATE;
+ 	if (id == TEGRA_POWERGATE_VIC &&
+@@ -1648,8 +1671,12 @@ static int tegra124_core_watch(struct tegra_pmc_core_pd *pd, struct device_node
+ 		return -EINVAL;
+ 
+ 	pd->supply.dev = dev;
+ 	mutex_init(&pd->supply.lock);
++	err = tegra_core_register_sleep(&pd->supply);
++	if (err)
++		return err;
++
+ 	pd->supply.boot_pending = 1; /* EMC is mandatory even if absent. */
+ 	INIT_LIST_HEAD(&pd->clients);
+ 	for_each_node_with_property(node, "required-opps") {
+ 		struct device_node *opp __free(device_node) =

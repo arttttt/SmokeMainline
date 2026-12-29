@@ -12,8 +12,8 @@ Assisted-by: LLM
 ---
  drivers/soc/Makefile                 |   1 +
  drivers/soc/tegra/Kconfig            |  12 +
- drivers/soc/tegra/core-supply-test.c | 654 +++++++++++++++++++++++++++++++++++
- 3 files changed, 667 insertions(+)
+ drivers/soc/tegra/core-supply-test.c | 661 +++++++++++++++++++++++++++++++++++
+ 3 files changed, 674 insertions(+)
  create mode 100644 drivers/soc/tegra/core-supply-test.c
 
 diff --git a/drivers/soc/Makefile b/drivers/soc/Makefile
@@ -50,10 +50,10 @@ index b7a1912..8e8aeb2 100644
 +	  required. If unsure, say N.
 diff --git a/drivers/soc/tegra/core-supply-test.c b/drivers/soc/tegra/core-supply-test.c
 new file mode 100644
-index 00000000..be5dce1
+index 00000000..4708bc0
 --- /dev/null
 +++ b/drivers/soc/tegra/core-supply-test.c
-@@ -0,0 +1,654 @@
+@@ -0,0 +1,661 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +#include <kunit/device.h>
 +#include <kunit/test.h>
@@ -170,11 +170,17 @@ index 00000000..be5dce1
 +
 +static void core_detach(void *data)
 +{
++	struct device *dev = data;
 +	int err;
 +
 +	/* System sleep may have prepared another client of this domain. */
-+	while ((err = pm_genpd_remove_device(data)) == -EAGAIN)
++	for (;;) {
++		scoped_guard(device, dev)
++			err = pm_genpd_remove_device(dev);
++		if (err != -EAGAIN)
++			break;
 +		msleep(20);
++	}
 +	WARN_ON(err);
 +}
 +
@@ -203,7 +209,8 @@ index 00000000..be5dce1
 +	err = pm_runtime_set_active(dev);
 +	if (err)
 +		return err;
-+	err = pm_genpd_add_device(pd, dev);
++	scoped_guard(device, dev)
++		err = pm_genpd_add_device(pd, dev);
 +	if (err)
 +		return err;
 +	return kunit_add_action_or_reset(test, core_detach, dev);

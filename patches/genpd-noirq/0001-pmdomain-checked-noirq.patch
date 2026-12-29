@@ -1,0 +1,162 @@
+From b1d96a9fc87048dd4813325e9395c506a33bcd68 Mon Sep 17 00:00:00 2001
+From: Cunhao Lu <1579567540@qq.com>
+Date: Thu, 3 Dec 2026 18:09:11 +0800
+Subject: [PATCH] pmdomain: core: opt into checked power-on during noirq resume
+
+genpd_sync_power_on() ignores power-on errors and marks the domain on.
+Genpd can then attempt to power on a child after its parent fails and
+run device start and noirq resume callbacks with the domain off.
+
+Mark each domain on only after power-on succeeds and return the first
+error before either callback runs. On failure, drop the parent
+subdomain references acquired by the attempt and try to power off the
+parents already processed, in reverse order.
+
+Balance suspended_count even on failure so the next suspend waits for
+all devices to stop before powering off a shared domain.
+
+Signed-off-by: Cunhao Lu <1579567540@qq.com>
+Link: https://lore.kernel.org/r/20261203-fix-genpd-resume-power-on-v1-1-0ef791a73783@qq.com
+[Adapted from the unmerged proposal for 7.3.11. Limit the change to
+ opt-in noirq consumers. Keep existing syscore and CPU behavior.
+ Revisit if upstream adopts checked noirq power-on.]
+Assisted-by: LLM
+---
+ drivers/pmdomain/core.c   | 55 ++++++++++++++++++++++++++++++++-------
+ include/linux/pm_domain.h |  5 ++++
+ 2 files changed, 50 insertions(+), 10 deletions(-)
+
+diff --git a/drivers/pmdomain/core.c b/drivers/pmdomain/core.c
+index f25c4fadd7de0e5627e248f4601e2827761fad38..530989a9ca764811d4ebf8e13fdb919489d7cc43 100644
+--- a/drivers/pmdomain/core.c
++++ b/drivers/pmdomain/core.c
+@@ -1553,34 +1553,65 @@ static void genpd_sync_power_off(struct generic_pm_domain *genpd, bool use_lock,
+  * @genpd: PM domain to power on.
+  * @use_lock: use the lock.
+  * @depth: nesting count for lockdep.
+  *
+- * This function is only called in "noirq" and "syscore" stages of system power
+- * transitions. The "noirq" callbacks may be executed asynchronously, thus in
+- * these cases the lock must be held.
++ * @checked: propagate power-on errors for the entire parent walk
++ *
++ * Noirq callers must hold the domain lock as callbacks may run asynchronously.
++ * Also used in syscore, cpuidle and CPU hotplug paths.
++ *
++ * Return: 0 on success or the power-on error.
+  */
+-static void genpd_sync_power_on(struct generic_pm_domain *genpd, bool use_lock,
+-				unsigned int depth)
++static int genpd_sync_power_on(struct generic_pm_domain *genpd,
++			       bool use_lock, unsigned int depth, bool checked)
+ {
+ 	struct gpd_link *link;
++	int ret;
+ 
+ 	if (genpd_status_on(genpd))
+-		return;
++		return 0;
+ 
+ 	list_for_each_entry(link, &genpd->child_links, child_node) {
+ 		genpd_sd_counter_inc(link->parent);
+ 
+ 		if (use_lock)
+ 			genpd_lock_nested(link->parent, depth + 1);
+ 
+-		genpd_sync_power_on(link->parent, use_lock, depth + 1);
++		ret = genpd_sync_power_on(link->parent, use_lock, depth + 1,
++					  checked);
+ 
+ 		if (use_lock)
+ 			genpd_unlock(link->parent);
++
++		if (ret) {
++			genpd_sd_counter_dec(link->parent);
++			goto err;
++		}
+ 	}
+ 
+-	_genpd_power_on(genpd, false);
++	ret = _genpd_power_on(genpd, false);
++	if (ret && checked)
++		goto err;
++
+ 	genpd->status = GENPD_STATE_ON;
++
++	return 0;
++
++ err:
++	list_for_each_entry_continue_reverse(link,
++					     &genpd->child_links,
++					     child_node) {
++		genpd_sd_counter_dec(link->parent);
++
++		if (use_lock)
++			genpd_lock_nested(link->parent, depth + 1);
++
++		genpd_sync_power_off(link->parent, use_lock, depth + 1);
++		if (use_lock)
++			genpd_unlock(link->parent);
++	}
++
++	return ret;
+ }
+ 
+ /**
+  * genpd_prepare - Start power transition of a device in a PM domain.
+@@ -1704,12 +1735,16 @@ static int genpd_finish_resume(struct device *dev,
+ 	    !device_out_band_wakeup(dev))
+ 		return resume_noirq(dev);
+ 
+ 	genpd_lock(genpd);
+-	genpd_sync_power_on(genpd, true, 0);
++	ret = genpd_sync_power_on(genpd, true, 0,
++				  genpd->flags & GENPD_FLAG_CHECK_NOIRQ);
+ 	genpd->suspended_count--;
+ 	genpd_unlock(genpd);
+ 
++	if (ret)
++		return ret;
++
+ 	if (genpd->dev_ops.stop && genpd->dev_ops.start &&
+ 	    !pm_runtime_status_suspended(dev)) {
+ 		ret = genpd_start_dev(genpd, dev);
+ 		if (ret)
+@@ -1842,9 +1877,9 @@ static void genpd_switch_state(struct device *dev, bool suspend)
+ 	if (suspend) {
+ 		genpd->suspended_count++;
+ 		genpd_sync_power_off(genpd, use_lock, 0);
+ 	} else {
+-		genpd_sync_power_on(genpd, use_lock, 0);
++		genpd_sync_power_on(genpd, use_lock, 0, false);
+ 		genpd->suspended_count--;
+ 	}
+ 
+ 	if (use_lock)
+diff --git a/include/linux/pm_domain.h b/include/linux/pm_domain.h
+index 514e49e01319448060d7674dea074b757a69d8e5..e23575b5b5ec9308001d33e68573cec1ed71f5b7 100644
+--- a/include/linux/pm_domain.h
++++ b/include/linux/pm_domain.h
+@@ -129,8 +129,12 @@ struct dev_pm_domain_list {
+  *				current aggregate through ->set_performance_state().
+  *				The provider must treat an unchanged level as a
+  *				read-only check. Set on each domain up to the
+  *				provider, including any pass-through domains.
++ * GENPD_FLAG_CHECK_NOIRQ:	Stop before device start and noirq resume if
++ *				powering this domain or an ancestor fails.
++ *				Consumers must tolerate missing this phase.
++ *				Use consistently across a shared hierarchy.
+  */
+ #define GENPD_FLAG_PM_CLK	 (1U << 0)
+ #define GENPD_FLAG_IRQ_SAFE	 (1U << 1)
+ #define GENPD_FLAG_ALWAYS_ON	 (1U << 2)
+@@ -143,8 +147,9 @@ struct dev_pm_domain_list {
+ #define GENPD_FLAG_NO_SYNC_STATE (1U << 9)
+ #define GENPD_FLAG_NO_STAY_ON	 (1U << 10)
+ #define GENPD_FLAG_RPM_DEFAULT_PSTATE (1U << 11)
+ #define GENPD_FLAG_VERIFY_PSTATE (1U << 12)
++#define GENPD_FLAG_CHECK_NOIRQ	 (1U << 13)
+ 
+ enum gpd_status {
+ 	GENPD_STATE_ON = 0,	/* PM domain is on */
+ 	GENPD_STATE_OFF,	/* PM domain is off */

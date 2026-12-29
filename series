@@ -457,3 +457,8 @@ patches/core-boot/0002-soc-tegra124-core-boot.patch
 patches/core-boot/0003-soc-tegra-core-boot-test.patch
 
 patches/emc-reprobe/0001-clk-tegra124-emc-reprobe.patch
+
+patches/genpd-noirq/0001-pmdomain-checked-noirq.patch
+
+patches/core-sleep/0001-soc-tegra-core-sleep.patch
+patches/core-sleep/0002-soc-tegra-core-sleep-test.patch
