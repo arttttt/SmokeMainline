@@ -1,0 +1,179 @@
+From d439533d4f9b0f0a9dcc7f6d6857e391ec398b67 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Tue, 29 Dec 2026 22:46:27 +0200
+Subject: [PATCH] soc: tegra: read the Tegra124 SOR transition requirement from
+ CORE
+
+Use the parent OPP table before publishing the partition. Do not wait for a separate platform driver to bind an internal PMC powergate.
+
+Assisted-by: LLM
+---
+ drivers/soc/tegra/pmc.c | 73 ++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 69 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/soc/tegra/pmc.c b/drivers/soc/tegra/pmc.c
+index 8caee12dffc6aef5f40fcf6ce88665c9984bc7b0..76cc19dbcd92d922601ec7248da453fdd3fc090b 100644
+--- a/drivers/soc/tegra/pmc.c
++++ b/drivers/soc/tegra/pmc.c
+@@ -1415,9 +1415,46 @@ static int tegra_powergate_of_get_resets(struct tegra_powergate *pg,
+ 
+ 	return err;
+ }
+ 
+-static int tegra_powergate_add(struct tegra_pmc *pmc, struct device_node *np)
++static bool tegra124_sor_has_opp(struct tegra_pmc *pmc, struct device_node *np)
++{
++	return of_node_name_eq(np, "sor") &&
++	       of_device_is_compatible(pmc->dev->of_node, "nvidia,tegra124-pmc") &&
++	       of_property_present(np, "required-opps");
++}
++
++/* Only the direct CORE parent can translate these levels on Tegra124. */
++static int tegra124_powergate_opp(struct tegra_powergate *pg,
++				  struct device_node *np, struct generic_pm_domain *core)
++{
++	struct device_node *parent __free(device_node) =
++		of_parse_phandle(np, "power-domains", 0);
++	struct device_node *opp __free(device_node) =
++		of_parse_phandle(np, "required-opps", 0);
++	struct device_node *table __free(device_node) = NULL;
++	int level;
++
++	if (!core || !parent || parent != core->dev.of_node ||
++	    of_property_count_u32_elems(np, "power-domains") != 1 ||
++	    of_count_phandle_with_args(np, "power-domains", "#power-domain-cells") != 1 ||
++	    of_property_count_u32_elems(np, "required-opps") != 1)
++		return -EINVAL;
++
++	table = of_parse_phandle(parent, "operating-points-v2", 0);
++	if (!table || !opp || opp->parent != table)
++		return -EINVAL;
++
++	level = of_get_required_opp_performance_state(np, 0);
++	if (level <= 0)
++		return level ?: -EINVAL;
++
++	pg->genpd.transition_pstate = level;
++	return 0;
++}
++
++static int tegra_powergate_add(struct tegra_pmc *pmc, struct device_node *np,
++			       struct generic_pm_domain *core)
+ {
+ 	struct device *dev = pmc->dev;
+ 	struct tegra_powergate *pg;
+ 	int id, err = 0;
+@@ -1457,8 +1494,16 @@ static int tegra_powergate_add(struct tegra_pmc *pmc, struct device_node *np)
+ 	pg->genpd.power_off = tegra_genpd_power_off;
+ 	pg->genpd.power_on = tegra_genpd_power_on;
+ 	pg->pmc = pmc;
+ 
++	if (tegra124_sor_has_opp(pmc, np)) {
++		err = tegra124_powergate_opp(pg, np, core);
++		if (err) {
++			dev_err_probe(dev, err, "invalid transition OPP for %pOFn\n", np);
++			goto set_available;
++		}
++	}
++
+ 	off = !tegra_powergate_is_powered(pmc, pg->id);
+ 	keep = !off && (pmc->soc->boot_on_powergates & BIT(id));
+ 
+ 	err = tegra_powergate_of_get_clks(pg, np);
+@@ -1525,10 +1570,19 @@ static int tegra_powergate_add(struct tegra_pmc *pmc, struct device_node *np)
+ 		       err);
+ 		goto remove_resets;
+ 	}
+ 
++	/* A consumer may attach as soon as the provider becomes visible. */
++	if (pg->genpd.transition_pstate) {
++		err = pm_genpd_add_subdomain(core, &pg->genpd);
++		if (err)
++			goto remove_genpd;
++	}
++
+ 	err = of_genpd_add_provider_simple(np, &pg->genpd);
+ 	if (err < 0) {
++		if (pg->genpd.transition_pstate)
++			pm_genpd_remove_subdomain(core, &pg->genpd);
+ 		dev_err(dev, "failed to add PM domain provider for %pOFn: %d\n",
+ 			np, err);
+ 		goto remove_genpd;
+ 	}
+@@ -1684,8 +1738,13 @@ static int tegra124_core_watch(struct tegra_pmc_core_pd *pd, struct device_node
+ 		struct tegra_core_client *client;
+ 
+ 		if (!opp || opp->parent != table || !of_device_is_available(node))
+ 			continue;
++		/* PMC registers its own partitions. No platform driver binds them. */
++		if (tegra124_sor_has_opp(pd->pmc, node) &&
++		    of_node_name_eq(node->parent, "powergates") &&
++		    node->parent->parent == dev->of_node)
++			continue;
+ 		client = devm_kzalloc(dev, sizeof(*client), GFP_KERNEL);
+ 		if (!client) {
+ 			of_node_put(node);
+ 			return -ENOMEM;
+@@ -1707,9 +1766,10 @@ static int tegra124_core_watch(struct tegra_pmc_core_pd *pd, struct device_node
+ 
+ 	return devm_add_action_or_reset(dev, tegra124_core_unwatch, pd);
+ }
+ 
+-static int tegra_pmc_core_pd_add(struct tegra_pmc *pmc, struct device_node *np)
++static int tegra_pmc_core_pd_add(struct tegra_pmc *pmc, struct device_node *np,
++				 struct generic_pm_domain **core)
+ {
+ 	const char *rname[] = { "core", NULL};
+ 	struct tegra_pmc_core_pd *pd;
+ 	int err;
+@@ -1748,8 +1808,9 @@ static int tegra_pmc_core_pd_add(struct tegra_pmc *pmc, struct device_node *np)
+ 		dev_err(pmc->dev, "failed to add core genpd: %d\n", err);
+ 		goto remove_genpd;
+ 	}
+ 
++	*core = &pd->genpd;
+ 	return 0;
+ 
+ remove_genpd:
+ 	pm_genpd_remove(&pd->genpd);
+@@ -1760,8 +1821,9 @@ remove_genpd:
+ static int tegra_powergate_init(struct tegra_pmc *pmc,
+ 				struct device_node *parent)
+ {
+ 	struct of_phandle_args child_args, parent_args;
++	struct generic_pm_domain *core = NULL;
+ 	struct device_node *np;
+ 	int err = 0;
+ 
+ 	/*
+@@ -1769,9 +1831,9 @@ static int tegra_powergate_init(struct tegra_pmc *pmc,
+ 	 * should be registered first.
+ 	 */
+ 	np = of_get_child_by_name(parent, "core-domain");
+ 	if (np) {
+-		err = tegra_pmc_core_pd_add(pmc, np);
++		err = tegra_pmc_core_pd_add(pmc, np, &core);
+ 		of_node_put(np);
+ 		if (err)
+ 			return err;
+ 	}
+@@ -1780,15 +1842,18 @@ static int tegra_powergate_init(struct tegra_pmc *pmc,
+ 	if (!np)
+ 		return 0;
+ 
+ 	for_each_child_of_node_scoped(np, child) {
+-		err = tegra_powergate_add(pmc, child);
++		err = tegra_powergate_add(pmc, child, core);
+ 		if (err < 0)
+ 			goto put;
+ 	}
+ 
+ 	/* A parent powergate may come after its subdomains in DT order. */
+ 	for_each_child_of_node_scoped(np, child) {
++		if (tegra124_sor_has_opp(pmc, child))
++			continue;
++
+ 		if (of_parse_phandle_with_args(child, "power-domains",
+ 					       "#power-domain-cells",
+ 					       0, &parent_args))
+ 			continue;

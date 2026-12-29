@@ -1,0 +1,157 @@
+From 9dd690152402d67ed199de11fcc869722bb2a037 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Tue, 29 Dec 2026 22:45:52 +0200
+Subject: [PATCH] pmdomain: cover power transitions with a temporary
+ performance vote
+
+A provider can need clocks after the last device dropped its vote.
+Propagate a floor through the normal locked parent path before
+switching the domain. Release it after success or failure, without
+reporting a completed power change as failed if the drop fails.
+
+Assisted-by: LLM
+---
+ drivers/pmdomain/core.c   | 56 +++++++++++++++++++++++++++++++++++----
+ include/linux/pm_domain.h |  2 ++
+ 2 files changed, 53 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/pmdomain/core.c b/drivers/pmdomain/core.c
+index ea38ad5566fd7f6c363d0fa037bc92fd58fcd907..f138c4bbe250a4db55e6b66fe39ce4eb42c972ff 100644
+--- a/drivers/pmdomain/core.c
++++ b/drivers/pmdomain/core.c
+@@ -966,8 +966,46 @@ busy:
+ 	raw_notifier_call_chain(&genpd->power_notifiers, GENPD_NOTIFY_ON, NULL);
+ 	return ret;
+ }
+ 
++/*
++ * Some providers clock otherwise idle devices while toggling a partition.
++ * The domain lock serializes votes from its consumers and children. Use the
++ * normal parent walk so siblings can still change their own requirements.
++ * Providers opting in must support these votes in the same contexts as
++ * their power callbacks, including during system sleep.
++ */
++static int genpd_switch_power(struct generic_pm_domain *genpd, bool on,
++			      bool timed, unsigned int depth)
++{
++	unsigned int floor = genpd->transition_pstate;
++	unsigned int level;
++	int ret, err;
++
++	if (floor) {
++		level = max(floor, genpd->performance_state);
++		ret = _genpd_set_performance_state(genpd, level, depth);
++		if (ret)
++			return ret;
++	}
++
++	ret = on ? _genpd_power_on(genpd, timed) : _genpd_power_off(genpd, timed);
++	if (!floor)
++		return ret;
++
++	/* Recompute rather than preserving a floor left by a failed drop. */
++	level = _genpd_reeval_performance_state(genpd, 0);
++	if (level < genpd->performance_state) {
++		err = _genpd_set_performance_state(genpd, level, depth);
++		/* A retained high vote does not undo a physical power switch. */
++		if (err)
++			dev_err_ratelimited(&genpd->dev, "failed to release transition level: %d\n",
++					    err);
++	}
++
++	return ret;
++}
++
+ /**
+  * genpd_queue_power_off_work - Queue up the execution of genpd_power_off().
+  * @genpd: PM domain to power off.
+  *
+@@ -1052,9 +1090,9 @@ static void genpd_power_off(struct generic_pm_domain *genpd, bool one_dev_on,
+ 	/* Don't power off, if a child domain is waiting to power on. */
+ 	if (atomic_read(&genpd->sd_count) > 0)
+ 		return;
+ 
+-	if (_genpd_power_off(genpd, true)) {
++	if (genpd_switch_power(genpd, false, true, depth)) {
+ 		genpd->states[genpd->state_idx].rejected++;
+ 		return;
+ 	}
+ 
+@@ -1132,15 +1170,19 @@ static int genpd_power_on(struct generic_pm_domain *genpd, unsigned int depth)
+ 			goto err;
+ 		}
+ 	}
+ 
+-	ret = _genpd_power_on(genpd, true);
++	ret = genpd_switch_power(genpd, true, true, depth);
+ 	if (ret)
+ 		goto err;
+ 
+ 	genpd->status = GENPD_STATE_ON;
+ 	genpd_update_accounting(genpd);
+ 
++	/* A failed voltage recovery must stop clients, not undo a live domain. */
++	if (genpd->transition_pstate)
++		return genpd_check_pstate(genpd, depth);
++
+ 	return 0;
+ 
+  err:
+ 	list_for_each_entry_continue_reverse(link,
+@@ -1520,9 +1562,9 @@ static void genpd_sync_power_off(struct generic_pm_domain *genpd, bool use_lock,
+ 		/* Default to the deepest state. */
+ 		genpd->state_idx = genpd->state_count - 1;
+ 	}
+ 
+-	if (_genpd_power_off(genpd, false)) {
++	if (genpd_switch_power(genpd, false, false, depth)) {
+ 		genpd->states[genpd->state_idx].rejected++;
+ 		return;
+ 	} else {
+ 		genpd->states[genpd->state_idx].usage++;
+@@ -1569,9 +1611,9 @@ static int genpd_sync_power_on(struct generic_pm_domain *genpd,
+ 	struct gpd_link *link;
+ 	int ret;
+ 
+ 	if (genpd_status_on(genpd))
+-		return 0;
++		goto verify;
+ 
+ 	list_for_each_entry(link, &genpd->child_links, child_node) {
+ 		genpd_sd_counter_inc(link->parent);
+ 
+@@ -1589,14 +1631,18 @@ static int genpd_sync_power_on(struct generic_pm_domain *genpd,
+ 			goto err;
+ 		}
+ 	}
+ 
+-	ret = _genpd_power_on(genpd, false);
++	ret = genpd_switch_power(genpd, true, false, depth);
+ 	if (ret && checked)
+ 		goto err;
+ 
+ 	genpd->status = GENPD_STATE_ON;
+ 
++verify:
++	if (checked && genpd->transition_pstate)
++		return genpd_check_pstate(genpd, depth);
++
+ 	return 0;
+ 
+  err:
+ 	list_for_each_entry_continue_reverse(link,
+diff --git a/include/linux/pm_domain.h b/include/linux/pm_domain.h
+index e23575b5b5ec9308001d33e68573cec1ed71f5b7..f4980a954a2358813cccb75fecf81dfd7c7a6a29 100644
+--- a/include/linux/pm_domain.h
++++ b/include/linux/pm_domain.h
+@@ -227,8 +227,10 @@ struct generic_pm_domain {
+ 	unsigned int device_id;		/* unique device id */
+ 	unsigned int suspended_count;	/* System suspend device counter */
+ 	unsigned int prepared_count;	/* Suspend counter of prepared devices */
+ 	unsigned int performance_state;	/* Aggregated max performance state */
++	/* Minimum level while switching power, including in noirq callbacks. */
++	unsigned int transition_pstate;
+ 	cpumask_var_t cpus;		/* A cpumask of the attached CPUs */
+ 	bool synced_poweroff;		/* A consumer needs a synced poweroff */
+ 	bool stay_on;			/* Stay powered-on during boot. */
+ 	enum genpd_sync_state sync_state; /* How sync_state is managed. */

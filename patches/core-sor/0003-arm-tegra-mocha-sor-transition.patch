@@ -1,0 +1,27 @@
+From cc848bd6fb09b2b096cae9fd6e1c419e6b6c1d19 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Tue, 29 Dec 2026 22:46:27 +0200
+Subject: [PATCH] ARM: dts: tegra: cover transient SOR clocks on Xiaomi Mi Pad
+
+HDMI uses CLK_M at 12 MHz on this board. The Tegra124 CORE table admits up to 148.5 MHz at the 850 mV level. Keep the existing fixed voltage for every level.
+
+Assisted-by: LLM
+---
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index c4dfae1fc22a949a8bb6288dad44da2fd818b173..d5a32f2822aee2cded6f75678a413ed185e8ed49 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -1800,8 +1800,10 @@
+ 			};
+ 
+ 			pd_sor: sor {
+ 				power-domains = <&pd_core>;
++				/* The partition sequence clocks HDMI even with DSI only. */
++				required-opps = <&core_850>;
+ 				clocks = <&tegra_car TEGRA124_CLK_MIPI_CAL>,
+ 					 <&tegra_car TEGRA124_CLK_DPAUX>,
+ 					 <&tegra_car TEGRA124_CLK_SOR0>,
+ 					 <&tegra_car TEGRA124_CLK_HDMI>,

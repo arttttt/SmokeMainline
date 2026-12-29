@@ -1,0 +1,73 @@
+From 36dddac280fd7835a7e6c013fb9ce261e924474e Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Tue, 29 Dec 2026 22:45:33 +0200
+Subject: [PATCH] pmdomain: trace successful changes to the aggregated
+ performance state
+
+Record the previous and new logical level so short votes can be compared with clock events. This does not report physical voltage.
+
+Assisted-by: LLM
+---
+ drivers/pmdomain/core.c      |  2 ++
+ include/trace/events/power.h | 22 ++++++++++++++++++++++
+ 2 files changed, 24 insertions(+)
+
+diff --git a/drivers/pmdomain/core.c b/drivers/pmdomain/core.c
+index 530989a9ca764811d4ebf8e13fdb919489d7cc43..ea38ad5566fd7f6c363d0fa037bc92fd58fcd907 100644
+--- a/drivers/pmdomain/core.c
++++ b/drivers/pmdomain/core.c
+@@ -22,8 +22,9 @@
+ #include <linux/suspend.h>
+ #include <linux/export.h>
+ #include <linux/cpu.h>
+ #include <linux/debugfs.h>
++#include <trace/events/power.h>
+ 
+ /* Provides a unique ID for each genpd device */
+ static DEFINE_IDA(genpd_ida);
+ 
+@@ -523,8 +524,9 @@ static int _genpd_set_performance_state(struct generic_pm_domain *genpd,
+ 				goto rollback_parents_down;
+ 		}
+ 	}
+ 
++	trace_genpd_performance_state(genpd->name, genpd->performance_state, state);
+ 	genpd->performance_state = state;
+ 	return 0;
+ 
+ rollback_parents_up:
+diff --git a/include/trace/events/power.h b/include/trace/events/power.h
+index 4d17eb307b6ab65ec6b1b4bc0a82d1e046663ecc..586f26626646aa636470685294f1ff65c7f2eb04 100644
+--- a/include/trace/events/power.h
++++ b/include/trace/events/power.h
+@@ -319,8 +319,30 @@ DEFINE_EVENT(wakeup_source, wakeup_source_deactivate,
+ 
+ 	TP_ARGS(name, state)
+ );
+ 
++TRACE_EVENT(genpd_performance_state,
++
++	TP_PROTO(const char *name, unsigned int old, unsigned int level),
++
++	TP_ARGS(name, old, level),
++
++	TP_STRUCT__entry(
++		__string(name, name)
++		__field(unsigned int, old)
++		__field(unsigned int, level)
++	),
++
++	TP_fast_assign(
++		__assign_str(name);
++		__entry->old = old;
++		__entry->level = level;
++	),
++
++	TP_printk("%s old=%u level=%u", __get_str(name),
++		  __entry->old, __entry->level)
++);
++
+ #ifdef CONFIG_ARCH_OMAP2PLUS
+ /*
+  * The power domain events are used for power domains transitions
+  */

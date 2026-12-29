@@ -1,0 +1,251 @@
+From a08151631bf45a89b6ef797f58b335360e6c53c3 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Tue, 29 Dec 2026 22:47:14 +0200
+Subject: [PATCH] soc: tegra: test transient votes in runtime PM and noirq
+
+Assisted-by: LLM
+---
+ drivers/soc/tegra/core-supply-test.c | 188 +++++++++++++++++++++++++--
+ 1 file changed, 178 insertions(+), 10 deletions(-)
+
+diff --git a/drivers/soc/tegra/core-supply-test.c b/drivers/soc/tegra/core-supply-test.c
+index d4d183343f722554322cf4c442916a6c36f8892e..146985c616d174b4fa7a6501abb59bda61705735 100644
+--- a/drivers/soc/tegra/core-supply-test.c
++++ b/drivers/soc/tegra/core-supply-test.c
+@@ -18,12 +18,13 @@ struct core_test {
+ 	struct tegra_core_supply supply;
+ 	struct device *a, *b, *c;
+ 	struct regulator_dev *rdev;
+ 	unsigned int sel, writes, fail_at, largest;
+-	unsigned int lost_at, delays;
++	unsigned int fail_from, lost_at, delays;
+ 	bool disabled, unreadable, lost_ack, ignore_write;
+ 	bool fail_readback, fail_restore;
+ 	unsigned int reads, power_ons, starts, resumes;
++	unsigned int gate_level, gate_sel, gates;
+ 	int parent_error, child_error;
+ };
+ 
+ static int core_get_sel(struct regulator_dev *rdev)
+@@ -45,9 +46,10 @@ static int core_set_sel(struct regulator_dev *rdev, unsigned int sel)
+ 	struct core_test *ctx = rdev_get_drvdata(rdev);
+ 
+ 	ctx->writes++;
+ 	ctx->largest = max(ctx->largest, (unsigned int)abs((int)sel - (int)ctx->sel));
+-	if (ctx->writes == ctx->fail_at)
++	if (ctx->writes == ctx->fail_at ||
++	    (ctx->fail_from && ctx->writes >= ctx->fail_from))
+ 		return -EIO;
+ 	if (ctx->fail_restore && ctx->writes > 1)
+ 		return -EIO;
+ 	if (!ctx->ignore_write)
+@@ -962,8 +964,16 @@ static void core_sleep_retry(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 1000000), 0);
+ 	KUNIT_EXPECT_EQ(test, ctx->sel, 20);
+ }
+ 
++static int core_test_start(struct device *dev)
++{
++	struct core_test *ctx = dev_get_drvdata(dev);
++
++	ctx->starts++;
++	return 0;
++}
++
+ #ifdef CONFIG_PM_SLEEP
+ static void core_sleep_deferred(struct kunit *test)
+ {
+ 	struct core_test *ctx = test->priv;
+@@ -1010,16 +1020,8 @@ static int core_test_stop(struct device *dev)
+ {
+ 	return 0;
+ }
+ 
+-static int core_test_start(struct device *dev)
+-{
+-	struct core_test *ctx = dev_get_drvdata(dev);
+-
+-	ctx->starts++;
+-	return 0;
+-}
+-
+ static int core_test_resume(struct device *dev)
+ {
+ 	struct core_test *ctx = dev_get_drvdata(dev);
+ 
+@@ -1089,9 +1091,175 @@ static void core_noirq_errors(struct kunit *test)
+ 	}
+ }
+ #endif
+ 
++static int core_gate_switch(struct generic_pm_domain *pd)
++{
++	struct core_test *ctx = container_of(pd, struct core_test, child);
++
++	ctx->gates++;
++	ctx->gate_level = ctx->pd.performance_state;
++	ctx->gate_sel = ctx->sel;
++	return ctx->child_error;
++}
++
++static void core_gate_init(struct core_test *ctx)
++{
++	ctx->child.flags = GENPD_FLAG_VERIFY_PSTATE | GENPD_FLAG_CHECK_NOIRQ;
++	ctx->child.stay_on = false;
++	ctx->child.transition_pstate = 1000000;
++	ctx->child.power_off = core_gate_switch;
++	ctx->child.power_on = core_gate_switch;
++}
++
++static void core_gate_runtime(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++	struct device *dev = ctx->c;
++
++	core_gate_init(ctx);
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 900000), 0);
++	pm_runtime_get_noresume(dev);
++	pm_runtime_enable(dev);
++	KUNIT_EXPECT_EQ(test, pm_runtime_put_sync_suspend(dev), 0);
++	KUNIT_EXPECT_EQ(test, ctx->child.status, GENPD_STATE_OFF);
++	KUNIT_EXPECT_EQ(test, ctx->gate_level, 1000000);
++	KUNIT_EXPECT_EQ(test, ctx->gate_sel, 20);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 10);
++	KUNIT_EXPECT_EQ(test, ctx->child.performance_state, 0);
++
++	/* A stronger sibling must win throughout the next transition. */
++	KUNIT_EXPECT_EQ(test, dev_pm_genpd_set_performance_state(ctx->b, 1125000), 0);
++	KUNIT_EXPECT_EQ(test, pm_runtime_resume_and_get(dev), 0);
++	pm_runtime_disable(dev);
++	pm_runtime_put_noidle(dev);
++	KUNIT_EXPECT_EQ(test, ctx->gates, 2);
++	KUNIT_EXPECT_EQ(test, ctx->gate_level, 1125000);
++	KUNIT_EXPECT_EQ(test, ctx->gate_sel, 33);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 33);
++	KUNIT_EXPECT_EQ(test, dev_pm_genpd_set_performance_state(ctx->b, 0), 0);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 10);
++}
++
++static void core_gate_lost_drop(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++	struct device *dev = ctx->c;
++
++	core_gate_init(ctx);
++	dev_set_drvdata(dev, ctx);
++	ctx->child.dev_ops.start = core_test_start;
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 900000), 0);
++	pm_runtime_get_noresume(dev);
++	pm_runtime_enable(dev);
++	KUNIT_EXPECT_EQ(test, pm_runtime_put_sync_suspend(dev), 0);
++	/* Lose the drop acknowledgement and hold off even early recovery. */
++	ctx->lost_at = ctx->writes + 2;
++	ctx->fail_from = ctx->writes + 3;
++	KUNIT_EXPECT_EQ(test, pm_runtime_resume_and_get(dev), -EIO);
++	pm_runtime_disable(dev);
++	KUNIT_EXPECT_EQ(test, ctx->child.status, GENPD_STATE_ON);
++	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->pd.sd_count), 1);
++	KUNIT_EXPECT_EQ(test, ctx->starts, 0);
++	flush_delayed_work(&ctx->supply.recovery);
++	scoped_guard(mutex, &ctx->supply.lock) {
++		KUNIT_EXPECT_TRUE(test, ctx->supply.faulted);
++		ctx->fail_from = 0;
++	}
++	flush_delayed_work(&ctx->supply.recovery);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 35);
++	KUNIT_ASSERT_EQ(test, pm_runtime_set_suspended(dev), 0);
++	pm_runtime_enable(dev);
++	KUNIT_EXPECT_EQ(test, pm_runtime_resume_and_get(dev), 0);
++	pm_runtime_disable(dev);
++	pm_runtime_put_noidle(dev);
++	KUNIT_EXPECT_EQ(test, ctx->starts, 1);
++	KUNIT_EXPECT_EQ(test, ctx->gates, 2);
++}
++
++#ifdef CONFIG_PM_SLEEP
++static void core_gate_sleep(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++	struct device *dev = ctx->c;
++	unsigned int reads;
++
++	core_gate_init(ctx);
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 900000), 0);
++	KUNIT_ASSERT_EQ(test, core_sleep_event(ctx, PM_SUSPEND_PREPARE), 0);
++	reads = ctx->reads;
++	KUNIT_ASSERT_EQ(test, dev->pm_domain->ops.suspend_noirq(dev), 0);
++	KUNIT_EXPECT_EQ(test, ctx->gate_level, 1000000);
++	KUNIT_EXPECT_EQ(test, ctx->gate_sel, 35);
++	KUNIT_ASSERT_EQ(test, dev->pm_domain->ops.resume_noirq(dev), 0);
++	KUNIT_EXPECT_EQ(test, ctx->gates, 2);
++	KUNIT_EXPECT_EQ(test, ctx->gate_level, 1000000);
++	KUNIT_EXPECT_EQ(test, ctx->gate_sel, 35);
++	KUNIT_EXPECT_EQ(test, ctx->reads, reads);
++	KUNIT_EXPECT_EQ(test, core_sleep_event(ctx, PM_POST_SUSPEND), 0);
++	KUNIT_EXPECT_EQ(test, ctx->pd.performance_state, 900000);
++	KUNIT_EXPECT_EQ(test, ctx->child.performance_state, 0);
++}
++
++static void core_gate_failure(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++	struct device *dev = ctx->c;
++
++	core_gate_init(ctx);
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 900000), 0);
++	ctx->fail_at = ctx->writes + 1;
++	KUNIT_ASSERT_EQ(test, dev->pm_domain->ops.suspend_noirq(dev), 0);
++	KUNIT_EXPECT_EQ(test, ctx->gates, 0);
++	KUNIT_EXPECT_EQ(test, ctx->child.status, GENPD_STATE_ON);
++	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->pd.sd_count), 1);
++	KUNIT_ASSERT_EQ(test, dev->pm_domain->ops.resume_noirq(dev), 0);
++
++	KUNIT_ASSERT_EQ(test, dev->pm_domain->ops.suspend_noirq(dev), 0);
++	KUNIT_ASSERT_EQ(test, ctx->child.status, GENPD_STATE_OFF);
++	ctx->fail_at = ctx->writes + 1;
++	KUNIT_EXPECT_EQ(test, dev->pm_domain->ops.resume_noirq(dev), -EIO);
++	KUNIT_EXPECT_EQ(test, ctx->gates, 1);
++	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->pd.sd_count), 0);
++
++	ctx->child_error = -ETIMEDOUT;
++	KUNIT_ASSERT_EQ(test, dev->pm_domain->ops.suspend_noirq(dev), 0);
++	KUNIT_EXPECT_EQ(test, dev->pm_domain->ops.resume_noirq(dev), -ETIMEDOUT);
++	KUNIT_EXPECT_EQ(test, ctx->gates, 2);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 10);
++	KUNIT_EXPECT_EQ(test, ctx->child.performance_state, 0);
++	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->pd.sd_count), 0);
++}
++
++static void core_gate_release(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++	struct device *dev = ctx->c;
++
++	core_gate_init(ctx);
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 900000), 0);
++	ctx->fail_at = ctx->writes + 2;
++	KUNIT_ASSERT_EQ(test, dev->pm_domain->ops.suspend_noirq(dev), 0);
++	KUNIT_EXPECT_EQ(test, ctx->child.status, GENPD_STATE_OFF);
++	KUNIT_EXPECT_EQ(test, ctx->child.performance_state, 1000000);
++	KUNIT_EXPECT_EQ(test, ctx->pd.performance_state, 1000000);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 35);
++	KUNIT_EXPECT_EQ(test, dev->pm_domain->ops.resume_noirq(dev), 0);
++	KUNIT_EXPECT_EQ(test, ctx->child.status, GENPD_STATE_ON);
++	KUNIT_EXPECT_EQ(test, ctx->child.performance_state, 0);
++	KUNIT_EXPECT_EQ(test, ctx->pd.performance_state, 900000);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 10);
++}
++#endif
++
+ static struct kunit_case core_cases[] = {
++	KUNIT_CASE(core_gate_runtime),
++	KUNIT_CASE(core_gate_lost_drop),
++#ifdef CONFIG_PM_SLEEP
++	KUNIT_CASE(core_gate_sleep),
++	KUNIT_CASE(core_gate_failure),
++	KUNIT_CASE(core_gate_release),
++#endif
+ 	KUNIT_CASE(core_sleep_abort),
+ 	KUNIT_CASE(core_sleep_retry),
+ #ifdef CONFIG_PM_SLEEP
+ 	KUNIT_CASE(core_sleep_deferred),

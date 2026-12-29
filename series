@@ -462,3 +462,11 @@ patches/genpd-noirq/0001-pmdomain-checked-noirq.patch
 
 patches/core-sleep/0001-soc-tegra-core-sleep.patch
 patches/core-sleep/0002-soc-tegra-core-sleep-test.patch
+
+patches/genpd-transition/0001-pmdomain-trace-level.patch
+patches/genpd-transition/0002-pmdomain-transition-level.patch
+
+patches/core-sor/0001-dt-bindings-pmc-transition.patch
+patches/core-sor/0002-soc-tegra-sor-transition.patch
+patches/core-sor/0003-arm-tegra-mocha-sor-transition.patch
+patches/core-sor/0004-soc-tegra-sor-test.patch

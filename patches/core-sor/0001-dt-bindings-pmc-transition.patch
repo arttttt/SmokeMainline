@@ -1,0 +1,65 @@
+From c5d063da8ce5f76e467919f12a9c57ebebf8ce92 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Tue, 29 Dec 2026 22:46:27 +0200
+Subject: [PATCH] dt-bindings: soc: tegra: describe the OPP needed to switch a
+ partition
+
+Assisted-by: LLM
+---
+ .../soc/tegra/nvidia,tegra20-pmc.yaml         | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/soc/tegra/nvidia,tegra20-pmc.yaml b/Documentation/devicetree/bindings/soc/tegra/nvidia,tegra20-pmc.yaml
+index 3b09a5e38874086dcbe13aa4be29f0b48c9aff8e..8f92bd2b8c134a4ee30d95bed804452afd72bc6c 100644
+--- a/Documentation/devicetree/bindings/soc/tegra/nvidia,tegra20-pmc.yaml
++++ b/Documentation/devicetree/bindings/soc/tegra/nvidia,tegra20-pmc.yaml
+@@ -269,8 +269,13 @@ properties:
+         xusbb    USB Partition B               Tegra114/124/210
+         xusbc    USB Partition C               Tegra114/124/210
+ 
+     patternProperties:
++      '^(?!sor$)[a-z0-9]+$':
++        type: object
++        properties:
++          required-opps: false
++
+       '^[a-z0-9]+$':
+         type: object
+         additionalProperties: false
+         properties:
+@@ -284,12 +289,21 @@ properties:
+ 
+           power-domains:
+             maxItems: 1
+ 
++          required-opps:
++            maxItems: 1
++            description:
++              Minimum parent operating point for the clocks used when
++              switching the partition on or off.
++
+           '#power-domain-cells':
+             const: 0
+             description: Must be 0.
+ 
++        dependencies:
++          required-opps: [power-domains]
++
+         required:
+           - clocks
+           - resets
+           - '#power-domain-cells'
+@@ -381,8 +395,13 @@ allOf:
+               const: nvidia,tegra124-pmc
+     then:
+       properties:
+         io-rails: false
++        powergates:
++          properties:
++            sor:
++              properties:
++                required-opps: false
+ 
+   - if:
+       properties:
+         compatible:
