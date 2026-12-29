@@ -1,0 +1,142 @@
+From bdac495222cf88de98279e5f1b294b031eadf68b Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Tue, 29 Dec 2026 16:45:50 +0200
+Subject: [PATCH] i2c: tegra: Keep transfer recovery out of the clock prepare
+ lock
+
+An I2C clock provider such as Palmas can access its regmap with
+the CCF prepare lock held. On a transfer error the Tegra adapter
+takes that lock in reverse order by requesting the same input
+clock rate while still holding the bus lock.
+
+Reprogram the controller timing and divisor after a NACK, lost
+arbitration or a timeout without changing the external clock.
+Keep setting its rate at probe, system resume and VI power-up.
+
+The clock framework checks for a redundant request only after
+taking the lock. VI runtime PM still sets the rate after power-up
+and is outside the scope of this transfer error fix.
+
+Fixes: 8548a75f3e8d ("i2c: tegra: Initialize div-clk rate unconditionally")
+Assisted-by: LLM
+---
+ drivers/i2c/busses/i2c-tegra.c | 41 ++++++++++++++++++++++------------
+ 1 file changed, 27 insertions(+), 14 deletions(-)
+
+diff --git a/drivers/i2c/busses/i2c-tegra.c b/drivers/i2c/busses/i2c-tegra.c
+index 9c281b4905ebda50bf9be7d1ec7ec94bf8abd96e..c2a222712c35e83d0adc2b588f1201706e01e554 100644
+--- a/drivers/i2c/busses/i2c-tegra.c
++++ b/drivers/i2c/busses/i2c-tegra.c
+@@ -874,9 +874,15 @@ static int tegra_i2c_master_reset(struct tegra_i2c_dev *i2c_dev)
+ 
+ 	return 0;
+ }
+ 
+-static int tegra_i2c_init(struct tegra_i2c_dev *i2c_dev)
++enum tegra_i2c_init_mode {
++	TEGRA_I2C_INIT,
++	TEGRA_I2C_RECOVER,
++};
++
++static int tegra_i2c_init(struct tegra_i2c_dev *i2c_dev,
++			  enum tegra_i2c_init_mode mode)
+ {
+ 	u32 val, clk_divisor, clk_multiplier, tsu_thd, tlow, thigh, non_hs_mode;
+ 	u32 max_bus_freq_hz;
+ 	struct i2c_timings *t = &i2c_dev->timings;
+@@ -987,15 +993,22 @@ static int tegra_i2c_init(struct tegra_i2c_dev *i2c_dev)
+ 		i2c_writel(i2c_dev, val, i2c_dev->hw->regs->hs_interface_timing_0);
+ 		i2c_writel(i2c_dev, tsu_thd, i2c_dev->hw->regs->hs_interface_timing_1);
+ 	}
+ 
+-	clk_multiplier = (tlow + thigh + 2) * (non_hs_mode + 1);
+-
+-	err = clk_set_rate(i2c_dev->div_clk,
+-			   t->bus_freq_hz * clk_multiplier);
+-	if (err) {
+-		dev_err(i2c_dev->dev, "failed to set div-clk rate: %d\n", err);
+-		return err;
++	/*
++	 * Transfer recovery runs with the adapter locked. Clock providers
++	 * on this bus can issue transfers under the CCF prepare lock, so
++	 * even setting the same rate here can deadlock. A controller reset
++	 * clears the local divisor above but leaves the input clock alone.
++	 */
++	if (mode == TEGRA_I2C_INIT) {
++		clk_multiplier = (tlow + thigh + 2) * (non_hs_mode + 1);
++		err = clk_set_rate(i2c_dev->div_clk,
++				   t->bus_freq_hz * clk_multiplier);
++		if (err) {
++			dev_err(i2c_dev->dev, "failed to set div-clk rate: %d\n", err);
++			return err;
++		}
+ 	}
+ 
+ 	if (!IS_DVC(i2c_dev) && !IS_VI(i2c_dev)) {
+ 		u32 sl_cfg = i2c_readl(i2c_dev, i2c_dev->hw->regs->sl_cnfg);
+@@ -1499,9 +1512,9 @@ static int tegra_i2c_error_recover(struct tegra_i2c_dev *i2c_dev,
+ {
+ 	if (i2c_dev->msg_err == I2C_ERR_NONE)
+ 		return 0;
+ 
+-	tegra_i2c_init(i2c_dev);
++	tegra_i2c_init(i2c_dev, TEGRA_I2C_RECOVER);
+ 
+ 	/* start recovery upon arbitration loss in single master mode */
+ 	if (i2c_dev->msg_err == I2C_ERR_ARBITRATION_LOST) {
+ 		if (!i2c_dev->multimaster_mode)
+@@ -1627,9 +1640,9 @@ static int tegra_i2c_xfer_msg(struct tegra_i2c_dev *i2c_dev,
+ 		dmaengine_synchronize(i2c_dev->dma_chan);
+ 		dmaengine_terminate_sync(i2c_dev->dma_chan);
+ 
+ 		if (!time_left && !completion_done(&i2c_dev->dma_complete)) {
+-			tegra_i2c_init(i2c_dev);
++			tegra_i2c_init(i2c_dev, TEGRA_I2C_RECOVER);
+ 			return -ETIMEDOUT;
+ 		}
+ 
+ 		if (i2c_dev->msg_read && i2c_dev->msg_err == I2C_ERR_NONE)
+@@ -1641,9 +1654,9 @@ static int tegra_i2c_xfer_msg(struct tegra_i2c_dev *i2c_dev,
+ 
+ 	tegra_i2c_mask_irq(i2c_dev, int_mask);
+ 
+ 	if (time_left == 0) {
+-		tegra_i2c_init(i2c_dev);
++		tegra_i2c_init(i2c_dev, TEGRA_I2C_RECOVER);
+ 		return -ETIMEDOUT;
+ 	}
+ 
+ 	dev_dbg(i2c_dev->dev, "transfer complete: %lu %d %d\n",
+@@ -2257,9 +2270,9 @@ static int tegra_i2c_init_hardware(struct tegra_i2c_dev *i2c_dev)
+ 	ret = pm_runtime_get_sync(i2c_dev->dev);
+ 	if (ret < 0)
+ 		dev_err_probe(i2c_dev->dev, ret, "runtime resume failed\n");
+ 	else
+-		ret = tegra_i2c_init(i2c_dev);
++		ret = tegra_i2c_init(i2c_dev, TEGRA_I2C_INIT);
+ 
+ 	pm_runtime_put_sync(i2c_dev->dev);
+ 
+ 	return ret;
+@@ -2400,9 +2413,9 @@ static int __maybe_unused tegra_i2c_runtime_resume(struct device *dev)
+ 	 * power ON/OFF during runtime PM resume/suspend, meaning that
+ 	 * controller needs to be re-initialized after power ON.
+ 	 */
+ 	if (IS_VI(i2c_dev)) {
+-		err = tegra_i2c_init(i2c_dev);
++		err = tegra_i2c_init(i2c_dev, TEGRA_I2C_INIT);
+ 		if (err)
+ 			goto disable_clocks;
+ 	}
+ 
+@@ -2460,9 +2473,9 @@ static int __maybe_unused tegra_i2c_resume_noirq(struct device *dev)
+ 	err = tegra_i2c_runtime_resume(dev);
+ 	if (err)
+ 		return err;
+ 
+-	err = tegra_i2c_init(i2c_dev);
++	err = tegra_i2c_init(i2c_dev, TEGRA_I2C_INIT);
+ 	if (err)
+ 		return err;
+ 
+ 	i2c_mark_adapter_resumed(&i2c_dev->adapter);

@@ -1,0 +1,69 @@
+From ef6d76472af7406287721f252c921e522de4c154 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Tue, 29 Dec 2026 16:45:50 +0200
+Subject: [PATCH] i2c: tegra: Acquire the DT reset before registering the
+ adapter
+
+device_reset() gets and releases a reset control on every call.
+This can allocate memory and enter reclaim while recovering a
+transfer, even when the adapter is being used by a regulator in
+the storage I/O path. It can also sleep during atomic transfers.
+
+Keep the dedicated reset for the lifetime of the controller and
+fail probe if a declared reset is unavailable, including provider
+deferral. Keep device_reset() for ACPI and devices without a
+resets property, including the internal reset fallback.
+
+Fixes: 56344e241c54 ("i2c: tegra: Fix reset error handling with ACPI")
+Assisted-by: LLM
+---
+ drivers/i2c/busses/i2c-tegra.c | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/i2c/busses/i2c-tegra.c b/drivers/i2c/busses/i2c-tegra.c
+index c2a222712c35e83d0adc2b588f1201706e01e554..3dcadcb0bc2c13791ef6ca515da8192808245a19 100644
+--- a/drivers/i2c/busses/i2c-tegra.c
++++ b/drivers/i2c/busses/i2c-tegra.c
+@@ -426,6 +426,7 @@ struct tegra_i2c_hw_feature {
+  * @dev: device reference for power management
+  * @hw: Tegra I2C HW feature
+  * @adapter: core I2C layer adapter information
++ * @rst: dedicated controller reset, if described by the device tree
+  * @div_clk: clock reference for div clock of I2C controller
+  * @clocks: array of I2C controller clocks
+  * @nclocks: number of clocks in the array
+@@ -465,6 +466,7 @@ struct tegra_i2c_dev {
+ 	struct clk_bulk_data clocks[2];
+ 	unsigned int nclocks;
+ 
++	struct reset_control *rst;
+ 	struct clk *div_clk;
+ 	struct i2c_timings timings;
+ 
+@@ -894,7 +896,10 @@ static int tegra_i2c_init(struct tegra_i2c_dev *i2c_dev,
+ 	 * not available, the internal software reset will be used if it is
+ 	 * supported by the controller.
+ 	 */
+-	err = device_reset(i2c_dev->dev);
++	if (i2c_dev->rst)
++		err = reset_control_reset(i2c_dev->rst);
++	else
++		err = device_reset(i2c_dev->dev);
+ 	if (err == -ENOENT)
+ 		err = tegra_i2c_master_reset(i2c_dev);
+ 
+@@ -2321,6 +2326,14 @@ static int tegra_i2c_probe(struct platform_device *pdev)
+ 
+ 	tegra_i2c_parse_dt(i2c_dev);
+ 
++	/* Recovery must not allocate a reset handle under the bus lock. */
++	if (of_property_present(pdev->dev.of_node, "resets")) {
++		i2c_dev->rst = devm_reset_control_get_exclusive(&pdev->dev, NULL);
++		if (IS_ERR(i2c_dev->rst))
++			return dev_err_probe(&pdev->dev, PTR_ERR(i2c_dev->rst),
++					     "failed to get controller reset\n");
++	}
++
+ 	err = tegra_i2c_init_clocks(i2c_dev);
+ 	if (err)
+ 		return err;

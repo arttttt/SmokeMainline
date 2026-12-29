@@ -416,3 +416,6 @@ patches/core-vote/0001-soc-tegra-core-vote.patch
 patches/core-vote/0002-soc-tegra-core-vote-test.patch
 
 patches/emc-core-trace/0001-memory-tegra124-trace-route.patch
+
+patches/i2c-recovery/0001-i2c-tegra-keep-input-rate.patch
+patches/i2c-recovery/0002-i2c-tegra-hold-reset.patch
