@@ -473,3 +473,6 @@ patches/core-sor/0004-soc-tegra-sor-test.patch
 
 patches/core-dc/0001-drm-tegra-reserve-dc.patch
 patches/core-dc/0002-drm-tegra-dc-ready.patch
+
+patches/mmc-claim/0001-mmc-core-claim-pm.patch
+patches/mmc-claim/0002-sdhci-remove-suspended.patch

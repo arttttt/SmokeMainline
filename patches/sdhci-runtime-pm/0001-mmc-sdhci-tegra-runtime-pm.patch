@@ -20,6 +20,10 @@ System suspend accesses the registers, so wake the host first. Keep the
 reference until resume, otherwise pm_runtime_force_resume() leaves the
 host suspended.
 
+Arm the card-detect wakeup before suspending the host. Include host
+and IRQ restoration in the forced runtime resume so a failed resume
+leaves runtime PM enabled and the next get retries the full restore.
+
 Limit this to the Tegra124 controller data, which Tegra132 also uses.
 An earlier attempt to add autosuspend for all SoCs caused a hang on
 Tegra20. Tested on Tegra124 only. Hosts that detect the card with the
@@ -29,13 +33,14 @@ Link: https://lkml.indiana.edu/2007.3/05220.html
 Link: https://github.com/arttttt/SmokeR24.1-kernel/blob/26efd3919ceaf491b9635c33acbb772ed46c9809/drivers/mmc/host/sdhci-tegra.c
 Assisted-by: LLM
 ---
- drivers/mmc/host/sdhci-tegra.c |  115 ++++++++++++++++++++++++++++++++++++++--
- 1 file changed, 110 insertions(+), 5 deletions(-)
+ drivers/mmc/host/sdhci-tegra.c | 229 ++++++++++++++++++++++++++++++++---------
+ 1 file changed, 183 insertions(+), 46 deletions(-)
 
 diff --git a/drivers/mmc/host/sdhci-tegra.c b/drivers/mmc/host/sdhci-tegra.c
 --- a/drivers/mmc/host/sdhci-tegra.c
 +++ b/drivers/mmc/host/sdhci-tegra.c
-@@ -42,6 +42,7 @@
+@@ -41,8 +41,9 @@
+ #define SDHCI_CLOCK_CTRL_TRIM_SHIFT			24
  #define SDHCI_CLOCK_CTRL_SDR50_TUNING_OVERRIDE		BIT(5)
  #define SDHCI_CLOCK_CTRL_PADPIPE_CLKEN_OVERRIDE		BIT(3)
  #define SDHCI_CLOCK_CTRL_SPI_MODE_CLKEN_OVERRIDE	BIT(2)
@@ -43,7 +48,9 @@ diff --git a/drivers/mmc/host/sdhci-tegra.c b/drivers/mmc/host/sdhci-tegra.c
  
  #define SDHCI_TEGRA_VENDOR_SYS_SW_CTRL			0x104
  #define SDHCI_TEGRA_SYS_SW_CTRL_ENHANCED_STROBE		BIT(31)
-@@ -127,6 +128,14 @@
+ 
+@@ -126,8 +127,16 @@
+ 
  #define NVQUIRK_HAS_ANDROID_GPT_SECTOR			BIT(11)
  #define NVQUIRK_PROGRAM_STREAMID			BIT(12)
  
@@ -58,16 +65,21 @@ diff --git a/drivers/mmc/host/sdhci-tegra.c b/drivers/mmc/host/sdhci-tegra.c
  /* SDMMC CQE Base Address for Tegra Host Ver 4.1 and Higher */
  #define SDHCI_TEGRA_CQE_BASE_ADDR			0xF000
  
-@@ -166,6 +175,8 @@ struct sdhci_tegra {
+ #define SDHCI_TEGRA_CQE_TRNS_MODE	(SDHCI_TRNS_MULTI | \
+@@ -165,8 +174,11 @@ struct sdhci_tegra {
+ 	bool ddr_signaling;
  	bool pad_calib_required;
  	bool pad_control_available;
  	bool bus_powered;
++	bool restore_host;
 +	bool runtime_pm;
 +	bool card_clk_enabled;
  
  	struct reset_control *rst;
  	struct pinctrl *pinctrl_sdmmc;
-@@ -1466,7 +1477,8 @@ static const struct sdhci_pltfm_data sdhci_tegra124_pdata = {
+ 	struct pinctrl_state *pinctrl_state_3v3;
+@@ -1465,9 +1477,10 @@ static const struct sdhci_pltfm_data sdhci_tegra124_pdata = {
+ 
  static const struct sdhci_tegra_soc_data soc_data_tegra124 = {
  	.pdata = &sdhci_tegra124_pdata,
  	.dma_mask = DMA_BIT_MASK(34),
@@ -77,7 +89,9 @@ diff --git a/drivers/mmc/host/sdhci-tegra.c b/drivers/mmc/host/sdhci-tegra.c
  };
  
  static const struct sdhci_ops tegra210_sdhci_ops = {
-@@ -1677,6 +1689,20 @@ static void sdhci_tegra_program_stream_id(struct sdhci_host *host)
+ 	.get_ro     = tegra_sdhci_get_ro,
+@@ -1676,8 +1689,22 @@ static void sdhci_tegra_program_stream_id(struct sdhci_host *host)
+ 					 SDHCI_TEGRA_CIF2AXI_CTRL_0);
  	}
  }
  
@@ -98,7 +112,9 @@ diff --git a/drivers/mmc/host/sdhci-tegra.c b/drivers/mmc/host/sdhci-tegra.c
  static int sdhci_tegra_probe(struct platform_device *pdev)
  {
  	const struct sdhci_tegra_soc_data *soc_data;
-@@ -1830,6 +1856,14 @@ static int sdhci_tegra_probe(struct platform_device *pdev)
+ 	struct sdhci_host *host;
+@@ -1829,8 +1856,16 @@ static int sdhci_tegra_probe(struct platform_device *pdev)
+ 		goto err_add_host;
  
  	sdhci_tegra_program_stream_id(host);
  
@@ -113,7 +129,9 @@ diff --git a/drivers/mmc/host/sdhci-tegra.c b/drivers/mmc/host/sdhci-tegra.c
  	return 0;
  
  err_add_host:
-@@ -1851,8 +1885,16 @@ static void sdhci_tegra_remove(struct platform_device *pdev)
+ 	reset_control_assert(tegra_host->rst);
+@@ -1850,10 +1885,18 @@ static void sdhci_tegra_remove(struct platform_device *pdev)
+ 	struct sdhci_host *host = platform_get_drvdata(pdev);
  	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
  	struct sdhci_tegra *tegra_host = sdhci_pltfm_priv(pltfm_host);
  
@@ -130,7 +148,9 @@ diff --git a/drivers/mmc/host/sdhci-tegra.c b/drivers/mmc/host/sdhci-tegra.c
  	reset_control_assert(tegra_host->rst);
  	usleep_range(2000, 4000);
  
-@@ -1862,10 +1904,43 @@ static void sdhci_tegra_remove(struct platform_device *pdev)
+ 	pm_runtime_put_sync_suspend(&pdev->dev);
+@@ -1861,24 +1904,127 @@ static void sdhci_tegra_remove(struct platform_device *pdev)
+ 
  	clk_disable_unprepare(tegra_host->tmclk);
  }
  
@@ -160,12 +180,14 @@ diff --git a/drivers/mmc/host/sdhci-tegra.c b/drivers/mmc/host/sdhci-tegra.c
 +	struct sdhci_tegra *tegra_host = sdhci_pltfm_priv(pltfm_host);
 +	unsigned long flags;
 +
-+	if (tegra_host->runtime_pm) {
++	if (tegra_host->runtime_pm || tegra_host->restore_host) {
 +		/* Keep the interrupt handler away from a host without a clock. */
 +		spin_lock_irqsave(&host->lock, flags);
 +		host->runtime_suspended = true;
 +		spin_unlock_irqrestore(&host->lock, flags);
++	}
 +
++	if (tegra_host->runtime_pm) {
 +		/* Stop the clock of the card before its source. */
 +		tegra_host->card_clk_enabled =
 +			tegra_sdhci_configure_card_clk(host, false);
@@ -174,7 +196,47 @@ diff --git a/drivers/mmc/host/sdhci-tegra.c b/drivers/mmc/host/sdhci-tegra.c
  
  	clk_disable_unprepare(pltfm_host->clk);
  
-@@ -1876,8 +1951,24 @@ static int sdhci_tegra_runtime_resume(struct device *dev)
+ 	return 0;
+ }
+ 
++static int sdhci_tegra_restore_host(struct device *dev)
++{
++	struct sdhci_host *host = dev_get_drvdata(dev);
++	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
++	struct sdhci_tegra *tegra_host = sdhci_pltfm_priv(pltfm_host);
++	unsigned int quirks2 = host->quirks2;
++	int ret;
++
++	sdhci_tegra_program_stream_id(host);
++
++	/*
++	 * The card can stay powered while the controller loses context.
++	 * Select the full host restore only for the affected resume.
++	 */
++	if (tegra_host->bus_powered &&
++	    !(sdhci_readb(host, SDHCI_POWER_CONTROL) & SDHCI_POWER_ON)) {
++		host->quirks2 |= SDHCI_QUIRK2_HOST_OFF_CARD_ON;
++		mmc_retune_needed(host->mmc);
++	}
++
++	ret = sdhci_resume_host(host);
++	host->quirks2 = quirks2;
++	if (ret)
++		return ret;
++
++	if (host->mmc->caps2 & MMC_CAP2_CQE) {
++		ret = cqhci_resume(host->mmc);
++		if (ret) {
++			sdhci_suspend_host(host);
++			return ret;
++		}
++	}
++
++	tegra_host->restore_host = false;
++	return 0;
++}
++
+ static int sdhci_tegra_runtime_resume(struct device *dev)
  {
  	struct sdhci_host *host = dev_get_drvdata(dev);
  	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
@@ -189,7 +251,22 @@ diff --git a/drivers/mmc/host/sdhci-tegra.c b/drivers/mmc/host/sdhci-tegra.c
 +	if (tegra_host->runtime_pm) {
 +		sdhci_tegra_set_clk_supplied(host, true);
 +		tegra_sdhci_configure_card_clk(host, tegra_host->card_clk_enabled);
++	}
 +
++	/*
++	 * Keep the host suspended until it has an interrupt handler again.
++	 * On failure the next runtime resume must repeat the whole restore,
++	 * even if the failure occurred during pm_runtime_force_resume().
++	 */
++	if (tegra_host->restore_host) {
++		ret = sdhci_tegra_restore_host(dev);
++		if (ret) {
++			sdhci_tegra_runtime_suspend(dev);
++			return ret;
++		}
++	}
++
++	if (host->runtime_suspended) {
 +		spin_lock_irqsave(&host->lock, flags);
 +		host->runtime_suspended = false;
 +		spin_unlock_irqrestore(&host->lock, flags);
@@ -200,7 +277,9 @@ diff --git a/drivers/mmc/host/sdhci-tegra.c b/drivers/mmc/host/sdhci-tegra.c
  }
  
  static int sdhci_tegra_suspend(struct device *dev)
-@@ -1887,16 +1978,24 @@ static int sdhci_tegra_suspend(struct device *dev)
+ {
+@@ -1886,78 +2032,69 @@ static int sdhci_tegra_suspend(struct device *dev)
+ 	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
  	struct sdhci_tegra *tegra_host = sdhci_pltfm_priv(pltfm_host);
  	int ret;
  
@@ -212,43 +291,104 @@ diff --git a/drivers/mmc/host/sdhci-tegra.c b/drivers/mmc/host/sdhci-tegra.c
 +	if (ret)
 +		return ret;
 +
++	ret = mmc_gpio_set_cd_wake(host->mmc, true);
++	if (ret)
++		goto put_pm;
++
  	if (host->mmc->caps2 & MMC_CAP2_CQE) {
  		ret = cqhci_suspend(host->mmc);
  		if (ret)
 -			return ret;
-+			goto put_pm;
++			goto disable_wake;
  	}
  
  	ret = sdhci_suspend_host(host);
  	if (ret) {
  		cqhci_resume(host->mmc);
 -		return ret;
-+		goto put_pm;
++		goto disable_wake;
  	}
  
  	tegra_host->bus_powered = (host->mmc->pm_flags & MMC_PM_KEEP_POWER) &&
-@@ -1906,10 +2005,14 @@ static int sdhci_tegra_suspend(struct device *dev)
+ 				  (sdhci_readb(host, SDHCI_POWER_CONTROL) & SDHCI_POWER_ON);
+ 
++	tegra_host->restore_host = true;
+ 	ret = pm_runtime_force_suspend(dev);
  	if (ret) {
- 		sdhci_resume_host(host);
- 		cqhci_resume(host->mmc);
+-		sdhci_resume_host(host);
+-		cqhci_resume(host->mmc);
 -		return ret;
-+		goto put_pm;
++		/* A PM domain may already have rolled back its callback. */
++		if (tegra_host->restore_host &&
++		    (host->runtime_suspended || sdhci_tegra_restore_host(dev))) {
++			/* Rollback failed too. Require a full resume on retry. */
++			if (!host->runtime_suspended)
++				sdhci_tegra_runtime_suspend(dev);
++			pm_runtime_disable(dev);
++			pm_runtime_set_suspended(dev);
++			pm_runtime_enable(dev);
++		}
++		goto disable_wake;
  	}
  
- 	return mmc_gpio_set_cd_wake(host->mmc, true);
+-	return mmc_gpio_set_cd_wake(host->mmc, true);
++	return 0;
 +
++disable_wake:
++	mmc_gpio_set_cd_wake(host->mmc, false);
 +put_pm:
 +	pm_runtime_put_autosuspend(dev);
 +	return ret;
  }
  
  static int sdhci_tegra_resume(struct device *dev)
-@@ -1951,6 +2054,8 @@ static int sdhci_tegra_resume(struct device *dev)
- 			goto suspend_host;
- 	}
+ {
+ 	struct sdhci_host *host = dev_get_drvdata(dev);
+-	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
+-	struct sdhci_tegra *tegra_host = sdhci_pltfm_priv(pltfm_host);
+-	unsigned int quirks2 = host->quirks2;
+ 	int ret;
  
+-	ret = mmc_gpio_set_cd_wake(host->mmc, false);
+-	if (ret)
+-		return ret;
+-
++	mmc_gpio_set_cd_wake(host->mmc, false);
+ 	ret = pm_runtime_force_resume(dev);
+-	if (ret)
+-		return ret;
+-
+-	sdhci_tegra_program_stream_id(host);
+-
+-	/*
+-	 * The card can stay powered while the controller loses context.
+-	 * Select the full host restore only for the affected resume.
+-	 */
+-	if (tegra_host->bus_powered &&
+-	    !(sdhci_readb(host, SDHCI_POWER_CONTROL) & SDHCI_POWER_ON)) {
+-		host->quirks2 |= SDHCI_QUIRK2_HOST_OFF_CARD_ON;
+-		mmc_retune_needed(host->mmc);
+-	}
+-
+-	ret = sdhci_resume_host(host);
+-	host->quirks2 = quirks2;
+-	if (ret)
+-		goto disable_clk;
+-
+-	if (host->mmc->caps2 & MMC_CAP2_CQE) {
+-		ret = cqhci_resume(host->mmc);
+-		if (ret)
+-			goto suspend_host;
+-	}
+-
+-	return 0;
 +	pm_runtime_put_autosuspend(dev);
-+
- 	return 0;
  
- suspend_host:
+-suspend_host:
+-	sdhci_suspend_host(host);
+-disable_clk:
+-	pm_runtime_force_suspend(dev);
+ 	return ret;
+ }
+ 
+ static const struct dev_pm_ops sdhci_tegra_dev_pm_ops = {

@@ -1,0 +1,136 @@
+From 1e651a255086ea5db25b1988d7e803c04cb2c136 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Tue, 29 Dec 2026 23:32:00 +0200
+Subject: [PATCH] mmc: sdhci: allow removal after a failed Tegra resume
+
+Do not touch the interrupt registers of a dead, runtime suspended
+controller. A failed system resume can also leave the IRQ released.
+Keep the controller inaccessible during removal when the final get
+failed, while balancing its usage count.
+
+Assisted-by: LLM
+---
+ drivers/mmc/host/sdhci-tegra.c | 21 +++++++++++++++++----
+ drivers/mmc/host/sdhci.c       | 19 ++++++++++++++-----
+ drivers/mmc/host/sdhci.h       |  1 +
+ 3 files changed, 32 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/mmc/host/sdhci-tegra.c b/drivers/mmc/host/sdhci-tegra.c
+index 61ef51e9e53fd2f3e3f045ab5b83918b15808ce4..0d529a7e29982bf06e2f5d199844fe353f3a5d51 100644
+--- a/drivers/mmc/host/sdhci-tegra.c
++++ b/drivers/mmc/host/sdhci-tegra.c
+@@ -176,6 +176,7 @@ struct sdhci_tegra {
+ 	bool pad_control_available;
+ 	bool bus_powered;
+ 	bool restore_host;
++	bool removing;
+ 	bool runtime_pm;
+ 	bool card_clk_enabled;
+ 
+@@ -1917,13 +1918,22 @@ static void sdhci_tegra_remove(struct platform_device *pdev)
+ 	struct sdhci_host *host = platform_get_drvdata(pdev);
+ 	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
+ 	struct sdhci_tegra *tegra_host = sdhci_pltfm_priv(pltfm_host);
++	bool dead;
+ 
+-	if (tegra_host->runtime_pm) {
+-		pm_runtime_get_sync(&pdev->dev);
++	/* Even a host pinned by probe may have failed system resume. */
++	dead = pm_runtime_get_sync(&pdev->dev) < 0;
++	tegra_host->removing = dead;
++	if (tegra_host->runtime_pm)
+ 		pm_runtime_dont_use_autosuspend(&pdev->dev);
+-	}
++	else
++		pm_runtime_put_noidle(&pdev->dev);
+ 
+-	sdhci_remove_host(host, 0);
++	sdhci_remove_host(host, dead);
++	if (dead) {
++		/* No set_ios() on a failed claim. Drop only our supply votes. */
++		mmc_regulator_disable_vqmmc(host->mmc);
++		mmc_regulator_set_ocr(host->mmc, host->mmc->supply.vmmc, 0);
++	}
+ 
+ 	/* The registers are not accessible in reset. */
+ 	tegra_host->runtime_pm = false;
+@@ -2027,6 +2037,9 @@ static int sdhci_tegra_runtime_resume(struct device *dev)
+ 	unsigned long flags;
+ 	int ret;
+ 
++	if (tegra_host->removing)
++		return -ENODEV;
++
+ 	ret = clk_prepare_enable(pltfm_host->clk);
+ 	if (ret)
+ 		return ret;
+diff --git a/drivers/mmc/host/sdhci.c b/drivers/mmc/host/sdhci.c
+index efb4c7742fe21817e96b6f2e6fc4bee526162d2c..0deceb3997df5b624d738a0ce208393ac2bce73e 100644
+--- a/drivers/mmc/host/sdhci.c
++++ b/drivers/mmc/host/sdhci.c
+@@ -2615,7 +2615,8 @@ void sdhci_enable_sdio_irq(struct mmc_host *mmc, int enable)
+ 		pm_runtime_get_noresume(mmc_dev(mmc));
+ 
+ 	spin_lock_irqsave(&host->lock, flags);
+-	sdhci_enable_sdio_irq_nolock(host, enable);
++	if (!host->runtime_suspended)
++		sdhci_enable_sdio_irq_nolock(host, enable);
+ 	spin_unlock_irqrestore(&host->lock, flags);
+ 
+ 	if (!enable)
+@@ -3812,6 +3813,7 @@ int sdhci_suspend_host(struct sdhci_host *host)
+ 		sdhci_writel(host, 0, SDHCI_INT_ENABLE);
+ 		sdhci_writel(host, 0, SDHCI_SIGNAL_ENABLE);
+ 		free_irq(host->irq, host);
++		host->irq_released = true;
+ 	}
+ 
+ 	return 0;
+@@ -3850,6 +3852,7 @@ int sdhci_resume_host(struct sdhci_host *host)
+ 					   mmc_hostname(mmc), host);
+ 		if (ret)
+ 			return ret;
++		host->irq_released = false;
+ 	}
+ 
+ 	sdhci_enable_card_detection(host);
+@@ -4987,7 +4990,8 @@ void sdhci_remove_host(struct sdhci_host *host, int dead)
+ 		spin_unlock_irqrestore(&host->lock, flags);
+ 	}
+ 
+-	sdhci_disable_card_detection(host);
++	if (!dead || !host->runtime_suspended)
++		sdhci_disable_card_detection(host);
+ 
+ 	mmc_remove_host(mmc);
+ 
+@@ -4996,9 +5000,14 @@ void sdhci_remove_host(struct sdhci_host *host, int dead)
+ 	if (!dead)
+ 		sdhci_reset_for_all(host);
+ 
+-	sdhci_writel(host, 0, SDHCI_INT_ENABLE);
+-	sdhci_writel(host, 0, SDHCI_SIGNAL_ENABLE);
+-	free_irq(host->irq, host);
++	if (!dead || !host->runtime_suspended) {
++		sdhci_writel(host, 0, SDHCI_INT_ENABLE);
++		sdhci_writel(host, 0, SDHCI_SIGNAL_ENABLE);
++	} else if (host->irq_wake_enabled) {
++		disable_irq_wake(host->irq);
++	}
++	if (!host->irq_released)
++		free_irq(host->irq, host);
+ 
+ 	timer_delete_sync(&host->timer);
+ 	timer_delete_sync(&host->data_timer);
+diff --git a/drivers/mmc/host/sdhci.h b/drivers/mmc/host/sdhci.h
+index f0fd81409a86c6fd9120e69766fa2407c14e9048..c1192d35733fa4dc67c23914d2a076019e9276c7 100644
+--- a/drivers/mmc/host/sdhci.h
++++ b/drivers/mmc/host/sdhci.h
+@@ -589,6 +589,7 @@ struct sdhci_host {
+ 	bool bus_on;		/* Bus power prevents runtime suspend */
+ 	bool preset_enabled;	/* Preset is enabled */
+ 	bool pending_reset;	/* Cmd/data reset is pending */
++	bool irq_released;	/* System suspend dropped the IRQ */
+ 	bool irq_wake_enabled;	/* IRQ wakeup is enabled */
+ 	bool v4_mode;		/* Host Version 4 Enable */
+ 	bool use_external_dma;	/* Host selects to use external DMA */

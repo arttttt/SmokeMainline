@@ -1,0 +1,573 @@
+From 5036b12891be802fc5f74791cfe951b190e5d491 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Tue, 29 Dec 2026 23:32:00 +0200
+Subject: [PATCH] mmc: core: stop before dispatch if runtime resume failed
+
+Keep the PM result with the outer claim. A shared context must wait for
+that result and a nested claim must see the same error. Retain the
+existing ownership and release rules, including void SDIO claims.
+
+Check the card and host before starting a block request. Allow one
+requeue for a transient failure. Do not send a command, retune or enter
+command recovery for an inaccessible controller. Leave a suspended card
+suspended when its host could not be claimed for reinitialization.
+
+Assisted-by: LLM
+---
+ drivers/mmc/core/core.c     | 103 +++++++++++++++++++++++++++++-------
+ drivers/mmc/core/core.h     |  14 ++++-
+ drivers/mmc/core/debugfs.c  |   5 +-
+ drivers/mmc/core/mmc.c      |  17 ++++--
+ drivers/mmc/core/queue.c    |  20 ++++++-
+ drivers/mmc/core/sd.c       |  17 ++++--
+ drivers/mmc/core/sdio.c     |  33 ++++++++++--
+ drivers/mmc/core/sdio_irq.c |  10 +++-
+ include/linux/mmc/host.h    |   2 +
+ 9 files changed, 185 insertions(+), 36 deletions(-)
+
+diff --git a/drivers/mmc/core/core.c b/drivers/mmc/core/core.c
+index b234c9f92add9614ae69073ed6417ebd81af0c50..7d1a48016af0d6165343e8da9deb7f952ae4e1c6 100644
+--- a/drivers/mmc/core/core.c
++++ b/drivers/mmc/core/core.c
+@@ -337,13 +337,19 @@ int mmc_start_request(struct mmc_host *host, struct mmc_request *mrq)
+ {
+ 	int err;
+ 
+-	if (mrq->cmd->has_ext_addr)
++	if (!host->claim_err && mrq->cmd->has_ext_addr)
+ 		mmc_send_ext_addr(host, mrq->cmd->ext_addr);
+ 
+ 	init_completion(&mrq->cmd_completion);
+ 
+ 	mmc_retune_hold(host);
+ 
++	/* Some users, in particular SDIO, have a void claim API. */
++	if (host->claim_err) {
++		mrq->cmd->retries = 0;
++		return host->claim_err;
++	}
++
+ 	if (mmc_card_removed(host->card))
+ 		return -ENOMEDIUM;
+ 
+@@ -439,6 +445,9 @@ int mmc_cqe_start_req(struct mmc_host *host, struct mmc_request *mrq)
+ {
+ 	int err;
+ 
++	if (host->claim_err)
++		return host->claim_err;
++
+ 	/*
+ 	 * CQE cannot process re-tuning commands. Caller must hold retuning
+ 	 * while CQE is in use.  Re-tuning can happen here only when CQE has no
+@@ -777,6 +786,20 @@ static inline void mmc_ctx_set_claimer(struct mmc_host *host,
+ 		host->claimer->task = task;
+ }
+ 
++/*
++ * A get takes a reference even on error. Keep it until the corresponding
++ * put, including for hosts and cards that do not use runtime PM.
++ */
++static int mmc_get_pm(struct device *dev)
++{
++	int ret = pm_runtime_get_sync(dev);
++
++	if (ret >= 0 || (ret == -EACCES && !pm_runtime_enabled(dev)))
++		return 0;
++
++	return ret;
++}
++
+ /**
+  *	__mmc_claim_host - exclusively claim a host
+  *	@host: mmc host to claim
+@@ -787,7 +810,8 @@ static inline void mmc_ctx_set_claimer(struct mmc_host *host,
+  *	Claim a host for a set of operations.  If @abort is non null and
+  *	dereference a non-zero value then this will return prematurely with
+  *	that non-zero value without acquiring the lock.  Returns zero
+- *	with the lock held otherwise.
++ *	with the lock held otherwise. A claim owns the host even when
++ *	resume fails. In that case claim_err prevents I/O until release.
+  */
+ int __mmc_claim_host(struct mmc_host *host, struct mmc_ctx *ctx,
+ 		     atomic_t *abort)
+@@ -805,7 +829,8 @@ int __mmc_claim_host(struct mmc_host *host, struct mmc_ctx *ctx,
+ 	while (1) {
+ 		set_current_state(TASK_UNINTERRUPTIBLE);
+ 		stop = abort ? atomic_read(abort) : 0;
+-		if (stop || !host->claimed || mmc_ctx_matches(host, ctx, task))
++		if (stop || !host->claimed ||
++		    (!host->claim_pending && mmc_ctx_matches(host, ctx, task)))
+ 			break;
+ 		spin_unlock_irqrestore(&host->lock, flags);
+ 		schedule();
+@@ -816,15 +841,25 @@ int __mmc_claim_host(struct mmc_host *host, struct mmc_ctx *ctx,
+ 		host->claimed = 1;
+ 		mmc_ctx_set_claimer(host, ctx, task);
+ 		host->claim_cnt += 1;
+-		if (host->claim_cnt == 1)
++		if (host->claim_cnt == 1) {
++			host->claim_pending = true;
+ 			pm = true;
++		}
+ 	} else
+ 		wake_up(&host->wq);
+ 	spin_unlock_irqrestore(&host->lock, flags);
+ 	remove_wait_queue(&host->wq, &wait);
+ 
+-	if (pm)
+-		pm_runtime_get_sync(mmc_dev(host));
++	if (pm) {
++		int err = mmc_get_pm(mmc_dev(host));
++
++		/* A shared context must not bypass the first resume. */
++		spin_lock_irqsave(&host->lock, flags);
++		host->claim_err = err;
++		host->claim_pending = false;
++		spin_unlock_irqrestore(&host->lock, flags);
++		wake_up(&host->wq);
++	}
+ 
+ 	return stop;
+ }
+@@ -848,6 +883,7 @@ void mmc_release_host(struct mmc_host *host)
+ 		/* Release for nested claim */
+ 		spin_unlock_irqrestore(&host->lock, flags);
+ 	} else {
++		host->claim_err = 0;
+ 		host->claimed = 0;
+ 		host->claimer->task = NULL;
+ 		host->claimer = NULL;
+@@ -864,12 +900,15 @@ EXPORT_SYMBOL(mmc_release_host);
+ 
+ /*
+  * This is a helper function, which fetches a runtime pm reference for the
+- * card device and also claims the host.
++ * card device and also claims the host. Always pair with mmc_put_card(),
++ * including when the card or host could not be resumed.
+  */
+-void mmc_get_card(struct mmc_card *card, struct mmc_ctx *ctx)
++int mmc_get_card(struct mmc_card *card, struct mmc_ctx *ctx)
+ {
+-	pm_runtime_get_sync(&card->dev);
++	int err = mmc_get_pm(&card->dev);
++
+ 	__mmc_claim_host(card->host, ctx, NULL);
++	return err ?: card->host->claim_err;
+ }
+ EXPORT_SYMBOL(mmc_get_card);
+ 
+@@ -902,7 +941,8 @@ static inline void mmc_set_ios(struct mmc_host *host)
+ 		 ios->power_mode, ios->chip_select, ios->vdd,
+ 		 1 << ios->bus_width, ios->timing);
+ 
+-	host->ops->set_ios(host, ios);
++	if (!host->claim_err)
++		host->ops->set_ios(host, ios);
+ }
+ 
+ /*
+@@ -935,6 +975,9 @@ int mmc_execute_tuning(struct mmc_card *card)
+ 	u32 opcode;
+ 	int err;
+ 
++	if (host->claim_err)
++		return host->claim_err;
++
+ 	if (!host->ops->execute_tuning)
+ 		return 0;
+ 
+@@ -1164,6 +1207,9 @@ int mmc_set_signal_voltage(struct mmc_host *host, int signal_voltage)
+ 	int err = 0;
+ 	int old_signal_voltage = host->ios.signal_voltage;
+ 
++	if (host->claim_err)
++		return host->claim_err;
++
+ 	host->ios.signal_voltage = signal_voltage;
+ 	if (host->ops->start_signal_voltage_switch)
+ 		err = host->ops->start_signal_voltage_switch(host, &host->ios);
+@@ -1381,8 +1427,10 @@ void mmc_power_off(struct mmc_host *host)
+ 	host->ios.vdd = 0;
+ 
+ 	host->ios.power_mode = MMC_POWER_OFF;
+-	/* Set initial state and call mmc_set_ios */
+-	mmc_set_initial_state(host);
++	if (host->claim_err)
++		mmc_retune_disable(host);
++	else
++		mmc_set_initial_state(host);
+ 
+ 	/*
+ 	 * Some configurations, such as the 802.11 SDIO card in the OLPC
+@@ -2273,15 +2321,29 @@ void mmc_rescan(struct work_struct *work)
+ 	host->rescan_entered = 1;
+ 
+ 	if (host->trigger_card_event && host->ops->card_event) {
+-		mmc_claim_host(host);
++		if (mmc_claim_host_ready(host))
++			goto retry;
+ 		host->ops->card_event(host);
+ 		mmc_release_host(host);
+ 		host->trigger_card_event = false;
+ 	}
+ 
+-	/* Verify a registered card to be functional, else remove it. */
+-	if (host->bus_ops)
++	/*
++	 * Detection may remove the card and must not run with a claim.
++	 * Pin the controller across the card's runtime resume so a host
++	 * failure cannot masquerade as removal or lose a GPIO edge.
++	 */
++	if (host->bus_ops) {
++		if (mmc_get_pm(mmc_dev(host))) {
++			pm_runtime_put_noidle(mmc_dev(host));
++			goto retry;
++		}
+ 		host->bus_ops->detect(host);
++		if (host->caps & MMC_CAP_SYNC_RUNTIME_PM)
++			pm_runtime_put_sync_suspend(mmc_dev(host));
++		else
++			pm_runtime_put_autosuspend(mmc_dev(host));
++	}
+ 
+ 	host->detect_change = 0;
+ 
+@@ -2289,7 +2351,8 @@ void mmc_rescan(struct work_struct *work)
+ 	if (host->bus_ops != NULL)
+ 		goto out;
+ 
+-	mmc_claim_host(host);
++	if (mmc_claim_host_ready(host))
++		goto retry;
+ 	if (mmc_card_is_removable(host) && host->ops->get_cd &&
+ 			host->ops->get_cd(host) == 0) {
+ 		mmc_power_off(host);
+@@ -2343,6 +2406,11 @@ void mmc_rescan(struct work_struct *work)
+  out:
+ 	if (host->caps & MMC_CAP_NEEDS_POLL)
+ 		mmc_schedule_delayed_work(&host->detect, HZ);
++	return;
++
++retry:
++	host->rescan_entered = 0;
++	mmc_schedule_delayed_work(&host->detect, HZ);
+ }
+ 
+ void mmc_start_host(struct mmc_host *host)
+@@ -2353,8 +2421,7 @@ void mmc_start_host(struct mmc_host *host)
+ 	host->f_init = max(min(freqs[0], host->f_max), host->f_min);
+ 	host->rescan_disable = 0;
+ 
+-	if (power_up) {
+-		mmc_claim_host(host);
++	if (power_up && !mmc_claim_host_ready(host)) {
+ 		mmc_power_up(host, host->ocr_avail);
+ 		mmc_release_host(host);
+ 	}
+diff --git a/drivers/mmc/core/core.h b/drivers/mmc/core/core.h
+index a028b48be1644793a885aad02e3d739dd2417ee8..851da1b961780d0075910a70baee7510d67db20a 100644
+--- a/drivers/mmc/core/core.h
++++ b/drivers/mmc/core/core.h
+@@ -137,7 +137,7 @@ int mmc_set_blocklen(struct mmc_card *card, unsigned int blocklen);
+ int __mmc_claim_host(struct mmc_host *host, struct mmc_ctx *ctx,
+ 		     atomic_t *abort);
+ void mmc_release_host(struct mmc_host *host);
+-void mmc_get_card(struct mmc_card *card, struct mmc_ctx *ctx);
++int mmc_get_card(struct mmc_card *card, struct mmc_ctx *ctx);
+ void mmc_put_card(struct mmc_card *card, struct mmc_ctx *ctx);
+ 
+ int mmc_card_alternative_gpt_sector(struct mmc_card *card, sector_t *sector);
+@@ -153,6 +153,18 @@ static inline void mmc_claim_host(struct mmc_host *host)
+ 	__mmc_claim_host(host, NULL, NULL);
+ }
+ 
++/* Unlike mmc_claim_host(), only return with ownership on success. */
++static inline int mmc_claim_host_ready(struct mmc_host *host)
++{
++	int err;
++
++	mmc_claim_host(host);
++	err = host->claim_err;
++	if (err)
++		mmc_release_host(host);
++	return err;
++}
++
+ int mmc_cqe_start_req(struct mmc_host *host, struct mmc_request *mrq);
+ void mmc_cqe_post_req(struct mmc_host *host, struct mmc_request *mrq);
+ int mmc_cqe_recovery(struct mmc_host *host);
+diff --git a/drivers/mmc/core/debugfs.c b/drivers/mmc/core/debugfs.c
+index 91ea00a0f61dfb457938e84b9833b37caa153a30..ce007340f6b7ed59d2deba60df3a91abb4b5e14a 100644
+--- a/drivers/mmc/core/debugfs.c
++++ b/drivers/mmc/core/debugfs.c
+@@ -211,12 +211,15 @@ static int mmc_clock_opt_get(void *data, u64 *val)
+ static int mmc_clock_opt_set(void *data, u64 val)
+ {
+ 	struct mmc_host *host = data;
++	int err;
+ 
+ 	/* We need this check due to input value is u64 */
+ 	if (val != 0 && (val > host->f_max || val < host->f_min))
+ 		return -EINVAL;
+ 
+-	mmc_claim_host(host);
++	err = mmc_claim_host_ready(host);
++	if (err)
++		return err;
+ 	mmc_set_clock(host, (unsigned int) val);
+ 	mmc_release_host(host);
+ 
+diff --git a/drivers/mmc/core/mmc.c b/drivers/mmc/core/mmc.c
+index 05444ecf3909f811e9faef819860aed33c85a81a..550af57a89842ea63e11ab621cb1d0460198e082 100644
+--- a/drivers/mmc/core/mmc.c
++++ b/drivers/mmc/core/mmc.c
+@@ -2085,7 +2085,11 @@ static void mmc_detect(struct mmc_host *host)
+ {
+ 	int err;
+ 
+-	mmc_get_card(host->card, NULL);
++	if (mmc_get_card(host->card, NULL)) {
++		mmc_put_card(host->card, NULL);
++		_mmc_detect_change(host, HZ, false);
++		return;
++	}
+ 
+ 	/*
+ 	 * Just check if our card has been removed.
+@@ -2142,7 +2146,9 @@ static int _mmc_suspend(struct mmc_host *host, enum mmc_poweroff_type pm_type)
+ 	if (pm_type == MMC_POWEROFF_SHUTDOWN)
+ 		notify_type = EXT_CSD_POWER_OFF_LONG;
+ 
+-	mmc_claim_host(host);
++	err = mmc_claim_host_ready(host);
++	if (err)
++		return err;
+ 
+ 	if (mmc_card_suspended(host->card))
+ 		goto out;
+@@ -2212,7 +2218,9 @@ static int _mmc_resume(struct mmc_host *host)
+ {
+ 	int err = 0;
+ 
+-	mmc_claim_host(host);
++	err = mmc_claim_host_ready(host);
++	if (err)
++		return err;
+ 
+ 	if (!mmc_card_suspended(host->card))
+ 		goto out;
+@@ -2294,7 +2302,8 @@ static int mmc_runtime_resume(struct mmc_host *host)
+ 		pr_err("%s: error %d doing runtime resume\n",
+ 			mmc_hostname(host), err);
+ 
+-	return 0;
++	/* The host may not have been available for card resume at all. */
++	return mmc_card_suspended(host->card) ? err : 0;
+ }
+ 
+ static bool mmc_card_can_reset(struct mmc_card *card)
+diff --git a/drivers/mmc/core/queue.c b/drivers/mmc/core/queue.c
+index 98374a0230cb9a9ca98f31eea2dec5b29bdc38a6..8f106ce831e8bdaac9a324b80dc8461707bcfa16 100644
+--- a/drivers/mmc/core/queue.c
++++ b/drivers/mmc/core/queue.c
+@@ -306,8 +306,24 @@ static blk_status_t mmc_mq_queue_rq(struct blk_mq_hw_ctx *hctx,
+ 		req->rq_flags |= RQF_DONTPREP;
+ 	}
+ 
+-	if (get_card)
+-		mmc_get_card(card, &mq->ctx);
++	if (get_card) {
++		int err = mmc_get_card(card, &mq->ctx);
++
++		if (err) {
++			/* No request has started. Do not enter command recovery. */
++			mmc_put_card(card, &mq->ctx);
++			spin_lock_irq(&mq->lock);
++			mq->in_flight[issue_type]--;
++			mq->busy = false;
++			spin_unlock_irq(&mq->lock);
++
++			if ((err == -EAGAIN || err == -EBUSY) &&
++			    req_to_mmc_queue_req(req)->retries++ == 0)
++				return BLK_STS_RESOURCE;
++
++			return BLK_STS_IOERR;
++		}
++	}
+ 
+ 	if (host->cqe_enabled) {
+ 		host->retune_now = host->need_retune && cqe_retune_ok &&
+diff --git a/drivers/mmc/core/sd.c b/drivers/mmc/core/sd.c
+index 88d0ddfe007adcbba6433ff064cd2a514bc185bc..440e88e80d4e2505f5dda6070400ec41dda72394 100644
+--- a/drivers/mmc/core/sd.c
++++ b/drivers/mmc/core/sd.c
+@@ -1617,7 +1617,11 @@ static void mmc_sd_detect(struct mmc_host *host)
+ {
+ 	int err;
+ 
+-	mmc_get_card(host->card, NULL);
++	if (mmc_get_card(host->card, NULL)) {
++		mmc_put_card(host->card, NULL);
++		_mmc_detect_change(host, HZ, false);
++		return;
++	}
+ 
+ 	/*
+ 	 * Just check if our card has been removed.
+@@ -1708,7 +1712,9 @@ static int _mmc_sd_suspend(struct mmc_host *host)
+ 	struct mmc_card *card = host->card;
+ 	int err = 0;
+ 
+-	mmc_claim_host(host);
++	err = mmc_claim_host_ready(host);
++	if (err)
++		return err;
+ 
+ 	if (mmc_card_suspended(card))
+ 		goto out;
+@@ -1765,7 +1771,9 @@ static int _mmc_sd_resume(struct mmc_host *host)
+ {
+ 	int err = 0;
+ 
+-	mmc_claim_host(host);
++	err = mmc_claim_host_ready(host);
++	if (err)
++		return err;
+ 
+ 	if (!mmc_card_suspended(host->card))
+ 		goto out;
+@@ -1818,7 +1826,8 @@ static int mmc_sd_runtime_resume(struct mmc_host *host)
+ 		pr_err("%s: error %d doing runtime resume\n",
+ 			mmc_hostname(host), err);
+ 
+-	return 0;
++	/* The host may not have been available for card resume at all. */
++	return mmc_card_suspended(host->card) ? err : 0;
+ }
+ 
+ static int mmc_sd_hw_reset(struct mmc_host *host)
+diff --git a/drivers/mmc/core/sdio.c b/drivers/mmc/core/sdio.c
+index 83085e76486aa802b082685618287d2d23a8c9f2..5045f20869947d192843e874de150e47eec0af54 100644
+--- a/drivers/mmc/core/sdio.c
++++ b/drivers/mmc/core/sdio.c
+@@ -962,11 +962,20 @@ static void mmc_sdio_detect(struct mmc_host *host)
+ 	/* Make sure card is powered before detecting it */
+ 	if (host->caps & MMC_CAP_POWER_OFF_CARD) {
+ 		err = pm_runtime_resume_and_get(&host->card->dev);
++		if (err == -EAGAIN || err == -EBUSY) {
++			_mmc_detect_change(host, HZ, false);
++			return;
++		}
+ 		if (err < 0)
+ 			goto out;
+ 	}
+ 
+-	mmc_claim_host(host);
++	if (mmc_claim_host_ready(host)) {
++		if (host->caps & MMC_CAP_POWER_OFF_CARD)
++			pm_runtime_put_sync(&host->card->dev);
++		_mmc_detect_change(host, HZ, false);
++		return;
++	}
+ 
+ 	/*
+ 	 * Just check if our card has been removed.
+@@ -1045,13 +1054,19 @@ remove:
+  */
+ static int mmc_sdio_suspend(struct mmc_host *host)
+ {
++	int err;
++
+ 	WARN_ON(host->sdio_irqs && !mmc_card_keep_power(host));
+ 
+ 	/* Prevent processing of SDIO IRQs in suspended state. */
+ 	mmc_card_set_suspended(host->card);
+ 	cancel_work_sync(&host->sdio_irq_work);
+ 
+-	mmc_claim_host(host);
++	err = mmc_claim_host_ready(host);
++	if (err) {
++		mmc_card_clr_suspended(host->card);
++		return err;
++	}
+ 
+ 	if (mmc_card_keep_power(host) && mmc_card_wake_sdio_irq(host))
+ 		sdio_disable_4bit_bus(host->card);
+@@ -1073,7 +1088,9 @@ static int mmc_sdio_resume(struct mmc_host *host)
+ 	int err = 0;
+ 
+ 	/* Basic card reinitialization. */
+-	mmc_claim_host(host);
++	err = mmc_claim_host_ready(host);
++	if (err)
++		return err;
+ 
+ 	/*
+ 	 * Restore power and reinitialize the card when needed. Note that a
+@@ -1127,8 +1144,12 @@ out:
+ 
+ static int mmc_sdio_runtime_suspend(struct mmc_host *host)
+ {
++	int ret;
++
+ 	/* No references to the card, cut the power to it. */
+-	mmc_claim_host(host);
++	ret = mmc_claim_host_ready(host);
++	if (ret)
++		return ret;
+ 	mmc_power_off(host);
+ 	mmc_release_host(host);
+ 
+@@ -1140,7 +1161,9 @@ static int mmc_sdio_runtime_resume(struct mmc_host *host)
+ 	int ret;
+ 
+ 	/* Restore power and re-initialize. */
+-	mmc_claim_host(host);
++	ret = mmc_claim_host_ready(host);
++	if (ret)
++		return ret;
+ 	mmc_power_up(host, host->card->ocr);
+ 	ret = mmc_sdio_reinit_card(host);
+ 	mmc_release_host(host);
+diff --git a/drivers/mmc/core/sdio_irq.c b/drivers/mmc/core/sdio_irq.c
+index 2b24bdf38296078cccb02b0d44f8a327d1888370..eae93ac94fc04c8edc403c1fcd5e00f19cc97a17 100644
+--- a/drivers/mmc/core/sdio_irq.c
++++ b/drivers/mmc/core/sdio_irq.c
+@@ -112,7 +112,9 @@ static int process_sdio_pending_irqs(struct mmc_host *host)
+ 
+ static void sdio_run_irqs(struct mmc_host *host)
+ {
+-	mmc_claim_host(host);
++	if (mmc_claim_host_ready(host))
++		return;
++
+ 	if (host->sdio_irqs) {
+ 		process_sdio_pending_irqs(host);
+ 		if (!host->sdio_irq_pending)
+@@ -175,6 +177,12 @@ static int sdio_irq_thread(void *_host)
+ 				       &host->sdio_irq_thread_abort);
+ 		if (ret)
+ 			break;
++		if (host->claim_err) {
++			mmc_release_host(host);
++			if (!kthread_should_stop())
++				schedule_timeout_interruptible(HZ);
++			continue;
++		}
+ 		ret = process_sdio_pending_irqs(host);
+ 		mmc_release_host(host);
+ 
+diff --git a/include/linux/mmc/host.h b/include/linux/mmc/host.h
+index ba84f02c2a101e8e906a29bb3ddef2938d33626c..ba472ed443ba8ba4d7a851f8b2ecd32813919249 100644
+--- a/include/linux/mmc/host.h
++++ b/include/linux/mmc/host.h
+@@ -486,6 +486,8 @@ struct mmc_host {
+ 
+ 	struct mmc_ios		ios;		/* current io bus settings */
+ 
++	bool			claim_pending;	/* First claim is resuming the host */
++	int			claim_err;	/* Valid until final release */
+ 	bool			claimed;	/* host exclusively claimed */
+ 
+ 	/* group bitfields together to minimize padding */
