@@ -1,0 +1,87 @@
+From 78b95eec7f26481921b2856627ef0608625529e3 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Tue, 29 Dec 2026 18:20:04 +0200
+Subject: [PATCH] dt-bindings: tegra: describe the active CORE requirement of
+ peripheral domains
+
+Allow one default performance requirement per power domain for SDHCI, host1x, VIC, DC and DSI. A client with a fixed operating range can request a minimum while active without describing a clock scaling table.
+
+Assisted-by: LLM
+---
+ .../devicetree/bindings/display/tegra/nvidia,tegra124-vic.yaml | 3 +++
+ .../devicetree/bindings/display/tegra/nvidia,tegra20-dc.yaml   | 3 +++
+ .../devicetree/bindings/display/tegra/nvidia,tegra20-dsi.yaml  | 3 +++
+ .../bindings/display/tegra/nvidia,tegra20-host1x.yaml          | 3 +++
+ .../devicetree/bindings/mmc/nvidia,tegra20-sdhci.yaml          | 3 +++
+ 5 files changed, 15 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/display/tegra/nvidia,tegra124-vic.yaml b/Documentation/devicetree/bindings/display/tegra/nvidia,tegra124-vic.yaml
+index bdf981781bd5fa0216ea2599676518708199e10f..e4b24fe7b1ed17f43e4455ab0a6c07b055a70029 100644
+--- a/Documentation/devicetree/bindings/display/tegra/nvidia,tegra124-vic.yaml
++++ b/Documentation/devicetree/bindings/display/tegra/nvidia,tegra124-vic.yaml
+@@ -53,6 +53,9 @@ properties:
+   power-domains:
+     maxItems: 1
+ 
++  required-opps:
++    maxItems: 1
++
+   iommus:
+     maxItems: 1
+ 
+diff --git a/Documentation/devicetree/bindings/display/tegra/nvidia,tegra20-dc.yaml b/Documentation/devicetree/bindings/display/tegra/nvidia,tegra20-dc.yaml
+index f25d8fc8a12232dcd021079cef713005939a8fa6..7c427986b53f583fcb3f5342bab45cb7bcbbe54b 100644
+--- a/Documentation/devicetree/bindings/display/tegra/nvidia,tegra20-dc.yaml
++++ b/Documentation/devicetree/bindings/display/tegra/nvidia,tegra20-dc.yaml
+@@ -66,6 +66,9 @@ properties:
+       - description: phandle to the core power domain, or to the power
+           domain of the DIS or DISB partition if the PMC node describes it
+ 
++  required-opps:
++    maxItems: 1
++
+   memory-region: true
+ 
+   nvidia,head:
+diff --git a/Documentation/devicetree/bindings/display/tegra/nvidia,tegra20-dsi.yaml b/Documentation/devicetree/bindings/display/tegra/nvidia,tegra20-dsi.yaml
+index 59e1dc0813e7364ceaec368a5bc96799b61cd0d9..4f093a33a24349f72caa42be05e262597a0b758f 100644
+--- a/Documentation/devicetree/bindings/display/tegra/nvidia,tegra20-dsi.yaml
++++ b/Documentation/devicetree/bindings/display/tegra/nvidia,tegra20-dsi.yaml
+@@ -52,6 +52,9 @@ properties:
+   power-domains:
+     maxItems: 1
+ 
++  required-opps:
++    maxItems: 1
++
+   avdd-dsi-csi-supply:
+     description: phandle of a supply that powers the DSI controller
+ 
+diff --git a/Documentation/devicetree/bindings/display/tegra/nvidia,tegra20-host1x.yaml b/Documentation/devicetree/bindings/display/tegra/nvidia,tegra20-host1x.yaml
+index 8312b7699cbed09cef673ddc72fa29c77087deec..4c21e757117420efb4cea554d4cb8394ffc247ed 100644
+--- a/Documentation/devicetree/bindings/display/tegra/nvidia,tegra20-host1x.yaml
++++ b/Documentation/devicetree/bindings/display/tegra/nvidia,tegra20-host1x.yaml
+@@ -98,6 +98,9 @@ properties:
+     items:
+       - description: phandle to the HEG or core power domain
+ 
++  required-opps:
++    maxItems: 1
++
+ required:
+   - compatible
+   - interrupts
+diff --git a/Documentation/devicetree/bindings/mmc/nvidia,tegra20-sdhci.yaml b/Documentation/devicetree/bindings/mmc/nvidia,tegra20-sdhci.yaml
+index 3cac067c7c985707dbd66afd3f7182c850fa440b..867d7f2c5c1665759654b5b3a8570671a5792fc2 100644
+--- a/Documentation/devicetree/bindings/mmc/nvidia,tegra20-sdhci.yaml
++++ b/Documentation/devicetree/bindings/mmc/nvidia,tegra20-sdhci.yaml
+@@ -94,6 +94,9 @@ properties:
+     items:
+       - description: phandle to the core power domain
+ 
++  required-opps:
++    maxItems: 1
++
+   nvidia,default-tap:
+     description: Specify the default inbound sampling clock trimmer value for
+       non-tunable modes.

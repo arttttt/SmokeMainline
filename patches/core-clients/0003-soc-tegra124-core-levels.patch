@@ -1,0 +1,60 @@
+From be52250ae6c219dcede82d58281797548224c6a6 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Tue, 29 Dec 2026 18:20:40 +0200
+Subject: [PATCH] soc: tegra: allow several CORE requirements at one Tegra124
+ boot voltage
+
+Treat the highest level as the nominal supply. Validate both the nominal OPP and the rounded requirement against it. Reject a different voltage until the supply can be controlled safely.
+
+Assisted-by: LLM
+---
+ drivers/soc/tegra/pmc.c | 23 +++++++++++++++--------
+ 1 file changed, 15 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/soc/tegra/pmc.c b/drivers/soc/tegra/pmc.c
+index 15168c57b26429021d0fe4b6d5ee74fb80733c04..1854bd9901b11806545c9e196ccbc87dd22f6a93 100644
+--- a/drivers/soc/tegra/pmc.c
++++ b/drivers/soc/tegra/pmc.c
+@@ -1553,27 +1553,34 @@ tegra_pmc_core_pd_set_performance_state(struct generic_pm_domain *genpd,
+ 
+ /*
+  * The PMIC needs the PMC interrupt controller to probe on Tegra124.
+- * Account for requests against a single fixed boot OPP without taking
+- * a regulator dependency or issuing voltage writes from this domain.
++ * Levels express minimum requirements in microvolts. Several levels
++ * can map to the same fixed boot voltage. Reject any request that
++ * would require programming the regulator.
+  */
+ static int tegra124_core_pd_check_level(struct generic_pm_domain *genpd,
+ 					unsigned int level)
+ {
++	unsigned int nominal = UINT_MAX;
+ 	struct dev_pm_opp *opp;
+-	int err = 0;
++	unsigned long uv;
++
++	opp = dev_pm_opp_find_level_floor(&genpd->dev, &nominal);
++	if (IS_ERR(opp))
++		return PTR_ERR(opp);
+ 
+-	if (dev_pm_opp_get_opp_count(&genpd->dev) != 1)
++	uv = dev_pm_opp_get_voltage(opp);
++	dev_pm_opp_put(opp);
++	if (!nominal || uv != nominal)
+ 		return -EINVAL;
+ 
+ 	opp = dev_pm_opp_find_level_ceil(&genpd->dev, &level);
+ 	if (IS_ERR(opp))
+ 		return PTR_ERR(opp);
+ 
+-	if (!level || dev_pm_opp_get_voltage(opp) != level)
+-		err = -EINVAL;
+-
++	uv = dev_pm_opp_get_voltage(opp);
+ 	dev_pm_opp_put(opp);
+-	return err;
++
++	return level && uv == nominal ? 0 : -EINVAL;
+ }
+ 
+ static int tegra_pmc_core_pd_add(struct tegra_pmc *pmc, struct device_node *np)

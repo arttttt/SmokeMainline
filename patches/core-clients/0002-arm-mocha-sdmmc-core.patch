@@ -1,0 +1,53 @@
+From b54177fc05671a4bda7dde57e34de01f2f57a15b Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Tue, 29 Dec 2026 18:18:17 +0200
+Subject: [PATCH] ARM: dts: tegra: hold the Mocha CORE boot level while SDMMC
+ is active
+
+Use a default genpd request for each controller. HS200 needs the upper step, SDIO starts with a 204 MHz assigned clock and the removable slot has no characterized card profile. Cover tuning and the first clock cycles after resume. Runtime suspend drops the request after gating the module clock. Leave card and I/O supplies alone.
+
+Assisted-by: LLM
+---
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index 9e7dea0c36545948cd12fd6e6c9803fd1ade1009..5bd9c84a4678326bc4e13540d5fd36c9d254cdc5 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -17,7 +17,7 @@
+ 	core_opp_table: opp-table-core {
+ 		compatible = "operating-points-v2";
+ 
+-		opp-1150000 {
++		core_nominal: opp-1150000 {
+ 			opp-level = <1150000>;
+ 			opp-microvolt = <1150000>;
+ 		};
+@@ -3606,6 +3606,8 @@
+ 	/* WiFi */
+ 	sdmmc1: mmc@700b0000 {
+ 		status = "okay";
++		power-domains = <&pd_core>;
++		required-opps = <&core_nominal>;
+ 
+ 		#address-cells = <1>;
+ 		#size-cells = <0>;
+@@ -3643,6 +3645,8 @@
+ 	/* MicroSD */
+ 	sdmmc3: mmc@700b0400 {
+ 		status = "okay";
++		power-domains = <&pd_core>;
++		required-opps = <&core_nominal>;
+ 		bus-width = <4>;
+ 
+ 		cd-gpios = <&gpio TEGRA_GPIO(V, 2) GPIO_ACTIVE_HIGH>;
+@@ -3654,6 +3658,8 @@
+ 	/* eMMC */
+ 	sdmmc4: mmc@700b0600 {
+ 		status = "okay";
++		power-domains = <&pd_core>;
++		required-opps = <&core_nominal>;
+ 		bus-width = <8>;
+ 
+ 		mmc-hs200-1_8v;

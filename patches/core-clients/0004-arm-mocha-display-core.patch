@@ -1,0 +1,100 @@
+From 54ae870a9cbcc605809cb41471428d2d9f9f179d Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Tue, 29 Dec 2026 18:22:25 +0200
+Subject: [PATCH] ARM: dts: tegra: propagate Mocha display and host1x CORE
+ requirements
+
+Keep DIS and DISB under SOR and propagate through SOR and VIC to CORE. Account for the 215 MHz pixel rate after the display divider, both DSI links and the fixed 136 MHz host1x clock. Use nominal for the unused second head and for VIC, whose driver requests the maximum parent rate.
+
+Assisted-by: LLM
+---
+ .../boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 31 +++++++++++++++++++
+ 1 file changed, 31 insertions(+)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index 5bd9c84a4678326bc4e13540d5fd36c9d254cdc5..c4dfae1fc22a949a8bb6288dad44da2fd818b173 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -17,6 +17,20 @@
+ 	core_opp_table: opp-table-core {
+ 		compatible = "operating-points-v2";
+ 
++		/*
++		 * Active floors in microvolts. Keep every level at the boot
++		 * voltage until transitions on the shared rail are supported.
++		 */
++		core_800: opp-800000 {
++			opp-level = <800000>;
++			opp-microvolt = <1150000>;
++		};
++
++		core_850: opp-850000 {
++			opp-level = <850000>;
++			opp-microvolt = <1150000>;
++		};
++
+ 		core_nominal: opp-1150000 {
+ 			opp-level = <1150000>;
+ 			opp-microvolt = <1150000>;
+@@ -69,12 +83,18 @@
+ 	};
+ 
+ 	host1x@50000000 {
++		power-domains = <&pd_core>;
++		required-opps = <&core_850>;
++
+ 		dc@54200000 {
+ 			power-domains = <&pd_dis>;
++			/* The panel uses a 215 MHz pixel clock (322.5 MHz / 1.5). */
++			required-opps = <&core_850>;
+ 		};
+ 
+ 		dc@54240000 {
+ 			power-domains = <&pd_disb>;
++			required-opps = <&core_nominal>;
+ 		};
+ 
+ 		/* Not connected. The pads are powered after reset, so turn them off. */
+@@ -96,6 +116,7 @@
+ 			status = "okay";
+ 
+ 			power-domains = <&pd_sor>;
++			required-opps = <&core_800>;
+ 
+ 			avdd-dsi-csi-supply = <&avdd_dsi_csi>;
+ 			nvidia,ganged-mode = <&dsib>;
+@@ -143,10 +164,15 @@
+ 			};
+ 		};
+ 
++		vic@54340000 {
++			required-opps = <&core_nominal>;
++		};
++
+ 		dsib: dsi@54400000 {
+ 			status = "okay";
+ 
+ 			power-domains = <&pd_sor>;
++			required-opps = <&core_800>;
+ 
+ 			avdd-dsi-csi-supply = <&avdd_dsi_csi>;
+ 
+@@ -1727,6 +1753,10 @@
+ 		 * to be on whenever DIS or DISB is on, and DIS whenever VENC is.
+ 		 */
+ 		powergates {
++			vic {
++				power-domains = <&pd_core>;
++			};
++
+ 			sata {
+ 				clocks = <&tegra_car TEGRA124_CLK_SATA>,
+ 					 <&tegra_car TEGRA124_CLK_SATA_OOB>;
+@@ -1770,6 +1800,7 @@
+ 			};
+ 
+ 			pd_sor: sor {
++				power-domains = <&pd_core>;
+ 				clocks = <&tegra_car TEGRA124_CLK_MIPI_CAL>,
+ 					 <&tegra_car TEGRA124_CLK_DPAUX>,
+ 					 <&tegra_car TEGRA124_CLK_SOR0>,
