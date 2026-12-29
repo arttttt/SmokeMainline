@@ -1,0 +1,181 @@
+From 031c236d46baaee8bb1db112157c0d2b7d5e4575 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Tue, 29 Dec 2026 21:12:59 +0200
+Subject: [PATCH] clk: tegra124: Verify live EMC parents before trusting a CORE
+ vote
+
+Check the prepared parent before staging DRAM timings and verify
+the active PLL again on readback. A cached CCF rate cannot prove
+lock or the programmed dividers. Reuse the PLL provider decoder
+to account for PMC control of PLLM and fixed PLLP operation.
+
+Limit the checks to the Tegra124 guarded path. Unknown parents
+cannot authorize a lower CORE floor.
+
+Assisted-by: LLM
+---
+ drivers/clk/tegra/clk-pll.c          | 51 ++++++++++++++++++++++++++++
+ drivers/clk/tegra/clk-tegra124-emc.c | 16 +++++++--
+ drivers/clk/tegra/clk-tegra124.c     | 24 +++++++++++++
+ drivers/clk/tegra/clk.h              |  3 ++
+ 4 files changed, 92 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/clk/tegra/clk-pll.c b/drivers/clk/tegra/clk-pll.c
+index f8f3ec70969a11649eb576ab7e4f5a439b184ea3..ec72678e4b7b33139937e06bd5e65f59afaece99 100644
+--- a/drivers/clk/tegra/clk-pll.c
++++ b/drivers/clk/tegra/clk-pll.c
+@@ -9,6 +9,7 @@
+ #include <linux/err.h>
+ #include <linux/clk.h>
+ #include <linux/clk-provider.h>
++#include <linux/math64.h>
+ 
+ #include "clk.h"
+ 
+@@ -745,6 +746,56 @@ static void _get_pll_mnp(struct tegra_clk_pll *pll,
+ 	}
+ }
+ 
++#define T124_PLL_REF_DIS		BIT(29)
++#define T124_PLLC_LOCK_OVERRIDE	BIT(28)
++#define T124_PLLM_CLAMP_PX		BIT(19)
++#define T124_PLLM_PD_LCKDET		BIT(4)
++#define T124_PLLM_LOCK_OVERRIDE	BIT(3)
++
++/*
++ * Validate the physical parent of a Tegra124 EMC timing, independently
++ * of CCF's cached rate. Only PLLM, PLLC and PLLP use this path. PLLM
++ * can take its enable and dividers from PMC after warmboot.
++ */
++bool tegra124_pll_rate_matches(struct clk_hw *hw, unsigned long ref,
++			      unsigned long expected)
++{
++	struct tegra_clk_pll *pll = to_clk_pll(hw);
++	struct tegra_clk_pll_freq_table cfg;
++	u32 base = pll_readl_base(pll);
++	u32 misc = pll_readl_misc(pll);
++	int p;
++
++	if (!clk_pll_is_enabled(hw) || !(base & pll->params->lock_mask) ||
++	    (base & (PLL_BASE_BYPASS | T124_PLL_REF_DIS)))
++		return false;
++
++	if ((pll->params->flags & TEGRA_PLL_HAS_LOCK_ENABLE) &&
++	    !(misc & BIT(pll->params->lock_enable_bit_idx)))
++		return false;
++	if (pll->params->iddq_reg && (misc & BIT(pll->params->iddq_bit_idx)))
++		return false;
++
++	if (pll->params->flags & TEGRA_PLL_FIXED) {
++		/* PLLP divider fields are ignored in fixed mode. */
++		if (!(base & PLL_BASE_OVERRIDE))
++			return expected == pll->params->fixed_rate;
++	} else if (pll->params->flags & TEGRA_PLLM) {
++		if ((base & T124_PLLM_CLAMP_PX) ||
++		    (misc & (T124_PLLM_PD_LCKDET | T124_PLLM_LOCK_OVERRIDE)))
++			return false;
++	} else if (base & T124_PLLC_LOCK_OVERRIDE) {
++		return false;
++	}
++
++	_get_pll_mnp(pll, &cfg);
++	p = _hw_to_p_div(hw, cfg.p);
++	if (!cfg.m || !cfg.n || p <= 0)
++		return false;
++
++	return div_u64((u64)ref * cfg.n, cfg.m * p) == expected;
++}
++
+ static void _update_pll_cpcon(struct tegra_clk_pll *pll,
+ 			      struct tegra_clk_pll_freq_table *cfg,
+ 			      unsigned long rate)
+diff --git a/drivers/clk/tegra/clk-tegra124-emc.c b/drivers/clk/tegra/clk-tegra124-emc.c
+index 9481535f38a9d52c2f85a12188fd0301b1ce27a8..aa5dfb1512176c80f2d5d70a1b32a0eafc900ff7 100644
+--- a/drivers/clk/tegra/clk-tegra124-emc.c
++++ b/drivers/clk/tegra/clk-tegra124-emc.c
+@@ -232,6 +232,17 @@ static bool emc_timing_selected(u32 val, const struct emc_timing *timing)
+ 	       (val & CLK_SOURCE_EMC_EMC_2X_CLK_DIVISOR_MASK) == emc_timing_divisor(timing);
+ }
+ 
++static bool emc_parent_ready(struct tegra_clk_emc *tegra,
++			     const struct emc_timing *timing)
++{
++	/* Only the Tegra124 CORE domain installs a route guard. */
++	if (!tegra->check_route)
++		return true;
++
++	return IS_ENABLED(CONFIG_ARCH_TEGRA_124_SOC) &&
++	       tegra124_emc_parent_ready(timing->parent_index, timing->parent_rate_actual);
++}
++
+ /* Called with the memory driver's rate requests serialized. */
+ bool tegra124_clk_emc_matches(struct clk *clk, unsigned long rate,
+ 			     struct tegra124_emc_readback *state)
+@@ -250,7 +261,7 @@ bool tegra124_clk_emc_matches(struct clk *clk, unsigned long rate,
+ 		return false;
+ 
+ 	parent_hz = clk_get_rate(timing->parent);
+-	if (parent_hz != timing->parent_rate_actual)
++	if (parent_hz != timing->parent_rate_actual || !emc_parent_ready(tegra, timing))
+ 		return false;
+ 
+ 	if (state) {
+@@ -311,7 +322,8 @@ static int emc_set_timing(struct tegra_clk_emc *tegra,
+ 	 * even when clk_set_rate() returned success. Keep the active
+ 	 * source and timings intact in that case.
+ 	 */
+-	if (clk_get_rate(timing->parent) != timing->parent_rate_actual) {
++	if (clk_get_rate(timing->parent) != timing->parent_rate_actual ||
++	    !emc_parent_ready(tegra, timing)) {
+ 		err = -EIO;
+ 		goto unprepare;
+ 	}
+diff --git a/drivers/clk/tegra/clk-tegra124.c b/drivers/clk/tegra/clk-tegra124.c
+index f8cc4b1666b5e1f64598f81282a4a7c6463c3746..105605020701796f3537262a9e32144bd97530eb 100644
+--- a/drivers/clk/tegra/clk-tegra124.c
++++ b/drivers/clk/tegra/clk-tegra124.c
+@@ -1262,6 +1262,30 @@ static void tegra124_disable_cpu_clock(u32 cpu)
+ 	/* flow controller would take care in the power sequence. */
+ }
+ 
++bool tegra124_emc_parent_ready(u8 source, unsigned long rate)
++{
++	struct clk *pll;
++
++	switch (source) {
++	case 0: /* PLLM */
++	case 4: /* PLLM_UD */
++		pll = clks[TEGRA124_CLK_PLL_M];
++		break;
++	case 1: /* PLLC */
++	case 7: /* PLLC_UD */
++		pll = clks[TEGRA124_CLK_PLL_C];
++		break;
++	case 2:
++		pll = clks[TEGRA124_CLK_PLL_P];
++		break;
++	default:
++		return false;
++	}
++
++	return !IS_ERR_OR_NULL(pll) &&
++	       tegra124_pll_rate_matches(__clk_get_hw(pll), pll_ref_freq, rate);
++}
++
+ #ifdef CONFIG_PM_SLEEP
+ /* Called before CCF and the other CPUs can participate in resume. */
+ int tegra124_emc_clk_snapshot(struct tegra124_emc_clk_state *state)
+diff --git a/drivers/clk/tegra/clk.h b/drivers/clk/tegra/clk.h
+index 58280faf5325c7ef630dc2059467c993d5ccea11..5b0763abb5077763f8107d52cb6ad86363a281ff 100644
+--- a/drivers/clk/tegra/clk.h
++++ b/drivers/clk/tegra/clk.h
+@@ -923,6 +923,9 @@ void tegra114_clock_tune_cpu_trimmers_init(void);
+ typedef void (*tegra_clk_apply_init_table_func)(void);
+ extern tegra_clk_apply_init_table_func tegra_clk_apply_init_table;
+ int tegra_pll_wait_for_lock(struct tegra_clk_pll *pll);
++bool tegra124_pll_rate_matches(struct clk_hw *hw, unsigned long ref,
++			      unsigned long expected);
++bool tegra124_emc_parent_ready(u8 source, unsigned long rate);
+ u16 tegra_pll_get_fixed_mdiv(struct clk_hw *hw, unsigned long input_rate);
+ int tegra_pll_p_div_to_hw(struct tegra_clk_pll *pll, u8 p_div);
+ int div_frac_get(unsigned long rate, unsigned parent_rate, u8 width,

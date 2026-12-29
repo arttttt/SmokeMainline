@@ -1,0 +1,238 @@
+From de5236b7ce1b8840c05ace16806fcbe06b173aa3 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Tue, 29 Dec 2026 21:13:58 +0200
+Subject: [PATCH] memory: tegra124-emc: Require a clean clock change before
+ lowering CORE
+
+Observe the programming delays and inter-sequence interval in the
+Tegra K1 TRM sections 16.4.6 and 16.7.2.148. Both legs of a route
+can execute back to back under the clock prepare lock.
+
+Reject incomplete MC timings and premature completion before CAR.
+Check active DLL lock and sticky FIFO and timeout errors before
+retiring a source or releasing the vote, including cached OPP
+successes and backup recovery. Keep ambiguous boot timings at
+the peak floor.
+
+Assisted-by: LLM
+---
+ drivers/memory/tegra/tegra124-emc.c | 107 ++++++++++++++++++++++++++--
+ 1 file changed, 101 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/memory/tegra/tegra124-emc.c b/drivers/memory/tegra/tegra124-emc.c
+index 0af686b786e632c25fdc0f7a3bad137285fdf36b..483faea1ad2b910277986303ff4cc35505ee78b4 100644
+--- a/drivers/memory/tegra/tegra124-emc.c
++++ b/drivers/memory/tegra/tegra124-emc.c
+@@ -15,6 +15,7 @@
+ #include <linux/interconnect-provider.h>
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
++#include <linux/ktime.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/of_address.h>
+@@ -47,6 +48,10 @@
+ #define EMC_FBIO_CFG5_DRAM_WIDTH_X64		BIT(4)
+ 
+ #define EMC_INTSTATUS				0x0
++#define EMC_INTSTATUS_DLL_LOCK_TIMEOUT		BIT(9)
++#define EMC_INTSTATUS_CCFIFO_OVERFLOW		BIT(8)
++#define EMC_INTSTATUS_CHANGE_ERRORS		(EMC_INTSTATUS_DLL_LOCK_TIMEOUT | \
++						 EMC_INTSTATUS_CCFIFO_OVERFLOW)
+ #define EMC_INTSTATUS_CLKCHANGE_COMPLETE	BIT(4)
+ 
+ #define EMC_CFG					0xc
+@@ -152,7 +157,12 @@
+ #define EMC_CFG_2_DIS_STP_OB_CLK_DURING_NON_WR	BIT(6)
+ 
+ #define EMC_CFG_DIG_DLL				0x2bc
++#define EMC_CFG_DLL_EN				BIT(0)
++#define EMC_CFG_DLL_OVERRIDE_EN			BIT(2)
+ #define EMC_CFG_DIG_DLL_PERIOD			0x2c0
++#define EMC_DIG_DLL_STATUS			0x2c8
++#define EMC_DLL_LOCK				BIT(15)
++#define EMC_DLL_LOCK_TIMEOUT			BIT(13)
+ #define EMC_RDV_MASK				0x2cc
+ #define EMC_WDV_MASK				0x2d0
+ #define EMC_CTT_DURATION			0x2d8
+@@ -506,6 +516,7 @@ struct tegra_emc {
+ 	unsigned int dram_num;
+ 
+ 	struct emc_timing last_timing;
++	ktime_t last_change;
+ 	struct emc_timing *timings;
+ 	unsigned int num_timings;
+ 
+@@ -941,6 +952,51 @@ static struct emc_timing *tegra124_emc_find_timing(struct tegra_emc *emc,
+ 	return timing;
+ }
+ 
++/* Sticky errors survive a new completion. Never acknowledge them here. */
++static int emc_check_change_errors(struct tegra_emc *emc, u32 status)
++{
++	if (emc->reqs.apply_rate && (status & EMC_INTSTATUS_CHANGE_ERRORS))
++		return emc_timing_failed(emc, "clock change status", -EIO);
++
++	return 0;
++}
++
++static int emc_wait_ready(struct tegra_emc *emc, const struct emc_timing *timing)
++{
++	const u32 mask = EMC_CFG_DLL_EN | EMC_CFG_DLL_OVERRIDE_EN;
++	u32 cfg = readl(emc->regs + EMC_CFG_DIG_DLL);
++	unsigned int i;
++	u32 val;
++	int err;
++
++	/* Compare only the mode bits, not the self-clearing reset trigger. */
++	for (i = 0; i < ARRAY_SIZE(emc_burst_regs); i++)
++		if (emc_burst_regs[i] == EMC_CFG_DIG_DLL)
++			break;
++	if (i == ARRAY_SIZE(emc_burst_regs) ||
++	    ((cfg ^ timing->emc_burst_data[i]) & mask))
++		return -EIO;
++
++	/* A disabled DLL can retain LOCK from a previous timing. */
++	if ((cfg & mask) == EMC_CFG_DLL_EN) {
++		err = readl_poll_timeout_atomic(emc->regs + EMC_DIG_DLL_STATUS, val,
++						val & (EMC_DLL_LOCK | EMC_DLL_LOCK_TIMEOUT),
++						1, EMC_STATUS_UPDATE_TIMEOUT);
++		if (err || (val & EMC_DLL_LOCK_TIMEOUT))
++			return err ?: -EIO;
++	}
++
++	val = readl(emc->regs + EMC_INTSTATUS);
++	return (val & EMC_INTSTATUS_CHANGE_ERRORS) ? -EIO : 0;
++}
++
++static int emc_check_ready(struct tegra_emc *emc, const struct emc_timing *timing)
++{
++	int err = emc_wait_ready(emc, timing);
++
++	return err ? emc_timing_failed(emc, "EMC readiness", err) : 0;
++}
++
+ static int tegra124_emc_prepare_timing_change(struct tegra_emc *emc,
+ 					      unsigned long rate)
+ {
+@@ -970,9 +1026,21 @@ static int tegra124_emc_prepare_timing_change(struct tegra_emc *emc,
+ 	else
+ 		dll_change = DLL_CHANGE_OFF;
+ 
++	/* TRM 16.7.2.148 recommends at least 20 us between sequences. */
++	if (emc->reqs.apply_rate && emc->last_change) {
++		s64 elapsed = ktime_us_delta(ktime_get(), emc->last_change);
++
++		if (elapsed < 20)
++			udelay(20 - elapsed);
++	}
++
+ 	/* The sticky completion bit must belong to this switch. */
+ 	writel(EMC_INTSTATUS_CLKCHANGE_COMPLETE, emc->regs + EMC_INTSTATUS);
+-	if (readl(emc->regs + EMC_INTSTATUS) & EMC_INTSTATUS_CLKCHANGE_COMPLETE)
++	val = readl(emc->regs + EMC_INTSTATUS);
++	err = emc_check_change_errors(emc, val);
++	if (err)
++		return err;
++	if (val & EMC_INTSTATUS_CLKCHANGE_COMPLETE)
+ 		return -EIO;
+ 
+ 	/* Disable dynamic self-refresh */
+@@ -1065,7 +1133,9 @@ static int tegra124_emc_prepare_timing_change(struct tegra_emc *emc,
+ 	writel(timing->emc_xm2dqspadctrl2, emc->regs + EMC_XM2DQSPADCTRL2);
+ 	writel(timing->emc_zcal_interval, emc->regs + EMC_ZCAL_INTERVAL);
+ 
+-	tegra_mc_write_emem_configuration(emc->mc, timing->rate);
++	err = tegra_mc_write_emem_configuration(emc->mc, timing->rate);
++	if (err && emc->reqs.apply_rate)
++		return emc_timing_failed(emc, "MC timing", err);
+ 
+ 	val = timing->emc_cfg & ~EMC_CFG_POWER_FEATURES_MASK;
+ 	emc_ccfifo_writel(emc, val, EMC_CFG);
+@@ -1182,8 +1252,15 @@ static int tegra124_emc_prepare_timing_change(struct tegra_emc *emc,
+ 	if (err)
+ 		return err;
+ 
+-	/* Read register to wait until programming has settled */
+-	readl(emc->regs + EMC_INTSTATUS);
++	/* Drain posted writes and allow programming to settle (TRM 16.4.6). */
++	val = readl(emc->regs + EMC_INTSTATUS);
++	err = emc_check_change_errors(emc, val);
++	if (err)
++		return err;
++	if (emc->reqs.apply_rate && (val & EMC_INTSTATUS_CLKCHANGE_COMPLETE))
++		return emc_timing_failed(emc, "premature clock completion", -EIO);
++	if (emc->reqs.apply_rate)
++		udelay(1);
+ 
+ 	return 0;
+ }
+@@ -1201,11 +1278,16 @@ static int tegra124_emc_complete_timing_change(struct tegra_emc *emc,
+ 		return emc_timing_failed(emc, "timing lookup", -ENOENT);
+ 
+ 	/* CAR can show the new selector before EMC completes the handshake. */
++	if (emc->reqs.apply_rate)
++		udelay(1);
+ 	err = readl_poll_timeout_atomic(emc->regs + EMC_INTSTATUS, val,
+ 					val & EMC_INTSTATUS_CLKCHANGE_COMPLETE,
+ 					1, EMC_STATUS_UPDATE_TIMEOUT);
+ 	if (err)
+ 		return emc_timing_failed(emc, "clock change", err);
++	err = emc_check_change_errors(emc, val);
++	if (err)
++		return err;
+ 	if (!tegra124_clk_emc_matches(emc->clk, rate, &state))
+ 		return emc_timing_failed(emc, "clock readback", -EIO);
+ 
+@@ -1250,6 +1332,13 @@ static int tegra124_emc_complete_timing_change(struct tegra_emc *emc,
+ 	if (err)
+ 		return err;
+ 
++	if (emc->reqs.apply_rate) {
++		err = emc_check_ready(emc, timing);
++		if (err)
++			return err;
++		emc->last_change = ktime_get();
++	}
++
+ 	emc->last_timing = *timing;
+ 	trace_tegra124_emc_step(rate, state.source, state.parent_hz);
+ 
+@@ -2262,7 +2351,7 @@ static int tegra124_emc_switch(struct tegra_emc *emc, unsigned long old,
+ 	if (!tegra124_emc_timing_active(emc, target))
+ 		return -EIO;
+ 
+-	return 0;
++	return emc_check_ready(emc, &emc->last_timing);
+ }
+ 
+ /*
+@@ -2276,6 +2365,7 @@ static void tegra124_emc_restore(struct tegra_emc *emc, unsigned long via,
+ 	unsigned long backup;
+ 
+ 	if (!via || READ_ONCE(emc->reqs.rate_error) ||
++	    emc_check_ready(emc, &emc->last_timing) ||
+ 	    !tegra124_emc_timing_active(emc, via))
+ 		return;
+ 
+@@ -2320,6 +2410,10 @@ static int tegra124_emc_request(struct tegra_emc_rate_requests *reqs,
+ 			return -ERANGE;
+ 	}
+ 
++	err = emc_check_ready(emc, &emc->last_timing);
++	if (err)
++		goto result;
++
+ 	err = tegra124_emc_plan(emc, old, target, &via, &vote);
+ 	if (err)
+ 		goto result;
+@@ -2434,7 +2528,8 @@ static int tegra124_emc_boot_vote(struct tegra_emc *emc)
+ 		unsigned long rate = emc->timings[i].rate;
+ 		unsigned long uv;
+ 
+-		if (tegra124_clk_emc_matches(emc->clk, rate, NULL)) {
++		if (tegra124_clk_emc_matches(emc->clk, rate, NULL) &&
++		    !emc_wait_ready(emc, &emc->timings[i])) {
+ 			emc->last_timing.rate = rate;
+ 			mutex_lock(&emc->reqs.rate_lock);
+ 			err = tegra124_emc_request(&emc->reqs, 0, ULONG_MAX);
