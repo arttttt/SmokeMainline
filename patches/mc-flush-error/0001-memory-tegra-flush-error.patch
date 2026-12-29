@@ -1,0 +1,45 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] memory: tegra: Unblock a client if its flush fails
+
+To reset a memory client, the driver blocks its requests and waits until the
+outstanding ones are done. If this takes too long, it returns an error but
+leaves the client blocked. The caller then regards the reset as not asserted
+and never deasserts it, so the hardware can not access memory any more.
+
+Unblock the client in this case, and if the hot reset itself fails.
+
+Fixes: 20e92462cdfb ("memory: tegra: Introduce memory client hot reset")
+
+Assisted-by: LLM
+
+--- a/drivers/memory/tegra/mc.c
++++ b/drivers/memory/tegra/mc.c
+@@ -270,7 +270,8 @@
+ 			if (!retries--) {
+ 				dev_err(mc->dev, "failed to flush %s DMA\n",
+ 					rst->name);
+-				return -EBUSY;
++				err = -EBUSY;
++				goto unblock_dma;
+ 			}
+ 
+ 			usleep_range(10, 100);
+@@ -283,11 +284,17 @@
+ 		if (err) {
+ 			dev_err(mc->dev, "failed to hot reset %s: %d\n",
+ 				rst->name, err);
+-			return err;
++			goto unblock_dma;
+ 		}
+ 	}
+ 
+ 	return 0;
++
++unblock_dma:
++	if (rst_ops->unblock_dma)
++		rst_ops->unblock_dma(mc, rst);
++
++	return err;
+ }
+ 
+ static int tegra_mc_hotreset_deassert(struct reset_controller_dev *rcdev,

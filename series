@@ -394,3 +394,5 @@ patches/usb-ahb-flush/0003-amba-tegra-ahb-flush.patch
 patches/usb-ahb-flush/0004-usb-chipidea-tegra-ahb-flush.patch
 
 patches/usb-ahb-flush/0005-arm-dts-tegra124-ahb-flush.patch
+
+patches/mc-flush-error/0001-memory-tegra-flush-error.patch
