@@ -1,0 +1,121 @@
+From 4c54286505b95cf2b060c8deb4873389f980fa38 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Tue, 29 Dec 2026 20:20:26 +0200
+Subject: [PATCH] pmdomain: Allow providers to validate cached performance
+ states
+
+If a failed voltage transition also failed to restore the previous
+setting, the logical votes no longer describe the supply. Bounded
+retries alone cannot cover a persistent bus outage. Allow a provider
+to reject cache hits until the hardware is back in sync.
+
+Check both cache levels and power-on for attach and runtime resume.
+Walk participating ancestors under the usual nested locks without
+modifying their votes. Leave existing providers on the fast path.
+
+Assisted-by: LLM
+---
+ drivers/pmdomain/core.c   | 44 +++++++++++++++++++++++++++++++++++++--
+ include/linux/pm_domain.h |  6 ++++++
+ 2 files changed, 48 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/pmdomain/core.c b/drivers/pmdomain/core.c
+index 39fd4fa..f25c4fa 100644
+--- a/drivers/pmdomain/core.c
++++ b/drivers/pmdomain/core.c
+@@ -404,6 +404,39 @@ static int genpd_xlate_performance_state(struct generic_pm_domain *genpd,
+ 						  pstate);
+ }
+ 
++/*
++ * A provider may have lost the hardware state while rolling back a
++ * failed transition. Do not replay votes or change link bookkeeping
++ * just to validate the last committed state. Follow the normal lock
++ * order, including when a child's maximum has not changed either.
++ */
++static int genpd_check_pstate(struct generic_pm_domain *genpd, int depth)
++{
++	struct gpd_link *link;
++	int ret;
++
++	if (!(genpd->flags & GENPD_FLAG_VERIFY_PSTATE))
++		return 0;
++
++	list_for_each_entry(link, &genpd->child_links, child_node) {
++		struct generic_pm_domain *parent = link->parent;
++
++		if (!(parent->flags & GENPD_FLAG_VERIFY_PSTATE))
++			continue;
++
++		genpd_lock_nested(parent, depth + 1);
++		ret = genpd_check_pstate(parent, depth + 1);
++		genpd_unlock(parent);
++		if (ret)
++			return ret;
++	}
++
++	if (genpd->set_performance_state)
++		return genpd->set_performance_state(genpd, genpd->performance_state);
++
++	return 0;
++}
++
+ static int _genpd_set_performance_state(struct generic_pm_domain *genpd,
+ 					unsigned int state, int depth);
+ 
+@@ -462,7 +495,7 @@ static int _genpd_set_performance_state(struct generic_pm_domain *genpd,
+ 	int ret;
+ 
+ 	if (state == genpd->performance_state)
+-		return 0;
++		return genpd_check_pstate(genpd, depth);
+ 
+ 	/* When scaling up, propagate to parents first in normal order */
+ 	if (state > genpd->performance_state) {
+@@ -513,7 +546,7 @@ static int genpd_set_performance_state(struct device *dev, unsigned int state)
+ 
+ 	prev_state = gpd_data->performance_state;
+ 	if (prev_state == state)
+-		return 0;
++		return genpd_check_pstate(genpd, 0);
+ 
+ 	gpd_data->performance_state = state;
+ 	state = _genpd_reeval_performance_state(genpd, state);
+@@ -1065,6 +1098,13 @@ static int genpd_power_on(struct generic_pm_domain *genpd, unsigned int depth)
+ 	struct gpd_link *link;
+ 	int ret = 0;
+ 
++	/* Attach and runtime resume can both arrive without a new vote. */
++	if (!depth) {
++		ret = genpd_check_pstate(genpd, 0);
++		if (ret)
++			return ret;
++	}
++
+ 	if (genpd_status_on(genpd))
+ 		return 0;
+ 
+diff --git a/include/linux/pm_domain.h b/include/linux/pm_domain.h
+index 1955dbb..514e49e 100644
+--- a/include/linux/pm_domain.h
++++ b/include/linux/pm_domain.h
+@@ -125,6 +125,11 @@ struct dev_pm_domain_list {
+  *				after probe and power-off if
+  *				the driver enabled runtime PM while suspended.
+  *				Restore it before runtime power-on.
++ * GENPD_FLAG_VERIFY_PSTATE:	Before relying on a cached vote, revalidate the
++ *				current aggregate through ->set_performance_state().
++ *				The provider must treat an unchanged level as a
++ *				read-only check. Set on each domain up to the
++ *				provider, including any pass-through domains.
+  */
+ #define GENPD_FLAG_PM_CLK	 (1U << 0)
+ #define GENPD_FLAG_IRQ_SAFE	 (1U << 1)
+@@ -138,6 +143,7 @@ struct dev_pm_domain_list {
+ #define GENPD_FLAG_NO_SYNC_STATE (1U << 9)
+ #define GENPD_FLAG_NO_STAY_ON	 (1U << 10)
+ #define GENPD_FLAG_RPM_DEFAULT_PSTATE (1U << 11)
++#define GENPD_FLAG_VERIFY_PSTATE (1U << 12)
+ 
+ enum gpd_status {
+ 	GENPD_STATE_ON = 0,	/* PM domain is on */

@@ -1,51 +1,54 @@
-From 61160c64df12e497ebe6278e6042535850985853 Mon Sep 17 00:00:00 2001
+From adc563613295ebb726e5fa4452f7a1fdd5dc51ef Mon Sep 17 00:00:00 2001
 From: arttttt <artem-bambalov@yandex.ru>
-Date: Tue, 29 Dec 2026 19:52:17 +0200
-Subject: [PATCH] soc/tegra: Verify CORE regulator transitions and recover the
- nominal vote
+Date: Tue, 29 Dec 2026 20:21:44 +0200
+Subject: [PATCH] soc/tegra: Verify CORE votes and recover without a new
+ request
 
-Resolve the aggregated level through the OPP table and refuse a
-voltage below the selected requirement. Allow another consumer of
-the same supply to hold a higher floor up to the nominal voltage.
+Check the selected OPP against the requested floor. Wait and read
+the selector after a transition. A failed transfer can leave the
+old request cached even if the device accepted the new selector.
+Synchronize the nominal request explicitly and check it again.
 
-After an ambiguous write, the regulator core can cache a request
-that no longer describes the selector. Synchronize a nominal request,
-wait and check it before allowing another transition. Preserve the
-original error even if this succeeds.
-
-Keep the Tegra124 PMC on its fixed boot voltage. Only a supply with
-a known nominal voltage and a settling bound can use the variable
-path. No board connects a writable regulator yet.
+If that also fails, reject cached votes and retry from a freezable
+worker with bounded backoff. Do not retry bus transfers on every
+vote. No board connects a writable regulator yet.
 
 Assisted-by: LLM
 ---
- drivers/soc/tegra/core-supply.h | 117 ++++++++++++++++++++++++++++++++
- drivers/soc/tegra/pmc.c         |  37 +++-------
- 2 files changed, 125 insertions(+), 29 deletions(-)
+ drivers/soc/tegra/core-supply.h | 171 ++++++++++++++++++++++++++++++++
+ drivers/soc/tegra/pmc.c         |  42 +++-----
+ 2 files changed, 183 insertions(+), 30 deletions(-)
  create mode 100644 drivers/soc/tegra/core-supply.h
 
 diff --git a/drivers/soc/tegra/core-supply.h b/drivers/soc/tegra/core-supply.h
 new file mode 100644
-index 0000000..be26bf1
+index 0000000..304b15d
 --- /dev/null
 +++ b/drivers/soc/tegra/core-supply.h
-@@ -0,0 +1,117 @@
+@@ -0,0 +1,171 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#ifndef __TEGRA_CORE_SUPPLY_H__
 +#define __TEGRA_CORE_SUPPLY_H__
 +
 +#include <linux/delay.h>
++#include <linux/devm-helpers.h>
++#include <linux/mutex.h>
++#include <linux/pm_domain.h>
 +#include <linux/pm_opp.h>
 +#include <linux/regulator/consumer.h>
 +
 +/*
-+ * The domain lock serializes changes. Leave the regulator disconnected
++ * The domain lock serializes votes. Leave the regulator disconnected
 + * until the boot floor can be released and both settling times are known.
 + */
 +struct tegra_core_supply {
++	struct device *dev;
 +	struct regulator *reg;
 +	unsigned int nominal_uv;
 +	unsigned int settle_us;
++	struct mutex lock; /* Serialize the provider with autonomous recovery. */
++	struct delayed_work recovery;
++	unsigned int retry_ms;
 +	bool faulted;
 +};
 +
@@ -82,6 +85,44 @@ index 0000000..be26bf1
 +	return err;
 +}
 +
++static inline void tegra_core_queue_recovery(struct tegra_core_supply *supply)
++{
++	queue_delayed_work(system_freezable_wq, &supply->recovery,
++			   msecs_to_jiffies(supply->retry_ms));
++	supply->retry_ms = min(supply->retry_ms * 2, 1000U);
++}
++
++static inline void tegra_core_recover(struct work_struct *work)
++{
++	struct tegra_core_supply *supply;
++
++	supply = container_of(to_delayed_work(work), struct tegra_core_supply,
++			      recovery);
++
++	/* Never acquire the domain lock from the recovery path. */
++	guard(mutex)(&supply->lock);
++	if (!supply->faulted)
++		return;
++
++	if (tegra_core_restore(supply))
++		tegra_core_queue_recovery(supply);
++	else
++		dev_info(supply->dev, "CORE nominal setting restored\n");
++}
++
++/*
++ * Register after the regulator and before admitting any variable votes.
++ * The PMIC bus must resume independently of the domain it supplies.
++ */
++static inline int tegra_core_init_recovery(struct device *dev,
++					   struct tegra_core_supply *supply)
++{
++	supply->dev = dev;
++	mutex_init(&supply->lock);
++	return devm_delayed_work_autocancel(dev, &supply->recovery,
++					    tegra_core_recover);
++}
++
 +static inline int tegra_core_apply(struct tegra_core_supply *supply,
 +				   unsigned int min_uv)
 +{
@@ -91,30 +132,39 @@ index 0000000..be26bf1
 +	if (!supply->settle_us || !min_uv || min_uv > nominal || nominal > INT_MAX)
 +		return -EINVAL;
 +
-+	/* Re-establish the ceiling before considering another reduction. */
-+	if (supply->faulted) {
-+		err = tegra_core_restore(supply);
-+		if (err || min_uv == nominal)
-+			return err;
-+		return -EAGAIN;
-+	}
++	guard(mutex)(&supply->lock);
++	if (supply->faulted)
++		return -EIO;
 +
 +	err = regulator_set_voltage(supply->reg, min_uv, nominal);
 +	if (!err)
 +		err = tegra_core_confirm(supply, min_uv);
-+	if (err)
-+		tegra_core_restore(supply);
++	if (err && tegra_core_restore(supply)) {
++		dev_err(supply->dev, "CORE voltage unknown, retrying nominal request\n");
++		supply->retry_ms = 20;
++		tegra_core_queue_recovery(supply);
++	}
 +
 +	return err;
 +}
 +
-+static inline int tegra_core_set_level(struct device *dev,
++static inline int tegra_core_set_level(struct generic_pm_domain *pd,
 +				       struct tegra_core_supply *supply,
 +				       unsigned int level)
 +{
++	struct device *dev = &pd->dev;
 +	unsigned int nominal = UINT_MAX;
 +	struct dev_pm_opp *opp;
 +	unsigned long uv;
++
++	/* GENPD_FLAG_VERIFY_PSTATE must never replay a voltage request. */
++	if (level == pd->performance_state) {
++		if (!supply->reg)
++			return 0;
++
++		guard(mutex)(&supply->lock);
++		return supply->faulted ? -EIO : 0;
++	}
 +
 +	opp = dev_pm_opp_find_level_floor(dev, &nominal);
 +	if (IS_ERR(opp))
@@ -148,7 +198,7 @@ index 0000000..be26bf1
 +
 +#endif
 diff --git a/drivers/soc/tegra/pmc.c b/drivers/soc/tegra/pmc.c
-index 94dc46b..bf36e6c 100644
+index 94dc46b..11d73c9 100644
 --- a/drivers/soc/tegra/pmc.c
 +++ b/drivers/soc/tegra/pmc.c
 @@ -57,6 +57,8 @@
@@ -168,7 +218,17 @@ index 94dc46b..bf36e6c 100644
  	struct generic_pm_domain genpd;
  	struct tegra_pmc *pmc;
  };
-@@ -1554,36 +1557,12 @@ tegra_pmc_core_pd_set_performance_state(struct generic_pm_domain *genpd,
+@@ -1413,6 +1416,9 @@ static int tegra_powergate_add(struct tegra_pmc *pmc, struct device_node *np)
+ 	pg->id = id;
+ 	pg->genpd.name = np->name;
+ 	pg->genpd.flags = GENPD_FLAG_NO_SYNC_STATE;
++	if (of_device_is_compatible(pmc->dev->of_node, "nvidia,tegra124-pmc") &&
++	    of_property_present(np, "power-domains"))
++		pg->genpd.flags |= GENPD_FLAG_VERIFY_PSTATE;
+ 	if (id == TEGRA_POWERGATE_VIC &&
+ 	    of_device_is_compatible(pmc->dev->of_node, "nvidia,tegra124-pmc"))
+ 		pg->genpd.flags |= GENPD_FLAG_RPM_DEFAULT_PSTATE;
+@@ -1554,36 +1560,12 @@ tegra_pmc_core_pd_set_performance_state(struct generic_pm_domain *genpd,
  	return 0;
  }
  
@@ -205,15 +265,17 @@ index 94dc46b..bf36e6c 100644
 +	struct tegra_pmc_core_pd *pd = to_core_pd(genpd);
  
 -	return level && uv == nominal ? 0 : -EINVAL;
-+	return tegra_core_set_level(&genpd->dev, &pd->supply, level);
++	return tegra_core_set_level(genpd, &pd->supply, level);
  }
  
  static int tegra_pmc_core_pd_add(struct tegra_pmc *pmc, struct device_node *np)
-@@ -1602,7 +1581,7 @@ static int tegra_pmc_core_pd_add(struct tegra_pmc *pmc, struct device_node *np)
+@@ -1601,8 +1583,8 @@ static int tegra_pmc_core_pd_add(struct tegra_pmc *pmc, struct device_node *np)
+ 	pd->pmc = pmc;
  
  	if (of_device_is_compatible(pmc->dev->of_node, "nvidia,tegra124-pmc")) {
- 		pd->genpd.flags |= GENPD_FLAG_ALWAYS_ON;
+-		pd->genpd.flags |= GENPD_FLAG_ALWAYS_ON;
 -		pd->genpd.set_performance_state = tegra124_core_pd_check_level;
++		pd->genpd.flags |= GENPD_FLAG_ALWAYS_ON | GENPD_FLAG_VERIFY_PSTATE;
 +		pd->genpd.set_performance_state = tegra124_core_pd_set_level;
  	} else {
  		pd->genpd.set_performance_state = tegra_pmc_core_pd_set_performance_state;
