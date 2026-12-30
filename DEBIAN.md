@@ -43,7 +43,11 @@ the Debian repositories at build time.
 Follow the [boot image instructions](BUILD.md#package-a-test-image-for-fastboot)
 for `MKBOOTIMG` and `BUSYBOX`. The init also needs BusyBox `cp`, `mkdir`,
 `blockdev`, `umount` and `switch_root`. Follow the [GPU instructions](BUILD.md#run-the-gk20a-and-mesa-checks)
-for the firmware. Debian loads Mesa from its root filesystem.
+for the GPU firmware. Debian boots also require the unmodified
+`nvidia/tegra124/vic03_ucode.bin` from `linux-firmware` and its
+`LICENCE.nvidia`. Place the license beside the binary or in the firmware
+tree root or its `LICENSES` subdirectory. The build accepts a Zstandard-compressed binary and includes
+both files in the initramfs. Debian loads Mesa from its root filesystem.
 Provide one Ed25519 **public** key to
 the server. Keep the private key on the workstation.
 

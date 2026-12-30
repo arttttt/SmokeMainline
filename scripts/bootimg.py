@@ -81,6 +81,37 @@ def debian_key():
     return b" ".join(fields[:2]) + b"\n"
 
 
+def firmware_bytes(path):
+    if path.is_file():
+        return path.read_bytes()
+    compressed = Path(str(path) + ".zst")
+    if compressed.is_file():
+        return subprocess.check_output(["zstd", "-dc", compressed])
+    raise ValueError(f"Missing firmware: {path} or {compressed}")
+
+
+def vic_firmware():
+    # Match the Tegra124 image in linux-firmware, not a later VIC revision.
+    gpu = Path(os.environ.get("GK20A_FIRMWARE", "/lib/firmware/nvidia/gk20a"))
+    path = gpu.parent / "tegra124/vic03_ucode.bin"
+    blob = firmware_bytes(path)
+    if hashlib.sha256(blob).hexdigest() != (
+            "eff9e844759c91f1983ba343f21e40228daa5efca7c873cc288f2c1fbd2c1de2"):
+        raise ValueError(f"Unexpected VIC03 firmware: {path}")
+    for directory in (path.parent, gpu.parent, gpu.parent.parent,
+                      gpu.parent.parent / "LICENSES",
+                      Path("/usr/share/licenses/linux-firmware-nvidia"),
+                      Path("/usr/share/licenses/linux-firmware")):
+        license_path = directory / "LICENCE.nvidia"
+        if license_path.is_file():
+            license_data = license_path.read_bytes()
+            if hashlib.sha256(license_data).hexdigest() != (
+                    "bc5225a57f49c5249dcf238e4ae6437811677a2a8a7f579c3d839e058653ee44"):
+                raise ValueError(f"Unexpected NVIDIA license: {license_path}")
+            return {path.name: blob, license_path.name: license_data}
+    raise ValueError(f"Place LICENCE.nvidia next to {path}")
+
+
 def inputs(boot_gpu=False, *, include_mesa=True):
     tools = {}
     for key in ("MKBOOTIMG", "BUSYBOX"):
@@ -95,12 +126,7 @@ def inputs(boot_gpu=False, *, include_mesa=True):
         root = Path(os.environ.get("GK20A_FIRMWARE", "/lib/firmware/nvidia/gk20a"))
         for name in GK20A:
             path = root / (name + ".bin")
-            if path.is_file():
-                data = path.read_bytes()
-            elif Path(str(path) + ".zst").is_file():
-                data = subprocess.check_output(["zstd", "-dc", str(path) + ".zst"])
-            else:
-                raise ValueError(f"Missing GK20A firmware: {path} or {path}.zst")
+            data = firmware_bytes(path)
             if not data:
                 raise ValueError(f"Empty GPU firmware: {name}")
             tools[path.name] = data
@@ -227,6 +253,11 @@ def package(dest, dtb, obj, recipe, tools, temp, command_line, cc):
     if "fecs_data.bin" in tools:
         release = (obj / "include/config/kernel.release").read_text().strip()
         manifest += gpu_files(dest / "lib/modules" / release, work, tools)
+    if "vic03_ucode.bin" in tools:
+        manifest += b"dir /lib/firmware/nvidia/tegra124 0755 0 0\n"
+        for name in ("vic03_ucode.bin", "LICENCE.nvidia"):
+            (work / name).write_bytes(tools[name])
+            manifest += f"file /lib/firmware/nvidia/tegra124/{name} {name} 0644 0 0\n".encode()
     if "bcm4350.hcd" in tools:
         (work / "bcm4350.hcd").write_bytes(tools["bcm4350.hcd"])
         manifest += b"dir /lib/firmware/brcm 0755 0 0\n"

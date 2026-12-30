@@ -149,6 +149,7 @@ def main(argv):
             tools = bootimg.inputs(True, include_mesa=False)
             inputs.append(bootimg.RADIO_DIR)
             tools["bcm4350.hcd"] = bootimg.bluetooth_patchram(ROOT)
+            tools.update(bootimg.vic_firmware())
             if not public:
                 tools["host.pub"] = bootimg.debian_key()
         else:

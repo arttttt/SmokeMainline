@@ -38,7 +38,7 @@ them, so they cannot use deep sleep. See [memory variants](#memory-variants).
 | Display and backlight | ✅ Working | The Sharp panel displays 1536 × 2048 at 60 Hz across both halves. Brightness is adjustable. The display controllers and the panel outputs of the SoC lose power while the screen is off. |
 | 3D graphics · GK20A | ✅ Working | Nouveau and [SmokeMesa](https://github.com/arttttt/SmokeMesa) accelerate GNOME on Wayland and OpenGL ES apps. The GPU supply turns off after one second without work and stays off in every sleep mode. Sleep is canceled if the GPU is still busy after three seconds. |
 | Touch · Atmel mXT1664T | ✅ Working | Gestures work on the `no_dummy` variant (firmware `1.0.AA`, user ID `0x00`). The controller sleeps while the screen is off. |
-| Video compositor · VIC | ⚪ Unverified | The driver loads. Hardware frame processing remains untested. |
+| Video compositor · VIC | 🟡 Partial | VIC03 processes ARGB frames at 150 and 300 MHz, including after LP0. The Debian boot image supplies the firmware. Application integration and YUV video paths remain untested. |
 | Touch · other Atmel variants | ⚪ Unverified | The mXT1664T `with_dummy` and mXT1066T still need tests on matching tablets. |
 | Video decoding and encoding | ❌ Unsupported | Hardware video codecs are unavailable. |
 | Touch · Synaptics | ❌ Unsupported | The current kernel only enables the Atmel touchscreen. |
@@ -50,7 +50,7 @@ them, so they cannot use deep sleep. See [memory variants](#memory-variants).
 | CPU and memory | ✅ Working | All four fast Cortex-A15 cores run. CPU and memory clocks scale with load. Hot memory is refreshed more often to keep its contents. The memory part depends on the [memory variant](#memory-variants). |
 | Low-power CPU core | ✅ Working | Background work moves to the fifth core while the screen is off. Disabled by default. To enable it, write `1` to `/sys/module/cluster_tegra124/parameters/mode`. |
 | Temperature and cooling | ✅ Working | Temperature readings are available. CPU and GPU clocks respond to thermal limits. Hardware slows both down if they still get too hot. As a last resort, the TMP451 is set to cut the power at 90 °C on the board or 100 °C at its CPU diode. This cut is untested. |
-| Internal storage · eMMC | ✅ Working | Reads and writes work. File contents matched after repeated sleep cycles. |
+| Internal storage · eMMC | ✅ Working | HS200 runs at 163.2 MHz. Written data matched after repeated sleep cycles. A 200 MHz test on one SDW16G is insufficient to raise the default for all boards. |
 | Voltage scaling | 🟡 Partial | The CPU and GPU supplies follow their clocks. The SoC supply, which also feeds the memory controller, stays at its boot voltage. |
 | microSD | ⚪ Unverified | The controller is detected, and an empty slot has no power. Card access and hotplug remain untested. |
 
