@@ -1,0 +1,274 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] clk: tegra124: protect PLLC while its consumers are prepared
+
+Use the common EMC parent rate at initialization when all RAM
+tables agree. Protect PLLC across prepared users, including the
+undivided EMC alias, without holding an enable reference.
+
+Verify the live divider and lock on first enable and on return
+from a context loss with active users. Firmware may have left a
+running PLL at a different rate. Do not shut that clock down.
+
+Assisted-by: LLM
+---
+
+diff --git a/drivers/clk/tegra/clk-pll.c b/drivers/clk/tegra/clk-pll.c
+index ec72678e4b7b33139937e06bd5e65f59afaece99..b9a2b26a981db7f4bd20390d85c9bd36a1555075 100644
+--- a/drivers/clk/tegra/clk-pll.c
++++ b/drivers/clk/tegra/clk-pll.c
+@@ -451,6 +451,7 @@ static int clk_pll_enable(struct clk_hw *hw)
+ 	struct tegra_clk_pll *pll = to_clk_pll(hw);
+ 	bool verify = pll->params->flags & TEGRA_PLL_REQUIRE_LOCK;
+ 	unsigned long flags = 0;
++	bool running;
+ 	int ret;
+ 
+ 	if (!verify && clk_pll_is_enabled(hw))
+@@ -459,23 +460,24 @@ static int clk_pll_enable(struct clk_hw *hw)
+ 	if (pll->lock)
+ 		spin_lock_irqsave(pll->lock, flags);
+ 
+-	/* Never turn off a PLL that was already running on entry. */
+-	if (verify && clk_pll_is_enabled(hw)) {
+-		ret = clk_pll_wait_for_lock(pll);
+-		goto out;
+-	}
+-
+-	_clk_pll_enable(hw);
++	running = verify && clk_pll_is_enabled(hw);
++	if (!running)
++		_clk_pll_enable(hw);
+ 
+ 	ret = clk_pll_wait_for_lock(pll);
++	if (!ret && (pll->params->flags & TEGRA_PLL_VERIFY_RATE) &&
++	    !tegra124_pll_rate_matches(hw, clk_hw_get_rate(clk_hw_get_parent(hw)),
++				       clk_hw_get_rate(hw)))
++		ret = -EIO;
++
++	/* Leave an inherited clock alone even on a failed rate check. */
++	if (!running) {
++		if (ret && verify)
++			_clk_pll_disable(hw);
++		else
++			pll_clk_start_ss(pll);
++	}
+ 
+-	/* CCF does not call .disable() when .enable() fails. */
+-	if (ret && verify)
+-		_clk_pll_disable(hw);
+-	else
+-		pll_clk_start_ss(pll);
+-
+-out:
+ 	if (pll->lock)
+ 		spin_unlock_irqrestore(pll->lock, flags);
+ 
+@@ -1457,6 +1459,35 @@ static int clk_pll_ramp_determine_rate(struct clk_hw *hw,
+ 	return 0;
+ }
+ 
++/*
++ * A prepared consumer may already protect PLLC when the EMC tables
++ * are parsed. CCF then rounds any request to the current rate. Use
++ * the PLL calculation itself for this independent consistency check.
++ */
++long tegra124_pllc_timing_rate(struct clk_hw *hw, unsigned long rate)
++{
++	struct clk_rate_request req = { .rate = rate };
++	struct clk_hw *ref;
++	int err;
++
++	if (!hw || strcmp(clk_hw_get_name(hw), "pll_c"))
++		return -EINVAL;
++
++	ref = clk_hw_get_parent(hw);
++	if (!ref)
++		return -EINVAL;
++
++	req.best_parent_rate = clk_hw_get_rate(ref);
++	if (!req.best_parent_rate)
++		return -EINVAL;
++
++	err = clk_pll_ramp_determine_rate(hw, &req);
++	if (err)
++		return err;
++
++	return req.rate;
++}
++
+ static void _pllcx_strobe(struct tegra_clk_pll *pll)
+ {
+ 	u32 val;
+diff --git a/drivers/clk/tegra/clk-tegra124-emc.c b/drivers/clk/tegra/clk-tegra124-emc.c
+index 8324ebc19cf5b9fa325657a89f5417238a52e18a..557d37b8af3d861a540111e1703f9a776750fa2e 100644
+--- a/drivers/clk/tegra/clk-tegra124-emc.c
++++ b/drivers/clk/tegra/clk-tegra124-emc.c
+@@ -558,13 +558,22 @@ static int load_one_timing_from_dt(struct tegra_clk_emc *tegra,
+ 
+ 	/*
+ 	 * A 13 MHz reference yields 598 MHz for a nominal 600 MHz PLLC.
+-	 * Resolve this once, before EMC starts using the parent. Rounding
+-	 * an active rate-gated PLLM would just return its current rate.
++	 * Resolve this independently of rate protection on the boot clock.
+ 	 * The divider is always calculated from the nominal DT rate.
+ 	 */
+ 	timing->parent_rate_actual = timing->parent_rate;
+ 	if (emc_parent_clk_sources[i] == EMC_SRC_PLL_C) {
+-		long rate = clk_round_rate(timing->parent, timing->parent_rate);
++		struct clk_hw *hw = __clk_get_hw(timing->parent);
++		long rate;
++
++		if (IS_ENABLED(CONFIG_ARCH_TEGRA_124_SOC)) {
++			/* PLL_C_UD is a 1:1 fixed factor. */
++			if (i == 7)
++				hw = clk_hw_get_parent(hw);
++			rate = tegra124_pllc_timing_rate(hw, timing->parent_rate);
++		} else {
++			rate = clk_round_rate(timing->parent, timing->parent_rate);
++		}
+ 
+ 		if (rate <= 0) {
+ 			clk_put(timing->parent);
+@@ -576,6 +585,35 @@ static int load_one_timing_from_dt(struct tegra_clk_emc *tegra,
+ 	return 0;
+ }
+ 
++/*
++ * The RAM code isn't available at clock init. Use the EMC parent as a
++ * shared rate only if all tables agree, including the 1:1 PLLC_UD path.
++ * Return the requested rate so that the PLL driver does the rounding.
++ */
++unsigned long __init tegra124_emc_pllc_rate(struct clk *emc)
++{
++	struct tegra_clk_emc *tegra;
++	unsigned long rate = 0;
++	int i;
++
++	if (IS_ERR_OR_NULL(emc))
++		return 0;
++
++	tegra = container_of(__clk_get_hw(emc), struct tegra_clk_emc, hw);
++	for (i = 0; i < tegra->num_timings; i++) {
++		const struct emc_timing *t = &tegra->timings[i];
++
++		if (emc_parent_clk_sources[t->parent_index] != EMC_SRC_PLL_C)
++			continue;
++
++		if (!t->parent_rate || (rate && t->parent_rate != rate))
++			return 0;
++		rate = t->parent_rate;
++	}
++
++	return rate;
++}
++
+ static int cmp_timings(const void *_a, const void *_b)
+ {
+ 	const struct emc_timing *a = _a;
+diff --git a/drivers/clk/tegra/clk-tegra124.c b/drivers/clk/tegra/clk-tegra124.c
+index 230447637380a5af05d8605e27d01910b8be2200..12b9b0e810c089fa94ffca75e18a09c883111aaf 100644
+--- a/drivers/clk/tegra/clk-tegra124.c
++++ b/drivers/clk/tegra/clk-tegra124.c
+@@ -1104,7 +1104,8 @@ static void __init tegra124_pll_init(void __iomem *clk_base,
+ 
+ 	/* PLLC */
+ 	clk = tegra_clk_register_pllxc("pll_c", "pll_ref", clk_base,
+-			pmc, 0, &pll_c_params,
++			pmc, (pll_c_params.flags & TEGRA_PLL_VERIFY_RATE) ?
++			CLK_SET_RATE_GATE : 0, &pll_c_params,
+ 			(pll_c_params.flags & TEGRA_PLL_REQUIRE_LOCK) ? &pll_c_lock : NULL);
+ 	clk_register_clkdev(clk, "pll_c", NULL);
+ 	clks[TEGRA124_CLK_PLL_C] = clk;
+@@ -1659,6 +1660,7 @@ static int tegra124_restore_bus(void)
+ /* Restore only after EMC, MC and translations have been checked. */
+ int tegra124_car_restore_context(void)
+ {
++	struct clk *pllc = clks[TEGRA124_CLK_PLL_C];
+ 	unsigned int i;
+ 	int err;
+ 
+@@ -1697,6 +1699,16 @@ int tegra124_car_restore_context(void)
+ 	clk_restore_context();
+ 	fence_udelay(2, clk_base);
+ 
++	/*
++	 * restore_context() cannot return an error. Check any active
++	 * shared clock before releasing its clients. An unused PLL is
++	 * checked on the next enable instead, without powering it up.
++	 */
++	if (!IS_ERR_OR_NULL(pllc) && __clk_get_enable_count(pllc) &&
++	    !tegra124_pll_rate_matches(__clk_get_hw(pllc), pll_ref_freq,
++				       clk_hw_get_rate(__clk_get_hw(pllc))))
++		return -EIO;
++
+ 	/* The framework turned off the PLLP outputs which it does not use. */
+ 	err = tegra124_restore_pllp_outputs();
+ 	if (err)
+@@ -1824,6 +1836,29 @@ static struct tegra_audio_clk_info tegra124_audio_plls[] = {
+  */
+ static void __init tegra124_clock_apply_init_table(void)
+ {
++	struct tegra_clk_init_table *entry;
++	struct clk *pllc = clks[TEGRA124_CLK_PLL_C];
++	unsigned long rate = 0;
++
++	if (IS_ENABLED(CONFIG_TEGRA124_CLK_EMC))
++		rate = tegra124_emc_pllc_rate(clks[TEGRA124_CLK_EMC]);
++
++	/*
++	 * Don't retune a live boot parent. For a common EMC rate, avoid
++	 * programming a different rate before the first memory request.
++	 * CLK_SET_RATE_GATE protects both direct and divided consumers
++	 * while prepared, including the interval before the first enable.
++	 */
++	for (entry = common_init_table; entry->clk_id < TEGRA124_CLK_CLK_MAX; entry++) {
++		if (entry->clk_id != TEGRA124_CLK_PLL_C)
++			continue;
++		if (!IS_ERR_OR_NULL(pllc) && clk_hw_is_enabled(__clk_get_hw(pllc)))
++			entry->rate = 0;
++		else if (rate)
++			entry->rate = rate;
++		break;
++	}
++
+ 	tegra_init_from_table(common_init_table, clks, TEGRA124_CLK_CLK_MAX);
+ 	tegra_init_from_table(tegra124_init_table, clks, TEGRA124_CLK_CLK_MAX);
+ }
+@@ -2021,7 +2056,7 @@ static void __init tegra124_132_clock_init_post(struct device_node *np)
+ static void __init tegra124_clock_init(struct device_node *np)
+ {
+ 	/* A failed memory clock switch can retry the same PLLC rate. */
+-	pll_c_params.flags |= TEGRA_PLL_REQUIRE_LOCK;
++	pll_c_params.flags |= TEGRA_PLL_REQUIRE_LOCK | TEGRA_PLL_VERIFY_RATE;
+ 	/* A failed modeset can retry PLLD without a rate change. */
+ 	pll_d_params.flags |= TEGRA_PLL_REQUIRE_LOCK;
+ 	tegra124_132_clock_init_pre(np);
+diff --git a/drivers/clk/tegra/clk.h b/drivers/clk/tegra/clk.h
+index 5b0763abb5077763f8107d52cb6ad86363a281ff..12457fe0b7efe4ee61731baa63c1ad241dbfc74c 100644
+--- a/drivers/clk/tegra/clk.h
++++ b/drivers/clk/tegra/clk.h
+@@ -295,6 +295,7 @@ struct tegra_clk_pll;
+  *     it may be more accurate (especially if SDM present)
+  * TEGRA_PLLMB - PLLMB has should be treated similar to PLLM. This
+  *     flag indicated that it is PLLMB.
++ * TEGRA_PLL_VERIFY_RATE - Check the Tegra124 shared PLLC rate at enable
+  * TEGRA_PLL_REQUIRE_LOCK - Verify running PLLs and undo a failed enable
+  * TEGRA_PLL_VCO_OUT - Used to indicate that the PLL has a VCO output
+  */
+@@ -366,6 +367,7 @@ struct tegra_clk_pll_params {
+ #define TEGRA_PLLMB BIT(12)
+ #define TEGRA_PLL_VCO_OUT BIT(13)
+ #define TEGRA_PLL_REQUIRE_LOCK BIT(14)
++#define TEGRA_PLL_VERIFY_RATE BIT(15)
+ 
+ /**
+  * struct tegra_clk_pll_context - PLL registers lost with the core power
+@@ -898,6 +900,8 @@ void tegra_super_clk_gen5_init(void __iomem *clk_base,
+ 			void __iomem *pmc_base, struct tegra_clk *tegra_clks,
+ 			struct tegra_clk_pll_params *pll_params);
+ 
++long tegra124_pllc_timing_rate(struct clk_hw *hw, unsigned long rate);
++unsigned long tegra124_emc_pllc_rate(struct clk *emc);
+ #ifdef CONFIG_TEGRA124_CLK_EMC
+ struct clk *tegra124_clk_register_emc(void __iomem *base, struct device_node *np,
+ 				      spinlock_t *lock);

@@ -522,3 +522,5 @@ patches/core-steps/0001-soc-tegra-core-steps.patch
 
 patches/core-policy/0001-soc-tegra-mocha-profiles.patch
 patches/core-policy/0002-arm-mocha-core-band.patch
+
+patches/pllc-sharing/0001-clk-tegra124-protect-shared-pllc.patch
