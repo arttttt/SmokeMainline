@@ -1,0 +1,110 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] clk: tegra124: validate the SDMMC4 route before enabling SDCLK
+
+Use a safe divider across the mux change and check the new PLL before
+handing over the active clock.
+
+Assisted-by: LLM
+---
+
+diff --git a/drivers/clk/tegra/clk-tegra124.c b/drivers/clk/tegra/clk-tegra124.c
+index 12b9b0e810c089fa94ffca75e18a09c883111aaf..afb33dcfd48187f544a16a29a1c4857344215109 100644
+--- a/drivers/clk/tegra/clk-tegra124.c
++++ b/drivers/clk/tegra/clk-tegra124.c
+@@ -1286,8 +1286,77 @@ bool tegra124_emc_parent_ready(u8 source, unsigned long rate)
+ 	return !IS_ERR_OR_NULL(pll) &&
+ 	       tegra124_pll_rate_matches(__clk_get_hw(pll), pll_ref_freq, rate);
+ }
+ 
++#define CLK_SOURCE_SDMMC4	0x164
++
++/*
++ * Verify both CCF and the live mux/divider. SDMMC4 can only use the
++ * 600 MHz PLLC profile while sharing the source with the memory clock.
++ * The caller must own the bus with the card clock stopped for a change.
++ */
++int tegra124_sdmmc4_hs200(struct clk *clk, bool fast, bool change)
++{
++	unsigned long parent = fast ? 600000000 : 408000000;
++	unsigned long rate = fast ? 200000000 : 163200000;
++	unsigned int mux = fast ? 2 : 0;
++	struct clk *src;
++	u32 value;
++	int err;
++
++	if (!clks || !clk_is_match(clk, clks[TEGRA124_CLK_SDMMC4]))
++		return -ENODEV;
++
++	src = clks[fast ? TEGRA124_CLK_PLL_C : TEGRA124_CLK_PLL_P];
++	if (IS_ERR_OR_NULL(src) || !__clk_get_enable_count(clk))
++		return -ENODEV;
++
++	/* Take a checked reference before handing the parent to CCF. */
++	err = clk_prepare_enable(src);
++	if (err)
++		return err;
++
++	if (clk_get_rate(src) != parent ||
++	    !tegra124_emc_parent_ready(fast ? 1 : 2, parent)) {
++		err = -EIO;
++		goto out;
++	}
++
++	if (change) {
++		/* Even a 600 MHz parent is below 76 MHz at this divider. */
++		err = clk_set_rate(clk, 51000000);
++		if (err)
++			goto out;
++		value = readl(clk_base + CLK_SOURCE_SDMMC4);
++		if ((value & 0xff) < 14 || (value >> 29 && value >> 29 != 2)) {
++			err = -ERANGE;
++			goto out;
++		}
++
++		err = clk_set_parent(clk, src);
++		if (err)
++			goto out;
++		if (readl(clk_base + CLK_SOURCE_SDMMC4) >> 29 != mux ||
++		    !clk_is_match(clk_get_parent(clk), src)) {
++			err = -EIO;
++			goto out;
++		}
++		err = clk_set_rate(clk, rate);
++		if (err)
++			goto out;
++	}
++
++	value = readl(clk_base + CLK_SOURCE_SDMMC4);
++	if (value >> 29 != mux || (value & 0xff) != (fast ? 4 : 3) ||
++	    !clk_is_match(clk_get_parent(clk), src) || clk_get_rate(clk) != rate ||
++	    !tegra124_emc_parent_ready(fast ? 1 : 2, parent))
++		err = -EIO;
++out:
++	clk_disable_unprepare(src);
++	return err;
++}
++EXPORT_SYMBOL_GPL(tegra124_sdmmc4_hs200);
++
+ #ifdef CONFIG_PM_SLEEP
+ /* Called before CCF and the other CPUs can participate in resume. */
+ int tegra124_emc_clk_snapshot(struct tegra124_emc_clk_state *state)
+ {
+diff --git a/include/linux/clk/tegra.h b/include/linux/clk/tegra.h
+index 9291f5426ebc37163b1715394de82a6df1fc3822..34aaf1ae032e638f20a200b4b957b2a20ea38ed3 100644
+--- a/include/linux/clk/tegra.h
++++ b/include/linux/clk/tegra.h
+@@ -314,5 +314,14 @@ static inline void tegra210_clk_emc_dll_update_setting(u32 emc_dll_src_value) {}
+ static inline void tegra210_clk_emc_update_setting(u32 emc_src_value) {}
+ static inline void tegra210_clk_emc_detach(struct clk *clk) {}
+ #endif
+ 
++#if defined(CONFIG_ARCH_TEGRA_124_SOC) || defined(CONFIG_ARCH_TEGRA_132_SOC)
++int tegra124_sdmmc4_hs200(struct clk *clk, bool fast, bool change);
++#else
++static inline int tegra124_sdmmc4_hs200(struct clk *clk, bool fast, bool change)
++{
++	return -EOPNOTSUPP;
++}
++#endif
++
+ #endif /* __LINUX_CLK_TEGRA_H_ */

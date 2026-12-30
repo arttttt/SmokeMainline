@@ -1,0 +1,22 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] ARM: dts: mocha: exercise HS200 on a development board
+
+Test only. Do not enable on unqualified boards.
+
+Assisted-by: LLM
+---
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index fe8f76da34f792db9fd1e2a681c18531fff99be3..94011a46f40d12c85ce7bd78361787e98c710284 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -3735,8 +3735,9 @@
+ 		bus-width = <8>;
+ 
+ 		nvidia,default-trim = <4>;
+ 		nvidia,ddr52-trim = <0>;
++		nvidia,hs200-pllc;
+ 		mmc-hs200-1_8v;
+ 		non-removable;
+ 
+ 		vmmc-supply = <&vdd_hv_sdmmc>;
