@@ -1,0 +1,56 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] mmc: sdhci-tegra: select the output delay for DDR52
+
+The Tegra K1 TRM section 29.7.2.3 specifies a different outbound
+delay for SDMMC4 in DDR52. Program it with the card clock stopped
+and restore the default on leaving DDR52. Keep input tuning separate.
+
+Assisted-by: LLM
+---
+
+diff --git a/drivers/mmc/host/sdhci-tegra.c b/drivers/mmc/host/sdhci-tegra.c
+index cac82752012cbe90cc49724a7f21afaff7597930..03b4bb891c4f48783f7c0e2098a08053ad9577e6 100644
+--- a/drivers/mmc/host/sdhci-tegra.c
++++ b/drivers/mmc/host/sdhci-tegra.c
+@@ -195,6 +195,7 @@ struct sdhci_tegra {
+ 
+ 	u32 default_tap;
+ 	u32 default_trim;
++	u32 ddr52_trim;
+ 	u32 dqs_trim;
+ 	bool enable_hwcq;
+ 	unsigned long curr_clk_rate;
+@@ -739,9 +740,14 @@ static void tegra_sdhci_parse_tap_and_trim(struct sdhci_host *host)
+ 
+ 	err = device_property_read_u32(mmc_dev(host->mmc), "nvidia,default-trim",
+ 				       &tegra_host->default_trim);
+-	if (err)
++	if (err || tegra_host->default_trim > FIELD_MAX(SDHCI_CLOCK_CTRL_TRIM_MASK))
+ 		tegra_host->default_trim = 0;
+ 
++	err = device_property_read_u32(mmc_dev(host->mmc), "nvidia,ddr52-trim",
++				       &tegra_host->ddr52_trim);
++	if (err || tegra_host->ddr52_trim > FIELD_MAX(SDHCI_CLOCK_CTRL_TRIM_MASK))
++		tegra_host->ddr52_trim = tegra_host->default_trim;
++
+ 	err = device_property_read_u32(mmc_dev(host->mmc), "nvidia,dqs-trim",
+ 				       &tegra_host->dqs_trim);
+ 	if (err)
+@@ -1077,6 +1083,17 @@ static void tegra_sdhci_set_uhs_signaling(struct sdhci_host *host,
+ 
+ 	host->tuning_loop_count = (iter == TRIES_128) ? 128 : 256;
+ 
++	/* SDHCI has disabled the card clock for this timing change. */
++	if (tegra_host->ddr52_trim != tegra_host->default_trim) {
++		u32 trim = timing == MMC_TIMING_MMC_DDR52 ?
++			   tegra_host->ddr52_trim : tegra_host->default_trim;
++
++		val = sdhci_readl(host, SDHCI_TEGRA_VENDOR_CLOCK_CTRL);
++		val &= ~SDHCI_CLOCK_CTRL_TRIM_MASK;
++		val |= FIELD_PREP(SDHCI_CLOCK_CTRL_TRIM_MASK, trim);
++		sdhci_writel(host, val, SDHCI_TEGRA_VENDOR_CLOCK_CTRL);
++	}
++
+ 	sdhci_set_uhs_signaling(host, timing);
+ 
+ 	/* The pads may have no supply now, there is nothing to calibrate. */

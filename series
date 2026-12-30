@@ -528,3 +528,7 @@ patches/pllc-sharing/0001-clk-tegra124-protect-shared-pllc.patch
 patches/host1x-rate/0001-dt-bindings-host1x-cooling.patch
 patches/host1x-rate/0002-host1x-tegra124-job-rates.patch
 patches/host1x-rate/0003-arm-mocha-host1x-rates.patch
+
+patches/sdmmc-trim/0001-dt-bindings-mmc-tegra-ddr52-trim.patch
+patches/sdmmc-trim/0002-mmc-tegra-ddr52-trim.patch
+patches/sdmmc-trim/0003-arm-mocha-emmc-trim.patch

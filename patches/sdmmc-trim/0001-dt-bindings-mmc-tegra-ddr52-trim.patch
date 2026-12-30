@@ -1,0 +1,26 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] dt-bindings: mmc: tegra: describe the DDR52 output delay
+
+Some controllers require a different outbound clock delay in DDR52.
+Use the default setting for other timings and for older device trees.
+
+Assisted-by: LLM
+---
+
+diff --git a/Documentation/devicetree/bindings/mmc/nvidia,tegra20-sdhci.yaml b/Documentation/devicetree/bindings/mmc/nvidia,tegra20-sdhci.yaml
+index 867d7f2c5c1665759654b5b3a8570671a5792fc2..5114c9601aa61bdf664fc32daf80050290e90a1f 100644
+--- a/Documentation/devicetree/bindings/mmc/nvidia,tegra20-sdhci.yaml
++++ b/Documentation/devicetree/bindings/mmc/nvidia,tegra20-sdhci.yaml
+@@ -113,6 +113,12 @@ properties:
+   nvidia,default-trim:
+     description: Specify the default outbound clock trimmer value.
+     $ref: /schemas/types.yaml#/definitions/uint32
++    maximum: 31
++
++  nvidia,ddr52-trim:
++    description: Outbound clock trimmer value in eMMC DDR52 mode.
++    $ref: /schemas/types.yaml#/definitions/uint32
++    maximum: 31
+ 
+   nvidia,dqs-trim:
+     description: Specify DQS trim value for HS400 timing.

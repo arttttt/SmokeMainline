@@ -1,0 +1,21 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] ARM: dts: tegra: set the eMMC output delays on Mocha
+
+Use the SDMMC4 settings for SDR and DDR transfers. Do not change
+the input tap chosen by CMD21.
+
+Assisted-by: LLM
+---
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index 136a9ac210c6c0d41b888bf7ff2442972980fb5f..fe8f76da34f792db9fd1e2a681c18531fff99be3 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -3734,5 +3734,7 @@
+ 		max-frequency = <200000000>;
+ 		bus-width = <8>;
+ 
++		nvidia,default-trim = <4>;
++		nvidia,ddr52-trim = <0>;
+ 		mmc-hs200-1_8v;
+ 		non-removable;
