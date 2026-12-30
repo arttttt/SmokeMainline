@@ -1,10 +1,11 @@
-From 31912880edae81d2f0641798e962c5825a3a55f8 Mon Sep 17 00:00:00 2001
+From 73b97ecefadfc9e8f5a62bf7565a9945bf0798af Mon Sep 17 00:00:00 2001
 From: arttttt <artem-bambalov@yandex.ru>
-Date: Wed, 30 Dec 2026 02:31:03 +0200
-Subject: [PATCH] ARM: dts: tegra: Enable two CORE settings for Mocha
- development
+Date: Wed, 30 Dec 2026 03:24:35 +0200
+Subject: [PATCH] ARM: dts: tegra: Enable shared CORE scaling on Mocha
 
-Use the common domain for continuous voting between 1140 and 1150 mV. Keep upper votes, suspend and handoff at nominal. The one millisecond software delay is an engineering setting. Keep this DT out of distribution builds.
+Use the 1100 mV operating column for low votes and retain 1150 mV
+for high votes, suspend and handoff. Limit each SMPS7 write to one
+selector. Provide a board settling interval for each direction.
 
 Assisted-by: LLM
 ---
@@ -12,7 +13,7 @@ Assisted-by: LLM
  1 file changed, 7 insertions(+), 6 deletions(-)
 
 diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
-index 3754e8befb42b958dcd232f7992692c818b19bec..27fa7005926bd6689060cdf56f2409037eba369c 100644
+index 3754e8befb42b958dcd232f7992692c818b19bec..0402ea0880cfd75fe5b1d58f0831dcd00277783e 100644
 --- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
 +++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
 @@ -17,24 +17,24 @@
@@ -22,25 +23,25 @@ index 3754e8befb42b958dcd232f7992692c818b19bec..27fa7005926bd6689060cdf56f240903
  		/*
 -		 * Active floors in microvolts. Keep every level at the boot
 -		 * voltage until transitions on the shared rail are supported.
-+		 * Keep fast storage at nominal. The remaining votes may
-+		 * release one selector when the provider qualifies the bin.
++		 * Keep fast storage at nominal. Use the shared floor for
++		 * other clients after the regulator and clocks are ready.
  		 */
  		core_800: opp-800000 {
  			opp-level = <800000>;
 -			opp-microvolt = <1150000>;
-+			opp-microvolt = <1140000>;
++			opp-microvolt = <1100000>;
  		};
  
  		core_850: opp-850000 {
  			opp-level = <850000>;
 -			opp-microvolt = <1150000>;
-+			opp-microvolt = <1140000>;
++			opp-microvolt = <1100000>;
  		};
  
  		core_1100: opp-1100000 {
  			opp-level = <1100000>;
 -			opp-microvolt = <1150000>;
-+			opp-microvolt = <1140000>;
++			opp-microvolt = <1100000>;
  		};
  
  		core_nominal: opp-1150000 {
@@ -51,7 +52,7 @@ index 3754e8befb42b958dcd232f7992692c818b19bec..27fa7005926bd6689060cdf56f240903
  						regulator-min-microvolt = <700000>;
  						regulator-max-microvolt = <1400000>;
 -						/* One selector at RANGE=0. Hold nominal during use. */
-+						/* One selector at RANGE=0, with a board test delay. */
++						/* One selector at RANGE=0, with a delay per step. */
  						regulator-max-step-microvolt = <10000>;
 +						regulator-settling-time-us = <1000>;
  						regulator-always-on;

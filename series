@@ -513,3 +513,12 @@ patches/core-sdio/0002-arm-mocha-sdio-vote.patch
 patches/sdio-tuning/0001-mmc-tegra-keep-sdr104-tap.patch
 
 patches/core-vote/0001-soc-tegra-share-settled-requests.patch
+
+patches/core-boot-recovery/0001-soc-tegra124-inherited-selector.patch
+
+patches/core-retry/0001-soc-tegra-complete-nominal-vote.patch
+
+patches/core-steps/0001-soc-tegra-core-steps.patch
+
+patches/core-policy/0001-soc-tegra-mocha-profiles.patch
+patches/core-policy/0002-arm-mocha-core-band.patch

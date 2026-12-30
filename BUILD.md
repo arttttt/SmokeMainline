@@ -410,15 +410,27 @@ derated Mocha 2 GiB tables in R24.1 `board-ardbeg-memory.c`. The driver in
 ladder with these values in `adjust_emc_dvfs_table()`. A table match does
 not establish the electrical settling time of SMPS7.
 
-The standard Mocha DT keeps every CORE level at 1150 mV. For a qualified
-development tablet only, append `patches/optional/core-upper-band.patch`
-to `series` on a temporary branch and commit the selection before building.
-Run the DTB check above on that build. The selection applies to every
-tablet booting this DTB. It does not check the serial number.
+The Mocha DT uses shared CORE votes on Tegra124 A01, SKU 0x27, SoC
+speedo ID 0, process 0 or 1. Both supported 2 GiB memory profiles use
+the same voltage floors. RAM code 0 selects Hynix and 3 selects Samsung.
+Each profile retains its own EMC timings. Unknown profiles keep the
+nominal reservation. Recheck the process 0 limits before enabling new
+clients or raising their clocks.
 
-The development DT allows the shared domain to request 1140 mV when all
-active clients permit it. Fast eMMC, suspend and orderly restart require
-1150 mV. The 1000 µs delay is a software setting. Register readback
-cannot confirm electrical settling, and an unexpected reset can bypass
-the restart notifier. Keep this DT out of distribution builds. To return
-to fixed operation, boot the previous standard kernel with its matching DTB.
+After the boot clients bind, the domain may lower CORE to 1100 mV.
+Fast eMMC, the removable slot, suspend preparation and orderly handoff
+require 1150 mV. A boot that inherits a lower selector within the supported
+window restores nominal and holds it for that boot. A failed read or an
+out-of-range selector blocks dependent clients until recovery.
+
+SMPS7 uses a 10 mV maximum step and a 1000 µs settling interval per
+write, both supplied by the DT. The interval is an engineering setting.
+Readback checks the selector. It cannot measure the physical rail.
+Unexpected resets can bypass Linux handoff. Firmware must qualify the
+rail before selecting fast storage clocks.
+
+To verify a build, check the CORE claim and active range in the kernel
+log. Trace SMPS7 writes and reads alongside SDMMC4 clock enables and
+requests. Check the return to nominal before suspend and the first
+storage access after resume. Run the tegra-core-supply KUnit suite for
+negative cases, including interrupted upward and downward transitions.

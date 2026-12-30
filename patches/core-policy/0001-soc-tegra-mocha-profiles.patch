@@ -1,0 +1,85 @@
+From 03c30fbc4fd6217f5a0041888dfad4d17443b150 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Wed, 30 Dec 2026 03:24:35 +0200
+Subject: [PATCH] soc: tegra: Cover both Mocha memory and speedo-0 process
+ variants
+
+Use the common upper band for the two 2 GiB EMC profiles and both
+speedo-0 process corners. Keep unknown straps, missing fuse samples
+and unsupported parts at nominal.
+
+Assisted-by: LLM
+---
+ drivers/soc/tegra/core-range.h       | 11 ++++++-----
+ drivers/soc/tegra/core-supply-test.c | 23 ++++++++++++++++-------
+ 2 files changed, 22 insertions(+), 12 deletions(-)
+
+diff --git a/drivers/soc/tegra/core-range.h b/drivers/soc/tegra/core-range.h
+index f3ff4ae2f8d67b7626e6ee2d999622df10573fc4..90d76324973070392765448e314da5b8b93e68de 100644
+--- a/drivers/soc/tegra/core-range.h
++++ b/drivers/soc/tegra/core-range.h
+@@ -6,19 +6,20 @@
+ 
+ #include "core-supply.h"
+ 
+ /*
+- * The upper T124 speedo-0 bin covers LP at 408 MHz, the cold floor
+- * and both temperature channels without switching to substitute sensors.
+- * It does not cover the fastest SDMMC rates. Those paths vote nominal.
++ * The Mocha table covers the slower speedo-0 process too. VIC holds
++ * nominal and SE runs below 456 MHz. Fast SDMMC always votes nominal.
++ * The two supported 2 GiB EMC tables have the same voltage minima.
+  */
+ static inline bool tegra124_core_bin(const struct tegra_sku_info *sku,
+ 				     unsigned int ram)
+ {
+ 	/* Compare the complete strap, not the two-bit EMC table index. */
+ 	return sku->revision == TEGRA_REVISION_A01 && sku->sku_id == 0x27 &&
+-	       sku->soc_speedo_id == 0 && sku->soc_process_id == 1 &&
+-	       sku->soc_speedo_value >= 2101 && ram == 3;
++	       sku->soc_speedo_id == 0 && sku->soc_speedo_value > 0 &&
++	       (sku->soc_process_id == 0 || sku->soc_process_id == 1) &&
++	       (ram == 0 || ram == 3);
+ }
+ 
+ /*
+  * Recovery may encounter a lost setting, including after suspend. Do not
+diff --git a/drivers/soc/tegra/core-supply-test.c b/drivers/soc/tegra/core-supply-test.c
+index ab10bd98351db77b25df000dc9e0a04804309c6d..415c3429afb9ededbb8a5fd2e1538a75236406b3 100644
+--- a/drivers/soc/tegra/core-supply-test.c
++++ b/drivers/soc/tegra/core-supply-test.c
+@@ -1367,18 +1367,27 @@ static void core_range_bin(struct kunit *test)
+ 		.soc_speedo_id = 0, .soc_process_id = 1, .soc_speedo_value = 2212,
+ 	};
+ 	unsigned int ram;
+ 
+-	for (ram = 0; ram < 16; ram++)
+-		KUNIT_EXPECT_EQ(test, tegra124_core_bin(&sku, ram), ram == 3);
+-	sku.soc_speedo_value = 2061;
+-	KUNIT_EXPECT_FALSE(test, tegra124_core_bin(&sku, 3));
+-	sku.soc_speedo_value = 2100;
++	for (ram = 0; ram < 16; ram++) {
++		sku.soc_speedo_value = 2101;
++		sku.soc_process_id = 1;
++		KUNIT_EXPECT_EQ(test, tegra124_core_bin(&sku, ram), ram == 0 || ram == 3);
++		sku.soc_speedo_value = 2100;
++		sku.soc_process_id = 0;
++		KUNIT_EXPECT_EQ(test, tegra124_core_bin(&sku, ram), ram == 0 || ram == 3);
++	}
++	sku.soc_speedo_value = 2060;
++	KUNIT_EXPECT_TRUE(test, tegra124_core_bin(&sku, 0));
++	sku.soc_speedo_value = 0;
+ 	KUNIT_EXPECT_FALSE(test, tegra124_core_bin(&sku, 3));
+-	sku.soc_speedo_value = 2101;
+-	KUNIT_EXPECT_TRUE(test, tegra124_core_bin(&sku, 3));
++	sku.soc_speedo_value = 2212;
++	sku.soc_process_id = 2;
++	KUNIT_EXPECT_FALSE(test, tegra124_core_bin(&sku, 0));
++	sku.soc_speedo_id = 1;
+ 	sku.soc_process_id = 0;
+ 	KUNIT_EXPECT_FALSE(test, tegra124_core_bin(&sku, 3));
++	sku.soc_speedo_id = 0;
+ 	sku.soc_process_id = 1;
+ 	sku.sku_id = 0;
+ 	KUNIT_EXPECT_FALSE(test, tegra124_core_bin(&sku, 3));
+ 	sku.sku_id = 0x27;

@@ -1,0 +1,124 @@
+From b52524e384e3e64748cb8900f9a564ecbcf01ffd Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Wed, 30 Dec 2026 03:16:59 +0200
+Subject: [PATCH] soc: tegra: Complete a nominal vote after synchronous
+ recovery
+
+A transient I2C error while resuming storage can fail the first block
+request even if recovery has already secured the requested voltage.
+Accept a nominal request only when synchronization and readback
+succeeded. Continue to fail lower votes and unconfirmed requests.
+Exercise both a lost acknowledgement and a persistent failure through
+the generic power domain runtime resume path.
+
+Assisted-by: LLM
+---
+ drivers/soc/tegra/core-supply-test.c | 44 ++++++++++++++++++++++++++++
+ drivers/soc/tegra/core-supply.h      | 13 ++++++++
+ 2 files changed, 57 insertions(+)
+
+diff --git a/drivers/soc/tegra/core-supply-test.c b/drivers/soc/tegra/core-supply-test.c
+index ff9e734c99a6ed0b487da1a8546103594c176e17..22a85005632de2b4317a3cd2cb238520e2ee1728 100644
+--- a/drivers/soc/tegra/core-supply-test.c
++++ b/drivers/soc/tegra/core-supply-test.c
+@@ -1693,8 +1693,51 @@ static void core_boot_unknown(struct kunit *test)
+ 	KUNIT_EXPECT_FALSE(test, s->faulted);
+ 	KUNIT_EXPECT_EQ(test, ctx->writes, 1);
+ }
+ 
++static void core_nominal_resume(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++	struct tegra_core_supply *s = &ctx->supply;
++	struct device *dev = ctx->b;
++	struct regulator *reg = s->reg;
++	int ret;
++
++	ctx->rdev->constraints->max_uV_step = 10000;
++	s->reg = NULL;
++	s->settle_us = 0;
++	KUNIT_ASSERT_EQ(test, tegra_core_claim(s, reg, 1150000), 0);
++	KUNIT_ASSERT_EQ(test, tegra124_core_range(s, 1140000, 10000, 1), 0);
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 900000), 0);
++	KUNIT_ASSERT_EQ(test, ctx->sel, 34);
++	dev_set_drvdata(dev, ctx);
++	ctx->pd.dev_ops.start = core_test_start;
++	KUNIT_ASSERT_EQ(test, pm_runtime_set_suspended(dev), 0);
++	pm_runtime_enable(dev);
++	KUNIT_EXPECT_EQ(test, dev_pm_genpd_set_performance_state(dev, 1150000), 0);
++	ctx->lost_ack = true;
++	ret = pm_runtime_resume_and_get(dev);
++	KUNIT_EXPECT_EQ(test, ret, 0);
++	KUNIT_EXPECT_EQ(test, ctx->starts, 1);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 35);
++	KUNIT_EXPECT_EQ(test, ctx->pd.performance_state, 1150000);
++	if (!ret)
++		KUNIT_EXPECT_EQ(test, pm_runtime_put_sync_suspend(dev), 0);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 34);
++
++	ctx->fail_from = ctx->writes + 1;
++	ret = pm_runtime_resume_and_get(dev);
++	pm_runtime_disable(dev);
++	if (!ret)
++		pm_runtime_put_noidle(dev);
++	cancel_delayed_work_sync(&s->recovery);
++	KUNIT_EXPECT_LT(test, ret, 0);
++	KUNIT_EXPECT_TRUE(test, s->faulted);
++	KUNIT_EXPECT_EQ(test, ctx->starts, 1);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 34);
++	KUNIT_EXPECT_EQ(test, ctx->pd.performance_state, 900000);
++}
++
+ static void core_shared_floor(struct kunit *test)
+ {
+ 	struct core_test *ctx = test->priv;
+ 	struct tegra_core_supply *s = &ctx->supply;
+@@ -1772,8 +1815,9 @@ static struct kunit_case core_cases[] = {
+ 	KUNIT_CASE(core_disconnect_before_sync),
+ 	KUNIT_CASE(core_disconnect_at_floor),
+ 	KUNIT_CASE(core_automatic_cycles),
+ 	KUNIT_CASE(core_shared_floor),
++	KUNIT_CASE(core_nominal_resume),
+ 	KUNIT_CASE(core_boot_recover),
+ 	KUNIT_CASE(core_boot_unknown),
+ 	KUNIT_CASE(core_boot_rebind),
+ 	KUNIT_CASE(core_range_bin),
+diff --git a/drivers/soc/tegra/core-supply.h b/drivers/soc/tegra/core-supply.h
+index 8c0ddc85e8ec086482a52944bfc589c1d357fa76..1c705990ef59b54e64d98bdeff290901f992efa6 100644
+--- a/drivers/soc/tegra/core-supply.h
++++ b/drivers/soc/tegra/core-supply.h
+@@ -392,8 +392,9 @@ static inline int tegra_core_disconnect(struct tegra_core_supply *supply)
+ static inline int tegra_core_apply(struct tegra_core_supply *supply,
+ 				   unsigned int min_uv)
+ {
+ 	unsigned int nominal;
++	bool raising;
+ 	int err;
+ 
+ 	guard(mutex)(&supply->lock);
+ 	if (!supply->reg)
+@@ -444,12 +445,24 @@ static inline int tegra_core_apply(struct tegra_core_supply *supply,
+ 		return 0;
+ 	}
+ 
+ recover:
++	raising = min_uv == nominal && !supply->boot_pending &&
++		  supply->confirmed_min_uv && supply->confirmed_min_uv < nominal;
+ 	if (tegra_core_restore(supply)) {
+ 		dev_err(supply->dev, "CORE voltage unknown, retrying nominal request\n");
+ 		supply->retry_ms = 20;
+ 		tegra_core_queue_recovery(supply);
++	} else if (raising) {
++		/*
++		 * The synchronous retry established the exact reservation,
++		 * waited for settling and verified the selector. Failing a
++		 * deferred vote now would turn a recovered I2C transfer into
++		 * a storage error before the host even starts.
++		 */
++		dev_warn_ratelimited(supply->dev, "CORE nominal request recovered: %d\n",
++				     err);
++		return 0;
+ 	}
+ 
+ 	return err;
+ }

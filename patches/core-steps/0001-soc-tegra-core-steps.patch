@@ -1,0 +1,397 @@
+From 710cf03251155fbf1a8eb6f36d2fc029c6866dd4 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Wed, 30 Dec 2026 03:23:49 +0200
+Subject: [PATCH] soc: tegra: Qualify intermediate CORE selectors and recover
+ in steps
+
+Check the supported ladder and its settling times at attach and
+replacement. Leave the actual selection and step limit to the regulator.
+Restrict recovery from an inherited intermediate voltage to upward moves.
+Exercise lost acknowledgements on every step in both directions.
+
+Assisted-by: LLM
+---
+ drivers/soc/tegra/core-range.h       | 37 ++++++-----
+ drivers/soc/tegra/core-supply-test.c | 91 +++++++++++++++++++++++++++-
+ drivers/soc/tegra/core-supply.h      | 71 ++++++++++++++++------
+ 3 files changed, 161 insertions(+), 38 deletions(-)
+
+diff --git a/drivers/soc/tegra/core-range.h b/drivers/soc/tegra/core-range.h
+index 1f27c07861632347ca842a0982e7f2d29c18a3da..f3ff4ae2f8d67b7626e6ee2d999622df10573fc4 100644
+--- a/drivers/soc/tegra/core-range.h
++++ b/drivers/soc/tegra/core-range.h
+@@ -34,19 +34,20 @@ static inline int tegra124_core_guard(struct notifier_block *nb,
+ 	const struct pre_voltage_change_data *v = data;
+ 
+ 	if (!(event & REGULATOR_EVENT_PRE_VOLTAGE_CHANGE))
+ 		return NOTIFY_DONE;
+-	if (!v || (v->old_uV != s->nominal_uv && v->old_uV != s->minimum_uv) ||
+-	    (s->recovery_only && v->min_uV != s->nominal_uv) ||
++	if (!v || v->old_uV < s->minimum_uv || v->old_uV > s->nominal_uv ||
++	    v->min_uV < s->minimum_uv || v->min_uV > s->nominal_uv ||
+ 	    v->min_uV != v->max_uV ||
+-	    (v->min_uV != s->nominal_uv && v->min_uV != s->minimum_uv))
++	    max(v->min_uV, v->old_uV) - min(v->min_uV, v->old_uV) > s->step_uv ||
++	    (s->recovery_only && v->min_uV <= v->old_uV))
+ 		return NOTIFY_BAD;
+ 
+ 	return NOTIFY_OK;
+ }
+ 
+ /*
+- * Admit only a single board-defined step with an explicit settling time
++ * Admit only reachable selectors with an explicit settling time
+  * in both directions. The normal regulator path must account for the
+  * delay itself, including on a nominal recovery. Never lower on attach.
+  */
+ static inline int tegra124_core_set_range(struct tegra_core_supply *supply,
+@@ -54,52 +55,50 @@ static inline int tegra124_core_set_range(struct tegra_core_supply *supply,
+ 					  u32 delay, bool recovery)
+ {
+ 	unsigned int top;
+ 	struct regulator *reg;
+-	int up, down, err;
++	int uv, err;
+ 
+ 	guard(mutex)(&supply->lock);
+ 	top = supply->nominal_uv;
+ 	reg = supply->reg;
+ 	if (top != TEGRA124_CORE_NOMINAL_UV || floor_uv < TEGRA124_CORE_UPPER_UV ||
+-	    floor_uv >= top || top - floor_uv > step)
++	    floor_uv >= top)
+ 		return -ERANGE;
+ 	if (!delay || delay > INT_MAX || !reg)
+ 		return -EINVAL;
+ 
+ 	if (supply->sleeping || supply->handoff || supply->faulted != recovery ||
+ 	    (supply->disconnected && !recovery) || supply->minimum_uv != top)
+ 		return -EBUSY;
+-	if (regulator_get_max_selector_step(reg) != step)
+-		return -EOPNOTSUPP;
+-
+-	up = regulator_set_voltage_time(reg, floor_uv, top);
+-	down = regulator_set_voltage_time(reg, top, floor_uv);
+-	if (up < 0 || down < 0 || up != delay || down != delay)
+-		return -EINVAL;
++	err = tegra_core_check_steps(reg, floor_uv, top, step, delay);
++	if (err)
++		return err;
+ 
+ 	/*
+ 	 * On a failed initial claim the retry worker may only move up
+-	 * from the immediately preceding selector. The guard checks the
++	 * from a selector in the qualified window. The guard checks the
+ 	 * starting voltage again under the regulator lock before writing.
+ 	 * Never admit lower votes during this boot.
+ 	 */
+-	if (recovery && (regulator_is_supported_voltage(reg, floor_uv + 1,
+-							top - 1) != 0 ||
+-			 regulator_get_voltage(reg) != floor_uv))
+-		return -ERANGE;
++	if (recovery) {
++		uv = regulator_get_voltage(reg);
++		if (uv < 0 || uv < floor_uv || uv >= top)
++			return -ERANGE;
++	}
+ 
+ 	supply->recovery_only = recovery;
+ 	supply->minimum_uv = floor_uv;
++	supply->step_uv = step;
+ 	supply->range_nb.notifier_call = tegra124_core_guard;
+ 	err = devm_regulator_register_notifier(reg, &supply->range_nb);
+ 	if (err) {
+ 		supply->minimum_uv = top;
++		supply->step_uv = 0;
+ 		supply->recovery_only = false;
+ 		return err;
+ 	}
+ 
+-	supply->step_uv = step;
+ 	supply->settle_us = delay;
+ 	return 0;
+ }
+ 
+diff --git a/drivers/soc/tegra/core-supply-test.c b/drivers/soc/tegra/core-supply-test.c
+index 22a85005632de2b4317a3cd2cb238520e2ee1728..ab10bd98351db77b25df000dc9e0a04804309c6d 100644
+--- a/drivers/soc/tegra/core-supply-test.c
++++ b/drivers/soc/tegra/core-supply-test.c
+@@ -3,8 +3,9 @@
+ #include <kunit/platform_device.h>
+ #include <kunit/test.h>
+ #include <linux/delay.h>
+ #include <linux/interconnect-provider.h>
++#include <linux/ktime.h>
+ #include <linux/module.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_domain.h>
+ #include <linux/pm_runtime.h>
+@@ -23,8 +24,9 @@ struct core_test {
+ 	bool disabled, unreadable, lost_ack, ignore_write;
+ 	bool fail_readback, fail_restore;
+ 	unsigned int reads, power_ons, starts, resumes;
+ 	unsigned int lose_setting_at;
++	ktime_t ack_lost;
+ 	unsigned int gate_level, gate_sel, gates;
+ 	int parent_error, child_error;
+ };
+ 
+@@ -57,8 +59,9 @@ static int core_set_sel(struct regulator_dev *rdev, unsigned int sel)
+ 		return -EIO;
+ 	if (!ctx->ignore_write)
+ 		ctx->sel = sel;
+ 	if (ctx->lost_ack || ctx->lost_at == ctx->writes) {
++		ctx->ack_lost = ktime_get();
+ 		ctx->lost_ack = false;
+ 		return -EREMOTEIO;
+ 	}
+ 	return 0;
+@@ -1396,9 +1399,11 @@ static void core_range_reject(struct kunit *test)
+ 	ctx->rdev->constraints->max_uV_step = 0;
+ 	KUNIT_EXPECT_EQ(test, tegra124_core_range(s, 1140000, 10000, 1), -EOPNOTSUPP);
+ 	ctx->rdev->constraints->max_uV_step = 10000;
+ 	KUNIT_EXPECT_LT(test, tegra124_core_range(s, 1090000, 60000, 1), 0);
+-	KUNIT_EXPECT_LT(test, tegra124_core_range(s, 1130000, 10000, 1), 0);
++	ctx->rdev->constraints->max_uV_step = 5000;
++	KUNIT_EXPECT_LT(test, tegra124_core_range(s, 1130000, 5000, 1), 0);
++	ctx->rdev->constraints->max_uV_step = 10000;
+ 	KUNIT_EXPECT_LT(test, tegra124_core_range(s, 1145000, 10000, 1), 0);
+ 	KUNIT_EXPECT_LT(test, tegra124_core_range(s, 1140000, 10000, 0), 0);
+ 	KUNIT_EXPECT_LT(test, tegra124_core_range(s, 1140000, 10000, 2), 0);
+ 	ctx->rdev->constraints->settling_time = 0;
+@@ -1736,8 +1741,89 @@ static void core_nominal_resume(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, ctx->sel, 34);
+ 	KUNIT_EXPECT_EQ(test, ctx->pd.performance_state, 900000);
+ }
+ 
++static void core_range_steps(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++	struct tegra_core_supply *s = &ctx->supply;
++	struct regulator *reg = s->reg;
++	int i;
++
++	ctx->rdev->constraints->max_uV_step = 10000;
++	s->reg = NULL;
++	s->settle_us = 0;
++	KUNIT_ASSERT_EQ(test, tegra_core_claim(s, reg, 1150000), 0);
++	KUNIT_ASSERT_EQ(test, tegra124_core_range(s, 1100000, 10000, 1), 0);
++	for (i = 1; i <= 5; i++) {
++		ctx->lost_at = ctx->writes + i;
++		KUNIT_ASSERT_EQ(test, tegra_core_apply(s, 1100000), -EREMOTEIO);
++		KUNIT_ASSERT_EQ(test, ctx->sel, 35);
++		KUNIT_ASSERT_FALSE(test, s->faulted);
++		KUNIT_ASSERT_EQ(test, tegra_core_apply(s, 1100000), 0);
++		KUNIT_ASSERT_EQ(test, ctx->sel, 30);
++		ctx->lost_at = ctx->writes + i;
++		KUNIT_ASSERT_EQ(test, tegra_core_apply(s, 1150000), 0);
++		KUNIT_ASSERT_EQ(test, ctx->sel, 35);
++	}
++	KUNIT_ASSERT_EQ(test, tegra_core_apply(s, 1125000), 0);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 33);
++	KUNIT_ASSERT_EQ(test, core_sleep_event(ctx, PM_SUSPEND_PREPARE), 0);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 35);
++	KUNIT_ASSERT_EQ(test, core_sleep_event(ctx, PM_POST_SUSPEND), 0);
++	KUNIT_EXPECT_EQ(test, ctx->largest, 1);
++}
++
++static void core_restore_delay(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++	struct tegra_core_supply *s = &ctx->supply;
++	struct regulator *reg = s->reg;
++
++	ctx->rdev->constraints->max_uV_step = 10000;
++	ctx->rdev->constraints->settling_time = 1000;
++	s->reg = NULL;
++	s->settle_us = 0;
++	KUNIT_ASSERT_EQ(test, tegra_core_claim(s, reg, 1150000), 0);
++	KUNIT_ASSERT_EQ(test, tegra124_core_range(s, 1100000, 10000, 1000), 0);
++	KUNIT_ASSERT_EQ(test, tegra_core_apply(s, 1100000), 0);
++	ctx->lost_ack = true;
++	scoped_guard(mutex, &s->lock) {
++		KUNIT_ASSERT_EQ(test, tegra_core_restore(s), -EREMOTEIO);
++		KUNIT_EXPECT_GE(test, ktime_us_delta(ktime_get(), ctx->ack_lost), 1000);
++	}
++	KUNIT_EXPECT_EQ(test, ctx->sel, 31);
++	tegra_core_recover(&s->recovery.work);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 35);
++}
++
++static void core_boot_intermediate(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++	struct tegra_core_supply *s = &ctx->supply;
++	struct regulator *reg = s->reg;
++
++	ctx->rdev->constraints->max_uV_step = 10000;
++	s->reg = NULL;
++	s->settle_us = 0;
++	ctx->sel = 32;
++	KUNIT_ASSERT_EQ(test, tegra_core_claim(s, reg, 1150000), -ERANGE);
++	cancel_delayed_work_sync(&s->recovery);
++	KUNIT_ASSERT_EQ(test, tegra124_core_set_range(s, 1100000, 10000, 1, true), 0);
++	KUNIT_EXPECT_LT(test, regulator_set_voltage(reg, 1100000, 1100000), 0);
++	ctx->fail_from = 2;
++	scoped_guard(mutex, &s->lock)
++		KUNIT_EXPECT_LT(test, tegra_core_restore(s), 0);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 33);
++	KUNIT_EXPECT_EQ(test, tegra_core_apply(s, 1150000), -EIO);
++	ctx->fail_from = 0;
++	tegra_core_recover(&s->recovery.work);
++	KUNIT_EXPECT_FALSE(test, s->faulted);
++	KUNIT_EXPECT_EQ(test, tegra_core_apply(s, 1100000), 0);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 35);
++	KUNIT_EXPECT_EQ(test, ctx->largest, 1);
++}
++
+ static void core_shared_floor(struct kunit *test)
+ {
+ 	struct core_test *ctx = test->priv;
+ 	struct tegra_core_supply *s = &ctx->supply;
+@@ -1819,8 +1905,11 @@ static struct kunit_case core_cases[] = {
+ 	KUNIT_CASE(core_nominal_resume),
+ 	KUNIT_CASE(core_boot_recover),
+ 	KUNIT_CASE(core_boot_unknown),
+ 	KUNIT_CASE(core_boot_rebind),
++	KUNIT_CASE(core_range_steps),
++	KUNIT_CASE(core_restore_delay),
++	KUNIT_CASE(core_boot_intermediate),
+ 	KUNIT_CASE(core_range_bin),
+ 	KUNIT_CASE(core_range_reject),
+ 	KUNIT_CASE(core_range_votes),
+ 	KUNIT_CASE(core_range_lost_ack),
+diff --git a/drivers/soc/tegra/core-supply.h b/drivers/soc/tegra/core-supply.h
+index 1c705990ef59b54e64d98bdeff290901f992efa6..e9a4a013c4e75c96a4a71d19d7a801eafbb50b08 100644
+--- a/drivers/soc/tegra/core-supply.h
++++ b/drivers/soc/tegra/core-supply.h
+@@ -105,8 +105,11 @@ static inline int tegra_core_restore(struct tegra_core_supply *supply)
+ 	if (!err)
+ 		err = regulator_sync_voltage(supply->reg);
+ 	if (!err)
+ 		err = tegra_core_confirm(supply, nominal);
++	else if (supply->settle_us)
++		/* A waiting caller can retry as soon as we drop the lock. */
++		fsleep(supply->settle_us);
+ 	supply->faulted = !!err;
+ 
+ 	return err;
+ }
+@@ -176,10 +179,8 @@ static inline int tegra_core_sleep(struct notifier_block *nb,
+ 	if (prepare && !supply->reg && supply->faulted)
+ 		return notifier_from_errno(-ENODEV);
+ 
+ 	if (supply->reg) {
+-		if (supply->faulted && supply->settle_us)
+-			fsleep(supply->settle_us);
+ 		err = tegra_core_restore(supply);
+ 		if (err) {
+ 			supply->retry_ms = 20;
+ 			tegra_core_queue_recovery(supply);
+@@ -228,19 +229,13 @@ static inline int tegra_core_reboot(struct notifier_block *nb,
+ 
+ 		supply->handoff = true;
+ 		if (!supply->reg || supply->sleeping)
+ 			return NOTIFY_DONE; /* Already at nominal, adapter may be off. */
+-		/* Recovery may just have lost an ACK, bypassing its backoff. */
+-		if (supply->faulted && supply->settle_us)
+-			fsleep(supply->settle_us);
+ 
+ 		for (attempt = 0; attempt < 2; attempt++) {
+ 			err = tegra_core_restore(supply);
+ 			if (!err)
+ 				break;
+-			/* A write with a lost ACK may still need to settle. */
+-			if (supply->settle_us)
+-				fsleep(supply->settle_us);
+ 		}
+ 	}
+ 
+ 	/* A worker waiting on the same lock will now exit without I/O. */
+@@ -311,8 +306,53 @@ static inline int tegra_core_init_recovery(struct device *dev,
+ 	supply->reboot_nb.notifier_call = tegra_core_reboot;
+ 	return devm_register_reboot_notifier(dev, &supply->reboot_nb);
+ }
+ 
++/*
++ * The regulator resolves the aggregate vote and chooses the intermediate
++ * selectors. Check the whole interval at attach time, including jumps over
++ * a selector if the board allows them. SMPS7 lists voltages in order.
++ */
++static inline int tegra_core_check_steps(struct regulator *reg, int low, int high,
++					 unsigned int step, unsigned int delay)
++{
++	int i, j, count, prev = 0;
++
++	if (!step || regulator_get_max_selector_step(reg) != step)
++		return -EOPNOTSUPP;
++
++	count = regulator_count_voltages(reg);
++	for (i = 0; i < count; i++) {
++		int uv = regulator_list_voltage(reg, i);
++
++		if (uv < 0)
++			return uv;
++		if (uv < low || uv > high)
++			continue;
++		if (!prev && uv != low)
++			return -EINVAL;
++		if (prev && (uv <= prev || uv - prev > step))
++			return -EINVAL;
++
++		for (j = i - 1; j >= 0; j--) {
++			int from = regulator_list_voltage(reg, j);
++
++			if (from < 0)
++				return from;
++			if (!from)
++				continue;
++			if (from < low || uv - from > step)
++				break;
++			if (regulator_set_voltage_time(reg, from, uv) != delay ||
++			    regulator_set_voltage_time(reg, uv, from) != delay)
++				return -EINVAL;
++		}
++		prev = uv;
++	}
++
++	return prev == high ? 0 : -EINVAL;
++}
++
+ /*
+  * Claim an already established nominal setting. An unknown boot level
+  * must not trigger a write or be treated as a successful transition.
+  * The provider may be synchronizing while consumers are already voting.
+@@ -338,14 +378,12 @@ static inline int tegra_core_claim(struct tegra_core_supply *supply,
+ 		 * Only a previously qualified provider may need to recover
+ 		 * from the low selector. Verify the replacement before
+ 		 * allowing even an upward write, and never lower again.
+ 		 */
+-		if (regulator_get_max_selector_step(reg) != supply->step_uv ||
+-		    regulator_set_voltage_time(reg, supply->minimum_uv, nominal) !=
+-		    supply->settle_us ||
+-		    regulator_set_voltage_time(reg, nominal, supply->minimum_uv) !=
+-		    supply->settle_us)
+-			return -EOPNOTSUPP;
++		err = tegra_core_check_steps(reg, supply->minimum_uv, nominal,
++					     supply->step_uv, supply->settle_us);
++		if (err)
++			return err;
+ 		err = devm_regulator_register_notifier(reg, &supply->range_nb);
+ 		if (err)
+ 			return err;
+ 	} else {
+@@ -371,13 +409,10 @@ static inline int tegra_core_disconnect(struct tegra_core_supply *supply)
+ 	scoped_guard(mutex, &supply->lock) {
+ 		reg = supply->reg;
+ 		if (!reg)
+ 			return 0;
+-		if (!supply->handoff && !supply->sleeping) {
+-			if (supply->faulted && supply->settle_us)
+-				fsleep(supply->settle_us);
++		if (!supply->handoff && !supply->sleeping)
+ 			err = tegra_core_restore(supply);
+-		}
+ 		if (supply->step_uv)
+ 			devm_regulator_unregister_notifier(reg, &supply->range_nb);
+ 		supply->disconnected = true;
+ 		supply->faulted = true;
