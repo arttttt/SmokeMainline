@@ -11,10 +11,6 @@ Exercise lost acknowledgements on every step in both directions.
 
 Assisted-by: LLM
 ---
- drivers/soc/tegra/core-range.h       | 37 ++++++-----
- drivers/soc/tegra/core-supply-test.c | 91 +++++++++++++++++++++++++++-
- drivers/soc/tegra/core-supply.h      | 71 ++++++++++++++++------
- 3 files changed, 161 insertions(+), 38 deletions(-)
 
 diff --git a/drivers/soc/tegra/core-range.h b/drivers/soc/tegra/core-range.h
 index 1f27c07861632347ca842a0982e7f2d29c18a3da..f3ff4ae2f8d67b7626e6ee2d999622df10573fc4 100644
@@ -112,11 +108,10 @@ index 1f27c07861632347ca842a0982e7f2d29c18a3da..f3ff4ae2f8d67b7626e6ee2d999622df
  }
  
 diff --git a/drivers/soc/tegra/core-supply-test.c b/drivers/soc/tegra/core-supply-test.c
-index 22a85005632de2b4317a3cd2cb238520e2ee1728..ab10bd98351db77b25df000dc9e0a04804309c6d 100644
+index 22a85005632de2b4317a3cd2cb238520e2ee1728..42885698992f2bfd9c28ecf9078547996d0be5e9 100644
 --- a/drivers/soc/tegra/core-supply-test.c
 +++ b/drivers/soc/tegra/core-supply-test.c
-@@ -3,8 +3,9 @@
- #include <kunit/platform_device.h>
+@@ -4,6 +4,7 @@
  #include <kunit/test.h>
  #include <linux/delay.h>
  #include <linux/interconnect-provider.h>
@@ -124,9 +119,7 @@ index 22a85005632de2b4317a3cd2cb238520e2ee1728..ab10bd98351db77b25df000dc9e0a048
  #include <linux/module.h>
  #include <linux/platform_device.h>
  #include <linux/pm_domain.h>
- #include <linux/pm_runtime.h>
-@@ -23,8 +24,9 @@ struct core_test {
- 	bool disabled, unreadable, lost_ack, ignore_write;
+@@ -24,6 +25,7 @@ struct core_test {
  	bool fail_readback, fail_restore;
  	unsigned int reads, power_ons, starts, resumes;
  	unsigned int lose_setting_at;
@@ -134,9 +127,7 @@ index 22a85005632de2b4317a3cd2cb238520e2ee1728..ab10bd98351db77b25df000dc9e0a048
  	unsigned int gate_level, gate_sel, gates;
  	int parent_error, child_error;
  };
- 
-@@ -57,8 +59,9 @@ static int core_set_sel(struct regulator_dev *rdev, unsigned int sel)
- 		return -EIO;
+@@ -58,6 +60,7 @@ static int core_set_sel(struct regulator_dev *rdev, unsigned int sel)
  	if (!ctx->ignore_write)
  		ctx->sel = sel;
  	if (ctx->lost_ack || ctx->lost_at == ctx->writes) {
@@ -144,9 +135,7 @@ index 22a85005632de2b4317a3cd2cb238520e2ee1728..ab10bd98351db77b25df000dc9e0a048
  		ctx->lost_ack = false;
  		return -EREMOTEIO;
  	}
- 	return 0;
-@@ -1396,9 +1399,11 @@ static void core_range_reject(struct kunit *test)
- 	ctx->rdev->constraints->max_uV_step = 0;
+@@ -1397,7 +1400,9 @@ static void core_range_reject(struct kunit *test)
  	KUNIT_EXPECT_EQ(test, tegra124_core_range(s, 1140000, 10000, 1), -EOPNOTSUPP);
  	ctx->rdev->constraints->max_uV_step = 10000;
  	KUNIT_EXPECT_LT(test, tegra124_core_range(s, 1090000, 60000, 1), 0);
@@ -157,12 +146,53 @@ index 22a85005632de2b4317a3cd2cb238520e2ee1728..ab10bd98351db77b25df000dc9e0a048
  	KUNIT_EXPECT_LT(test, tegra124_core_range(s, 1145000, 10000, 1), 0);
  	KUNIT_EXPECT_LT(test, tegra124_core_range(s, 1140000, 10000, 0), 0);
  	KUNIT_EXPECT_LT(test, tegra124_core_range(s, 1140000, 10000, 2), 0);
- 	ctx->rdev->constraints->settling_time = 0;
-@@ -1736,8 +1741,89 @@ static void core_nominal_resume(struct kunit *test)
- 	KUNIT_EXPECT_EQ(test, ctx->sel, 34);
+@@ -1737,6 +1742,130 @@ static void core_nominal_resume(struct kunit *test)
  	KUNIT_EXPECT_EQ(test, ctx->pd.performance_state, 900000);
  }
  
++static void core_step_failed_sample(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++	struct regulator *reg = ctx->supply.reg;
++
++	ctx->rdev->constraints->max_uV_step = 10000;
++	KUNIT_ASSERT_EQ(test, regulator_set_voltage(reg, 1150000, 1150000), 0);
++	KUNIT_ASSERT_EQ(test, ctx->writes, 0U);
++	ctx->fail_readback = true;
++	KUNIT_EXPECT_EQ(test, regulator_set_voltage(reg, 1100000, 1150000),
++			-ETIMEDOUT);
++	KUNIT_EXPECT_EQ(test, ctx->writes, 1U);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 34U);
++	KUNIT_ASSERT_EQ(test, regulator_sync_voltage(reg), 0);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 35U);
++	KUNIT_EXPECT_EQ(test, ctx->writes, 2U);
++}
++
++static void core_step_read_count(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++	struct regulator *reg = ctx->supply.reg;
++	unsigned int reads, writes, delays;
++
++	ctx->rdev->constraints->max_uV_step = 10000;
++	KUNIT_ASSERT_EQ(test, regulator_set_voltage(reg, 1150000, 1150000), 0);
++	reads = ctx->reads;
++	writes = ctx->writes;
++	delays = ctx->delays;
++
++	KUNIT_ASSERT_EQ(test, regulator_set_voltage(reg, 1100000, 1150000), 0);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 30);
++	KUNIT_EXPECT_EQ(test, ctx->writes - writes, 5U);
++	KUNIT_EXPECT_EQ(test, ctx->reads - reads, 6U);
++	KUNIT_EXPECT_EQ(test, ctx->delays - delays, 5U);
++
++	/* The next request must sample hardware again. */
++	ctx->unreadable = true;
++	KUNIT_EXPECT_LT(test, regulator_set_voltage(reg, 1150000, 1150000), 0);
++	ctx->unreadable = false;
++	KUNIT_EXPECT_EQ(test, ctx->writes - writes, 5U);
++}
++
 +static void core_range_steps(struct kunit *test)
 +{
 +	struct core_test *ctx = test->priv;
@@ -247,19 +277,18 @@ index 22a85005632de2b4317a3cd2cb238520e2ee1728..ab10bd98351db77b25df000dc9e0a048
  static void core_shared_floor(struct kunit *test)
  {
  	struct core_test *ctx = test->priv;
- 	struct tegra_core_supply *s = &ctx->supply;
-@@ -1819,8 +1905,11 @@ static struct kunit_case core_cases[] = {
- 	KUNIT_CASE(core_nominal_resume),
+@@ -1820,6 +1949,11 @@ static struct kunit_case core_cases[] = {
  	KUNIT_CASE(core_boot_recover),
  	KUNIT_CASE(core_boot_unknown),
  	KUNIT_CASE(core_boot_rebind),
++	KUNIT_CASE(core_step_failed_sample),
++	KUNIT_CASE(core_step_read_count),
 +	KUNIT_CASE(core_range_steps),
 +	KUNIT_CASE(core_restore_delay),
 +	KUNIT_CASE(core_boot_intermediate),
  	KUNIT_CASE(core_range_bin),
  	KUNIT_CASE(core_range_reject),
  	KUNIT_CASE(core_range_votes),
- 	KUNIT_CASE(core_range_lost_ack),
 diff --git a/drivers/soc/tegra/core-supply.h b/drivers/soc/tegra/core-supply.h
 index 1c705990ef59b54e64d98bdeff290901f992efa6..e9a4a013c4e75c96a4a71d19d7a801eafbb50b08 100644
 --- a/drivers/soc/tegra/core-supply.h
