@@ -6,10 +6,17 @@ The driver takes a runtime PM reference in probe and keeps it, so the
 module clocks of all SD/MMC controllers run all the time, even without
 a card.
 
-Use autosuspend with a delay of 20 ms, which R24.1 uses for eMMC. The
-clock stops, but the controller is neither reset nor powered off, so it
-keeps its registers and the tuned tap value. SDIO interrupts hold a
-runtime PM reference in the SDHCI core.
+Use runtime autosuspend and preserve the registers and tuned tap while
+the clock is stopped. SDIO interrupts hold a runtime PM reference in
+the SDHCI core.
+
+Keep the 20 ms clock delay from R24.1 for ordinary hosts. For non-
+removable eight-bit storage with a required performance state, allow
+100 ms between bursts. On Mocha, the first direct 4 KiB read after
+suspend takes about 24 ms instead of 1-2 ms with the host active.
+A request racing a voltage drop can wait for both transitions. Use
+the runtime PM timer to keep the clock and its domain vote together.
+The delay remains adjustable through power/autosuspend_delay_ms.
 
 The Tegra K1 TRM requires software to clear SDMMC_CLK in the vendor
 clock control register before the clock stops, and to set it again
@@ -33,8 +40,8 @@ Link: https://lkml.indiana.edu/2007.3/05220.html
 Link: https://github.com/arttttt/SmokeR24.1-kernel/blob/26efd3919ceaf491b9635c33acbb772ed46c9809/drivers/mmc/host/sdhci-tegra.c
 Assisted-by: LLM
 ---
- drivers/mmc/host/sdhci-tegra.c | 229 ++++++++++++++++++++++++++++++++---------
- 1 file changed, 183 insertions(+), 46 deletions(-)
+ drivers/mmc/host/sdhci-tegra.c | 237 ++++++++++++++++++++++++++++++++---------
+ 1 file changed, 191 insertions(+), 46 deletions(-)
 
 diff --git a/drivers/mmc/host/sdhci-tegra.c b/drivers/mmc/host/sdhci-tegra.c
 --- a/drivers/mmc/host/sdhci-tegra.c
@@ -49,7 +56,7 @@ diff --git a/drivers/mmc/host/sdhci-tegra.c b/drivers/mmc/host/sdhci-tegra.c
  #define SDHCI_TEGRA_VENDOR_SYS_SW_CTRL			0x104
  #define SDHCI_TEGRA_SYS_SW_CTRL_ENHANCED_STROBE		BIT(31)
  
-@@ -126,8 +127,16 @@
+@@ -126,8 +127,17 @@
  
  #define NVQUIRK_HAS_ANDROID_GPT_SECTOR			BIT(11)
  #define NVQUIRK_PROGRAM_STREAMID			BIT(12)
@@ -61,12 +68,13 @@ diff --git a/drivers/mmc/host/sdhci-tegra.c b/drivers/mmc/host/sdhci-tegra.c
 +#define NVQUIRK_RUNTIME_PM				BIT(13)
 +
 +#define SDHCI_TEGRA_AUTOSUSPEND_DELAY_MS		20
++#define SDHCI_TEGRA_EMMC_AUTOSUSPEND_DELAY_MS	100
 +
  /* SDMMC CQE Base Address for Tegra Host Ver 4.1 and Higher */
  #define SDHCI_TEGRA_CQE_BASE_ADDR			0xF000
  
  #define SDHCI_TEGRA_CQE_TRNS_MODE	(SDHCI_TRNS_MULTI | \
-@@ -165,8 +174,11 @@ struct sdhci_tegra {
+@@ -165,8 +175,11 @@ struct sdhci_tegra {
  	bool ddr_signaling;
  	bool pad_calib_required;
  	bool pad_control_available;
@@ -78,7 +86,7 @@ diff --git a/drivers/mmc/host/sdhci-tegra.c b/drivers/mmc/host/sdhci-tegra.c
  	struct reset_control *rst;
  	struct pinctrl *pinctrl_sdmmc;
  	struct pinctrl_state *pinctrl_state_3v3;
-@@ -1465,9 +1477,10 @@ static const struct sdhci_pltfm_data sdhci_tegra124_pdata = {
+@@ -1465,9 +1478,10 @@ static const struct sdhci_pltfm_data sdhci_tegra124_pdata = {
  
  static const struct sdhci_tegra_soc_data soc_data_tegra124 = {
  	.pdata = &sdhci_tegra124_pdata,
@@ -90,7 +98,7 @@ diff --git a/drivers/mmc/host/sdhci-tegra.c b/drivers/mmc/host/sdhci-tegra.c
  
  static const struct sdhci_ops tegra210_sdhci_ops = {
  	.get_ro     = tegra_sdhci_get_ro,
-@@ -1676,8 +1689,22 @@ static void sdhci_tegra_program_stream_id(struct sdhci_host *host)
+@@ -1676,8 +1690,22 @@ static void sdhci_tegra_program_stream_id(struct sdhci_host *host)
  					 SDHCI_TEGRA_CIF2AXI_CTRL_0);
  	}
  }
@@ -113,15 +121,22 @@ diff --git a/drivers/mmc/host/sdhci-tegra.c b/drivers/mmc/host/sdhci-tegra.c
  {
  	const struct sdhci_tegra_soc_data *soc_data;
  	struct sdhci_host *host;
-@@ -1829,8 +1856,16 @@ static int sdhci_tegra_probe(struct platform_device *pdev)
+@@ -1829,8 +1857,23 @@ static int sdhci_tegra_probe(struct platform_device *pdev)
  		goto err_add_host;
  
  	sdhci_tegra_program_stream_id(host);
  
 +	tegra_host->runtime_pm = sdhci_tegra_can_runtime_suspend(host);
 +	if (tegra_host->runtime_pm) {
-+		pm_runtime_set_autosuspend_delay(&pdev->dev,
-+						 SDHCI_TEGRA_AUTOSUSPEND_DELAY_MS);
++		unsigned int delay = SDHCI_TEGRA_AUTOSUSPEND_DELAY_MS;
++
++		/* Avoid cycling the domain vote between eMMC requests. */
++		if (!mmc_card_is_removable(host->mmc) &&
++		    (host->mmc->caps & MMC_CAP_8_BIT_DATA) &&
++		    device_property_present(&pdev->dev, "required-opps"))
++			delay = SDHCI_TEGRA_EMMC_AUTOSUSPEND_DELAY_MS;
++
++		pm_runtime_set_autosuspend_delay(&pdev->dev, delay);
 +		pm_runtime_use_autosuspend(&pdev->dev);
 +		pm_runtime_put_autosuspend(&pdev->dev);
 +	}
@@ -130,7 +145,7 @@ diff --git a/drivers/mmc/host/sdhci-tegra.c b/drivers/mmc/host/sdhci-tegra.c
  
  err_add_host:
  	reset_control_assert(tegra_host->rst);
-@@ -1850,10 +1885,18 @@ static void sdhci_tegra_remove(struct platform_device *pdev)
+@@ -1850,10 +1893,18 @@ static void sdhci_tegra_remove(struct platform_device *pdev)
  	struct sdhci_host *host = platform_get_drvdata(pdev);
  	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
  	struct sdhci_tegra *tegra_host = sdhci_pltfm_priv(pltfm_host);
@@ -149,7 +164,7 @@ diff --git a/drivers/mmc/host/sdhci-tegra.c b/drivers/mmc/host/sdhci-tegra.c
  	usleep_range(2000, 4000);
  
  	pm_runtime_put_sync_suspend(&pdev->dev);
-@@ -1861,24 +1904,127 @@ static void sdhci_tegra_remove(struct platform_device *pdev)
+@@ -1861,24 +1912,127 @@ static void sdhci_tegra_remove(struct platform_device *pdev)
  
  	clk_disable_unprepare(tegra_host->tmclk);
  }
@@ -278,7 +293,7 @@ diff --git a/drivers/mmc/host/sdhci-tegra.c b/drivers/mmc/host/sdhci-tegra.c
  
  static int sdhci_tegra_suspend(struct device *dev)
  {
-@@ -1886,78 +2032,69 @@ static int sdhci_tegra_suspend(struct device *dev)
+@@ -1886,78 +2040,69 @@ static int sdhci_tegra_suspend(struct device *dev)
  	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
  	struct sdhci_tegra *tegra_host = sdhci_pltfm_priv(pltfm_host);
  	int ret;
