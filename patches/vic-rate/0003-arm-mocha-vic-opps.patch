@@ -1,0 +1,63 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] ARM: dts: tegra: use the bounded VIC03 range on Mocha
+
+Both rates fit the 850 mV performance level, subject to the shared
+board floor. Retain the nominal vote for power domain transitions.
+
+Assisted-by: LLM
+---
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index fe8f76da34f792db9fd1e2a681c18531fff99be3..cbd80a1aea8b8dff26550a0f3b09a80a4b798946 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -86,8 +86,20 @@
+ 			no-map;
+ 		};
+ 	};
+ 
++	vic_opps: opp-table-vic {
++		compatible = "operating-points-v2";
++
++		opp-150000000 {
++			opp-hz = /bits/ 64 <150000000>;
++		};
++
++		opp-300000000 {
++			opp-hz = /bits/ 64 <300000000>;
++		};
++	};
++
+ 	host_opps: opp-table-host1x {
+ 		compatible = "operating-points-v2";
+ 
+ 		opp-102000000 {
+@@ -182,10 +194,12 @@
+ 				};
+ 			};
+ 		};
+ 
+-		vic@54340000 {
+-			required-opps = <&core_nominal>;
++		mocha_vic: vic@54340000 {
++			#cooling-cells = <2>;
++			operating-points-v2 = <&vic_opps>;
++			required-opps = <&core_850>;
+ 		};
+ 
+ 		dsib: dsi@54400000 {
+ 			status = "okay";
+@@ -4234,8 +4248,13 @@
+ 				};
+ 			};
+ 
+ 			cooling-maps {
++				map-vic {
++					trip = <&skip_alert_trip>;
++					cooling-device = <&mocha_vic 1 1>;
++				};
++
+ 				map-host1x {
+ 					trip = <&skip_alert_trip>;
+ 					cooling-device = <&host 1 1>;
+ 				};

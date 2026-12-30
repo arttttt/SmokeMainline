@@ -149,6 +149,26 @@ class CompiledTree(unittest.TestCase):
         self.assertEqual(dt.cell("/mmc@700b0000", "max-frequency"), 82000000)
         self.assertNotIn("max-frequency", dt.read("-p", dt.path, "/mmc@700b0400"))
         self.assertEqual(dt.cell("/mmc@700b0600", "max-frequency"), 200000000)
+        self.assertEqual(dt.cell(emmc, "nvidia,default-trim"), 4)
+        self.assertEqual(dt.cell(emmc, "nvidia,ddr52-trim"), 0)
+
+    def test_vic_dividers_and_votes(self):
+        dt = self.tree
+        vic = "/host1x@50000000/vic@54340000"
+        table = "/opp-table-vic"
+        maps = "/thermal-zones/tmp451-skin-thermal/cooling-maps"
+        self.assertEqual(dt.cell(vic, "operating-points-v2"), dt.cell(table, "phandle"))
+        self.assertEqual(dt.cell(vic, "required-opps"),
+                         dt.cell("/opp-table-core/opp-850000", "phandle"))
+        self.assertEqual(dt.cell(vic, "power-domains"),
+                         dt.cell(PMC + "/powergates/vic", "phandle"))
+        self.assertEqual(dt.values(maps + "/map-vic", "cooling-device"),
+                         [dt.cell(vic, "phandle"), 1, 1])
+        self.assertEqual(dt.cell(maps + "/map-vic", "trip"),
+                         dt.cell(maps + "/map-host1x", "trip"))
+        # INT8 uses only whole divisors. No PLL change is needed on Mocha.
+        rates = sorted(dt.values(node, "opp-hz") for node in dt.children(table))
+        self.assertEqual(rates, [[0, 150000000], [0, 300000000]])
 
     def test_sdio_divider(self):
         # T124 CAR U7.1, rounded toward the slower clock. Stage CLK_M

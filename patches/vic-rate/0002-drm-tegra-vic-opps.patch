@@ -1,0 +1,280 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] drm/tegra: use bounded VIC operating points on Tegra124
+
+Use a local divider for passive cooling and remember the limit across
+runtime suspend. Reapply the active point before starting the firmware.
+
+Assisted-by: LLM
+---
+
+diff --git a/drivers/gpu/drm/tegra/vic.c b/drivers/gpu/drm/tegra/vic.c
+index fe097e9675516b2dfaa4ae2eca8dfcee086d4ab1..0300713a6b0cc256de2208667c4d88d81b4364e1 100644
+--- a/drivers/gpu/drm/tegra/vic.c
++++ b/drivers/gpu/drm/tegra/vic.c
+@@ -11,9 +11,11 @@
+ #include <linux/iopoll.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_opp.h>
+ #include <linux/pm_runtime.h>
++#include <linux/thermal.h>
+ #include <linux/reset.h>
+ 
+ #include <soc/tegra/pmc.h>
+ 
+@@ -44,8 +46,16 @@ struct vic {
+ 	struct reset_control *rst;
+ 
+ 	bool can_use_context;
+ 
++	struct mutex rate_lock;
++	unsigned long normal_rate;
++	unsigned long limited_rate;
++	struct delayed_work retry;
++	bool applied_limit;
++	bool limited;
++	bool online;
++
+ 	/* Platform configuration */
+ 	const struct vic_config *config;
+ };
+ 
+@@ -330,17 +340,190 @@ cleanup:
+ 	mutex_unlock(&lock);
+ 	return err;
+ }
+ 
++/*
++ * Both rates fit the same CORE vote while the client is active. Only
++ * change the VIC divider. The parent may also be driving other engines.
++ */
++static int vic_update_rate(struct vic *vic)
++{
++	unsigned long target = vic->limited ? vic->limited_rate : vic->normal_rate;
++	int err;
++
++	lockdep_assert_held(&vic->rate_lock);
++
++	if (clk_round_rate(vic->clk, target) != target)
++		return -ERANGE;
++
++	err = clk_set_rate(vic->clk, target);
++	if (err)
++		return err;
++
++	if (clk_get_rate(vic->clk) != target)
++		return -EIO;
++
++	vic->applied_limit = vic->limited;
++	return 0;
++}
++
++static int vic_apply_limit(struct vic *vic)
++{
++	int err;
++
++	if (!vic->online)
++		return 0;
++
++	err = vic_update_rate(vic);
++	if (err) {
++		dev_warn_ratelimited(vic->dev, "VIC clock update failed: %d\n", err);
++		mod_delayed_work(system_dfl_wq, &vic->retry, msecs_to_jiffies(100));
++	}
++
++	return err;
++}
++
++static void vic_retry_rate(struct work_struct *work)
++{
++	struct vic *vic = container_of(to_delayed_work(work), struct vic, retry);
++
++	guard(mutex)(&vic->rate_lock);
++	vic_apply_limit(vic);
++}
++
++static void vic_stop_rate(void *data)
++{
++	struct vic *vic = data;
++
++	scoped_guard(mutex, &vic->rate_lock)
++		vic->online = false;
++	cancel_delayed_work_sync(&vic->retry);
++}
++
++static int vic_max_state(struct thermal_cooling_device *cdev, unsigned long *state)
++{
++	*state = 1;
++	return 0;
++}
++
++static int vic_get_state(struct thermal_cooling_device *cdev, unsigned long *state)
++{
++	struct vic *vic = cdev->devdata;
++
++	guard(mutex)(&vic->rate_lock);
++	*state = vic->online ? vic->applied_limit : vic->limited;
++	return 0;
++}
++
++static int vic_set_state(struct thermal_cooling_device *cdev, unsigned long state)
++{
++	struct vic *vic = cdev->devdata;
++
++	if (state > 1)
++		return -EINVAL;
++
++	guard(mutex)(&vic->rate_lock);
++	vic->limited = state;
++
++	return vic_apply_limit(vic);
++}
++
++static const struct thermal_cooling_device_ops vic_cooling_ops = {
++	.get_max_state = vic_max_state,
++	.get_cur_state = vic_get_state,
++	.set_cur_state = vic_set_state,
++};
++
++static int vic_init_rates(struct vic *vic, struct device *dev)
++{
++	struct thermal_cooling_device *cdev;
++	struct dev_pm_opp *opp;
++	int err;
++
++	mutex_init(&vic->rate_lock);
++	if (!of_device_is_compatible(dev->of_node, "nvidia,tegra124-vic") ||
++	    !of_property_present(dev->of_node, "operating-points-v2"))
++		return clk_set_rate(vic->clk, ULONG_MAX);
++
++	err = devm_pm_opp_of_add_table(dev);
++	if (err)
++		return err;
++
++	opp = dev_pm_opp_find_freq_ceil(dev, &vic->limited_rate);
++	if (IS_ERR(opp))
++		return PTR_ERR(opp);
++	dev_pm_opp_put(opp);
++
++	vic->normal_rate = ULONG_MAX;
++	opp = dev_pm_opp_find_freq_floor(dev, &vic->normal_rate);
++	if (IS_ERR(opp))
++		return PTR_ERR(opp);
++	dev_pm_opp_put(opp);
++
++	if (dev_pm_opp_get_opp_count(dev) != 2 || vic->normal_rate > 300000000 ||
++	    clk_round_rate(vic->clk, vic->limited_rate) != vic->limited_rate)
++		return -ERANGE;
++
++	/* Keep the selected parent stable even while the engine is gated. */
++	err = devm_clk_rate_exclusive_get(dev, vic->clk);
++	if (err)
++		return err;
++
++	INIT_DELAYED_WORK(&vic->retry, vic_retry_rate);
++	err = devm_add_action_or_reset(dev, vic_stop_rate, vic);
++	if (err)
++		return err;
++
++	err = clk_set_max_rate(vic->clk, vic->normal_rate);
++	if (err)
++		return err;
++
++	if (clk_round_rate(vic->clk, vic->normal_rate) != vic->normal_rate)
++		return -ERANGE;
++
++	/* The power domain enables the clock before the resume callback. */
++	err = clk_set_rate(vic->clk, vic->limited_rate);
++	if (!err && clk_get_rate(vic->clk) != vic->limited_rate)
++		err = -EIO;
++	if (err || !IS_REACHABLE(CONFIG_THERMAL_OF) ||
++	    !of_property_present(dev->of_node, "#cooling-cells"))
++		return err;
++
++	cdev = devm_thermal_of_cooling_device_register(dev, 0, "vic", vic,
++						      &vic_cooling_ops);
++	return PTR_ERR_OR_ZERO(cdev);
++}
++
++/* Parking must never strand a live channel or leak the clock on removal. */
++static void vic_park_rate(struct vic *vic)
++{
++	int err;
++
++	if (!vic->normal_rate)
++		return;
++
++	err = clk_set_rate(vic->clk, vic->limited_rate);
++	if (err || clk_get_rate(vic->clk) != vic->limited_rate)
++		dev_warn_ratelimited(vic->dev, "failed to park VIC clock: %d\n",
++				     err ?: -EIO);
++}
++
+ static int __maybe_unused vic_runtime_resume(struct device *dev)
+ {
+ 	struct vic *vic = dev_get_drvdata(dev);
+ 	int err;
+ 
++	guard(mutex)(&vic->rate_lock);
+ 	err = clk_prepare_enable(vic->clk);
+ 	if (err < 0)
+ 		return err;
+ 
++	if (vic->normal_rate) {
++		err = vic_update_rate(vic);
++		if (err)
++			goto disable;
++	}
++
+ 	usleep_range(10, 20);
+ 
+ 	err = reset_control_deassert(vic->rst);
+ 	if (err < 0)
+@@ -355,13 +538,15 @@ static int __maybe_unused vic_runtime_resume(struct device *dev)
+ 	err = vic_boot(vic);
+ 	if (err < 0)
+ 		goto assert;
+ 
++	vic->online = true;
+ 	return 0;
+ 
+ assert:
+ 	reset_control_assert(vic->rst);
+ disable:
++	vic_park_rate(vic);
+ 	clk_disable_unprepare(vic->clk);
+ 	return err;
+ }
+ 
+@@ -369,16 +554,19 @@ static int __maybe_unused vic_runtime_suspend(struct device *dev)
+ {
+ 	struct vic *vic = dev_get_drvdata(dev);
+ 	int err;
+ 
++	guard(mutex)(&vic->rate_lock);
+ 	host1x_channel_stop(vic->channel);
+ 
+ 	err = reset_control_assert(vic->rst);
+ 	if (err < 0)
+ 		return err;
+ 
+ 	usleep_range(2000, 4000);
+ 
++	vic->online = false;
++	vic_park_rate(vic);
+ 	clk_disable_unprepare(vic->clk);
+ 
+ 	return 0;
+ }
+@@ -521,9 +709,9 @@ static int vic_probe(struct platform_device *pdev)
+ 		dev_err(&pdev->dev, "failed to get clock\n");
+ 		return PTR_ERR(vic->clk);
+ 	}
+ 
+-	err = clk_set_rate(vic->clk, ULONG_MAX);
++	err = vic_init_rates(vic, dev);
+ 	if (err < 0) {
+ 		dev_err(&pdev->dev, "failed to set clock rate\n");
+ 		return err;
+ 	}

@@ -532,3 +532,11 @@ patches/host1x-rate/0003-arm-mocha-host1x-rates.patch
 patches/sdmmc-trim/0001-dt-bindings-mmc-tegra-ddr52-trim.patch
 patches/sdmmc-trim/0002-mmc-tegra-ddr52-trim.patch
 patches/sdmmc-trim/0003-arm-mocha-emmc-trim.patch
+
+patches/pllcx-sharing/0001-clk-tegra-pllcx-guard.patch
+
+patches/vic-rate/0001-dt-bindings-vic-opps.patch
+patches/vic-rate/0002-drm-tegra-vic-opps.patch
+patches/vic-rate/0003-arm-mocha-vic-opps.patch
+
+patches/vde-formats/0001-media-tegra-vde-check-formats.patch

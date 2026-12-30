@@ -1,0 +1,135 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] clk: tegra124: protect prepared PLLC2 and PLLC3 consumers
+
+These PLLs are disabled during reprogramming. Refuse changes under
+prepared consumers and unwind a failed lock before the next enable.
+
+Assisted-by: LLM
+---
+
+diff --git a/drivers/clk/tegra/clk-pll.c b/drivers/clk/tegra/clk-pll.c
+index b9a2b26a981db7f4bd20390d85c9bd36a1555075..4f53ab87420bda9f4b3520d692d634a0deaeb94c 100644
+--- a/drivers/clk/tegra/clk-pll.c
++++ b/drivers/clk/tegra/clk-pll.c
+@@ -1500,17 +1500,33 @@ static void _pllcx_strobe(struct tegra_clk_pll *pll)
+ 	val &= ~PLLCX_MISC_STROBE;
+ 	pll_writel_misc(val, pll);
+ }
+ 
++static void _clk_pllc_disable(struct clk_hw *hw)
++{
++	struct tegra_clk_pll *pll = to_clk_pll(hw);
++	u32 val;
++
++	_clk_pll_disable(hw);
++
++	val = pll_readl_misc(pll);
++	val |= PLLCX_MISC_RESET;
++	pll_writel_misc(val, pll);
++	udelay(2);
++}
++
+ static int clk_pllc_enable(struct clk_hw *hw)
+ {
+ 	struct tegra_clk_pll *pll = to_clk_pll(hw);
+ 	u32 val;
+ 	int ret;
+ 	unsigned long flags = 0;
+ 
+-	if (clk_pll_is_enabled(hw))
++	if (clk_pll_is_enabled(hw)) {
++		if (pll->params->flags & TEGRA_PLL_REQUIRE_LOCK)
++			return clk_pll_wait_for_lock(pll);
+ 		return 0;
++	}
+ 
+ 	if (pll->lock)
+ 		spin_lock_irqsave(pll->lock, flags);
+ 
+@@ -1524,28 +1540,17 @@ static int clk_pllc_enable(struct clk_hw *hw)
+ 
+ 	_pllcx_strobe(pll);
+ 
+ 	ret = clk_pll_wait_for_lock(pll);
++	if (ret && (pll->params->flags & TEGRA_PLL_REQUIRE_LOCK))
++		_clk_pllc_disable(hw);
+ 
+ 	if (pll->lock)
+ 		spin_unlock_irqrestore(pll->lock, flags);
+ 
+ 	return ret;
+ }
+ 
+-static void _clk_pllc_disable(struct clk_hw *hw)
+-{
+-	struct tegra_clk_pll *pll = to_clk_pll(hw);
+-	u32 val;
+-
+-	_clk_pll_disable(hw);
+-
+-	val = pll_readl_misc(pll);
+-	val |= PLLCX_MISC_RESET;
+-	pll_writel_misc(val, pll);
+-	udelay(2);
+-}
+-
+ static void clk_pllc_disable(struct clk_hw *hw)
+ {
+ 	struct tegra_clk_pll *pll = to_clk_pll(hw);
+ 	unsigned long flags = 0;
+diff --git a/drivers/clk/tegra/clk-tegra124.c b/drivers/clk/tegra/clk-tegra124.c
+index 12b9b0e810c089fa94ffca75e18a09c883111aaf..4a79acf3674ba1e50c51ccc6750b31e024ff568c 100644
+--- a/drivers/clk/tegra/clk-tegra124.c
++++ b/drivers/clk/tegra/clk-tegra124.c
+@@ -1126,16 +1126,18 @@ static void __init tegra124_pll_init(void __iomem *clk_base,
+ 	clk_register_clkdev(clk, "pll_c_ud", NULL);
+ 	clks[TEGRA124_CLK_PLL_C_UD] = clk;
+ 
+ 	/* PLLC2 */
+-	clk = tegra_clk_register_pllc("pll_c2", "pll_ref", clk_base, pmc, 0,
+-			     &pll_c2_params, NULL);
++	clk = tegra_clk_register_pllc("pll_c2", "pll_ref", clk_base, pmc,
++			     (pll_c2_params.flags & TEGRA_PLL_REQUIRE_LOCK) ?
++			     CLK_SET_RATE_GATE : 0, &pll_c2_params, NULL);
+ 	clk_register_clkdev(clk, "pll_c2", NULL);
+ 	clks[TEGRA124_CLK_PLL_C2] = clk;
+ 
+ 	/* PLLC3 */
+-	clk = tegra_clk_register_pllc("pll_c3", "pll_ref", clk_base, pmc, 0,
+-			     &pll_c3_params, NULL);
++	clk = tegra_clk_register_pllc("pll_c3", "pll_ref", clk_base, pmc,
++			     (pll_c3_params.flags & TEGRA_PLL_REQUIRE_LOCK) ?
++			     CLK_SET_RATE_GATE : 0, &pll_c3_params, NULL);
+ 	clk_register_clkdev(clk, "pll_c3", NULL);
+ 	clks[TEGRA124_CLK_PLL_C3] = clk;
+ 
+ 	/* PLLM */
+@@ -1708,8 +1710,17 @@ int tegra124_car_restore_context(void)
+ 	    !tegra124_pll_rate_matches(__clk_get_hw(pllc), pll_ref_freq,
+ 				       clk_hw_get_rate(__clk_get_hw(pllc))))
+ 		return -EIO;
+ 
++	if (!IS_ERR_OR_NULL(clks[TEGRA124_CLK_PLL_C2]) &&
++	    __clk_get_enable_count(clks[TEGRA124_CLK_PLL_C2]) &&
++	    !(readl(clk_base + PLLC2_BASE) & PLL_BASE_LOCK))
++		return -EIO;
++	if (!IS_ERR_OR_NULL(clks[TEGRA124_CLK_PLL_C3]) &&
++	    __clk_get_enable_count(clks[TEGRA124_CLK_PLL_C3]) &&
++	    !(readl(clk_base + PLLC3_BASE) & PLL_BASE_LOCK))
++		return -EIO;
++
+ 	/* The framework turned off the PLLP outputs which it does not use. */
+ 	err = tegra124_restore_pllp_outputs();
+ 	if (err)
+ 		return err;
+@@ -2056,8 +2067,10 @@ static void __init tegra124_132_clock_init_post(struct device_node *np)
+ static void __init tegra124_clock_init(struct device_node *np)
+ {
+ 	/* A failed memory clock switch can retry the same PLLC rate. */
+ 	pll_c_params.flags |= TEGRA_PLL_REQUIRE_LOCK | TEGRA_PLL_VERIFY_RATE;
++	pll_c2_params.flags |= TEGRA_PLL_REQUIRE_LOCK;
++	pll_c3_params.flags |= TEGRA_PLL_REQUIRE_LOCK;
+ 	/* A failed modeset can retry PLLD without a rate change. */
+ 	pll_d_params.flags |= TEGRA_PLL_REQUIRE_LOCK;
+ 	tegra124_132_clock_init_pre(np);
+ 	tegra_clk_apply_init_table = tegra124_clock_apply_init_table;

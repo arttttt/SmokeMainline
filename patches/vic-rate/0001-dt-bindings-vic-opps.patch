@@ -1,0 +1,26 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] dt-bindings: display: tegra: describe VIC operating points and cooling
+
+Allow frequency limits and passive cooling for the compositor.
+
+Assisted-by: LLM
+---
+
+diff --git a/Documentation/devicetree/bindings/display/tegra/nvidia,tegra124-vic.yaml b/Documentation/devicetree/bindings/display/tegra/nvidia,tegra124-vic.yaml
+index e4b24fe7b1ed17f43e4455ab0a6c07b055a70029..60a2f4630d3329e9faa11049b74d1539b2cd166e 100644
+--- a/Documentation/devicetree/bindings/display/tegra/nvidia,tegra124-vic.yaml
++++ b/Documentation/devicetree/bindings/display/tegra/nvidia,tegra124-vic.yaml
+@@ -52,8 +52,13 @@ properties:
+ 
+   power-domains:
+     maxItems: 1
+ 
++  operating-points-v2: true
++
++  '#cooling-cells':
++    const: 2
++
+   required-opps:
+     maxItems: 1
+ 
+   iommus:

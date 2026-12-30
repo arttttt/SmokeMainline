@@ -1,0 +1,43 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] media: tegra-vde: reject codecs without a capture format at probe
+
+Tegra124 has no capture format yet. The initial format setup uses
+the first capture format without going through try_fmt. Reject the
+incomplete table before mapping registers or registering a node.
+
+Assisted-by: LLM
+---
+
+diff --git a/drivers/media/platform/nvidia/tegra-vde/vde.c b/drivers/media/platform/nvidia/tegra-vde/vde.c
+index c3097085ad9d19871e0e05c3fddba4b1ddd71589..9963b73071b5ef174b13c64054e287e4882c72f5 100644
+--- a/drivers/media/platform/nvidia/tegra-vde/vde.c
++++ b/drivers/media/platform/nvidia/tegra-vde/vde.c
+@@ -226,8 +226,9 @@ release_mc_reset:
+ static int tegra_vde_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+ 	struct tegra_vde *vde;
++	unsigned int i;
+ 	int irq, err;
+ 
+ 	vde = devm_kzalloc(dev, sizeof(*vde), GFP_KERNEL);
+ 	if (!vde)
+@@ -235,9 +236,18 @@ static int tegra_vde_probe(struct platform_device *pdev)
+ 
+ 	platform_set_drvdata(pdev, vde);
+ 
+ 	vde->soc = of_device_get_match_data(&pdev->dev);
++	if (!vde->soc || !vde->soc->num_coded_fmts)
++		return -ENODEV;
++
+ 	vde->dev = dev;
+ 
++	/* Both open and a coded format change select decoded_fmts[0]. */
++	for (i = 0; i < vde->soc->num_coded_fmts; i++)
++		if (!vde->soc->coded_fmts[i].num_decoded_fmts)
++			return dev_err_probe(dev, -ENODEV,
++					     "no decoded format for codec %u\n", i);
++
+ 	vde->sxe = devm_platform_ioremap_resource_byname(pdev, "sxe");
+ 	if (IS_ERR(vde->sxe))
+ 		return PTR_ERR(vde->sxe);
