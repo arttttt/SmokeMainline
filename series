@@ -506,3 +506,10 @@ patches/core-start/0003-arm-tegra-mocha-sdmmc-clocks.patch
 patches/core-recovery/0001-soc-tegra-core-disconnect.patch
 patches/core-recovery/0002-i2c-tegra-retry-resume.patch
 patches/core-recovery/0003-soc-tegra-core-recovery-test.patch
+
+patches/core-sdio/0001-mmc-tegra124-module-limit.patch
+patches/core-sdio/0002-arm-mocha-sdio-vote.patch
+
+patches/sdio-tuning/0001-mmc-tegra-keep-sdr104-tap.patch
+
+patches/core-vote/0001-soc-tegra-share-settled-requests.patch

@@ -1,0 +1,50 @@
+From 635db9aa66ac4a03d02c3db7d96e62ed452ce982 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Wed, 30 Dec 2026 02:36:10 +0200
+Subject: [PATCH] mmc: sdhci-tegra: Keep the software-selected SDR104 tap on
+ soft resume
+
+Replaying set_ios during soft resume overwrites a retained SDR104 tap with the default because only hardware tuning fills tuned_tap_delay. Keep the existing sampling point when the powered controller resumes without a reset. After context loss retain the full initialization and retuning path. Avoid caching a tap across power or timing changes.
+
+Assisted-by: LLM
+---
+ drivers/mmc/host/sdhci-tegra.c | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/mmc/host/sdhci-tegra.c b/drivers/mmc/host/sdhci-tegra.c
+index 26a34b2d9d83c5273bf76055ddeebdbda9777f23..a2e76d2f8c1457cc81ceb8a133d882e815fe54b6 100644
+--- a/drivers/mmc/host/sdhci-tegra.c
++++ b/drivers/mmc/host/sdhci-tegra.c
+@@ -1025,6 +1025,7 @@ static void tegra_sdhci_set_uhs_signaling(struct sdhci_host *host,
+ 	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
+ 	struct sdhci_tegra *tegra_host = sdhci_pltfm_priv(pltfm_host);
+ 	bool set_default_tap = false;
++	bool keep_tap = false;
+ 	bool set_dqs_trim = false;
+ 	bool do_hs400_dll_cal = false;
+ 	u8 iter = TRIES_256;
+@@ -1035,6 +1036,15 @@ static void tegra_sdhci_set_uhs_signaling(struct sdhci_host *host,
+ 	case MMC_TIMING_UHS_SDR50:
+ 		break;
+ 	case MMC_TIMING_UHS_SDR104:
++		/*
++		 * Soft resume replays the bus mode without retuning. The
++		 * software sweep leaves the selected tap in the controller,
++		 * while tuned_tap_delay only records hardware tuning.
++		 */
++		keep_tap = host->ops->platform_execute_tuning &&
++			   tegra_host->restore_host && tegra_host->bus_powered &&
++			   !(host->quirks2 & SDHCI_QUIRK2_HOST_OFF_CARD_ON);
++		fallthrough;
+ 	case MMC_TIMING_MMC_HS200:
+ 		/* Don't set default tap on tunable modes. */
+ 		iter = TRIES_128;
+@@ -1074,7 +1084,7 @@ static void tegra_sdhci_set_uhs_signaling(struct sdhci_host *host,
+ 
+ 	if (tegra_host->tuned_tap_delay && !set_default_tap)
+ 		tegra_sdhci_set_tap(host, tegra_host->tuned_tap_delay);
+-	else
++	else if (!keep_tap)
+ 		tegra_sdhci_set_tap(host, tegra_host->default_tap);
+ 
+ 	if (set_dqs_trim)

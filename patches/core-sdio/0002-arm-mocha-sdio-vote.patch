@@ -1,0 +1,38 @@
+From e2fc7f0099e03f0ca93811fb3cb9738d2e727993 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Wed, 30 Dec 2026 02:30:48 +0200
+Subject: [PATCH] ARM: dts: tegra: Use the bounded SDIO clock vote on Mocha
+
+Request the upper intermediate CORE level during SDMMC1 runtime activity. The 82 MHz card limit and the DDR input fit below the 136 MHz module limit. Keep the uncharacterized removable slot and fast eMMC at nominal. The standard CORE table still programs the boot voltage for all levels.
+
+Assisted-by: LLM
+---
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index d24692acc93b144ebdc83e53122747e820c0f880..3754e8befb42b958dcd232f7992692c818b19bec 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -31,6 +31,11 @@
+ 			opp-microvolt = <1150000>;
+ 		};
+ 
++		core_1100: opp-1100000 {
++			opp-level = <1100000>;
++			opp-microvolt = <1150000>;
++		};
++
+ 		core_nominal: opp-1150000 {
+ 			opp-level = <1150000>;
+ 			opp-microvolt = <1150000>;
+@@ -3654,7 +3659,8 @@
+ 	sdmmc1: mmc@700b0000 {
+ 		status = "okay";
+ 		power-domains = <&pd_core>;
+-		required-opps = <&core_nominal>;
++		/* Cover the module clock through 136 MHz, including DDR. */
++		required-opps = <&core_1100>;
+ 
+ 		#address-cells = <1>;
+ 		#size-cells = <0>;

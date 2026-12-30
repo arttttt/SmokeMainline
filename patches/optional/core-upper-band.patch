@@ -1,21 +1,21 @@
-From 40117e70d57e38f9a8e8396474cd4a61fbc7f1a1 Mon Sep 17 00:00:00 2001
+From 31912880edae81d2f0641798e962c5825a3a55f8 Mon Sep 17 00:00:00 2001
 From: arttttt <artem-bambalov@yandex.ru>
-Date: Wed, 30 Dec 2026 01:21:44 +0200
+Date: Wed, 30 Dec 2026 02:31:03 +0200
 Subject: [PATCH] ARM: dts: tegra: Enable two CORE settings for Mocha
  development
 
-Use the common domain for continuous voting between 1140 and 1150 mV. Keep upper votes, suspend and handoff at nominal. The one millisecond software delay is an engineering setting, not a measured electrical limit. Keep this DT out of distribution builds.
+Use the common domain for continuous voting between 1140 and 1150 mV. Keep upper votes, suspend and handoff at nominal. The one millisecond software delay is an engineering setting. Keep this DT out of distribution builds.
 
 Assisted-by: LLM
 ---
- .../boot/dts/nvidia/tegra124-xiaomi-mocha.dts    | 16 +++++++++++-----
- 1 file changed, 11 insertions(+), 5 deletions(-)
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 13 +++++++------
+ 1 file changed, 7 insertions(+), 6 deletions(-)
 
 diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
-index f9c94675fc0d2ba8b97e4d84370e7d7f6aa867de..7313eb4d09ea9a543d4c80bb88c555d2b107df3f 100644
+index 3754e8befb42b958dcd232f7992692c818b19bec..27fa7005926bd6689060cdf56f2409037eba369c 100644
 --- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
 +++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
-@@ -17,19 +17,24 @@
+@@ -17,24 +17,24 @@
  	core_opp_table: opp-table-core {
  		compatible = "operating-points-v2";
  
@@ -35,16 +35,17 @@ index f9c94675fc0d2ba8b97e4d84370e7d7f6aa867de..7313eb4d09ea9a543d4c80bb88c555d2
  			opp-level = <850000>;
 -			opp-microvolt = <1150000>;
 +			opp-microvolt = <1140000>;
-+		};
-+
-+		opp-1100000 {
-+			opp-level = <1100000>;
+ 		};
+ 
+ 		core_1100: opp-1100000 {
+ 			opp-level = <1100000>;
+-			opp-microvolt = <1150000>;
 +			opp-microvolt = <1140000>;
  		};
  
  		core_nominal: opp-1150000 {
  			opp-level = <1150000>;
-@@ -1577,10 +1582,11 @@
+@@ -1583,10 +1583,11 @@
  					vdd_core: smps7 {
  						regulator-name = "vdd_core";
  						regulator-min-microvolt = <700000>;

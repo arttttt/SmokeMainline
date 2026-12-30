@@ -1,0 +1,142 @@
+From b1c616a247fc6b8a74d82994a52988a8e96c1566 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Wed, 30 Dec 2026 02:46:10 +0200
+Subject: [PATCH] soc: tegra: Reuse settled CORE requests across performance
+ levels
+
+Several logical levels map to the same floor. Keep the existing
+regulator request when a fresh selector read matches that floor.
+Reconcile higher in-range readings through the normal regulator path
+and restore nominal on a failed or out-of-range read. Invalidate the
+record before any restoration, including PM and provider handoff.
+
+Exercise shared votes, selector drift, read failure and suspend in
+the regulator-backed test.
+
+Assisted-by: LLM
+---
+ drivers/soc/tegra/core-supply-test.c | 35 ++++++++++++++++++++++++++++
+ drivers/soc/tegra/core-supply.h      | 26 ++++++++++++++++++++-
+ 2 files changed, 60 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/soc/tegra/core-supply-test.c b/drivers/soc/tegra/core-supply-test.c
+index 2820c77fd6218f32f59617fe7e6bfd6a04c5b3e4..72acb97fddc77f1a5e7d5fe4a0e63367c170e203 100644
+--- a/drivers/soc/tegra/core-supply-test.c
++++ b/drivers/soc/tegra/core-supply-test.c
+@@ -1603,8 +1603,42 @@ static void core_disconnect_at_floor(struct kunit *test)
+ 	KUNIT_ASSERT_EQ(test, core_set_level(&ctx->pd, 900000), 0);
+ 	KUNIT_EXPECT_EQ(test, ctx->sel, 35);
+ }
+ 
++static void core_shared_floor(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++	struct tegra_core_supply *s = &ctx->supply;
++	struct regulator *reg = s->reg;
++	unsigned int reads;
++
++	ctx->rdev->constraints->max_uV_step = 10000;
++	s->reg = NULL;
++	s->settle_us = 0;
++	KUNIT_ASSERT_EQ(test, tegra_core_claim(s, reg, 1150000), 0);
++	KUNIT_ASSERT_EQ(test, tegra124_core_range(s, 1140000, 10000, 1), 0);
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 900000), 0);
++	KUNIT_ASSERT_EQ(test, ctx->sel, 34);
++	reads = ctx->reads;
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 1100000), 0);
++	KUNIT_EXPECT_EQ(test, ctx->reads, reads + 1);
++	KUNIT_EXPECT_EQ(test, ctx->writes, 1);
++
++	ctx->sel = 35;
++	KUNIT_ASSERT_EQ(test, tegra_core_apply(s, 1140000), 0);
++	KUNIT_ASSERT_EQ(test, ctx->sel, 34);
++	ctx->fail_readback = true;
++	KUNIT_EXPECT_EQ(test, tegra_core_apply(s, 1140000), -ETIMEDOUT);
++	KUNIT_ASSERT_EQ(test, ctx->sel, 35);
++	KUNIT_EXPECT_EQ(test, s->confirmed_min_uv, 0);
++	KUNIT_ASSERT_EQ(test, tegra_core_apply(s, 1140000), 0);
++	KUNIT_ASSERT_EQ(test, ctx->sel, 34);
++	KUNIT_ASSERT_EQ(test, core_sleep_event(ctx, PM_SUSPEND_PREPARE), 0);
++	KUNIT_ASSERT_EQ(test, core_sleep_event(ctx, PM_POST_SUSPEND), 0);
++	KUNIT_EXPECT_EQ(test, s->confirmed_min_uv, 0);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 35);
++}
++
+ static void core_automatic_cycles(struct kunit *test)
+ {
+ 	struct core_test *ctx = test->priv;
+ 	struct tegra_core_supply *s = &ctx->supply;
+@@ -1647,8 +1681,9 @@ static struct kunit_case core_cases[] = {
+ 	KUNIT_CASE(core_disconnect_fault),
+ 	KUNIT_CASE(core_disconnect_before_sync),
+ 	KUNIT_CASE(core_disconnect_at_floor),
+ 	KUNIT_CASE(core_automatic_cycles),
++	KUNIT_CASE(core_shared_floor),
+ 	KUNIT_CASE(core_range_bin),
+ 	KUNIT_CASE(core_range_reject),
+ 	KUNIT_CASE(core_range_votes),
+ 	KUNIT_CASE(core_range_lost_ack),
+diff --git a/drivers/soc/tegra/core-supply.h b/drivers/soc/tegra/core-supply.h
+index de477436585905c90886d5fc9f2d134cd205d71b..edf49990f900f000e062ea1f23f4ed38122fdc62 100644
+--- a/drivers/soc/tegra/core-supply.h
++++ b/drivers/soc/tegra/core-supply.h
+@@ -24,8 +24,9 @@ struct tegra_core_supply {
+ 	struct device *dev;
+ 	struct regulator *reg;
+ 	unsigned int nominal_uv;
+ 	unsigned int minimum_uv;
++	unsigned int confirmed_min_uv;
+ 	unsigned int step_uv;
+ 	unsigned int settle_us;
+ 	struct mutex lock; /* Serialize the provider with autonomous recovery. */
+ 	struct delayed_work recovery;
+@@ -91,8 +92,9 @@ static inline int tegra_core_restore(struct tegra_core_supply *supply)
+ {
+ 	unsigned int nominal = supply->nominal_uv;
+ 	int err;
+ 
++	supply->confirmed_min_uv = 0;
+ 	if (supply->minimum_uv == nominal) {
+ 		err = tegra_core_pin(supply);
+ 		supply->faulted = !!err;
+ 		return err;
+@@ -411,16 +413,38 @@ static inline int tegra_core_apply(struct tegra_core_supply *supply,
+ 	min_uv = max(min_uv, supply->minimum_uv);
+ 	if (supply->boot_pending)
+ 		min_uv = nominal;
+ 
++	/*
++	 * Different performance states can share a regulator request.
++	 * Reuse the settled reservation only on an exact selector match.
++	 * A higher setting may have been held by another consumer.
++	 */
++	if (min_uv == supply->confirmed_min_uv) {
++		int uv = regulator_get_voltage(supply->reg);
++
++		if (uv == min_uv)
++			return 0;
++		if (uv < 0 || uv < min_uv || uv > nominal) {
++			err = uv < 0 ? uv : -ERANGE;
++			goto recover;
++		}
++	}
++
+ 	err = regulator_set_voltage(supply->reg, min_uv, nominal);
+ 	if (!err)
+ 		err = tegra_core_confirm(supply, min_uv);
+ 	else
+ 		/* Even a failed transfer may have selected a new voltage. */
+ 		fsleep(supply->settle_us);
+ 
+-	if (err && tegra_core_restore(supply)) {
++	if (!err) {
++		supply->confirmed_min_uv = min_uv;
++		return 0;
++	}
++
++recover:
++	if (tegra_core_restore(supply)) {
+ 		dev_err(supply->dev, "CORE voltage unknown, retrying nominal request\n");
+ 		supply->retry_ms = 20;
+ 		tegra_core_queue_recovery(supply);
+ 	}

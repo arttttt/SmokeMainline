@@ -1,47 +1,49 @@
-From 0b177b3c6c382c15e89ebfde2da3ff06e8ee7a7f Mon Sep 17 00:00:00 2001
+From 137422ed4308fa027476a2c16498210ee7d2f27a Mon Sep 17 00:00:00 2001
 From: arttttt <artem-bambalov@yandex.ru>
-Date: Wed, 30 Dec 2026 00:48:44 +0200
+Date: Wed, 30 Dec 2026 02:30:31 +0200
 Subject: [PATCH] ARM: dts: tegra: Set Mocha SDMMC dividers before fast clocks
 
-Program the WLAN divider at CAR registration before selecting PLL_P at host probe. A 2.4 MHz request with the slowest boot parent (12 MHz) gives a divisor of five, which also bounds the subsequent PLL_P rate to 81.6 MHz. Preserve the boot parent on eMMC and request 51 MHz. Leave high speed negotiation to the host driver after its nominal vote.
+Stage SDMMC1 on CLK_M at CAR registration so an inherited inactive PLL cannot distort the divider calculation. A 2.4 MHz request from 12 MHz selects divide by five. At host probe select PLL_P and request 81.6 MHz explicitly before enabling the clock. Preserve the boot parent on eMMC and request 51 MHz before high speed negotiation.
 
 Assisted-by: LLM
 ---
- arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 12 +++++++++++-
- 1 file changed, 11 insertions(+), 1 deletion(-)
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 14 +++++++++++++-
+ 1 file changed, 13 insertions(+), 1 deletion(-)
 
 diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
-index 3baad4d4416b2f6a54ce81073f380e7bf20f4b55..f9c94675fc0d2ba8b97e4d84370e7d7f6aa867de 100644
+index 3baad4d4416b2f6a54ce81073f380e7bf20f4b55..d24692acc93b144ebdc83e53122747e820c0f880 100644
 --- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
 +++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
-@@ -193,8 +193,16 @@
+@@ -193,8 +193,17 @@
  		status = "okay";
  	};
  
  	clock@60006000 {
 +		/*
-+		 * Set the SDMMC1 divider before the host selects PLL_P.
-+		 * Even with the 12 MHz oscillator as the initial source,
-+		 * divide by at least five (408 MHz / 5 = 81.6 MHz).
++		 * Select the 12 MHz oscillator before setting the divider.
++		 * A stopped boot PLL can otherwise leave a divide-by-one
++		 * setting when the host switches to the 408 MHz PLL_P.
 +		 */
 +		assigned-clocks = <&tegra_car TEGRA124_CLK_SDMMC1>;
++		assigned-clock-parents = <&tegra_car TEGRA124_CLK_CLK_M>;
 +		assigned-clock-rates = <2400000>;
 +
  		emc-timings-0 {
  			nvidia,ram-code = <0>;
  
  			timing-12750000 {
-@@ -3651,9 +3659,8 @@
+@@ -3651,9 +3660,9 @@
  		#size-cells = <0>;
  
  		assigned-clocks = <&tegra_car TEGRA124_CLK_SDMMC1>;
  		assigned-clock-parents = <&tegra_car TEGRA124_CLK_PLL_P>;
 -		assigned-clock-rates = <204000000>;
++		assigned-clock-rates = <81600000>;
  
  		max-frequency = <82000000>;
  		keep-power-in-suspend;
  		bus-width = <4>;
-@@ -3697,8 +3704,11 @@
+@@ -3697,8 +3706,11 @@
  	sdmmc4: mmc@700b0600 {
  		status = "okay";
  		power-domains = <&pd_core>;

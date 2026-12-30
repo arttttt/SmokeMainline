@@ -116,7 +116,8 @@ class CompiledTree(unittest.TestCase):
                         "regulator-ramp-delay"):
                 self.assertNotIn(key, dt.read("-p", dt.path, SMPS7))
         else:
-            self.assertEqual(levels, {800000: NOMINAL, 850000: NOMINAL, NOMINAL: NOMINAL})
+            self.assertEqual(levels, {800000: NOMINAL, 850000: NOMINAL,
+                                      1100000: NOMINAL, NOMINAL: NOMINAL})
             self.assertNotIn("regulator-settling-time-us", dt.read("-p", dt.path, SMPS7))
         self.assertLessEqual(dt.cell(SMPS7, "regulator-min-microvolt"), min(levels.values()))
         self.assertGreaterEqual(dt.cell(SMPS7, "regulator-max-microvolt"), NOMINAL)
@@ -132,13 +133,14 @@ class CompiledTree(unittest.TestCase):
             self.assertEqual(dt.cell(gates + gate, "required-opps"), nominal)
             parent = sor if gate in ("dis", "disb") else root
             self.assertEqual(dt.cell(gates + gate, "power-domains"), parent)
-        for host in ("/mmc@700b0000", "/mmc@700b0400", "/mmc@700b0600"):
+        wlan, emmc = "/mmc@700b0000", "/mmc@700b0600"
+        mid = dt.cell("/opp-table-core/opp-1100000", "phandle")
+        for host in (wlan, "/mmc@700b0400", emmc):
             self.assertEqual(dt.cell(host, "power-domains"), root)
-            self.assertEqual(dt.cell(host, "required-opps"), nominal)
+            self.assertEqual(dt.cell(host, "required-opps"), mid if host == wlan else nominal)
         # Platform clock defaults precede the required performance state.
         car = "/clock@60006000"
         provider = dt.cell(car, "phandle")
-        wlan, emmc = "/mmc@700b0000", "/mmc@700b0600"
         # clk-conf prefers the 64-bit property over assigned-clock-rates.
         for node in (car, wlan, emmc):
             self.assertNotIn("assigned-clock-rates-u64", dt.read("-p", dt.path, node))
@@ -146,14 +148,38 @@ class CompiledTree(unittest.TestCase):
         for node in (car, wlan):
             self.assertEqual(dt.values(node, "assigned-clocks"), [provider, 14])
         self.assertEqual(dt.cell(car, "assigned-clock-rates"), 2400000)
-        self.assertNotIn("assigned-clock-parents", dt.read("-p", dt.path, car))
+        self.assertEqual(dt.values(car, "assigned-clock-parents"), [provider, 201])
         self.assertEqual(dt.values(wlan, "assigned-clock-parents"), [provider, 211])
-        self.assertNotIn("assigned-clock-rates", dt.read("-p", dt.path, wlan))
+        self.assertEqual(dt.cell(wlan, "assigned-clock-rates"), 81600000)
         self.assertEqual(dt.values(emmc, "assigned-clocks"), [provider, 15])
         self.assertEqual(dt.cell(emmc, "assigned-clock-rates"), 51000000)
         self.assertNotIn("assigned-clock-parents", dt.read("-p", dt.path, emmc))
         self.assertEqual(dt.cell("/mmc@700b0000", "max-frequency"), 82000000)
+        self.assertNotIn("max-frequency", dt.read("-p", dt.path, "/mmc@700b0400"))
         self.assertEqual(dt.cell("/mmc@700b0600", "max-frequency"), 200000000)
+
+    def test_sdio_divider(self):
+        # T124 CAR U7.1, rounded toward the slower clock. Stage CLK_M
+        # first, independent of the rate reported by the boot PLL.
+        def divider(rate, target):
+            return min(255, max(0, (2 * rate + target - 1) // target - 2))
+
+        def output(rate, div):
+            return (2 * rate + div + 1) // (div + 2)
+
+        dt = self.tree
+        target = dt.cell("/clock@60006000", "assigned-clock-rates")
+        pll = 408000000
+        div = divider(12000000, target)
+        self.assertEqual(div, 8)
+        self.assertEqual(output(pll, div), 81600000)
+        self.assertEqual(output(pll, divider(1000000, target)), pll)
+        # Include the 136 MHz CCF limit, DDR50 and DDR52 host clocks.
+        for request in (400000, 82000000, 100000000, 104000000,
+                        136000000, 204000000, 408000000):
+            rounded = output(pll, divider(pll, min(request, 136000000)))
+            self.assertLessEqual(rounded, 136000000)
+            self.assertEqual(output(pll, divider(pll, rounded)), rounded)
 
     def test_emc(self):
         dt = self.tree
