@@ -1,0 +1,389 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] gpu: host1x: scale the Tegra124 command clock around queued work
+
+An active display can hold a runtime reference between submissions.
+Use the lower operating point during those gaps, retaining the
+existing power domain vote. Pair each boost with queue retirement
+or failed submission. Update the delay timebase with the divider
+and apply a cooling limit without waking a suspended host.
+
+Assisted-by: LLM
+---
+
+diff --git a/drivers/gpu/host1x/Makefile b/drivers/gpu/host1x/Makefile
+index b684fbf73841b51a9f97caf2afae13aa52e324ae..facfe6a87ca265f2dcf2ca63b1b41619ca85ced4 100644
+--- a/drivers/gpu/host1x/Makefile
++++ b/drivers/gpu/host1x/Makefile
+@@ -3,6 +3,7 @@ host1x-y = \
+ 	bus.o \
+ 	syncpt.o \
+ 	dev.o \
++	rate.o \
+ 	intr.o \
+ 	cdma.o \
+ 	channel.o \
+diff --git a/drivers/gpu/host1x/cdma.c b/drivers/gpu/host1x/cdma.c
+index 3d4fd9f0ea18828060f2364bedbbc04c358cf770..5e1acf68cd71251720e88409923a80c332d81cd4 100644
+--- a/drivers/gpu/host1x/cdma.c
++++ b/drivers/gpu/host1x/cdma.c
+@@ -349,6 +349,7 @@ static void update_cdma_locked(struct host1x_cdma *cdma)
+ 
+ 		list_del(&job->list);
+ 		host1x_job_put(job);
++		host1x_rate_put(host1x);
+ 		pm_runtime_put_autosuspend(host1x->dev);
+ 	}
+ 
+diff --git a/drivers/gpu/host1x/channel.c b/drivers/gpu/host1x/channel.c
+index b9b6525756824ed34b9bf4777c0fc68ea80de16b..067e23097cb18f2106603fdc0e2971f7c6e3821b 100644
+--- a/drivers/gpu/host1x/channel.c
++++ b/drivers/gpu/host1x/channel.c
+@@ -51,7 +51,13 @@ int host1x_job_submit(struct host1x_job *job)
+ 	if (err < 0)
+ 		return err;
+ 
+-	err = host1x_hw_channel_submit(host, job);
++	err = host1x_rate_get(host);
++	if (!err) {
++		err = host1x_hw_channel_submit(host, job);
++		if (err)
++			host1x_rate_put(host);
++	}
++
+ 	if (err)
+ 		pm_runtime_put_autosuspend(host->dev);
+ 
+diff --git a/drivers/gpu/host1x/dev.c b/drivers/gpu/host1x/dev.c
+index a58a482576623fbfa834dbdb92245c2911dac57c..6abb3bb53f2d07777b8629641f1bb31030abbb64 100644
+--- a/drivers/gpu/host1x/dev.c
++++ b/drivers/gpu/host1x/dev.c
+@@ -677,6 +677,12 @@ static int host1x_probe(struct platform_device *pdev)
+ 	if (err)
+ 		goto pm_disable;
+ 
++	err = host1x_rate_init(host);
++	if (err) {
++		dev_err_probe(host->dev, err, "failed to initialize clock rates\n");
++		goto pm_disable;
++	}
++
+ 	pm_runtime_set_autosuspend_delay(&pdev->dev, 100);
+ 	pm_runtime_use_autosuspend(&pdev->dev);
+ 
+@@ -751,6 +757,7 @@ static int __maybe_unused host1x_runtime_suspend(struct device *dev)
+ 	struct host1x *host = dev_get_drvdata(dev);
+ 	int err;
+ 
++	host1x_rate_suspend(host);
+ 	host1x_channel_stop_all(host);
+ 	host1x_intr_stop(host);
+ 	host1x_syncpt_save(host);
+@@ -775,6 +782,8 @@ resume_host1x:
+ 	host1x_setup_virtualization_tables(host);
+ 	host1x_syncpt_restore(host);
+ 	host1x_intr_start(host);
++	if (host1x_rate_resume(host))
++		dev_err(dev, "failed to restore clock rate\n");
+ 
+ 	return err;
+ }
+@@ -802,6 +811,12 @@ static int __maybe_unused host1x_runtime_resume(struct device *dev)
+ 		goto disable_clk;
+ 	}
+ 
++	err = host1x_rate_resume(host);
++	if (err) {
++		reset_control_bulk_assert(host->nresets, host->resets);
++		goto disable_clk;
++	}
++
+ 	host1x_setup_virtualization_tables(host);
+ 	host1x_syncpt_restore(host);
+ 	host1x_intr_start(host);
+diff --git a/drivers/gpu/host1x/dev.h b/drivers/gpu/host1x/dev.h
+index 0167fa7b3c6986de83fcb24760b3ee582a69a4e6..3be29b24913a1e2107f5f972f955599911b68712 100644
+--- a/drivers/gpu/host1x/dev.h
++++ b/drivers/gpu/host1x/dev.h
+@@ -126,7 +126,14 @@ struct host1x_info {
+ 	bool skip_reset_assert;
+ };
+ 
++int host1x_rate_init(struct host1x *host);
++int host1x_rate_get(struct host1x *host);
++void host1x_rate_put(struct host1x *host);
++void host1x_rate_suspend(struct host1x *host);
++int host1x_rate_resume(struct host1x *host);
++
+ struct host1x {
++	struct host1x_rate *rate;
+ 	const struct host1x_info *info;
+ 
+ 	void __iomem *regs;
+diff --git a/drivers/gpu/host1x/intr.c b/drivers/gpu/host1x/intr.c
+index 6b3e595a4d4bcfa6030616586bcbd9a1bbc2b61d..be1d20c80d07b7d61e1fecb47f7686afa1a9fcbd 100644
+--- a/drivers/gpu/host1x/intr.c
++++ b/drivers/gpu/host1x/intr.c
+@@ -144,11 +144,12 @@ void host1x_intr_deinit(struct host1x *host)
+ 
+ void host1x_intr_start(struct host1x *host)
+ {
+-	u32 hz = clk_get_rate(host->clk);
++	u32 hz;
+ 	unsigned int id;
+ 	int err;
+ 
+ 	mutex_lock(&host->intr_mutex);
++	hz = clk_get_rate(host->clk);
+ 	err = host1x_hw_intr_init_host_sync(host, DIV_ROUND_UP(hz, 1000000));
+ 	if (err) {
+ 		mutex_unlock(&host->intr_mutex);
+diff --git a/drivers/gpu/host1x/rate.c b/drivers/gpu/host1x/rate.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..e1f4c24786497716e8031b9976b983335eac233a
+--- /dev/null
++++ b/drivers/gpu/host1x/rate.c
+@@ -0,0 +1,244 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Tegra124 host1x command clock */
++#include <linux/clk.h>
++#include <linux/of.h>
++#include <linux/pm_opp.h>
++#include <linux/thermal.h>
++#include <linux/workqueue.h>
++
++#include "dev.h"
++#include "hw/hw_host1x04_sync.h"
++
++/*
++ * The display can keep the host powered without submitting commands.
++ * Both OPPs fit the domain vote held throughout runtime PM. Only change
++ * the local divider, never the shared parent or an EMC bandwidth vote.
++ */
++struct host1x_rate {
++	struct host1x *host;
++	struct delayed_work work;
++	struct mutex lock;
++	unsigned long low, high;
++	unsigned int jobs;
++	bool capped;
++	bool online;
++};
++
++static void set_usec(struct host1x *host, unsigned long hz)
++{
++	host1x_sync_writel(host, DIV_ROUND_UP(hz, 1000000), HOST1X_SYNC_USEC_CLK);
++}
++
++static int update_rate(struct host1x_rate *rate)
++{
++	struct host1x *host = rate->host;
++	unsigned long target, old, actual;
++	int err;
++
++	lockdep_assert_held(&rate->lock);
++
++	target = rate->jobs && !rate->capped ? rate->high : rate->low;
++	guard(mutex)(&host->intr_mutex);
++	old = clk_get_rate(host->clk);
++	if (old == target)
++		return 0;
++
++	if (clk_round_rate(host->clk, target) != target)
++		return -ERANGE;
++
++	/* Never shorten a DELAY_USEC command during a divider change. */
++	if (target > old) {
++		set_usec(host, target);
++		host1x_sync_readl(host, HOST1X_SYNC_USEC_CLK);
++	}
++
++	err = clk_set_rate(host->clk, target);
++	actual = clk_get_rate(host->clk);
++	set_usec(host, actual);
++
++	return err ?: (actual == target ? 0 : -EIO);
++}
++
++static int apply_or_retry(struct host1x_rate *rate)
++{
++	int err;
++
++	if (!rate->online)
++		return 0;
++
++	err = update_rate(rate);
++	if (err) {
++		dev_warn_ratelimited(rate->host->dev, "host clock error: %d\n", err);
++		mod_delayed_work(system_dfl_wq, &rate->work, msecs_to_jiffies(100));
++	}
++
++	return err;
++}
++
++static void host1x_reconcile(struct work_struct *work)
++{
++	struct host1x_rate *rate = container_of(to_delayed_work(work),
++						struct host1x_rate, work);
++
++	guard(mutex)(&rate->lock);
++	apply_or_retry(rate);
++}
++
++int host1x_rate_get(struct host1x *host)
++{
++	struct host1x_rate *rate = host->rate;
++	int err;
++
++	if (!rate)
++		return 0;
++
++	guard(mutex)(&rate->lock);
++	if (!rate->online)
++		return -EBUSY;
++
++	cancel_delayed_work(&rate->work);
++	rate->jobs++;
++	err = apply_or_retry(rate);
++	if (err)
++		rate->jobs--;
++
++	return err;
++}
++
++void host1x_rate_put(struct host1x *host)
++{
++	struct host1x_rate *rate = host->rate;
++
++	if (!rate)
++		return;
++
++	guard(mutex)(&rate->lock);
++	if (WARN_ON(!rate->jobs))
++		return;
++
++	/* Coalesce short gaps within a frame without extending a PM vote. */
++	if (!--rate->jobs && rate->online)
++		mod_delayed_work(system_dfl_wq, &rate->work, msecs_to_jiffies(20));
++}
++
++void host1x_rate_suspend(struct host1x *host)
++{
++	struct host1x_rate *rate = host->rate;
++
++	if (!rate)
++		return;
++
++	scoped_guard(mutex, &rate->lock)
++		rate->online = false;
++
++	cancel_delayed_work_sync(&rate->work);
++}
++
++int host1x_rate_resume(struct host1x *host)
++{
++	struct host1x_rate *rate = host->rate;
++	int err;
++
++	if (!rate)
++		return 0;
++
++	guard(mutex)(&rate->lock);
++	err = update_rate(rate);
++	rate->online = !err;
++	return err;
++}
++
++static int host1x_max_state(struct thermal_cooling_device *cdev, unsigned long *state)
++{
++	*state = 1;
++	return 0;
++}
++
++static int host1x_get_state(struct thermal_cooling_device *cdev, unsigned long *state)
++{
++	struct host1x_rate *rate = cdev->devdata;
++
++	guard(mutex)(&rate->lock);
++	*state = rate->capped;
++	return 0;
++}
++
++static int host1x_set_state(struct thermal_cooling_device *cdev, unsigned long state)
++{
++	struct host1x_rate *rate = cdev->devdata;
++
++	if (state > 1)
++		return -EINVAL;
++
++	guard(mutex)(&rate->lock);
++	/* Keep the requested limit even if the first write fails. */
++	rate->capped = state;
++	return apply_or_retry(rate);
++}
++
++static const struct thermal_cooling_device_ops host1x_cooling_ops = {
++	.get_max_state = host1x_max_state,
++	.get_cur_state = host1x_get_state,
++	.set_cur_state = host1x_set_state,
++};
++
++static void host1x_rate_stop(void *data)
++{
++	host1x_rate_suspend(data);
++}
++
++int host1x_rate_init(struct host1x *host)
++{
++	struct thermal_cooling_device *cdev;
++	struct device *dev = host->dev;
++	struct host1x_rate *rate;
++	struct dev_pm_opp *opp;
++	int err;
++
++	if (!of_device_is_compatible(dev->of_node, "nvidia,tegra124-host1x") ||
++	    !of_property_present(dev->of_node, "operating-points-v2"))
++		return 0;
++
++	err = devm_pm_opp_of_add_table(dev);
++	if (err)
++		return err;
++
++	rate = devm_kzalloc(dev, sizeof(*rate), GFP_KERNEL);
++	if (!rate)
++		return -ENOMEM;
++
++	rate->host = host;
++	mutex_init(&rate->lock);
++	INIT_DELAYED_WORK(&rate->work, host1x_reconcile);
++
++	opp = dev_pm_opp_find_freq_ceil(dev, &rate->low);
++	if (IS_ERR(opp))
++		return PTR_ERR(opp);
++	dev_pm_opp_put(opp);
++
++	rate->high = ULONG_MAX;
++	opp = dev_pm_opp_find_freq_floor(dev, &rate->high);
++	if (IS_ERR(opp))
++		return PTR_ERR(opp);
++	dev_pm_opp_put(opp);
++
++	/* Rebinding can start at either divider. Validate the pair instead. */
++	if (dev_pm_opp_get_opp_count(dev) != 2 ||
++	    rate->high > 136000000 || rate->low < 81600000 ||
++	    clk_round_rate(host->clk, rate->low) != rate->low ||
++	    clk_round_rate(host->clk, rate->high) != rate->high)
++		return -ERANGE;
++
++	host->rate = rate;
++	err = devm_add_action_or_reset(dev, host1x_rate_stop, host);
++	if (err)
++		return err;
++
++	if (!IS_REACHABLE(CONFIG_THERMAL_OF) ||
++	    !of_property_present(dev->of_node, "#cooling-cells"))
++		return 0;
++
++	cdev = devm_thermal_of_cooling_device_register(dev, 0, "host1x", rate,
++						       &host1x_cooling_ops);
++	return PTR_ERR_OR_ZERO(cdev);
++}

@@ -1,0 +1,49 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] ARM: dts: tegra: provide two host1x rates on Mocha
+
+Keep PLLP at 408 MHz. Its integer dividers four and three meet
+the existing CORE vote while the panel is active. Cap the command
+clock at the lower point at the existing board temperature trip.
+
+Assisted-by: LLM
+---
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index 0402ea0880cfd75fe5b1d58f0831dcd00277783e..136a9ac210c6c0d41b888bf7ff2442972980fb5f 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -87,7 +87,21 @@
+ 		};
+ 	};
+ 
+-	host1x@50000000 {
++	host_opps: opp-table-host1x {
++		compatible = "operating-points-v2";
++
++		opp-102000000 {
++			opp-hz = /bits/ 64 <102000000>;
++		};
++
++		opp-136000000 {
++			opp-hz = /bits/ 64 <136000000>;
++		};
++	};
++
++	host: host1x@50000000 {
++		#cooling-cells = <2>;
++		operating-points-v2 = <&host_opps>;
+ 		power-domains = <&pd_core>;
+ 		required-opps = <&core_850>;
+ 
+@@ -4219,6 +4233,11 @@
+ 			};
+ 
+ 			cooling-maps {
++				map-host1x {
++					trip = <&skip_alert_trip>;
++					cooling-device = <&host 1 1>;
++				};
++
+ 				map-skip {
+ 					trip = <&skip_alert_trip>;
+ 					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,

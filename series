@@ -524,3 +524,7 @@ patches/core-policy/0001-soc-tegra-mocha-profiles.patch
 patches/core-policy/0002-arm-mocha-core-band.patch
 
 patches/pllc-sharing/0001-clk-tegra124-protect-shared-pllc.patch
+
+patches/host1x-rate/0001-dt-bindings-host1x-cooling.patch
+patches/host1x-rate/0002-host1x-tegra124-job-rates.patch
+patches/host1x-rate/0003-arm-mocha-host1x-rates.patch

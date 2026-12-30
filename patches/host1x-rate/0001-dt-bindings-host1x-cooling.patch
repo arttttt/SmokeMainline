@@ -1,0 +1,23 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] dt-bindings: display: tegra: describe host1x cooling states
+
+The host clock can be capped by a thermal zone independently of
+the engines that submit commands through it.
+
+Assisted-by: LLM
+---
+
+diff --git a/Documentation/devicetree/bindings/display/tegra/nvidia,tegra20-host1x.yaml b/Documentation/devicetree/bindings/display/tegra/nvidia,tegra20-host1x.yaml
+index 4c21e757117420efb4cea554d4cb8394ffc247ed..1666a942b28bdfa57ac03df7ab1cd061ca46f9c4 100644
+--- a/Documentation/devicetree/bindings/display/tegra/nvidia,tegra20-host1x.yaml
++++ b/Documentation/devicetree/bindings/display/tegra/nvidia,tegra20-host1x.yaml
+@@ -92,6 +92,9 @@ properties:
+     items:
+       - const: dma-mem # read
+ 
++  "#cooling-cells":
++    const: 2
++
+   operating-points-v2: true
+ 
+   power-domains:
