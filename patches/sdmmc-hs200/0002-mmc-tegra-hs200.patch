@@ -8,7 +8,7 @@ Assisted-by: LLM
 ---
 
 diff --git a/drivers/mmc/host/sdhci-tegra.c b/drivers/mmc/host/sdhci-tegra.c
-index 03b4bb891c4f48783f7c0e2098a08053ad9577e6..8898b5cab8d7f4a614ff842ec4ed7dc405fba3d7 100644
+index 03b4bb891c4f48783f7c0e2098a08053ad9577e6..04a2bb166b1af924c151b9f78ef5f13792b0168a 100644
 --- a/drivers/mmc/host/sdhci-tegra.c
 +++ b/drivers/mmc/host/sdhci-tegra.c
 @@ -4,8 +4,9 @@
@@ -34,7 +34,7 @@ index 03b4bb891c4f48783f7c0e2098a08053ad9577e6..8898b5cab8d7f4a614ff842ec4ed7dc4
  	struct reset_control *rst;
  	struct pinctrl *pinctrl_sdmmc;
  	struct pinctrl_state *pinctrl_state_3v3;
-@@ -1111,9 +1116,26 @@ static void tegra_sdhci_set_uhs_signaling(struct sdhci_host *host,
+@@ -1111,9 +1116,29 @@ static void tegra_sdhci_set_uhs_signaling(struct sdhci_host *host,
  	if (do_hs400_dll_cal)
  		tegra_sdhci_hs400_dll_cal(host);
  }
@@ -48,7 +48,10 @@ index 03b4bb891c4f48783f7c0e2098a08053ad9577e6..8898b5cab8d7f4a614ff842ec4ed7dc4
 +	struct sdhci_tegra *tegra = sdhci_pltfm_priv(pltfm);
 +
 +	if (tegra->hs200_failed && mmc->ios.timing == MMC_TIMING_MMC_HS200 &&
-+	    mrq->cmd->opcode != MMC_SEND_TUNING_BLOCK_HS200) {
++	    mrq->cmd->opcode != MMC_SEND_TUNING_BLOCK_HS200 &&
++	    !(mrq->cmd->opcode == MMC_SEND_STATUS && !mrq->data &&
++	      mmc->actual_clock && mmc->actual_clock <= MMC_HIGH_52_MAX_DTR &&
++	      mmc->ios.clock && mmc->ios.clock <= MMC_HIGH_52_MAX_DTR)) {
 +		mrq->cmd->error = -EIO;
 +		mmc_request_done(mmc, mrq);
 +		return;
@@ -62,7 +65,7 @@ index 03b4bb891c4f48783f7c0e2098a08053ad9577e6..8898b5cab8d7f4a614ff842ec4ed7dc4
  	unsigned int min, max;
  
  	/*
-@@ -1139,14 +1161,94 @@ static int tegra_sdhci_execute_tuning(struct sdhci_host *host, u32 opcode)
+@@ -1139,14 +1164,94 @@ static int tegra_sdhci_execute_tuning(struct sdhci_host *host, u32 opcode)
  		}
  		max++;
  	}
@@ -157,7 +160,7 @@ index 03b4bb891c4f48783f7c0e2098a08053ad9577e6..8898b5cab8d7f4a614ff842ec4ed7dc4
  						   struct mmc_ios *ios)
  {
  	struct sdhci_host *host = mmc_priv(mmc);
-@@ -1883,8 +1985,13 @@ static int sdhci_tegra_probe(struct platform_device *pdev)
+@@ -1883,8 +1988,13 @@ static int sdhci_tegra_probe(struct platform_device *pdev)
  				   "failed to get clock\n");
  		goto err_clk_get;
  	}
@@ -171,7 +174,7 @@ index 03b4bb891c4f48783f7c0e2098a08053ad9577e6..8898b5cab8d7f4a614ff842ec4ed7dc4
  	/*
  	 * On Tegra124 a host with a fixed CORE vote can use the lower
  	 * speed bin through 136 MHz. Bound the module input as well as
-@@ -2104,8 +2211,16 @@ static int sdhci_tegra_runtime_resume(struct device *dev)
+@@ -2104,8 +2214,16 @@ static int sdhci_tegra_runtime_resume(struct device *dev)
  	ret = clk_prepare_enable(pltfm_host->clk);
  	if (ret)
  		return ret;
