@@ -540,3 +540,5 @@ patches/vic-rate/0002-drm-tegra-vic-opps.patch
 patches/vic-rate/0003-arm-mocha-vic-opps.patch
 
 patches/vde-formats/0001-media-tegra-vde-check-formats.patch
+
+patches/host1x-syncpoint/0001-gpu-host1x-wait-snapshot.patch

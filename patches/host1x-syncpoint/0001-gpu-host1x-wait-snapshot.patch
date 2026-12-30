@@ -1,0 +1,64 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] gpu: host1x: check the syncpoint value returned to waiters
+
+An IRQ can advance min_val after the hardware load but before the
+expiry check. In that case the fast path succeeds and reports a value
+below the requested threshold. A VIC workload on Tegra124 returned
+33036 for a successful wait on 33037.
+
+Use one snapshot of the refreshed cache for both the threshold check
+and the returned value. Keep the wrap-aware comparison shared with
+other callers and avoid another register access.
+
+Assisted-by: LLM
+---
+
+diff --git a/drivers/gpu/host1x/syncpt.c b/drivers/gpu/host1x/syncpt.c
+index 55b167dcf1cb04fe0378a9218ddf0e17017ad9ba..0ac21f900800ea689d4ea9ac4dbe60e086c01f68 100644
+--- a/drivers/gpu/host1x/syncpt.c
++++ b/drivers/gpu/host1x/syncpt.c
+@@ -253,6 +253,11 @@
+ }
+ EXPORT_SYMBOL(host1x_syncpt_incr);
+
++static bool syncpt_expired(u32 current_val, u32 thresh)
++{
++	return (wrapping_sub(u32, current_val, thresh) & 0x80000000U) == 0U;
++}
++
+ /**
+  * host1x_syncpt_wait() - wait for a syncpoint to reach a given value
+  * @sp: host1x syncpoint
+@@ -267,12 +272,15 @@
+ 	long wait_err;
+ 	u32 curr;
+
+-	curr = host1x_syncpt_load(sp);
++	host1x_syncpt_load(sp);
++
++	/* An IRQ may have advanced min_val since the hardware read. */
++	curr = host1x_syncpt_read_min(sp);
+
+ 	if (value)
+ 		*value = curr;
+
+-	if (host1x_syncpt_is_expired(sp, thresh))
++	if (syncpt_expired(curr, thresh))
+ 		return 0;
+
+ 	if (timeout < 0)
+@@ -316,13 +324,7 @@
+  */
+ bool host1x_syncpt_is_expired(struct host1x_syncpt *sp, u32 thresh)
+ {
+-	u32 current_val;
+-
+-	smp_rmb();
+-
+-	current_val = (u32)atomic_read(&sp->min_val);
+-
+-	return (wrapping_sub(u32, current_val, thresh) & 0x80000000U) == 0U;
++	return syncpt_expired(host1x_syncpt_read_min(sp), thresh);
+ }
+
+ int host1x_syncpt_init(struct host1x *host)
