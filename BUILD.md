@@ -425,13 +425,22 @@ Use the kernel and DTB from the same build. With this kernel, an older
 CORE domain without `nvidia,cold-opp` keeps the rail at 1150 mV. Only one
 warm Mocha with Samsung RAM (process 1) was tested at the new minimum.
 
-Once the boot clients are ready, the highest active request sets CORE
-within 950–1150 mV. EMC at 792 and 924 MHz needs 980 and 1010 mV,
+Once the boot clients are ready, the highest active request sets the CORE
+target within 950–1150 mV. EMC at 792 and 924 MHz needs 980 and 1010 mV,
 respectively. Active SDIO needs 1100 mV. Fast eMMC, the removable slot,
 suspend preparation and orderly handoff require 1150 mV. A boot that
 inherits a lower selector within the supported window restores nominal
 and holds it for that boot. A failed read or an out-of-range selector
 blocks dependent clients until recovery.
+
+Mocha sets `nvidia,voltage-hold-ms` in the PMC `core-domain` to 30 ms
+(range 1–100 ms). Without this property reductions are immediate.
+The first drop in demand starts the hold on the confirmed request.
+Further reductions share that deadline. At expiry the driver checks
+current demand and the thermal floor. Increases remain synchronous.
+Suspend preparation, handoff and recovery discard pending reductions.
+After resume or recovery, the first new request applies immediately.
+No hold applies while `confirmed_min_uv` is zero.
 
 The driver requests 950 mV when the TMP451 remote diode reads 20 °C or
 less, or when samples are missing, invalid or expired. A valid reading
@@ -441,12 +450,19 @@ a verified limit on the voltage difference from the fixed 950 mV RTC
 rail. The active display and the 408 MHz LP cluster each require at
 least 850 mV.
 
+For 500 ms after TMP451 resume, checked reads for CORE return
+`-EAGAIN` after the configuration and rate checks pass. The cold
+floor stays active until a valid warm reading. To test with simulated
+I/O, run `python3 -B tests/test_core_tmp451.py "$kernel"` with
+`kernel` set to the patched Linux source directory.
+
 SMPS7 uses a 10 mV maximum step and a 1000 µs settling interval per
 write, both supplied by the DT. A full rise from 950 to 1150 mV takes
-20 steps, with 20 ms of programmed waits alone. On the same board, the median
-time from the first SMPS7 write to SDMMC4 clock enable rose from
-10.69 ms (1100 mV floor) to 43.57 ms (950 mV floor) over five rises per
-profile. Energy savings remain unmeasured.
+20 steps, with 20 ms of programmed waits alone. With synchronous
+reductions and no hold, the median time from the first SMPS7 write
+to SDMMC4 clock enable was 10.69 ms at a 1100 mV floor and 43.57 ms
+at a 950 mV floor (five rises per profile on the same board).
+Energy savings remain unmeasured.
 
 Readback checks the selector. It cannot measure the physical rail.
 Unexpected resets can bypass Linux handoff. Firmware must qualify the
