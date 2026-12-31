@@ -395,15 +395,19 @@ error. The result includes `source_tree` for comparing source contents and
 Run `python3 -B -m unittest discover -s tests -v` for the workflow tests.
 They use a small Git fixture and a stand-in for Kbuild.
 
+### Mocha CORE voltage
+
 After changing CORE votes or memory timings, check the compiled board tree
-with `fdtget` from the device-tree-compiler tools. Pass the DTB from the
-specific build being tested.
+with `fdtget` and `fdtput` from the device-tree-compiler tools. Use the DTB
+from the specific build being tested.
 
 ```sh
-python3 -B tests/test_core_dvfs.py output/<build>/tegra124-xiaomi-mocha.dtb
+dtb="output/<build>/tegra124-xiaomi-mocha.dtb"
+python3 -B tests/test_core_dvfs.py "$dtb"
+python3 -B tests/test_core_profile.py "$dtb" 950000 1150000
 ```
 
-The test selects the speedo 0 EMC rows and matches each clock, MC and EMC
+The first test selects the speedo 0 EMC rows and matches each clock, MC and EMC
 timing by RAM code and rate. The reference minima are from the normal and
 derated Mocha 2 GiB tables in R24.1 `board-ardbeg-memory.c`. The driver in
 `drivers/platform/tegra/mc/tegra12_emc.c` replaces its generic frequency
@@ -417,14 +421,33 @@ Each profile retains its own EMC timings. Unknown profiles keep the
 nominal reservation. Recheck the process 0 limits before enabling new
 clients or raising their clocks.
 
-After the boot clients bind, the domain may lower CORE to 1100 mV.
-Fast eMMC, the removable slot, suspend preparation and orderly handoff
-require 1150 mV. A boot that inherits a lower selector within the supported
-window restores nominal and holds it for that boot. A failed read or an
-out-of-range selector blocks dependent clients until recovery.
+Use the kernel and DTB from the same build. With this kernel, an older
+CORE domain without `nvidia,cold-opp` keeps the rail at 1150 mV. Only one
+warm Mocha with Samsung RAM (process 1) was tested at the new minimum.
+
+Once the boot clients are ready, the highest active request sets CORE
+within 950–1150 mV. EMC at 792 and 924 MHz needs 980 and 1010 mV,
+respectively. Active SDIO needs 1100 mV. Fast eMMC, the removable slot,
+suspend preparation and orderly handoff require 1150 mV. A boot that
+inherits a lower selector within the supported window restores nominal
+and holds it for that boot. A failed read or an out-of-range selector
+blocks dependent clients until recovery.
+
+The driver requests 950 mV when the TMP451 remote diode reads 20 °C or
+less, or when samples are missing, invalid or expired. A valid reading
+at or above 21 °C releases only that request. The board floor still
+applies. Operation below 950 mV needs evidence of fresh conversions and
+a verified limit on the voltage difference from the fixed 950 mV RTC
+rail. The active display and the 408 MHz LP cluster each require at
+least 850 mV.
 
 SMPS7 uses a 10 mV maximum step and a 1000 µs settling interval per
-write, both supplied by the DT. The interval is an engineering setting.
+write, both supplied by the DT. A full rise from 950 to 1150 mV takes
+20 steps, with 20 ms of programmed waits alone. On the same board, the median
+time from the first SMPS7 write to SDMMC4 clock enable rose from
+10.69 ms (1100 mV floor) to 43.57 ms (950 mV floor) over five rises per
+profile. Energy savings remain unmeasured.
+
 Readback checks the selector. It cannot measure the physical rail.
 Unexpected resets can bypass Linux handoff. Firmware must qualify the
 rail before selecting fast storage clocks.

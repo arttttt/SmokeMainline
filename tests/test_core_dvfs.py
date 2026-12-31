@@ -11,7 +11,7 @@ CORE = PMC + "/core-domain"
 SMPS7 = "/i2c@7000d000/pmic@58/pmic/regulators/smps7"
 EMC = "/external-memory-controller@7001b000"
 NOMINAL = 1150000
-FLOOR = 1100000
+FLOOR = 950000
 # R24.1 board-ardbeg-memory.c, normal and derated Mocha 2 GiB tables.
 # Use frequency keys. Never index the original voltage ladder by a new row.
 RAM_FLOOR = dict.fromkeys((12750000, 20400000, 40800000, 68000000,

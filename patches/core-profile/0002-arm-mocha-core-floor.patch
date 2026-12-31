@@ -1,11 +1,14 @@
 From d50f9ab1229f95110545490a97ab18fa6cdefdec Mon Sep 17 00:00:00 2001
 From: arttttt <artem-bambalov@yandex.ru>
 Date: Thu, 31 Dec 2026 20:59:31 +0200
-Subject: [PATCH] ARM: dts: tegra: Share the Mocha CORE floor across requests
+Subject: [PATCH] ARM: dts: tegra: Set the Mocha CORE floor to 950 mV
 
-Keep the request levels and phandles distinct. Clamp the aligned
-setpoints to a single board floor so a profile change does not
-require editing each low vote. The compiled table is unchanged.
+Keep the request levels and phandles distinct. Clamp the regulator
+setpoints to 950 mV so low requests still cover the cold requirement
+of Tegra124 SoC speedo ID 0, even before a temperature is available.
+
+Leave the active SDIO request at 1100 mV and the high-speed eMMC
+request at 1150 mV. A full rise to nominal takes twenty 10 mV steps.
 
 Assisted-by: LLM
 ---
@@ -13,14 +16,14 @@ Assisted-by: LLM
  1 file changed, 9 insertions(+), 3 deletions(-)
 
 diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
-index cbd80a1aea8b8dff26550a0f3b09a80a4b798946..eb9dead987851179f36c20f81222053f6999bd7d 100644
+index cbd80a1aea8b8dff26550a0f3b09a80a4b798946..0d29e7084c9c6fb124ce83c53e53812386e6b38a 100644
 --- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
 +++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
 @@ -21,21 +21,27 @@
  		 * Keep fast storage at nominal. Use the shared floor for
  		 * other clients after the regulator and clocks are ready.
  		 */
-+#define MOCHA_CORE_FLOOR_UV 1100000
++#define MOCHA_CORE_FLOOR_UV 950000
 +#define MOCHA_CORE_UV(level) ((level) > MOCHA_CORE_FLOOR_UV ? (level) : MOCHA_CORE_FLOOR_UV)
 +
  		core_800: opp-800000 {
