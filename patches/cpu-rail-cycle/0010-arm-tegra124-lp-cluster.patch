@@ -18,13 +18,13 @@ It is off by default, set cluster_tegra124.mode=1 to use it.
 
 Assisted-by: LLM
 ---
- arch/arm/configs/mocha_defconfig       |   2 +
- arch/arm/mach-tegra/Kconfig            |  12 +
- arch/arm/mach-tegra/Makefile           |   1 +
- arch/arm/mach-tegra/cluster-tegra124.c | 610 +++++++++++++++++++++++++++++++++
- arch/arm/mach-tegra/pm.c               | 122 +++++++
- arch/arm/mach-tegra/pm.h               |   2 +
- 6 files changed, 749 insertions(+)
+ arch/arm/configs/mocha_defconfig       |    2 
+ arch/arm/mach-tegra/Kconfig            |   12 +
+ arch/arm/mach-tegra/Makefile           |    1 
+ arch/arm/mach-tegra/cluster-tegra124.c |  610 ++++++++++++++++++++++++++++++++
+ arch/arm/mach-tegra/pm.c               |  121 ++++++
+ arch/arm/mach-tegra/pm.h               |    2 
+ 6 files changed, 748 insertions(+)
 
 diff --git a/arch/arm/configs/mocha_defconfig b/arch/arm/configs/mocha_defconfig
 index f5320f571db0..69887310fe5b 100644
@@ -688,7 +688,7 @@ index 000000000000..1391474346b4
 +}
 +late_initcall(tegra124_lp_init);
 diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
-index 57bf9dffec8c..535ce4159df2 100644
+index bc927945d083..999776a17d64 100644
 --- a/arch/arm/mach-tegra/pm.c
 +++ b/arch/arm/mach-tegra/pm.c
 @@ -29,6 +29,7 @@
@@ -699,16 +699,15 @@ index 57bf9dffec8c..535ce4159df2 100644
  #include <soc/tegra/fuse.h>
  #include <soc/tegra/pm.h>
  #include <soc/tegra/mc.h>
-@@ -42,6 +43,8 @@
- #include <asm/suspend.h>
+@@ -43,6 +44,7 @@
  #include <asm/tlbflush.h>
  
-+#include "cclk-tegra124.h"
+ #include "cclk-tegra124.h"
 +#include "crail-tegra124.h"
  #include "iomap.h"
  #include "pm.h"
  #include "reset.h"
-@@ -1253,6 +1256,125 @@ shallow:
+@@ -1270,6 +1272,125 @@ shallow:
  	return 0;
  }
  

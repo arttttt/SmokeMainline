@@ -2,8 +2,9 @@ From: arttttt <artem-bambalov@yandex.ru>
 Subject: [PATCH] ARM: tegra124: Own the CPU clocks during a cluster switch
 
 LP can only start from a clock that runs on both sides of the switch.
-Add the steps that move G to PLLP_OUT4 at 102 MHz, prepare the RUN source
-of LP and undo both. Nothing calls them yet.
+Share the mux interlock with cluster idle. Add the steps that move G
+to PLLP_OUT4 at 102 MHz, prepare the RUN source of LP and undo both.
+Nothing calls the cluster switch steps yet.
 
 The rail of LP is not scaled with its rate, so a low rate saves nothing. It
 only keeps LP and its L2 cache powered for longer. Run LP at 408 MHz straight
@@ -30,35 +31,21 @@ this check.
 
 Assisted-by: LLM
 ---
- arch/arm/mach-tegra/Makefile        |   2 +-
- arch/arm/mach-tegra/cclk-tegra124.c | 344 ++++++++++++++++++++++++++++++++++++
- arch/arm/mach-tegra/cclk-tegra124.h |  14 ++
- drivers/clk/tegra/clk-dfll.c        |  12 ++
- include/soc/tegra/cpuidle.h         |   1 +
- 5 files changed, 372 insertions(+), 1 deletion(-)
+ arch/arm/mach-tegra/cclk-tegra124.c |  294 +++++++++++++++++++++++++++++++++++
+ arch/arm/mach-tegra/cclk-tegra124.h |    7 +
+ drivers/clk/tegra/clk-dfll.c        |   12 +
+ include/soc/tegra/cpuidle.h         |    1 
+ 4 files changed, 313 insertions(+), 1 deletion(-)
 
-diff --git a/arch/arm/mach-tegra/Makefile b/arch/arm/mach-tegra/Makefile
-index ee2732713c49..05ef3e2b0f26 100644
---- a/arch/arm/mach-tegra/Makefile
-+++ b/arch/arm/mach-tegra/Makefile
-@@ -16,7 +16,7 @@ obj-$(CONFIG_HOTPLUG_CPU)               += hotplug.o
- obj-$(CONFIG_ARCH_TEGRA_114_SOC)	+= pm-tegra30.o
- obj-$(CONFIG_ARCH_TEGRA_124_SOC)	+= pm-tegra30.o
- 
--obj-$(CONFIG_ARCH_TEGRA_124_SOC)	+= crail-tegra124.o
-+obj-$(CONFIG_ARCH_TEGRA_124_SOC)	+= cclk-tegra124.o crail-tegra124.o
- 
- ifdef CONFIG_ARCH_TEGRA_124_SOC
- obj-$(CONFIG_PM_SLEEP)			+= wb0.o
 diff --git a/arch/arm/mach-tegra/cclk-tegra124.c b/arch/arm/mach-tegra/cclk-tegra124.c
-new file mode 100644
-index 000000000000..64965617f41f
---- /dev/null
+index 0935ef67a7a2..7dc33c0318da 100644
+--- a/arch/arm/mach-tegra/cclk-tegra124.c
 +++ b/arch/arm/mach-tegra/cclk-tegra124.c
-@@ -0,0 +1,344 @@
-+// SPDX-License-Identifier: GPL-2.0-only
+@@ -1,5 +1,21 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+-/* Temporary G clock while the Tegra124 DFLL runs open loop. */
 +/*
-+ * CPU clocks for a Tegra124 cluster switch
++ * CPU clocks for Tegra124 cluster idle and cluster switching
 + *
 + * Both clusters run from PLLP_OUT4 at 102 MHz around the switch. PLLP itself
 + * is 408 MHz, which can exceed a thermal limit that is active on G, and PLLX
@@ -74,72 +61,48 @@ index 000000000000..64965617f41f
 + * finds its parent fixed, rounds to the present rate and reports success. So
 + * CPUFreq has to be stopped before and must not trust its last rate.
 + */
-+
-+#include <linux/bitfield.h>
-+#include <linux/clk.h>
-+#include <linux/clk-provider.h>
-+#include <linux/clk/tegra.h>
-+#include <linux/clkdev.h>
-+#include <linux/delay.h>
-+#include <linux/err.h>
-+#include <linux/io.h>
-+#include <linux/kernel.h>
-+#include <linux/string.h>
-+
-+#include <soc/tegra/cpuidle.h>
-+
-+#include <asm/cputype.h>
-+
-+#include "cclk-tegra124.h"
-+#include "iomap.h"
-+
-+#ifdef TEGRA124_TLK_C0NC
-+
-+#define CAR(x)			(IO_ADDRESS(TEGRA_CLK_RESET_BASE) + (x))
-+#define CAR_PLLP_OUTB		0x0a8
-+#define  PLLP_OUT4_MASK		0xff070000
-+#define  PLLP_OUT4_102MHZ	0x06070000	/* 408 MHz / 4, on, not in reset */
-+#define CAR_PLLP_MISC		0x0ac
-+#define  PLLP_OUT4_DIV_BYP	BIT(27)		/* 408 MHz whatever the divider says */
+ 
+ #include <linux/bitfield.h>
+ #include <linux/clk.h>
+@@ -34,17 +50,34 @@
+ #define CAR_PLLP_MISC		0x0ac
+ #define  PLLP_LOCK_ENABLE	BIT(18)
+ #define  PLLP_OUT4_DIV_BYP	BIT(27)		/* 408 MHz whatever the divider says */
 +#define CAR_CLK_OUT_ENB_V	0x360
 +#define  CAR_V_CPUS		GENMASK(1, 0)	/* CPUG and CPULP */
-+#define CAR_CCLKG_POLICY	0x368
+ #define CAR_CCLKG_POLICY	0x368
 +#define CAR_CCLKLP_POLICY	0x370
 +#define CAR_CCLKLP_DIVIDER	0x374
-+#define  CCLK_STATE		GENMASK(31, 28)
+ #define  CCLK_STATE		GENMASK(31, 28)
 +#define  CCLK_STATE_IDLE	1
-+#define  CCLK_STATE_RUN		2
-+#define  CCLK_RUN_SOURCE	GENMASK(7, 4)
+ #define  CCLK_STATE_RUN		2
+ #define  CCLK_RUN_SOURCE	GENMASK(7, 4)
 +#define  CCLK_IDLE_SOURCE	GENMASK(3, 0)
-+#define  CCLK_PLLP_OUT4		5
+ #define  CCLK_DFLL		15
+ #define  CCLK_PLLP_OUT4		5
 +#define  CCLKLP_PLLP		4
 +#define  CCLKLP_UNUSED		FIELD_PREP(CCLK_STATE, CCLK_STATE_IDLE)	/* on clk_m */
-+
-+#define BRIDGE_RATE		102000000
-+#define PLLP_RATE		408000000
-+
+ 
+ #define BRIDGE_RATE		102000000
+ #define PLLP_RATE		408000000
+ 
 +enum { CCLK_G, CCLK_LP, CCLK_BRIDGE, CCLK_PLLP, CCLK_NUM };
 +
 +static const char * const cclk_name[CCLK_NUM] = { "cclk_g", "cclk_lp", "pll_p_out4", "pll_p" };
 +
 +/* One switch at a time. Kept for good if the LP clock does not come back. */
-+static unsigned long cclk_owned;
+ static unsigned long cclk_owned;
 +static struct clk *cclk[CCLK_NUM];
 +static struct clk *cclk_g_parent, *cclk_lp_parent;
 +static u32 cclk_g_policy, cclk_lp_policy;
 +static bool cclk_g_moved;
-+
-+static bool cclk_on_g(void)
-+{
-+	return MPIDR_AFFINITY_LEVEL(read_cpuid_mpidr(), 1) == 0;
-+}
-+
-+static bool cclk_bridge_ok(void)
-+{
-+	return (readl(CAR(CAR_PLLP_OUTB)) & PLLP_OUT4_MASK) == PLLP_OUT4_102MHZ &&
-+	       !(readl(CAR(CAR_PLLP_MISC)) & PLLP_OUT4_DIV_BYP);
-+}
-+
+ 
+ static __always_inline bool cclk_on_g(void)
+ {
+@@ -194,4 +227,263 @@ bool tegra124_cclk_idle_exit(void)
+ 	return true;
+ }
+ 
 +/**
 + * tegra124_cclk_ready() - can the CPU run on either cluster now
 + *
@@ -399,19 +362,15 @@ index 000000000000..64965617f41f
 +	return 0;
 +}
 +
-+#endif /* TEGRA124_TLK_C0NC */
+ #endif /* TEGRA124_TLK_C0NC */
 diff --git a/arch/arm/mach-tegra/cclk-tegra124.h b/arch/arm/mach-tegra/cclk-tegra124.h
-new file mode 100644
-index 000000000000..1f48bc1c7a85
---- /dev/null
+index 820d4ac5d99e..0ab34117ecf7 100644
+--- a/arch/arm/mach-tegra/cclk-tegra124.h
 +++ b/arch/arm/mach-tegra/cclk-tegra124.h
-@@ -0,0 +1,14 @@
-+/* SPDX-License-Identifier: GPL-2.0-only */
-+#ifndef __MACH_TEGRA_CCLK_TEGRA124_H
-+#define __MACH_TEGRA_CCLK_TEGRA124_H
-+
-+#include <linux/types.h>
-+
+@@ -10,4 +10,11 @@ bool tegra124_cclk_idle_enter(void);
+ bool tegra124_cclk_idle_ready(void);
+ bool tegra124_cclk_idle_exit(void);
+ 
 +int tegra124_cclk_get(void);
 +int tegra124_cclk_lp_fast(bool fast);
 +int tegra124_cclk_enter(void);
@@ -419,7 +378,7 @@ index 000000000000..1f48bc1c7a85
 +int tegra124_cclk_leave(void);
 +int tegra124_cclk_put(void);
 +
-+#endif
+ #endif
 diff --git a/drivers/clk/tegra/clk-dfll.c b/drivers/clk/tegra/clk-dfll.c
 index 1dee81823fbc..d177129dddf8 100644
 --- a/drivers/clk/tegra/clk-dfll.c

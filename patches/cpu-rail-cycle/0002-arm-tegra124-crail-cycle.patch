@@ -41,11 +41,11 @@ Link: https://github.com/coreboot/coreboot/blob/11fd82dbf6771d8aea44ef21e2373272
 
 Assisted-by: LLM
 ---
- arch/arm/mach-tegra/Kconfig          |  10 +
- arch/arm/mach-tegra/Makefile         |   2 +
- arch/arm/mach-tegra/crail-tegra124.c | 574 +++++++++++++++++++++++++++++++++++
- arch/arm/mach-tegra/crail-tegra124.h |  46 +++
- 4 files changed, 632 insertions(+)
+ arch/arm/mach-tegra/Kconfig          |   10 +
+ arch/arm/mach-tegra/Makefile         |    2 
+ arch/arm/mach-tegra/crail-tegra124.c |  574 ++++++++++++++++++++++++++++++++++
+ arch/arm/mach-tegra/crail-tegra124.h |   46 +++
+ 4 files changed, 631 insertions(+), 1 deletion(-)
 
 diff --git a/arch/arm/mach-tegra/Kconfig b/arch/arm/mach-tegra/Kconfig
 index 3a06ba263e3450e1b8ee446729a71064c63af746..07ad5425b8a30ddfb8c97e9d3354e7e98b2686ca 100644
@@ -66,18 +66,18 @@ index 3a06ba263e3450e1b8ee446729a71064c63af746..07ad5425b8a30ddfb8c97e9d3354e7e9
 +	  CPU yet. Without this option the sequence stops right before the
 +	  command and restores the registers it has borrowed.
 diff --git a/arch/arm/mach-tegra/Makefile b/arch/arm/mach-tegra/Makefile
-index a7180687dd94eb6b5d6038c27ccf051964b19663..ee2732713c49524e32143f6d37d7711960d5d679 100644
+index b909ceefaedb..05ef3e2b0f26 100644
 --- a/arch/arm/mach-tegra/Makefile
 +++ b/arch/arm/mach-tegra/Makefile
-@@ -16,6 +16,8 @@ obj-$(CONFIG_HOTPLUG_CPU)               += hotplug.o
+@@ -16,7 +16,7 @@ obj-$(CONFIG_HOTPLUG_CPU)               += hotplug.o
  obj-$(CONFIG_ARCH_TEGRA_114_SOC)	+= pm-tegra30.o
  obj-$(CONFIG_ARCH_TEGRA_124_SOC)	+= pm-tegra30.o
  
-+obj-$(CONFIG_ARCH_TEGRA_124_SOC)	+= crail-tegra124.o
-+
+-obj-$(CONFIG_ARCH_TEGRA_124_SOC)	+= cclk-tegra124.o
++obj-$(CONFIG_ARCH_TEGRA_124_SOC)	+= cclk-tegra124.o crail-tegra124.o
+ 
  ifdef CONFIG_ARCH_TEGRA_124_SOC
  obj-$(CONFIG_PM_SLEEP)			+= wb0.o
- endif
 diff --git a/arch/arm/mach-tegra/crail-tegra124.c b/arch/arm/mach-tegra/crail-tegra124.c
 new file mode 100644
 index 0000000000000000000000000000000000000000..dc6b2f34776d1747e58f6f5e2899b3df53dc89e7

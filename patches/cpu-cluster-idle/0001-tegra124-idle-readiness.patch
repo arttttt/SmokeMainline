@@ -6,12 +6,16 @@ Follow the open-loop interval in Tegra R24.1 mach-tegra/pm.c
 request after idle. Check the remaining TMR3 budget after CPU and
 cluster context save, while the architectural timer is stopped.
 
+Before borrowing the mux, check that the DFLL is the CPU parent in
+the clock framework and that it has an enable reference.
+
 Assisted-by: LLM
 ---
 diff --git a/include/soc/tegra/cpuidle.h b/include/soc/tegra/cpuidle.h
+index 2411411425d9..14541fc6e40f 100644
 --- a/include/soc/tegra/cpuidle.h
 +++ b/include/soc/tegra/cpuidle.h
-@@ -11,6 +11,18 @@
+@@ -11,6 +11,20 @@
  #if defined(CONFIG_ARCH_TEGRA_124_SOC) && defined(CONFIG_GENERIC_CLOCKEVENTS_BROADCAST) && defined(CONFIG_TICK_ONESHOT)
  bool tegra124_wake_timer_enter(s64 min_ns);
  void tegra124_wake_timer_exit(void);
@@ -21,6 +25,8 @@ diff --git a/include/soc/tegra/cpuidle.h b/include/soc/tegra/cpuidle.h
 +	defined(CONFIG_TEGRA_CLK_DFLL) && defined(CONFIG_TEGRA_TIMER) && \
 +	defined(CONFIG_SOC_TEGRA_FLOWCTRL) && !defined(CONFIG_THUMB2_KERNEL)
 +#define TEGRA124_TLK_C0NC
++struct clk;
++bool tegra124_dfll_idle_ready(struct clk *cpu);
 +struct cpuidle_driver;
 +int tegra124_dfll_idle_enter(void);
 +bool tegra124_dfll_idle_exit(void);
@@ -31,6 +37,7 @@ diff --git a/include/soc/tegra/cpuidle.h b/include/soc/tegra/cpuidle.h
  
  #ifdef CONFIG_ARM_TEGRA_CPUIDLE
 diff --git a/drivers/clk/tegra/clk-dfll.c b/drivers/clk/tegra/clk-dfll.c
+index eb9bda89c545..92ed756bf88f 100644
 --- a/drivers/clk/tegra/clk-dfll.c
 +++ b/drivers/clk/tegra/clk-dfll.c
 @@ -29,6 +29,9 @@
@@ -43,7 +50,7 @@ diff --git a/drivers/clk/tegra/clk-dfll.c b/drivers/clk/tegra/clk-dfll.c
  #include <linux/clk-provider.h>
  #include <linux/debugfs.h>
  #include <linux/device.h>
-@@ -1927,6 +1930,82 @@
+@@ -1930,6 +1933,91 @@ static int dfll_fetch_common_params(struct tegra_dfll *td)
   * API exported to per-SoC platform drivers
   */
  
@@ -74,6 +81,15 @@ diff --git a/drivers/clk/tegra/clk-dfll.c b/drivers/clk/tegra/clk-dfll.c
 +static bool dfll_idle_vmin(struct tegra_dfll *td, u32 sts)
 +{
 +	return ((sts >> DFLL_I2C_STS_I2C_LAST_SHIFT) & OUT_MASK) >= td->lut_min;
++}
++
++/* The sole running CPU can inspect its cached parent without the prepare lock. */
++bool tegra124_dfll_idle_ready(struct clk *cpu)
++{
++	struct tegra_dfll *td = READ_ONCE(tegra124_idle_dfll);
++
++	return td && clk_hw_get_parent(__clk_get_hw(cpu)) == &td->dfll_clk_hw &&
++	       __clk_get_enable_count(td->dfll_clk) && dfll_idle_locked(td);
 +}
 +
 +bool tegra124_dfll_idle_exit(void)
@@ -126,7 +142,7 @@ diff --git a/drivers/clk/tegra/clk-dfll.c b/drivers/clk/tegra/clk-dfll.c
  /**
   * tegra_dfll_register - probe a Tegra DFLL device
   * @pdev: DFLL platform_device *
-@@ -2064,6 +2143,11 @@
+@@ -2067,6 +2155,11 @@ int tegra_dfll_register(struct platform_device *pdev,
  	}
  
  	dfll_debug_init(td);
@@ -138,20 +154,20 @@ diff --git a/drivers/clk/tegra/clk-dfll.c b/drivers/clk/tegra/clk-dfll.c
  
  	return 0;
  }
-@@ -2080,6 +2164,13 @@
- struct tegra_dfll_soc_data *tegra_dfll_unregister(struct platform_device *pdev)
+@@ -2084,6 +2177,13 @@ struct tegra_dfll_soc_data *tegra_dfll_unregister(struct platform_device *pdev)
  {
  	struct tegra_dfll *td = platform_get_drvdata(pdev);
-+
+ 
 +#ifdef TEGRA124_TLK_C0NC
 +	cpuidle_pause_and_lock();
 +	if (tegra124_idle_dfll == td)
 +		WRITE_ONCE(tegra124_idle_dfll, NULL);
 +	cpuidle_resume_and_unlock();
 +#endif
- 
++
  	/*
  	 * Note that exiting early here doesn't prevent unbinding the driver.
+ 	 * Exiting early here only leaks some resources.
 diff --git a/drivers/clocksource/timer-tegra.c b/drivers/clocksource/timer-tegra.c
 --- a/drivers/clocksource/timer-tegra.c
 +++ b/drivers/clocksource/timer-tegra.c

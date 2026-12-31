@@ -8,8 +8,254 @@ again immediately before the call. Keep CRAIL on per Tegra K1 TRM 15.1.8.
 Undo the TMR3, FLOW, DFLL, clock and GIC transitions on abort as well
 as on resume. The per-CPU state retains its generic PSCI path.
 
+Opening the DFLL removes the rate scaler. At a 204 MHz request the
+CPU would then run at about 1.4 GHz. Lend G the fixed PLLP_OUT4 at
+102 MHz until the DFLL follows its request again. Prepare it once,
+but gate it for each attempt. With only CPU0 running and interrupts
+masked, change just RUN and retain the DFLL reference in CCF.
+
+Save the temporary source in the clock context, verify it in the
+finisher and check it again before restoring CAR. Keep both clocks
+on and restart if the running source or the return to closed loop
+cannot be established. Ordinary refusals unwind with interrupts
+still masked.
+
 Assisted-by: LLM
 ---
+diff --git a/arch/arm/mach-tegra/cclk-tegra124.h b/arch/arm/mach-tegra/cclk-tegra124.h
+new file mode 100644
+index 000000000000..820d4ac5d99e
+--- /dev/null
++++ b/arch/arm/mach-tegra/cclk-tegra124.h
+@@ -0,0 +1,13 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __MACH_TEGRA_CCLK_TEGRA124_H
++#define __MACH_TEGRA_CCLK_TEGRA124_H
++
++#include <linux/types.h>
++
++int tegra124_cclk_idle_prepare(void);
++bool tegra124_cclk_idle_available(void);
++bool tegra124_cclk_idle_enter(void);
++bool tegra124_cclk_idle_ready(void);
++bool tegra124_cclk_idle_exit(void);
++
++#endif
+diff --git a/arch/arm/mach-tegra/cclk-tegra124.c b/arch/arm/mach-tegra/cclk-tegra124.c
+new file mode 100644
+index 000000000000..6d5731bd0202
+--- /dev/null
++++ b/arch/arm/mach-tegra/cclk-tegra124.c
+@@ -0,0 +1,196 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Temporary G clock while the Tegra124 DFLL runs open loop. */
++
++#include <linux/bitfield.h>
++#include <linux/clk.h>
++#include <linux/clk-provider.h>
++#include <linux/clk/tegra.h>
++#include <linux/clkdev.h>
++#include <linux/delay.h>
++#include <linux/err.h>
++#include <linux/io.h>
++#include <linux/kernel.h>
++#include <linux/string.h>
++
++#include <soc/tegra/cpuidle.h>
++
++#include <asm/cputype.h>
++
++#include "cclk-tegra124.h"
++#include "iomap.h"
++
++#ifdef TEGRA124_TLK_C0NC
++
++#define CAR(x)			(IO_ADDRESS(TEGRA_CLK_RESET_BASE) + (x))
++#define CAR_PLLP_BASE		0x0a0
++#define  PLLP_BYPASS		BIT(31)
++#define  PLLP_ENABLE		BIT(30)
++#define  PLLP_REF_DIS		BIT(29)
++#define  PLLP_OVERRIDE		BIT(28)
++#define  PLLP_LOCK		BIT(27)
++#define CAR_PLLP_OUTB		0x0a8
++#define  PLLP_OUT4_MASK		0xff070000
++#define  PLLP_OUT4_102MHZ	0x06070000	/* 408 MHz / 4, on, not in reset */
++#define CAR_PLLP_MISC		0x0ac
++#define  PLLP_LOCK_ENABLE	BIT(18)
++#define  PLLP_OUT4_DIV_BYP	BIT(27)		/* 408 MHz whatever the divider says */
++#define CAR_CCLKG_POLICY	0x368
++#define  CCLK_STATE		GENMASK(31, 28)
++#define  CCLK_STATE_RUN		2
++#define  CCLK_RUN_SOURCE	GENMASK(7, 4)
++#define  CCLK_DFLL		15
++#define  CCLK_PLLP_OUT4		5
++
++#define BRIDGE_RATE		102000000
++#define PLLP_RATE		408000000
++
++static unsigned long cclk_owned;
++
++static __always_inline bool cclk_on_g(void)
++{
++	return MPIDR_AFFINITY_LEVEL(read_cpuid_mpidr(), 1) == 0;
++}
++
++static __always_inline bool cclk_bridge_ok(void)
++{
++	return (readl(CAR(CAR_PLLP_OUTB)) & PLLP_OUT4_MASK) == PLLP_OUT4_102MHZ &&
++	       !(readl(CAR(CAR_PLLP_MISC)) & PLLP_OUT4_DIV_BYP);
++}
++
++static struct clk *idle_g, *idle_bridge;
++
++/*
++ * These references live as long as the built-in idle state. Protect only
++ * OUT4 and its fixed parents. CPUFreq must remain free to change the DFLL.
++ */
++int __init tegra124_cclk_idle_prepare(void)
++{
++	struct clk *g, *bridge, *div, *pllp;
++	int err;
++
++	/* The OUTB gate uses a spinlock_t under the CCF enable lock. */
++	if (IS_ENABLED(CONFIG_PREEMPT_RT))
++		return -EOPNOTSUPP;
++
++	g = clk_get_sys(NULL, "cclk_g");
++	if (IS_ERR(g))
++		return PTR_ERR(g);
++	bridge = clk_get_sys(NULL, "pll_p_out4");
++	if (IS_ERR(bridge)) {
++		err = PTR_ERR(bridge);
++		goto put_g;
++	}
++
++	err = clk_rate_exclusive_get(bridge);
++	if (err)
++		goto put_bridge;
++	div = clk_get_parent(bridge);
++	pllp = div ? clk_get_parent(div) : NULL;
++	err = -EINVAL;
++	if (!pllp || strcmp(__clk_get_name(pllp), "pll_p") ||
++	    clk_get_rate(pllp) != PLLP_RATE || clk_get_rate(bridge) != BRIDGE_RATE)
++		goto release;
++
++	err = clk_prepare(bridge);
++	if (err)
++		goto release;
++	idle_g = g;
++	smp_store_release(&idle_bridge, bridge);
++	return 0;
++
++release:
++	clk_rate_exclusive_put(bridge);
++put_bridge:
++	clk_put(bridge);
++put_g:
++	clk_put(g);
++	return err;
++}
++
++static __always_inline bool cclk_g_runs_on(u32 source)
++{
++	u32 mask = CCLK_STATE | CCLK_RUN_SOURCE;
++	u32 run = FIELD_PREP(CCLK_STATE, CCLK_STATE_RUN) |
++		  FIELD_PREP(CCLK_RUN_SOURCE, source);
++
++	return (readl(CAR(CAR_CCLKG_POLICY)) & mask) == run &&
++	       (readl(CAR(CAR_CCLKG_POLICY)) & mask) == run;
++}
++
++/* The fixed PLLP rate is valid only without a divider override. */
++static __always_inline bool cclk_idle_source_ok(void)
++{
++	u32 base = readl(CAR(CAR_PLLP_BASE));
++
++	return (base & (PLLP_BYPASS | PLLP_ENABLE | PLLP_REF_DIS |
++			PLLP_OVERRIDE | PLLP_LOCK)) == (PLLP_ENABLE | PLLP_LOCK) &&
++	       (readl(CAR(CAR_PLLP_MISC)) & PLLP_LOCK_ENABLE) &&
++	       cclk_bridge_ok();
++}
++
++bool tegra124_cclk_idle_available(void)
++{
++	return smp_load_acquire(&idle_bridge) && !test_bit(0, &cclk_owned) &&
++	       cclk_on_g() && cclk_g_runs_on(CCLK_DFLL) &&
++	       tegra124_dfll_idle_ready(idle_g);
++}
++
++/* Also called by the finisher with context tracking off. */
++bool __cpuidle tegra124_cclk_idle_ready(void)
++{
++	return test_bit(0, &cclk_owned) && cclk_on_g() &&
++	       cclk_idle_source_ok() && cclk_g_runs_on(CCLK_PLLP_OUT4);
++}
++
++static void cclk_idle_select(u32 source)
++{
++	u32 v = readl(CAR(CAR_CCLKG_POLICY));
++
++	/* Leave the other states, the divider and the thermal controls alone. */
++	v = (v & ~CCLK_RUN_SOURCE) | FIELD_PREP(CCLK_RUN_SOURCE, source);
++	writel(v, CAR(CAR_CCLKG_POLICY));
++	udelay(2);
++}
++
++/*
++ * Only CPU0 can run, with IRQ and FIQ masked. Keep CCF's DFLL parent and
++ * its enable reference throughout. clk_set_parent() would sleep here.
++ * Once the write is issued the caller must check it and always call exit,
++ * even if the mux did not move.
++ */
++bool tegra124_cclk_idle_enter(void)
++{
++	lockdep_assert_irqs_disabled();
++	if (!tegra124_cclk_idle_available() || test_and_set_bit_lock(0, &cclk_owned))
++		return false;
++	if (clk_enable(idle_bridge))
++		goto unlock;
++	if (!cclk_idle_source_ok()) {
++		clk_disable(idle_bridge);
++		goto unlock;
++	}
++
++	cclk_idle_select(CCLK_PLLP_OUT4);
++	return true;
++
++unlock:
++	clear_bit_unlock(0, &cclk_owned);
++	return false;
++}
++
++/* An uncertain return leaves both clocks on for the emergency restart. */
++bool tegra124_cclk_idle_exit(void)
++{
++	if (!cclk_on_g() || !tegra124_dfll_idle_ready(idle_g))
++		return false;
++	if (!cclk_g_runs_on(CCLK_DFLL)) {
++		cclk_idle_select(CCLK_DFLL);
++		if (!cclk_g_runs_on(CCLK_DFLL))
++			return false;
++	}
++	clk_disable(idle_bridge);
++	clear_bit_unlock(0, &cclk_owned);
++	return true;
++}
++
++#endif /* TEGRA124_TLK_C0NC */
+diff --git a/arch/arm/mach-tegra/Makefile b/arch/arm/mach-tegra/Makefile
+index a7180687dd94..b909ceefaedb 100644
+--- a/arch/arm/mach-tegra/Makefile
++++ b/arch/arm/mach-tegra/Makefile
+@@ -16,6 +16,8 @@ obj-$(CONFIG_HOTPLUG_CPU)               += hotplug.o
+ obj-$(CONFIG_ARCH_TEGRA_114_SOC)	+= pm-tegra30.o
+ obj-$(CONFIG_ARCH_TEGRA_124_SOC)	+= pm-tegra30.o
+ 
++obj-$(CONFIG_ARCH_TEGRA_124_SOC)	+= cclk-tegra124.o
++
+ ifdef CONFIG_ARCH_TEGRA_124_SOC
+ obj-$(CONFIG_PM_SLEEP)			+= wb0.o
+ endif
 diff --git a/arch/arm/mach-tegra/reset-handler.S b/arch/arm/mach-tegra/reset-handler.S
 --- a/arch/arm/mach-tegra/reset-handler.S
 +++ b/arch/arm/mach-tegra/reset-handler.S
@@ -35,6 +281,7 @@ diff --git a/arch/arm/mach-tegra/reset-handler.S b/arch/arm/mach-tegra/reset-han
  #if defined(CONFIG_ARCH_TEGRA_124_SOC) && defined(CONFIG_ARM_PSCI_FW) && \
  	defined(CONFIG_TEGRA124_EMC) && defined(CONFIG_TEGRA_IOMMU_SMMU) && \
 diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
+index f1030b6d480c..bc927945d083 100644
 --- a/arch/arm/mach-tegra/pm.c
 +++ b/arch/arm/mach-tegra/pm.c
 @@ -8,6 +8,10 @@
@@ -48,14 +295,21 @@ diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
  #include <linux/cpumask.h>
  #include <linux/cpu_pm.h>
  #include <linux/delay.h>
-@@ -1052,3 +1056,262 @@
+@@ -38,6 +42,7 @@
+ #include <asm/suspend.h>
+ #include <asm/tlbflush.h>
+ 
++#include "cclk-tegra124.h"
+ #include "iomap.h"
+ #include "pm.h"
+ #include "reset.h"
+@@ -1061,3 +1066,285 @@ static int __init tegra_tlk_init_idle(void)
  }
  arch_initcall(tegra_tlk_init_idle);
  #endif
 +
 +#ifdef TEGRA124_TLK_C0NC
 +#define T124_TLK_CLUSTER	0x01010004
-+#define T124_CCLKG_POLICY	0x368
 +#define T124_CPU_STATUS		0x470
 +#define T124_CLUSTER_CONTROL	0x2c
 +#define T124_FLOW_SWITCH	BIT(2)
@@ -77,9 +331,9 @@ diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
 +static bool c0nc_allowed;
 +static bool c0nc_failed;
 +
-+static __always_inline bool tegra124_last_cpu(void)
++static __always_inline bool tegra124_last_cpu(bool bridge)
 +{
-+	u32 status, policy;
++	u32 status;
 +
 +	if (!READ_ONCE(c0nc_allowed) || num_online_cpus() != 1 ||
 +	    smp_processor_id() || cpu_logical_map(0) ||
@@ -101,10 +355,7 @@ diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
 +	if ((status & (T124_CPU_POWER | T124_CPU_PEERS)) != T124_CPU_POWER)
 +		return false;
 +
-+	/* G cluster, RUN policy, DFLL source. */
-+	policy = readl(T124_CAR + T124_CCLKG_POLICY);
-+	return (policy & (GENMASK(31, 28) | GENMASK(7, 4))) ==
-+	       (BIT(29) | GENMASK(7, 4));
++	return bridge ? tegra124_cclk_idle_ready() : tegra124_cclk_idle_available();
 +}
 +
 +static __always_inline bool tegra124_irq_pending(void)
@@ -129,7 +380,7 @@ diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
 +	struct arm_smccc_res res;
 +	int ret;
 +
-+	if (!tegra124_last_cpu() || readl(tegra_cpu_lp1_mask) ||
++	if (!tegra124_last_cpu(true) || readl(tegra_cpu_lp1_mask) ||
 +	    readl(tegra_cpu_lp2_mask) != BIT(0) ||
 +	    readl(tegra_reset_word(TEGRA_RESET_STARTUP_LP2)) !=
 +	    __pa_symbol(tegra124_tlk_c0nc_resume) ||
@@ -161,7 +412,7 @@ diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
 +	u32 csr, halt, old_entry, value;
 +	int ret = -EBUSY;
 +
-+	if (c0nc_failed || !tegra124_last_cpu() || readl(tegra_cpu_lp2_mask) ||
++	if (c0nc_failed || !tegra124_last_cpu(false) || readl(tegra_cpu_lp2_mask) ||
 +	    readl(tegra_cpu_lp1_mask) || tegra124_irq_pending())
 +		goto shallow;
 +
@@ -176,10 +427,18 @@ diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
 +	local_fiq_disable();
 +	if (cpu_pm_enter())
 +		goto restore_timer;
++	if (!tegra124_cclk_idle_enter())
++		goto restore_cpu;
++	/* Allow for the I2C drain (up to 1 ms) and context save at 102 MHz. */
++	if (!tegra124_cclk_idle_ready() || tegra124_irq_pending() ||
++	    !tegra124_wake_timer_ready(2 * state->exit_latency))
++		goto restore_dfll;
 +	ret = tegra124_dfll_idle_enter();
 +	if (ret)
-+		goto restore_cpu;
++		goto restore_dfll;
 +	ret = -EBUSY;
++	if (!tegra124_wake_timer_ready(state->exit_latency))
++		goto restore_dfll;
 +	if (cpu_cluster_pm_enter())
 +		goto restore_dfll;
 +
@@ -205,6 +464,11 @@ diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
 +	ret = cpu_suspend(state->exit_latency, tegra124_c0nc_finisher);
 +	ct_cpuidle_exit();
 +
++	/* Check what firmware left us before CAR restore overwrites RUN. */
++	if ((readl(T124_FLOW + T124_CLUSTER_CONTROL) & BIT(0)) ||
++	    !tegra124_cclk_idle_ready())
++		goto fatal;
++
 +	/* Only the LP2 branch of the IRAM dispatcher consumes this token. */
 +	if (!ret && readl(tegra_cpu_lp2_mask)) {
 +		c0nc_failed = true;
@@ -218,8 +482,8 @@ diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
 +	tegra_cpu_clock_resume();
 +	cpu_cluster_pm_exit();
 +restore_dfll:
-+	if (WARN_ON_ONCE(!tegra124_dfll_idle_exit()))
-+		ret = -EIO;
++	if (!tegra124_dfll_idle_exit() || !tegra124_cclk_idle_exit())
++		goto fatal;
 +restore_cpu:
 +	cpu_pm_exit();
 +restore_timer:
@@ -230,6 +494,13 @@ diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
 +	if (ret != -EBUSY)
 +		c0nc_failed = true;
 +	return ret;
++
++fatal:
++	/* Never release a live clock or resume with a stale CCF parent. */
++	pr_emerg("Tegra: cannot verify G clock after cluster idle\n");
++	emergency_restart();
++	for (;;)
++		cpu_relax();
 +
 +shallow:
 +	if (!dev->states_usage[idx - 1].disable)
@@ -285,7 +556,14 @@ diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
 +	c0nc_driver = drv;
 +	ret = cpuhp_setup_state(CPUHP_BP_PREPARE_DYN, "tegra/c0nc:prepare",
 +				tegra124_peer_starting, tegra124_peer_dead);
-+	return ret < 0 ? ret : 0;
++	if (ret < 0)
++		return ret;
++
++	/* A missing bridge only prevents deep idle on G. */
++	ret = tegra124_cclk_idle_prepare();
++	if (ret && ret != -EOPNOTSUPP)
++		pr_warn("Tegra: G cluster idle clock unavailable: %d\n", ret);
++	return 0;
 +}
 +late_initcall(tegra124_c0nc_hotplug);
 +

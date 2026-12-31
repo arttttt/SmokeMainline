@@ -46,16 +46,31 @@ a persistent false readback.
 
 See Tegra K1 TRM sections 5.7.115, 37.3.2-3, 37.4.126 and 37.4.134.
 
+Also keep G out of cluster idle until this handoff is complete.
+
 Assisted-by: LLM
 ---
- drivers/clk/tegra/clk-tegra124.c          | 141 +++++++++++++++
- drivers/cpufreq/tegra124-cpufreq.c        |  13 ++
- drivers/thermal/tegra/soctherm.c          | 289 ++++++++++++++++++++++++++++--
- drivers/thermal/tegra/soctherm.h          |   4 +
- drivers/thermal/tegra/tegra124-soctherm.c |   6 +
- include/linux/clk/tegra.h                 |  11 ++
- 6 files changed, 453 insertions(+), 11 deletions(-)
+ arch/arm/mach-tegra/cclk-tegra124.c       |    1 
+ drivers/clk/tegra/clk-tegra124.c          |  141 ++++++++++++++
+ drivers/cpufreq/tegra124-cpufreq.c        |   13 +
+ drivers/thermal/tegra/soctherm.c          |  289 ++++++++++++++++++++++++++++-
+ drivers/thermal/tegra/soctherm.h          |    4 
+ drivers/thermal/tegra/tegra124-soctherm.c |    6 +
+ include/linux/clk/tegra.h                 |   11 +
+ 7 files changed, 454 insertions(+), 11 deletions(-)
 
+diff --git a/arch/arm/mach-tegra/cclk-tegra124.c b/arch/arm/mach-tegra/cclk-tegra124.c
+index 6d5731bd0202..0935ef67a7a2 100644
+--- a/arch/arm/mach-tegra/cclk-tegra124.c
++++ b/arch/arm/mach-tegra/cclk-tegra124.c
+@@ -131,6 +131,7 @@ static __always_inline bool cclk_idle_source_ok(void)
+ bool tegra124_cclk_idle_available(void)
+ {
+ 	return smp_load_acquire(&idle_bridge) && !test_bit(0, &cclk_owned) &&
++	       !tegra124_cpu_therm_control_pending() &&
+ 	       cclk_on_g() && cclk_g_runs_on(CCLK_DFLL) &&
+ 	       tegra124_dfll_idle_ready(idle_g);
+ }
 diff --git a/drivers/clk/tegra/clk-tegra124.c b/drivers/clk/tegra/clk-tegra124.c
 index 43b5947..5132ce9 100644
 --- a/drivers/clk/tegra/clk-tegra124.c
