@@ -13,7 +13,7 @@ Assisted-by: LLM
  2 files changed, 75 insertions(+), 7 deletions(-)
 
 diff --git a/arch/arm/mach-tegra/Kconfig b/arch/arm/mach-tegra/Kconfig
-index 7003dcb..5136b13 100644
+index a2b80df..b5e92f7 100644
 --- a/arch/arm/mach-tegra/Kconfig
 +++ b/arch/arm/mach-tegra/Kconfig
 @@ -31,7 +31,7 @@ config TEGRA124_LP_CLUSTER
@@ -23,8 +23,8 @@ index 7003dcb..5136b13 100644
 -	depends on BACKLIGHT_CLASS_DEVICE=y && ARM_PSCI_CPUIDLE
 +	depends on BACKLIGHT_CLASS_DEVICE=y && INPUT=y && ARM_PSCI_CPUIDLE
  	depends on TEGRA_CLK_DFLL && TEGRA_TIMER && !THUMB2_KERNEL
+ 	depends on TICK_ONESHOT
  	help
- 	  Move Linux to the LP CPU and switch the four fast ones off while
 diff --git a/arch/arm/mach-tegra/cluster-tegra124.c b/arch/arm/mach-tegra/cluster-tegra124.c
 index b930ad3..3d0b079 100644
 --- a/arch/arm/mach-tegra/cluster-tegra124.c

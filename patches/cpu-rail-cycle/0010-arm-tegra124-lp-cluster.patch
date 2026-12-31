@@ -11,17 +11,20 @@ for a load that lasts 1.5 seconds. A frequency request, system sleep, heat or
 a lit screen bring G back at once. If that fails, restart, since G must not
 run from a rail or a clock in doubt.
 
+The switch uses the DFLL helpers from TLK C0NC, which needs a one-shot
+tick for the wake timer. Require TICK_ONESHOT for the LP CPU too.
+
 It is off by default, set cluster_tegra124.mode=1 to use it.
 
 Assisted-by: LLM
 ---
  arch/arm/configs/mocha_defconfig       |   2 +
- arch/arm/mach-tegra/Kconfig            |  11 +
+ arch/arm/mach-tegra/Kconfig            |  12 +
  arch/arm/mach-tegra/Makefile           |   1 +
  arch/arm/mach-tegra/cluster-tegra124.c | 610 +++++++++++++++++++++++++++++++++
  arch/arm/mach-tegra/pm.c               | 122 +++++++
  arch/arm/mach-tegra/pm.h               |   2 +
- 6 files changed, 748 insertions(+)
+ 6 files changed, 749 insertions(+)
 
 diff --git a/arch/arm/configs/mocha_defconfig b/arch/arm/configs/mocha_defconfig
 index f5320f571db0..69887310fe5b 100644
@@ -37,10 +40,10 @@ index f5320f571db0..69887310fe5b 100644
  CONFIG_ARM_ERRATA_798181=y
  CONFIG_SMP=y
 diff --git a/arch/arm/mach-tegra/Kconfig b/arch/arm/mach-tegra/Kconfig
-index 4bf8f40bceb8..7003dcbf30fc 100644
+index 4bf8f40bceb8..a2b80dfa2bb6 100644
 --- a/arch/arm/mach-tegra/Kconfig
 +++ b/arch/arm/mach-tegra/Kconfig
-@@ -26,3 +26,14 @@ config TEGRA124_CRAIL_OFF
+@@ -26,3 +26,15 @@ config TEGRA124_CRAIL_OFF
  	  off while Linux runs on the LP CPU. Without this option the sequence
  	  stops right before the command and restores the registers it has
  	  borrowed.
@@ -51,6 +54,7 @@ index 4bf8f40bceb8..7003dcbf30fc 100644
 +	depends on ARM_TEGRA124_CPUFREQ=y && TEGRA_SOCTHERM=y
 +	depends on BACKLIGHT_CLASS_DEVICE=y && ARM_PSCI_CPUIDLE
 +	depends on TEGRA_CLK_DFLL && TEGRA_TIMER && !THUMB2_KERNEL
++	depends on TICK_ONESHOT
 +	help
 +	  Move Linux to the LP CPU and switch the four fast ones off while
 +	  the screen is dark and there is little to do. It has to be enabled

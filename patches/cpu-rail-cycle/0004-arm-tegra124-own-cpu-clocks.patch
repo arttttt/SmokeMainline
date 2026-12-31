@@ -25,16 +25,17 @@ follows the voltage and no request or thermal limit applies. If G went back
 to it then, the CPU could jump from 208 MHz to about 1.4 GHz, as measured on
 mocha. Refuse the return until the loop is closed and follows the last rate
 request. Use a check of its own, because tegra124_dfll_idle_exit() closes the
-loop as a side effect.
+loop as a side effect. Build the switch code only when TLK C0NC provides
+this check.
 
 Assisted-by: LLM
 ---
  arch/arm/mach-tegra/Makefile        |   2 +-
- arch/arm/mach-tegra/cclk-tegra124.c | 340 ++++++++++++++++++++++++++++++++++++
+ arch/arm/mach-tegra/cclk-tegra124.c | 344 ++++++++++++++++++++++++++++++++++++
  arch/arm/mach-tegra/cclk-tegra124.h |  14 ++
  drivers/clk/tegra/clk-dfll.c        |  12 ++
  include/soc/tegra/cpuidle.h         |   1 +
- 5 files changed, 368 insertions(+), 1 deletion(-)
+ 5 files changed, 372 insertions(+), 1 deletion(-)
 
 diff --git a/arch/arm/mach-tegra/Makefile b/arch/arm/mach-tegra/Makefile
 index ee2732713c49..05ef3e2b0f26 100644
@@ -51,10 +52,10 @@ index ee2732713c49..05ef3e2b0f26 100644
  obj-$(CONFIG_PM_SLEEP)			+= wb0.o
 diff --git a/arch/arm/mach-tegra/cclk-tegra124.c b/arch/arm/mach-tegra/cclk-tegra124.c
 new file mode 100644
-index 000000000000..ba6e1332285a
+index 000000000000..64965617f41f
 --- /dev/null
 +++ b/arch/arm/mach-tegra/cclk-tegra124.c
-@@ -0,0 +1,340 @@
+@@ -0,0 +1,344 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * CPU clocks for a Tegra124 cluster switch
@@ -91,6 +92,8 @@ index 000000000000..ba6e1332285a
 +
 +#include "cclk-tegra124.h"
 +#include "iomap.h"
++
++#ifdef TEGRA124_TLK_C0NC
 +
 +#define CAR(x)			(IO_ADDRESS(TEGRA_CLK_RESET_BASE) + (x))
 +#define CAR_PLLP_OUTB		0x0a8
@@ -395,6 +398,8 @@ index 000000000000..ba6e1332285a
 +
 +	return 0;
 +}
++
++#endif /* TEGRA124_TLK_C0NC */
 diff --git a/arch/arm/mach-tegra/cclk-tegra124.h b/arch/arm/mach-tegra/cclk-tegra124.h
 new file mode 100644
 index 000000000000..1f48bc1c7a85
