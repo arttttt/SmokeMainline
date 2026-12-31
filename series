@@ -555,3 +555,8 @@ patches/core-consumers/0004-arm-mocha-se-core.patch
 patches/core-consumers/0005-memory-tegra124-emc-boot.patch
 patches/core-consumers/0006-arm-mocha-memory-opps.patch
 patches/core-consumers/0007-soc-tegra-core-lp-test.patch
+
+patches/core-video/0001-dt-bindings-tegra124-venc.patch
+patches/core-video/0002-soc-tegra-video-gates.patch
+patches/core-video/0003-arm-mocha-venc.patch
+patches/core-video/0004-soc-tegra-video-test.patch

@@ -1,0 +1,147 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] soc: tegra: Exercise video votes across three parent links
+
+Cover the first shutdown without a bound consumer, a rejected
+switch, retry, runtime power-up and the noirq callbacks. Verify
+the selector at the leaf and check that sleep uses no regulator
+transfers.
+
+Assisted-by: LLM
+
+---
+
+diff --git a/drivers/soc/tegra/core-supply-test.c b/drivers/soc/tegra/core-supply-test.c
+index 6db13d82e91e4c3e06294c4ec6f4a50cbc555c55..340846d8818ffe9ce1f99972caeaca55f4dc33a3 100644
+--- a/drivers/soc/tegra/core-supply-test.c
++++ b/drivers/soc/tegra/core-supply-test.c
+@@ -1147,6 +1147,122 @@ static void core_gate_runtime(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, ctx->sel, 10);
+ }
+ 
++struct core_video_gate {
++	struct generic_pm_domain pd;
++	struct generic_pm_domain *parent;
++	struct core_test *ctx;
++};
++
++static void core_video_unlink(void *data)
++{
++	struct core_video_gate *gate = data;
++
++	WARN_ON(pm_genpd_remove_subdomain(gate->parent, &gate->pd));
++}
++
++static int core_video_switch(struct generic_pm_domain *pd)
++{
++	struct core_video_gate *gate = container_of(pd, struct core_video_gate, pd);
++	struct core_test *ctx = gate->ctx;
++
++	ctx->gates++;
++	ctx->gate_level = ctx->pd.performance_state;
++	ctx->gate_sel = ctx->sel;
++	return ctx->child_error;
++}
++
++static int core_video_add(struct kunit *test, struct core_video_gate *gate,
++			  struct generic_pm_domain *parent, const char *name)
++{
++	int err;
++
++	gate->ctx = test->priv;
++	gate->parent = parent;
++	gate->pd.name = name;
++	gate->pd.flags = GENPD_FLAG_VERIFY_PSTATE | GENPD_FLAG_CHECK_NOIRQ;
++	gate->pd.transition_pstate = gate->ctx->supply.nominal_uv;
++	err = pm_genpd_init(&gate->pd, NULL, false);
++	if (err)
++		return err;
++	err = kunit_add_action_or_reset(test, core_remove, &gate->pd);
++	if (err)
++		return err;
++	err = pm_genpd_add_subdomain(parent, &gate->pd);
++	if (err)
++		return err;
++	return kunit_add_action_or_reset(test, core_video_unlink, gate);
++}
++
++static void core_video_gates(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++	struct core_video_gate *dis, *venc;
++	struct device *dev;
++
++	/* The fixture's child models SOR, with an active display sibling. */
++	dis = kunit_kzalloc(test, sizeof(*dis), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, dis);
++	venc = kunit_kzalloc(test, sizeof(*venc), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, venc);
++	KUNIT_ASSERT_EQ(test, core_video_add(test, dis, &ctx->child, "test-dis"), 0);
++	KUNIT_ASSERT_EQ(test, core_video_add(test, venc, &dis->pd, "test-venc"), 0);
++	venc->pd.power_off = core_video_switch;
++	venc->pd.power_on = core_video_switch;
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 900000), 0);
++
++	/* No device on VENC. Check unused work before and after sync. */
++	venc->pd.stay_on = true;
++	schedule_work(&venc->pd.power_off_work);
++	flush_work(&venc->pd.power_off_work);
++	KUNIT_EXPECT_EQ(test, ctx->gates, 0);
++	venc->pd.stay_on = false;
++	dis->pd.stay_on = false;
++	ctx->child_error = -EAGAIN;
++	schedule_work(&venc->pd.power_off_work);
++	flush_work(&venc->pd.power_off_work);
++	KUNIT_EXPECT_EQ(test, venc->pd.status, GENPD_STATE_ON);
++	KUNIT_EXPECT_EQ(test, atomic_read(&dis->pd.sd_count), 1);
++	KUNIT_EXPECT_EQ(test, ctx->gate_level, ctx->supply.nominal_uv);
++	KUNIT_EXPECT_EQ(test, ctx->gate_sel, 35);
++
++	ctx->child_error = 0;
++	schedule_work(&venc->pd.power_off_work);
++	flush_work(&venc->pd.power_off_work);
++	KUNIT_ASSERT_EQ(test, venc->pd.status, GENPD_STATE_OFF);
++	KUNIT_EXPECT_EQ(test, dis->pd.status, GENPD_STATE_OFF);
++	KUNIT_EXPECT_EQ(test, ctx->gates, 2);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 10);
++
++	dev = root_device_register("tegra-core-test-video");
++	KUNIT_ASSERT_EQ(test, core_attach(test, &venc->pd, dev), 0);
++	KUNIT_ASSERT_EQ(test, pm_runtime_set_suspended(dev), 0);
++	pm_runtime_enable(dev);
++	KUNIT_EXPECT_EQ(test, pm_runtime_resume_and_get(dev), 0);
++	pm_runtime_disable(dev);
++	pm_runtime_put_noidle(dev);
++	KUNIT_EXPECT_EQ(test, ctx->gates, 3);
++	KUNIT_EXPECT_EQ(test, ctx->gate_sel, 35);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 10);
++	KUNIT_EXPECT_EQ(test, ctx->child.performance_state, 0);
++	KUNIT_EXPECT_EQ(test, dis->pd.performance_state, 0);
++	KUNIT_EXPECT_EQ(test, venc->pd.performance_state, 0);
++
++#ifdef CONFIG_PM_SLEEP
++	KUNIT_ASSERT_EQ(test, core_sleep_event(ctx, PM_SUSPEND_PREPARE), 0);
++	ctx->reads = ctx->writes = 0;
++	KUNIT_ASSERT_EQ(test, dev->pm_domain->ops.suspend_noirq(dev), 0);
++	KUNIT_EXPECT_EQ(test, ctx->gates, 4);
++	KUNIT_EXPECT_EQ(test, ctx->gate_sel, 35);
++	KUNIT_ASSERT_EQ(test, dev->pm_domain->ops.resume_noirq(dev), 0);
++	KUNIT_EXPECT_EQ(test, ctx->gates, 5);
++	KUNIT_EXPECT_EQ(test, ctx->gate_level, ctx->supply.nominal_uv);
++	KUNIT_EXPECT_EQ(test, ctx->gate_sel, 35);
++	KUNIT_EXPECT_EQ(test, ctx->reads, 0);
++	KUNIT_EXPECT_EQ(test, ctx->writes, 0);
++	KUNIT_EXPECT_EQ(test, core_sleep_event(ctx, PM_POST_SUSPEND), 0);
++#endif
++}
++
+ static void core_gate_lost_drop(struct kunit *test)
+ {
+ 	struct core_test *ctx = test->priv;
+@@ -1975,6 +2091,7 @@ static struct kunit_case core_cases[] = {
+ 	KUNIT_CASE(core_claim_unreadable),
+ 	KUNIT_CASE(core_claim_sleep),
+ 	KUNIT_CASE(core_gate_runtime),
++	KUNIT_CASE(core_video_gates),
+ 	KUNIT_CASE(core_gate_lost_drop),
+ #ifdef CONFIG_PM_SLEEP
+ 	KUNIT_CASE(core_gate_sleep),

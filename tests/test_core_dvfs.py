@@ -159,6 +159,19 @@ class CompiledTree(unittest.TestCase):
         self.assertEqual(dt.cell(emmc, "nvidia,default-trim"), 4)
         self.assertEqual(dt.cell(emmc, "nvidia,ddr52-trim"), 0)
 
+    def test_video_powergates(self):
+        dt = self.tree
+        car = dt.cell("/clock@60006000", "phandle")
+        gates = PMC + "/powergates/"
+        nominal = dt.cell("/opp-table-core/opp-1150000", "phandle")
+        for gate, clocks in (("venc", [23, 3, 196, 52]), ("vic", [178])):
+            # ISP, ISPB, VI, CSI on VENC and VIC03 on VIC.
+            self.assertEqual(dt.values(gates + gate, "clocks"),
+                             [cell for clock in clocks for cell in (car, clock)])
+            self.assertEqual(dt.cell(gates + gate, "required-opps"), nominal)
+        self.assertEqual(dt.cell(gates + "venc", "power-domains"),
+                         dt.cell(gates + "dis", "phandle"))
+
     def test_vic_dividers_and_votes(self):
         dt = self.tree
         vic = "/host1x@50000000/vic@54340000"

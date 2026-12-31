@@ -1,0 +1,26 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] ARM: dts: tegra: Reserve nominal CORE while switching VENC on Mocha
+
+Even at 100 MHz the VI and ISP clocks require at least 850 mV.
+Use nominal to also cover the inherited rates while switching the
+partition without a camera driver.
+
+Assisted-by: LLM
+
+---
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index cbd80a1aea8b8dff26550a0f3b09a80a4b798946..9511c519347ac8b386b36453b150719f05703811 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -1825,8 +1825,10 @@
+ 					 <&tegra_car TEGRA124_CLK_ISPB>,
+ 					 <&tegra_car 20 /* VI */>,
+ 					 <&tegra_car TEGRA124_CLK_CSI>;
+ 				power-domains = <&pd_dis>;
++				/* VI and ISP need CORE even with no camera attached. */
++				required-opps = <&core_nominal>;
+ 				#power-domain-cells = <0>;
+ 			};
+ 
+ 			pd_dis: dis {

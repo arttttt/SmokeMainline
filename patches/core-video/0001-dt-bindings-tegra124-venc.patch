@@ -1,0 +1,40 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] dt-bindings: soc: tegra: Allow a Tegra124 VENC transition OPP
+
+VENC clocks VI and both ISPs when changing power state. Describe
+the CORE requirement propagated through the display partitions.
+
+Assisted-by: LLM
+
+---
+
+diff --git a/Documentation/devicetree/bindings/soc/tegra/nvidia,tegra20-pmc.yaml b/Documentation/devicetree/bindings/soc/tegra/nvidia,tegra20-pmc.yaml
+index 330ad3f5b570fd5714f18c3b637aefcd6a2e9e13..67341dbed86d749c25262a84fdbf1edb4e3321d8 100644
+--- a/Documentation/devicetree/bindings/soc/tegra/nvidia,tegra20-pmc.yaml
++++ b/Documentation/devicetree/bindings/soc/tegra/nvidia,tegra20-pmc.yaml
+@@ -270,7 +270,7 @@ properties:
+         xusbc    USB Partition C               Tegra114/124/210
+ 
+     patternProperties:
+-      '^(?!(sor|dis|disb|vic)$)[a-z0-9]+$':
++      '^(?!(sor|dis|disb|vic|venc)$)[a-z0-9]+$':
+         type: object
+         properties:
+           required-opps: false
+@@ -296,6 +296,7 @@ properties:
+               Minimum CORE operating point covering the partition clocks
+               at their configured rates during power up and power down.
+               DIS and DISB pass the level through their SOR parent.
++              VENC passes its level through DIS and SOR.
+ 
+           '#power-domain-cells':
+             const: 0
+@@ -399,7 +400,7 @@ allOf:
+         io-rails: false
+         powergates:
+           patternProperties:
+-            '^(sor|dis|disb|vic)$':
++            '^(sor|dis|disb|vic|venc)$':
+               type: object
+               properties:
+                 required-opps: false

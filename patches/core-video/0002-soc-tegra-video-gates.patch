@@ -1,0 +1,374 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] soc: tegra: Defer initial video shutdown until CORE is ready
+
+Switch Tegra124 VENC through DIS and SOR with the same transient
+performance state mechanism used by VIC. Reject an incomplete chain.
+An early recorded request cannot establish the regulator setting:
+the PMIC still needs the IRQ controller provided by the PMC.
+
+Register inherited video partitions as on, without changing their
+resets. Once the supply is claimed, shut down both through genpd
+before attaching clients. Keep the boot display powered until its
+driver attaches or the provider syncs. Retry failed shutdowns and
+withhold voltage reductions until both have finished.
+
+Check supply readiness even on the unused path. Keep DIS powered if
+a failed VENC transition left the partition physically on.
+
+Assisted-by: LLM
+
+---
+
+diff --git a/drivers/soc/tegra/pmc.c b/drivers/soc/tegra/pmc.c
+index f398a687f2d286f8ebb9d6774da5ec70db705d7f..557c8924e5dcb5b2594fb372db861bb90cc6099d 100644
+--- a/drivers/soc/tegra/pmc.c
++++ b/drivers/soc/tegra/pmc.c
+@@ -293,6 +293,8 @@ struct tegra_pmc_core_pd {
+ 	bool retry_on_bind;
+ 	struct delayed_work claim;
+ 	struct notifier_block client_nb;
++	unsigned long boot_gates;
++	bool hold_boot_display;
+ 	struct list_head clients;
+ 	bool emc_bound;
+ 	bool synced;
+@@ -310,6 +312,7 @@ to_core_pd(struct generic_pm_domain *genpd)
+ }
+ 
+ struct tegra_powergate {
++	struct tegra_pmc_core_pd *video_core;
+ 	struct generic_pm_domain genpd;
+ 	struct tegra_pmc *pmc;
+ 	unsigned int id;
+@@ -828,15 +831,23 @@ static bool tegra_powergate_has_vote(struct tegra_powergate *pg)
+ 	return pg->genpd.transition_pstate && smp_load_acquire(&pg->pmc->domains_ready);
+ }
+ 
++static bool tegra_powergate_boot_video(struct tegra_powergate *pg)
++{
++	return pg->video_core && test_bit(pg->id, &pg->video_core->boot_gates);
++}
++
+ static int tegra_powergate_prepare_clocks(struct tegra_powergate *pg)
+ {
+ 	unsigned long safe_rate = 100 * 1000 * 1000;
+ 	unsigned int i;
+ 	int err;
+ 
+-	if (tegra_powergate_has_vote(pg)) {
+-		if (pg->genpd.performance_state < pg->genpd.transition_pstate)
+-			return -EAGAIN;
++	if (tegra_powergate_has_vote(pg) &&
++	    pg->genpd.performance_state < pg->genpd.transition_pstate)
++		return -EAGAIN;
++
++	/* Retain the initial divider limit until video clients set their rates. */
++	if (tegra_powergate_has_vote(pg) && !tegra_powergate_boot_video(pg)) {
+ 		for (i = 0; i < pg->num_clks; i++)
+ 			if (!clk_get_rate(pg->clks[i]))
+ 				return -EINVAL;
+@@ -855,10 +866,8 @@ static int tegra_powergate_prepare_clocks(struct tegra_powergate *pg)
+ 			continue;
+ 
+ 		/*
+-		 * We don't know whether voltage state is okay for the
+-		 * current clock rate, hence it's better to temporally
+-		 * switch clock to a safe rate which is suitable for
+-		 * all voltages, before enabling the clock.
++		 * Limit inherited rates before enabling the clocks. VI and
++		 * ISP still require a voltage vote even at this frequency.
+ 		 */
+ 		err = clk_set_rate(pg->clks[i], safe_rate);
+ 		if (err)
+@@ -879,7 +888,7 @@ static int tegra_powergate_unprepare_clocks(struct tegra_powergate *pg)
+ 	unsigned int i;
+ 	int err, first = 0;
+ 
+-	if (tegra_powergate_has_vote(pg))
++	if (tegra_powergate_has_vote(pg) && !tegra_powergate_boot_video(pg))
+ 		return 0;
+ 
+ 	for (i = 0; i < pg->num_clks; i++) {
+@@ -1041,13 +1050,28 @@ unprepare_clks:
+ 	return err;
+ }
+ 
++/* A pre-claim performance state only records a request. */
++static bool tegra_powergate_ready(struct tegra_powergate *pg)
++{
++	struct tegra_pmc_core_pd *pd = pg->video_core;
++
++	/* Pair with publication of the complete topology in PMC probe. */
++	if (pg->genpd.attach_dev && !smp_load_acquire(&pg->pmc->domains_ready))
++		return false;
++	if (!pd)
++		return true;
++
++	guard(mutex)(&pd->supply.lock);
++	return pd->supply.reg && !pd->supply.faulted;
++}
++
+ static int tegra_genpd_power_on(struct generic_pm_domain *domain)
+ {
+ 	struct tegra_powergate *pg = to_powergate(domain);
+ 	struct device *dev = pg->pmc->dev;
+ 	int err;
+ 
+-	if (domain->attach_dev && !smp_load_acquire(&pg->pmc->domains_ready))
++	if (!tegra_powergate_ready(pg))
+ 		return -EAGAIN;
+ 
+ 	err = tegra_powergate_power_up(pg, true);
+@@ -1070,14 +1094,23 @@ static int tegra_genpd_power_off(struct generic_pm_domain *domain)
+ 	int err;
+ 
+ 	/* Disabling unused domains can race with a deferred PMC probe. */
+-	if (domain->attach_dev && !smp_load_acquire(&pg->pmc->domains_ready))
++	if (!tegra_powergate_ready(pg))
+ 		return -EAGAIN;
+ 
+ 	/*
+-	 * A failed DIS power-up can leave the partition on, e.g. if
+-	 * restoring its clocks fails after reset was deasserted. Keep
+-	 * its parent powered even if genpd unwound the child reference.
++	 * A failed power-up can leave the partition on. Keep its parent
++	 * powered even if genpd unwound the child reference.
+ 	 */
++	if ((domain->flags & GENPD_FLAG_CHECK_NOIRQ) && pg->id == TEGRA_POWERGATE_DIS) {
++		struct tegra_pmc_core_pd *pd = pg->pmc->core_pd;
++
++		/* Early VENC shutdown also tries to turn off its parent. */
++		if (pd && !domain->device_count && READ_ONCE(pd->hold_boot_display))
++			return -EBUSY;
++		if (tegra_powergate_state(pg->pmc, TEGRA_POWERGATE_VENC))
++			return -EBUSY;
++	}
++
+ 	if ((domain->flags & GENPD_FLAG_CHECK_NOIRQ) &&
+ 	    pg->id == TEGRA_POWERGATE_SOR &&
+ 	    (tegra_powergate_state(pg->pmc, TEGRA_POWERGATE_DIS) ||
+@@ -1096,6 +1129,8 @@ static int tegra_genpd_power_off(struct generic_pm_domain *domain)
+ 		dev_err(dev, "failed to turn off PM domain %s: %d\n",
+ 			pg->genpd.name, err);
+ 		reset_control_release(pg->reset);
++	} else if (pg->video_core) {
++		clear_bit(pg->id, &pg->video_core->boot_gates);
+ 	}
+ 
+ 	return err;
+@@ -1457,15 +1492,9 @@ static int tegra_powergate_of_get_resets(struct tegra_powergate *pg,
+ 	return err;
+ }
+ 
+-/* Providers are needed for OF lookup while wiring up the second pass. */
+-static int tegra_powergate_attach(struct generic_pm_domain *pd, struct device *dev)
++static int tegra_core_client_attach(struct tegra_pmc_core_pd *core, struct device *dev,
++				    struct tegra_powergate *pg)
+ {
+-	return smp_load_acquire(&to_powergate(pd)->pmc->domains_ready) ? 0 : -EPROBE_DEFER;
+-}
+-
+-static int tegra_core_attach(struct generic_pm_domain *pd, struct device *dev)
+-{
+-	struct tegra_pmc_core_pd *core = to_core_pd(pd);
+ 	struct tegra_core_client *client;
+ 
+ 	if (!smp_load_acquire(&core->pmc->domains_ready))
+@@ -1476,18 +1505,47 @@ static int tegra_core_attach(struct generic_pm_domain *pd, struct device *dev)
+ 		return 0;
+ 
+ 	list_for_each_entry(client, &core->clients, list) {
+-		if (client->np == dev->of_node)
+-			return tegra_core_wait_for_claim(&core->supply, &core->claim,
+-							 &client->pending);
++		if (client->np != dev->of_node)
++			continue;
++
++		if (pg) {
++			guard(mutex)(&core->supply.lock);
++			if (tegra_powergate_boot_video(pg)) {
++				client->pending = true;
++				return -EPROBE_DEFER;
++			}
++		}
++
++		return tegra_core_wait_for_claim(&core->supply, &core->claim,
++						 &client->pending);
+ 	}
+ 
+-	return 0;
++	/* A video consumer must have a CORE requirement of its own. */
++	return pg ? -EINVAL : 0;
++}
++
++static int tegra_core_attach(struct generic_pm_domain *pd, struct device *dev)
++{
++	return tegra_core_client_attach(to_core_pd(pd), dev, NULL);
++}
++
++/* Providers are needed for OF lookup while wiring up the second pass. */
++static int tegra_powergate_attach(struct generic_pm_domain *pd, struct device *dev)
++{
++	struct tegra_powergate *pg = to_powergate(pd);
++
++	if (pg->video_core)
++		return tegra_core_client_attach(pg->video_core, dev, pg);
++
++	/* Pair with publication of the complete topology in PMC probe. */
++	return smp_load_acquire(&pg->pmc->domains_ready) ? 0 : -EPROBE_DEFER;
+ }
+ 
+ static bool tegra124_powergate_has_opp(struct tegra_pmc *pmc, struct device_node *np)
+ {
+ 	return (of_node_name_eq(np, "sor") || of_node_name_eq(np, "vic") ||
+-		of_node_name_eq(np, "dis") || of_node_name_eq(np, "disb")) &&
++		of_node_name_eq(np, "dis") || of_node_name_eq(np, "disb") ||
++		of_node_name_eq(np, "venc")) &&
+ 	       of_device_is_compatible(pmc->dev->of_node, "nvidia,tegra124-pmc") &&
+ 	       of_property_present(np, "required-opps");
+ }
+@@ -1509,11 +1567,14 @@ static int tegra124_powergate_opp(struct tegra_powergate *pg,
+ 	    of_property_count_u32_elems(np, "required-opps") != 1)
+ 		return -EINVAL;
+ 
+-	if (pg->id == TEGRA_POWERGATE_DIS || pg->id == TEGRA_POWERGATE_DISB) {
+-		if (parent->parent != np->parent || !of_node_name_eq(parent, "sor") ||
++	if (pg->id == TEGRA_POWERGATE_DIS || pg->id == TEGRA_POWERGATE_DISB ||
++	    pg->id == TEGRA_POWERGATE_VENC) {
++		const char *name = pg->id == TEGRA_POWERGATE_VENC ? "dis" : "sor";
++
++		if (parent->parent != np->parent || !of_node_name_eq(parent, name) ||
+ 		    !tegra124_powergate_has_opp(pg->pmc, parent))
+ 			return -EINVAL;
+-		/* The SOR provider validates its own direct CORE link. */
++		/* Each provider validates its own link up to CORE. */
+ 	} else if (parent != core->dev.of_node) {
+ 		return -EINVAL;
+ 	}
+@@ -1526,6 +1587,23 @@ static int tegra124_powergate_opp(struct tegra_powergate *pg,
+ 	if (level <= 0)
+ 		return level ?: -EINVAL;
+ 
++	if ((pg->id == TEGRA_POWERGATE_VENC || pg->id == TEGRA_POWERGATE_VIC) &&
++	    of_property_present(pg->pmc->dev->of_node, "core-supply")) {
++		unsigned int nominal = UINT_MAX;
++		struct dev_pm_opp *top;
++		unsigned long uv;
++
++		top = dev_pm_opp_find_level_floor(&core->dev, &nominal);
++		if (IS_ERR(top))
++			return PTR_ERR(top);
++		uv = dev_pm_opp_get_voltage(top);
++		dev_pm_opp_put(top);
++		if (level != nominal || uv != nominal)
++			return -EINVAL;
++
++		pg->video_core = to_core_pd(core);
++	}
++
+ 	pg->genpd.transition_pstate = level;
+ 	return 0;
+ }
+@@ -1563,7 +1641,8 @@ static int tegra_powergate_add(struct tegra_pmc *pmc, struct device_node *np,
+ 	/* These clients restore their runtime votes after the noirq phase. */
+ 	if (of_device_is_compatible(pmc->dev->of_node, "nvidia,tegra124-pmc") &&
+ 	    (id == TEGRA_POWERGATE_SOR || id == TEGRA_POWERGATE_DIS ||
+-	     id == TEGRA_POWERGATE_DISB || id == TEGRA_POWERGATE_VIC))
++	     id == TEGRA_POWERGATE_DISB || id == TEGRA_POWERGATE_VIC ||
++	     (id == TEGRA_POWERGATE_VENC && tegra124_powergate_has_opp(pmc, np))))
+ 		pg->genpd.flags |= GENPD_FLAG_CHECK_NOIRQ;
+ 	if (of_device_is_compatible(pmc->dev->of_node, "nvidia,tegra124-pmc") &&
+ 	    of_property_present(np, "power-domains"))
+@@ -1609,7 +1688,18 @@ static int tegra_powergate_add(struct tegra_pmc *pmc, struct device_node *np,
+ 	 * driver has stopped it. Leave such a power-domain on, it is turned
+ 	 * off as soon as its devices are idle.
+ 	 */
+-	if (keep) {
++	if (!off && pg->video_core) {
++		/*
++		 * The PMIC needs the PMC IRQ controller. Leave the inherited
++		 * resets untouched and let genpd perform the first shutdown
++		 * with a transition vote once CORE has been claimed.
++		 */
++		reset_control_release(pg->reset);
++		set_bit(id, &pg->video_core->boot_gates);
++		if (id == TEGRA_POWERGATE_VENC)
++			pg->video_core->hold_boot_display = true;
++		keep = true;
++	} else if (keep) {
+ 		err = reset_control_deassert(pg->reset);
+ 		if (err) {
+ 			dev_err(dev, "failed to deassert resets for %pOFn: %d\n",
+@@ -1818,6 +1908,30 @@ static int tegra124_core_add_client(struct tegra_pmc_core_pd *pd, struct device_
+ 	return 0;
+ }
+ 
++/*
++ * Drop stay_on through the normal genpd path. This can recurse into
++ * CORE, so hold neither the regulator bank nor the supply lock here.
++ * Waiting for provider sync here could block a video client whose
++ * attach must complete before the provider can sync.
++ */
++static void tegra124_sync_video(struct tegra_pmc_core_pd *pd)
++{
++	unsigned long gates = READ_ONCE(pd->boot_gates);
++	struct device_node *np __free(device_node) = NULL;
++	unsigned int id;
++
++	if (!gates)
++		return;
++
++	np = of_get_child_by_name(pd->pmc->dev->of_node, "powergates");
++	for_each_set_bit(id, &gates, BITS_PER_LONG) {
++		struct device_node *node __free(device_node) =
++			of_get_child_by_name(np, pd->pmc->soc->powergates[id]);
++
++		of_genpd_sync_state(node);
++	}
++}
++
+ static void tegra124_core_sync(struct work_struct *work);
+ 
+ /*
+@@ -3803,6 +3917,8 @@ static int tegra_pmc_probe(struct platform_device *pdev)
+ 	tegra_pm_init_suspend();
+ 	/* Attach can now propagate the first vote through every parent. */
+ 	smp_store_release(&pmc->domains_ready, true);
++	if (pmc->core_pd && READ_ONCE(pmc->core_pd->boot_gates))
++		mod_delayed_work(system_freezable_wq, &pmc->core_pd->claim, 0);
+ 
+ 	/* Some wakes require specific filter configuration */
+ 	if (pmc->soc->set_wake_filters)
+@@ -6288,6 +6404,12 @@ static void tegra124_core_sync(struct work_struct *work)
+ 	if (recover)
+ 		tegra124_core_configure_range(pd, node, true);
+ 
++	scoped_guard(mutex, &pd->supply.lock) {
++		if (pd->supply.faulted || pd->supply.sleeping)
++			goto retry;
++	}
++	tegra124_sync_video(pd);
++
+ 	list_for_each_entry(client, &pd->clients, list) {
+ 		struct platform_device *pdev;
+ 		bool pending;
+@@ -6312,6 +6434,9 @@ static void tegra124_core_sync(struct work_struct *work)
+ 		put_device(&pdev->dev);
+ 	}
+ 
++	/* Never enable reductions after an incomplete boot shutdown. */
++	if (READ_ONCE(pd->boot_gates))
++		goto retry;
+ 	if (!READ_ONCE(pd->synced) || !pd->claimed_at_nominal || pd->range_checked)
+ 		return;
+ 	pd->range_checked = true;
+@@ -6331,6 +6456,9 @@ static void tegra_pmc_sync_state(struct device *dev)
+ 	struct device_node *np, *child;
+ 	int err;
+ 
++	if (pmc->core_pd)
++		WRITE_ONCE(pmc->core_pd->hold_boot_display, false);
++
+ 	np = of_get_child_by_name(dev->of_node, "powergates");
+ 	if (!np)
+ 		return;
