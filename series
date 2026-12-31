@@ -542,3 +542,8 @@ patches/vic-rate/0003-arm-mocha-vic-opps.patch
 patches/vde-formats/0001-media-tegra-vde-check-formats.patch
 
 patches/host1x-syncpoint/0001-gpu-host1x-wait-snapshot.patch
+
+patches/core-profile/0001-soc-tegra-core-opp-range.patch
+patches/core-profile/0002-arm-mocha-core-floor.patch
+patches/core-profile/0003-soc-tegra-defer-emc.patch
+patches/core-profile/0004-soc-tegra-qualify-mocha.patch

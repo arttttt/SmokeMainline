@@ -1,0 +1,49 @@
+From d50f9ab1229f95110545490a97ab18fa6cdefdec Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Thu, 31 Dec 2026 20:59:31 +0200
+Subject: [PATCH] ARM: dts: tegra: Share the Mocha CORE floor across requests
+
+Keep the request levels and phandles distinct. Clamp the aligned
+setpoints to a single board floor so a profile change does not
+require editing each low vote. The compiled table is unchanged.
+
+Assisted-by: LLM
+---
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 12 +++++++++---
+ 1 file changed, 9 insertions(+), 3 deletions(-)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index cbd80a1aea8b8dff26550a0f3b09a80a4b798946..eb9dead987851179f36c20f81222053f6999bd7d 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -21,21 +21,27 @@
+ 		 * Keep fast storage at nominal. Use the shared floor for
+ 		 * other clients after the regulator and clocks are ready.
+ 		 */
++#define MOCHA_CORE_FLOOR_UV 1100000
++#define MOCHA_CORE_UV(level) ((level) > MOCHA_CORE_FLOOR_UV ? (level) : MOCHA_CORE_FLOOR_UV)
++
+ 		core_800: opp-800000 {
+ 			opp-level = <800000>;
+-			opp-microvolt = <1100000>;
++			opp-microvolt = <MOCHA_CORE_UV(800000)>;
+ 		};
+ 
+ 		core_850: opp-850000 {
+ 			opp-level = <850000>;
+-			opp-microvolt = <1100000>;
++			opp-microvolt = <MOCHA_CORE_UV(850000)>;
+ 		};
+ 
+ 		core_1100: opp-1100000 {
+ 			opp-level = <1100000>;
+-			opp-microvolt = <1100000>;
++			opp-microvolt = <MOCHA_CORE_UV(1100000)>;
+ 		};
+ 
++#undef MOCHA_CORE_UV
++#undef MOCHA_CORE_FLOOR_UV
++
+ 		core_nominal: opp-1150000 {
+ 			opp-level = <1150000>;
+ 			opp-microvolt = <1150000>;

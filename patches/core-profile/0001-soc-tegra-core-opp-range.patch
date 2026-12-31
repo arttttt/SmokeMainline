@@ -1,0 +1,465 @@
+From 03376267e3beeea0becb3411749da4e1637578b1 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Thu, 31 Dec 2026 20:59:31 +0200
+Subject: [PATCH] soc: tegra: Validate the CORE operating range from the domain
+ OPPs
+
+Use the lowest setpoint for the operating floor and require an
+exact nominal vote at the highest level. Check the full table in
+level order, including requests that arrive before the PMIC. Verify
+each setpoint against the regulator before publishing the handle
+to clients. Keep selector spacing and settling time independent
+of the distance between OPPs.
+
+Exercise alternate endpoints, rounding, intermediate selector gaps
+and recovery from every non-nominal selector in the board range.
+
+Assisted-by: LLM
+---
+ drivers/soc/tegra/core-range.h       |   3 +-
+ drivers/soc/tegra/core-supply-test.c | 133 +++++++++++++++++++++++++--
+ drivers/soc/tegra/core-supply.h      |  75 +++++++++++++--
+ drivers/soc/tegra/pmc.c              |  40 ++++----
+ 4 files changed, 207 insertions(+), 44 deletions(-)
+
+diff --git a/drivers/soc/tegra/core-range.h b/drivers/soc/tegra/core-range.h
+index 90d76324973070392765448e314da5b8b93e68de..8803a13c7233da94770a0433ce2b911eb6e69ca9 100644
+--- a/drivers/soc/tegra/core-range.h
++++ b/drivers/soc/tegra/core-range.h
+@@ -62,8 +62,7 @@ static inline int tegra124_core_set_range(struct tegra_core_supply *supply,
+ 	guard(mutex)(&supply->lock);
+ 	top = supply->nominal_uv;
+ 	reg = supply->reg;
+-	if (top != TEGRA124_CORE_NOMINAL_UV || floor_uv < TEGRA124_CORE_UPPER_UV ||
+-	    floor_uv >= top)
++	if (!floor_uv || floor_uv >= top || top > INT_MAX)
+ 		return -ERANGE;
+ 	if (!delay || delay > INT_MAX || !reg)
+ 		return -EINVAL;
+diff --git a/drivers/soc/tegra/core-supply-test.c b/drivers/soc/tegra/core-supply-test.c
+index 6db13d82e91e4c3e06294c4ec6f4a50cbc555c55..de535b546a823ddedbbfabb074f3a3386939104b 100644
+--- a/drivers/soc/tegra/core-supply-test.c
++++ b/drivers/soc/tegra/core-supply-test.c
+@@ -24,7 +24,7 @@ struct core_test {
+ 	bool disabled, unreadable, lost_ack, ignore_write;
+ 	bool fail_readback, fail_restore;
+ 	unsigned int reads, power_ons, starts, resumes;
+-	unsigned int lose_setting_at;
++	unsigned int lose_setting_at, missing_sel;
+ 	ktime_t ack_lost;
+ 	unsigned int gate_level, gate_sel, gates;
+ 	int parent_error, child_error;
+@@ -91,9 +91,19 @@ static const struct linear_range core_ranges[] = {
+ 	REGULATOR_LINEAR_RANGE(810000, 1, 35, 10000),
+ };
+ 
++static int core_list_voltage(struct regulator_dev *rdev, unsigned int sel)
++{
++	struct core_test *ctx = rdev_get_drvdata(rdev);
++
++	if (sel == ctx->missing_sel)
++		return 0;
++
++	return regulator_list_voltage_linear_range(rdev, sel);
++}
++
+ static const struct regulator_ops core_ops = {
+ 	.is_enabled = core_enabled,
+-	.list_voltage = regulator_list_voltage_linear_range,
++	.list_voltage = core_list_voltage,
+ 	.map_voltage = regulator_map_voltage_linear_range,
+ 	.set_voltage_time_sel = core_time_sel,
+ 	.get_voltage_sel = core_get_sel,
+@@ -190,7 +200,7 @@ static int core_init(struct kunit *test)
+ 	struct regulator_config cfg = { .init_data = &init };
+ 	struct dev_pm_opp_data opps[] = {
+ 		{ .freq = 1, .level = 900000, .u_volt = 900000 },
+-		{ .freq = 2, .level = 950000, .u_volt = 940000 },
++		{ .freq = 2, .level = 950000, .u_volt = 950000 },
+ 		{ .freq = 3, .level = 1000000, .u_volt = 1000000 },
+ 		{ .freq = 4, .level = 1125000, .u_volt = 1130000 },
+ 		{ .freq = 5, .level = 1150000, .u_volt = 1150000 },
+@@ -285,17 +295,20 @@ static void core_votes(struct kunit *test)
+ 
+ static void core_reject(struct kunit *test)
+ {
++	struct dev_pm_opp_data bad = { .freq = 2, .level = 950000, .u_volt = 940000 };
+ 	struct tegra_core_supply fixed = {};
+ 	struct core_test *ctx = test->priv;
+ 
+ 	mutex_init(&fixed.lock);
++	dev_pm_opp_remove(&ctx->pd.dev, bad.freq);
++	KUNIT_ASSERT_EQ(test, dev_pm_opp_add_dynamic(&ctx->pd.dev, &bad), 0);
+ 	KUNIT_EXPECT_LT(test, core_set_level(&ctx->pd, 1150001), 0);
+ 	KUNIT_EXPECT_EQ(test, core_set_level(&ctx->pd, 950000), -EINVAL);
+ 	ctx->supply.settle_us = 0;
+ 	KUNIT_EXPECT_EQ(test, core_set_level(&ctx->pd, 900000), -EINVAL);
+ 	ctx->supply.settle_us = 1;
+ 	KUNIT_EXPECT_EQ(test, tegra_core_set_level(&ctx->pd, &fixed, 900000), -EINVAL);
+-	KUNIT_EXPECT_EQ(test, tegra_core_set_level(&ctx->pd, &fixed, 1150000), 0);
++	KUNIT_EXPECT_EQ(test, tegra_core_set_level(&ctx->pd, &fixed, 1150000), -EINVAL);
+ 	KUNIT_EXPECT_EQ(test, ctx->writes, 0);
+ }
+ 
+@@ -1423,6 +1436,100 @@ static void core_range_reject(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, s->settle_us, 0);
+ }
+ 
++static void core_profile_reject(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++	struct device *dev = &ctx->pd.dev;
++	struct regulator *reg = ctx->supply.reg;
++	struct dev_pm_opp_data opp = { .freq = 2, .level = 950000 };
++	struct tegra_core_profile profile;
++
++	/* All endpoints are reachable. A middle OPP may still be invalid. */
++	dev_pm_opp_remove(dev, opp.freq);
++	opp.u_volt = 1010000;
++	KUNIT_ASSERT_EQ(test, dev_pm_opp_add_dynamic(dev, &opp), 0);
++	KUNIT_EXPECT_EQ(test, tegra_core_read_profile(dev, reg, &profile), -EINVAL);
++
++	dev_pm_opp_remove(dev, opp.freq);
++	opp.u_volt = 955000;
++	KUNIT_ASSERT_EQ(test, dev_pm_opp_add_dynamic(dev, &opp), 0);
++	KUNIT_EXPECT_EQ(test, tegra_core_read_profile(dev, reg, &profile), -ERANGE);
++
++	dev_pm_opp_remove(dev, opp.freq);
++	ctx->rdev->constraints->min_uV = 910000;
++	KUNIT_EXPECT_EQ(test, tegra_core_read_profile(dev, reg, &profile), -ERANGE);
++	ctx->rdev->constraints->min_uV = 800000;
++	dev_pm_opp_remove(dev, 5);
++	KUNIT_EXPECT_EQ(test, tegra_core_read_profile(dev, reg, &profile), -EINVAL);
++	KUNIT_EXPECT_EQ(test, ctx->writes, 0);
++}
++
++static void core_profile_gap(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++	struct tegra_core_supply *s = &ctx->supply;
++	struct regulator *reg = s->reg;
++	struct tegra_core_profile profile;
++
++	ctx->rdev->constraints->max_uV_step = 10000;
++	ctx->missing_sel = 32; /* Neither limit nor a requested OPP. */
++	KUNIT_ASSERT_EQ(test, tegra_core_read_profile(&ctx->pd.dev, reg, &profile), 0);
++	s->reg = NULL;
++	s->settle_us = 0;
++	KUNIT_ASSERT_EQ(test, tegra_core_claim(s, reg, profile.nominal_uv), 0);
++	KUNIT_EXPECT_EQ(test, tegra124_core_range(s, profile.minimum_uv, 10000, 1),
++			-EINVAL);
++	KUNIT_EXPECT_EQ(test, core_set_level(&ctx->pd, 900000), 0);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 35);
++	KUNIT_EXPECT_EQ(test, ctx->writes, 0);
++}
++
++static void core_profile_alternate(struct kunit *test)
++{
++	struct dev_pm_opp_data opps[] = {
++		{ .freq = 1, .level = 800000, .u_volt = 950000 },
++		{ .freq = 2, .level = 850000, .u_volt = 950000 },
++		{ .freq = 3, .level = 1125000, .u_volt = 1130000 },
++		{ .freq = 4, .level = 1140000, .u_volt = 1140000 },
++	};
++	struct core_test *ctx = test->priv;
++	struct device *dev = &ctx->pd.dev;
++	struct tegra_core_supply *s = &ctx->supply;
++	struct regulator *reg = s->reg;
++	struct tegra_core_profile profile;
++	unsigned int i;
++
++	dev_pm_opp_remove_all_dynamic(dev);
++	for (i = 0; i < ARRAY_SIZE(opps); i++)
++		KUNIT_ASSERT_EQ(test, dev_pm_opp_add_dynamic(dev, &opps[i]), 0);
++
++	ctx->rdev->constraints->max_uV_step = 10000;
++	ctx->sel = 34;
++	s->reg = NULL;
++	s->nominal_uv = 0;
++	s->settle_us = 0;
++	KUNIT_ASSERT_EQ(test, core_set_level(&ctx->pd, 800000), 0);
++	KUNIT_EXPECT_LT(test, core_set_level(&ctx->pd, 1140001), 0);
++	KUNIT_EXPECT_EQ(test, ctx->writes, 0);
++	KUNIT_ASSERT_EQ(test, tegra_core_read_profile(dev, reg, &profile), 0);
++	KUNIT_ASSERT_EQ(test, profile.minimum_uv, 950000);
++	KUNIT_ASSERT_EQ(test, profile.nominal_uv, 1140000);
++	KUNIT_ASSERT_EQ(test, tegra_core_claim(s, reg, profile.nominal_uv), 0);
++	KUNIT_ASSERT_EQ(test, tegra124_core_range(s, profile.minimum_uv, 10000, 1), 0);
++	KUNIT_ASSERT_EQ(test, core_set_level(&ctx->pd, 850000), 0);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 15);
++	KUNIT_ASSERT_EQ(test, core_set_level(&ctx->pd, 850001), 0);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 33);
++	KUNIT_ASSERT_EQ(test, core_sleep_event(ctx, PM_SUSPEND_PREPARE), 0);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 34);
++	KUNIT_ASSERT_EQ(test, core_sleep_event(ctx, PM_POST_SUSPEND), 0);
++	KUNIT_ASSERT_EQ(test, core_set_level(&ctx->pd, 800000), 0);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 15);
++	tegra_core_reboot(&s->reboot_nb, SYS_RESTART, NULL);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 34);
++	KUNIT_EXPECT_EQ(test, ctx->largest, 1);
++}
++
+ static void core_range_votes(struct kunit *test)
+ {
+ 	struct core_test *ctx = test->priv;
+@@ -1848,24 +1955,29 @@ static void core_restore_delay(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, ctx->sel, 35);
+ }
+ 
++static const unsigned int core_boot_selectors[] = { 30, 31, 32, 33, 34 };
++KUNIT_ARRAY_PARAM(core_boot, core_boot_selectors, NULL);
++
+ static void core_boot_intermediate(struct kunit *test)
+ {
+ 	struct core_test *ctx = test->priv;
+ 	struct tegra_core_supply *s = &ctx->supply;
+ 	struct regulator *reg = s->reg;
++	unsigned int start = *(const unsigned int *)test->param_value;
+ 
+ 	ctx->rdev->constraints->max_uV_step = 10000;
+ 	s->reg = NULL;
+ 	s->settle_us = 0;
+-	ctx->sel = 32;
++	ctx->sel = start;
+ 	KUNIT_ASSERT_EQ(test, tegra_core_claim(s, reg, 1150000), -ERANGE);
+ 	cancel_delayed_work_sync(&s->recovery);
+ 	KUNIT_ASSERT_EQ(test, tegra124_core_set_range(s, 1100000, 10000, 1, true), 0);
+-	KUNIT_EXPECT_LT(test, regulator_set_voltage(reg, 1100000, 1100000), 0);
+-	ctx->fail_from = 2;
++	if (start > 30)
++		KUNIT_EXPECT_LT(test, regulator_set_voltage(reg, 1100000, 1100000), 0);
++	ctx->fail_from = start == 34 ? 1 : 2;
+ 	scoped_guard(mutex, &s->lock)
+ 		KUNIT_EXPECT_LT(test, tegra_core_restore(s), 0);
+-	KUNIT_EXPECT_EQ(test, ctx->sel, 33);
++	KUNIT_EXPECT_EQ(test, ctx->sel, min(start + 1, 34U));
+ 	KUNIT_EXPECT_EQ(test, tegra_core_apply(s, 1150000), -EIO);
+ 	ctx->fail_from = 0;
+ 	tegra_core_recover(&s->recovery.work);
+@@ -1962,7 +2074,10 @@ static struct kunit_case core_cases[] = {
+ 	KUNIT_CASE(core_step_read_count),
+ 	KUNIT_CASE(core_range_steps),
+ 	KUNIT_CASE(core_restore_delay),
+-	KUNIT_CASE(core_boot_intermediate),
++	KUNIT_CASE_PARAM(core_boot_intermediate, core_boot_gen_params),
++	KUNIT_CASE(core_profile_reject),
++	KUNIT_CASE(core_profile_gap),
++	KUNIT_CASE(core_profile_alternate),
+ 	KUNIT_CASE(core_range_bin),
+ 	KUNIT_CASE(core_range_reject),
+ 	KUNIT_CASE(core_range_votes),
+diff --git a/drivers/soc/tegra/core-supply.h b/drivers/soc/tegra/core-supply.h
+index e9a4a013c4e75c96a4a71d19d7a801eafbb50b08..38e416e3e5f0ad87d88a7f6c618421647bd99f84 100644
+--- a/drivers/soc/tegra/core-supply.h
++++ b/drivers/soc/tegra/core-supply.h
+@@ -6,16 +6,13 @@
+ #include <linux/device/bus.h>
+ #include <linux/devm-helpers.h>
+ #include <linux/mutex.h>
++#include <linux/of.h>
+ #include <linux/pm_domain.h>
+ #include <linux/pm_opp.h>
+ #include <linux/reboot.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/suspend.h>
+ 
+-/* Upper Tegra124 CORE band. Only SDMMC needs the top end on this bin. */
+-#define TEGRA124_CORE_UPPER_UV	1100000
+-#define TEGRA124_CORE_NOMINAL_UV	1150000
+-
+ /*
+  * The domain lock serializes votes. The supply lock also protects the
+  * regulator lifetime across provider removal and recovery.
+@@ -502,6 +499,66 @@ recover:
+ 	return err;
+ }
+ 
++struct tegra_core_profile {
++	unsigned int minimum_uv;
++	unsigned int nominal_uv;
++};
++
++/*
++ * Levels are minimum requests in uV, not selector numbers. Multiple
++ * requests may map to the same setpoint. Validate the whole table before
++ * trusting even its highest entry, including votes preceding PMIC probe.
++ * Once the provider exists each setpoint must be an exact legal selector.
++ */
++static inline int tegra_core_read_profile(struct device *dev, struct regulator *reg,
++					  struct tegra_core_profile *profile)
++{
++	unsigned int level = 0, first = 0, prev = 0;
++	int count, i;
++
++	count = dev_pm_opp_get_opp_count(dev);
++	if (count <= 0)
++		return count ?: -EINVAL;
++
++	for (i = 0; i < count; i++) {
++		struct device_node *np __free(device_node) = NULL;
++		struct dev_pm_opp *opp;
++		unsigned long uv;
++
++		if (i)
++			level++;
++		opp = dev_pm_opp_find_level_ceil(dev, &level);
++		if (IS_ERR(opp))
++			return PTR_ERR(opp);
++
++		np = dev_pm_opp_get_of_node(opp);
++		uv = dev_pm_opp_get_voltage(opp);
++		dev_pm_opp_put(opp);
++
++		/* Do not silently drop a duplicate or ignore a voltage range. */
++		if (np && (of_property_count_u32_elems(np, "opp-level") != 1 ||
++			   of_property_count_u32_elems(np, "opp-microvolt") != 1 ||
++			   (!i && of_get_available_child_count(np->parent) != count)))
++			return -EINVAL;
++		if (!level || uv < level || uv < prev || uv > INT_MAX)
++			return -EINVAL;
++		if (reg && regulator_is_supported_voltage(reg, uv, uv) != 1)
++			return -ERANGE;
++
++		if (!i)
++			first = uv;
++		prev = uv;
++	}
++
++	/* The highest level denotes nominal, without upward rounding. */
++	if (level != prev)
++		return -EINVAL;
++
++	profile->minimum_uv = first;
++	profile->nominal_uv = prev;
++	return 0;
++}
++
+ static inline int tegra_core_set_level(struct generic_pm_domain *pd,
+ 				       struct tegra_core_supply *supply,
+ 				       unsigned int level)
+@@ -523,7 +580,7 @@ static inline int tegra_core_set_level(struct generic_pm_domain *pd,
+ 
+ 	uv = dev_pm_opp_get_voltage(opp);
+ 	dev_pm_opp_put(opp);
+-	if (!nominal || uv != nominal)
++	if (!nominal || nominal > INT_MAX || uv != nominal)
+ 		return -EINVAL;
+ 
+ 	/* An empty domain is not proof that the platform can run at Vmin. */
+@@ -545,12 +602,12 @@ static inline int tegra_core_set_level(struct generic_pm_domain *pd,
+ 	 */
+ 	scoped_guard(mutex, &supply->lock) {
+ 		if (!supply->reg) {
++			struct tegra_core_profile profile;
++
+ 			if (supply->faulted)
+ 				return -EIO;
+-			if (nominal == TEGRA124_CORE_NOMINAL_UV &&
+-			    uv >= TEGRA124_CORE_UPPER_UV)
+-				return 0;
+-			return uv == nominal ? 0 : -EINVAL;
++
++			return tegra_core_read_profile(dev, NULL, &profile);
+ 		}
+ 		if (nominal != supply->nominal_uv)
+ 			return -EINVAL;
+diff --git a/drivers/soc/tegra/pmc.c b/drivers/soc/tegra/pmc.c
+index de33dae7f983322434c1e0e399556bdc19eec15c..ff6cdc6854bde355c317683467e59cd55765dc95 100644
+--- a/drivers/soc/tegra/pmc.c
++++ b/drivers/soc/tegra/pmc.c
+@@ -296,6 +296,7 @@ struct tegra_pmc_core_pd {
+ 	struct list_head clients;
+ 	bool emc_bound;
+ 	bool synced;
++	unsigned int floor_uv;
+ 	bool claimed_at_nominal;
+ 	bool range_checked;
+ 	struct generic_pm_domain genpd;
+@@ -6145,23 +6146,13 @@ static int tegra124_core_acquire(struct tegra_pmc_core_pd *pd,
+ 	struct device *dev = pd->pmc->dev;
+ 	struct device_node *bank __free(device_node) = of_get_parent(node);
+ 	struct platform_device *pdev;
+-	unsigned int nominal = UINT_MAX;
++	struct tegra_core_profile profile;
+ 	struct regulator *reg;
+-	struct dev_pm_opp *opp;
+-	unsigned long uv;
+ 	int err = -EPROBE_DEFER;
+ 
+ 	if (!bank || !bank->parent)
+ 		return -EINVAL;
+ 
+-	opp = dev_pm_opp_find_level_floor(&pd->genpd.dev, &nominal);
+-	if (IS_ERR(opp))
+-		return PTR_ERR(opp);
+-	uv = dev_pm_opp_get_voltage(opp);
+-	dev_pm_opp_put(opp);
+-	if (!nominal || nominal > INT_MAX || nominal != uv)
+-		return -EINVAL;
+-
+ 	pdev = of_find_device_by_node(bank->parent);
+ 	if (!pdev)
+ 		return -EPROBE_DEFER;
+@@ -6176,7 +6167,14 @@ static int tegra124_core_acquire(struct tegra_pmc_core_pd *pd,
+ 		goto out;
+ 	}
+ 
+-	err = tegra_core_claim(&pd->supply, reg, nominal);
++	err = tegra_core_read_profile(&pd->genpd.dev, reg, &profile);
++	if (err) {
++		devm_regulator_put(reg);
++		goto out;
++	}
++
++	pd->floor_uv = profile.minimum_uv;
++	err = tegra_core_claim(&pd->supply, reg, profile.nominal_uv);
+ 	if (pd->supply.reg == reg)
+ 		WRITE_ONCE(pd->bank, &pdev->dev);
+ 	if (err) {
+@@ -6186,7 +6184,7 @@ static int tegra124_core_acquire(struct tegra_pmc_core_pd *pd,
+ 			dev_err(dev, "could not confirm CORE boot setting: %d\n", err);
+ 	} else {
+ 		pd->claimed_at_nominal = true;
+-		dev_info(dev, "CORE regulator claimed at %u uV\n", nominal);
++		dev_info(dev, "CORE regulator claimed at %u uV\n", profile.nominal_uv);
+ 	}
+ out:
+ 	/* A replacement bank may support a claim rejected by this one. */
+@@ -6200,9 +6198,7 @@ static void tegra124_core_configure_range(struct tegra_pmc_core_pd *pd,
+ 					  struct device_node *node, bool recovery)
+ {
+ 	struct device *dev = pd->pmc->dev;
+-	unsigned int first = 0, ram;
+-	struct dev_pm_opp *opp;
+-	unsigned long uv;
++	unsigned int ram;
+ 	u32 step, delay;
+ 	int err;
+ 
+@@ -6214,22 +6210,18 @@ static void tegra124_core_configure_range(struct tegra_pmc_core_pd *pd,
+ 	if (!tegra124_core_bin(&tegra_sku_info, ram))
+ 		return;
+ 
+-	opp = dev_pm_opp_find_level_ceil(&pd->genpd.dev, &first);
+-	if (IS_ERR(opp))
+-		return;
+-	uv = dev_pm_opp_get_voltage(opp);
+-	dev_pm_opp_put(opp);
+-	if (!first || uv < first || uv >= TEGRA124_CORE_NOMINAL_UV ||
++	if (pd->floor_uv == pd->supply.nominal_uv ||
+ 	    of_property_read_u32(node, "regulator-settling-time-us", &delay))
+ 		return;
+ 
+-	err = tegra124_core_set_range(&pd->supply, uv, step, delay, recovery);
++	err = tegra124_core_set_range(&pd->supply, pd->floor_uv, step, delay, recovery);
+ 	if (err)
+ 		dev_warn(dev, "CORE range unavailable: %d\n", err);
+ 	else if (recovery)
+ 		dev_warn(dev, "CORE recovery to nominal only\n");
+ 	else
+-		dev_info(dev, "CORE active range %lu-%u uV\n", uv, pd->supply.nominal_uv);
++		dev_info(dev, "CORE active range %u-%u uV\n", pd->floor_uv,
++			 pd->supply.nominal_uv);
+ }
+ 
+ /*
