@@ -1,0 +1,284 @@
+From 788a505e41df686311e3c72a2d1ddf0a78b434ca Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Thu, 31 Dec 2026 22:00:22 +0200
+Subject: [PATCH] hwmon: Allow checked remote temperature reads on TMP451
+
+Supply decisions need to reject an open diode even if userspace
+already read the fault attribute. Keep a separate indication and
+check the hardware configuration, conversion rate and status on
+each request. Wait for a conversion after setup or rate changes.
+
+Add an optional hwmon operation and serialize it against removal.
+Skip providers that are still probing or going away. This allows
+a built-in consumer to handle an absent or modular sensor.
+
+Assisted-by: LLM
+---
+ drivers/hwmon/hwmon.c | 47 +++++++++++++++++++++++++++++++
+ drivers/hwmon/lm90.c  | 64 +++++++++++++++++++++++++++++++++++++++++++
+ include/linux/hwmon.h | 18 ++++++++++++
+ 3 files changed, 129 insertions(+)
+
+diff --git a/drivers/hwmon/hwmon.c b/drivers/hwmon/hwmon.c
+index 47370b7074790b81c06aeed94135d833a7bdc570..fa934b75e8cec843b660b7dad907b37d00ed1263 100644
+--- a/drivers/hwmon/hwmon.c
++++ b/drivers/hwmon/hwmon.c
+@@ -39,8 +39,9 @@ struct hwmon_device {
+ 	struct device dev;
+ 	const struct hwmon_chip_info *chip;
+ 	struct lock_class_key lock_key;
+ 	struct mutex lock;
++	bool online;
+ 	struct list_head tzdata;
+ 	struct attribute_group group;
+ 	const struct attribute_group **groups;
+ };
+@@ -148,8 +149,49 @@ static const struct class hwmon_class = {
+ 	.dev_groups = hwmon_dev_attr_groups,
+ 	.dev_release = hwmon_dev_release,
+ };
+ 
++/**
++ * hwmon_read_temp_checked - read a temperature with fault and period checks
++ * @np: firmware node of the sensor
++ * @channel: zero-based temperature channel
++ * @max_ms: maximum allowed conversion period in milliseconds
++ * @temp: result in millidegrees Celsius
++ *
++ * A device reference alone does not pin driver data. Serialize against
++ * unregister, and skip providers still probing or going away. Never wait
++ * for the parent lock under the hwmon lock.
++ *
++ * Return: zero on success or a negative error if the sample is unavailable.
++ */
++int hwmon_read_temp_checked(const struct device_node *np, int channel,
++			    unsigned int max_ms, int *temp)
++{
++	struct device *dev __free(put_device) =
++		class_find_device_by_of_node(&hwmon_class, np);
++	struct hwmon_device *hwdev;
++
++	if (!dev || !np)
++		return -ENODEV;
++
++	hwdev = to_hwmon_device(dev);
++	guard(mutex)(&hwdev->lock);
++	if (!hwdev->online || !dev->parent || dev->parent->of_node != np)
++		return -ENODEV;
++
++	scoped_guard(device_try, dev->parent) {
++		if (!device_is_bound(dev->parent))
++			return -ENODEV;
++		if (!hwdev->chip || !hwdev->chip->ops->read_temp_checked)
++			return -EOPNOTSUPP;
++
++		return hwdev->chip->ops->read_temp_checked(dev, channel, max_ms, temp);
++	}
++
++	return -EAGAIN;
++}
++EXPORT_SYMBOL_GPL(hwmon_read_temp_checked);
++
+ static DEFINE_IDA(hwmon_ida);
+ 
+ static umode_t hwmon_is_visible(const struct hwmon_ops *ops,
+ 				const void *drvdata,
+@@ -1028,8 +1070,11 @@ __hwmon_device_register(struct device *dev, const char *name, void *drvdata,
+ 			}
+ 		}
+ 	}
+ 
++	scoped_guard(mutex, &hwdev->lock)
++		hwdev->online = true;
++
+ 	return hdev;
+ 
+ free_hwmon:
+ 	hwmon_dev_release(hdev);
+@@ -1144,8 +1189,10 @@ void hwmon_device_unregister(struct device *dev)
+ {
+ 	int id;
+ 
+ 	if (likely(sscanf(dev_name(dev), HWMON_ID_FORMAT, &id) == 1)) {
++		scoped_guard(hwmon_lock, dev)
++			to_hwmon_device(dev)->online = false;
+ 		device_unregister(dev);
+ 		ida_free(&hwmon_ida, id);
+ 	} else
+ 		dev_dbg(dev->parent,
+diff --git a/drivers/hwmon/lm90.c b/drivers/hwmon/lm90.c
+index 4e94787f816a6b9d1fab5ec379aa8663921e449e..f6659d9f20b22e031bacbb942bccf83ae5d2309c 100644
+--- a/drivers/hwmon/lm90.c
++++ b/drivers/hwmon/lm90.c
+@@ -738,8 +738,11 @@ struct lm90_data {
+ 	struct delayed_work alert_work;
+ 	struct work_struct report_work;
+ 	bool shutdown;		/* true if shutting down */
+ 	bool valid;		/* true if register values are valid */
++	unsigned long checked_since;
++	bool checked_pending;
++	bool remote_fault;	/* Open diode since last checked read */
+ 	bool alarms_valid;	/* true if status register values are valid */
+ 	unsigned long last_updated; /* in jiffies */
+ 	unsigned long alarms_updated; /* in jiffies */
+ 	int kind;
+@@ -959,8 +962,10 @@ static int lm90_set_convrate(struct i2c_client *client, struct lm90_data *data,
+ 		if (interval >= update_interval * 3 / 4)
+ 			break;
+ 
+ 	err = lm90_write_convrate(data, i);
++	data->checked_pending = true;
++	data->checked_since = jiffies;
+ 	data->update_interval = DIV_ROUND_CLOSEST(update_interval, 64);
+ 	return err;
+ }
+ 
+@@ -1190,8 +1195,10 @@ static int lm90_update_alarms_locked(struct lm90_data *data, bool force)
+ 			data->current_alarms |= alarms;
+ 		else
+ 			data->current_alarms = alarms;
+ 		data->alarms |= alarms;
++		if (alarms & LM90_STATUS_ROPEN)
++			data->remote_fault = true;
+ 
+ 		check_enable = (client->irq || !(data->config_orig & 0x80)) &&
+ 			(data->config & 0x80);
+ 
+@@ -2776,11 +2783,65 @@ static int lm90_parse_channel_info(struct i2c_client *client,
+ 
+ 	return 0;
+ }
+ 
++/*
++ * The ordinary input and alarm attributes have separate caches. Reading
++ * temp2_fault also consumes the userspace latch. Keep a separate fault
++ * indication and check the actual conversion rate, including after a
++ * failed interval change.
++ */
++static int lm90_read_temp_checked(struct device *dev, int channel,
++				  unsigned int max_ms, int *temp)
++{
++	struct lm90_data *data = dev_get_drvdata(dev);
++	struct i2c_client *client = data->client;
++	int config, rate, raw, err;
++
++	if (data->kind != tmp451 || channel != 1)
++		return -EOPNOTSUPP;
++	if (data->shutdown)
++		return -ENODEV;
++
++	config = lm90_read_reg(client, LM90_REG_CONFIG1);
++	if (config < 0)
++		return config;
++	if ((config & BIT(6)) || ((config ^ data->config) & BIT(2)))
++		return -ENODATA;
++
++	rate = lm90_read_reg(client, LM90_REG_CONVRATE);
++	if (rate < 0)
++		return rate;
++	if (rate > data->max_convrate ||
++	    DIV_ROUND_UP(LM90_MAX_CONVRATE_MS, BIT(rate)) > max_ms)
++		return -ERANGE;
++
++	if (data->checked_pending) {
++		if (time_before(jiffies, data->checked_since + msecs_to_jiffies(max_ms)))
++			return -EAGAIN;
++		data->checked_pending = false;
++	}
++
++	raw = lm90_read16(client, LM90_REG_REMOTE_TEMPH, data->reg_remote_ext, true);
++	if (raw < 0)
++		return raw;
++
++	err = lm90_update_alarms_locked(data, true);
++	if (err)
++		return err;
++	if (data->remote_fault) {
++		data->remote_fault = false;
++		return -ENODATA;
++	}
++
++	*temp = lm90_temp_from_reg(data->flags, raw, data->resolution);
++	return 0;
++}
++
+ static const struct hwmon_ops lm90_ops = {
+ 	.is_visible = lm90_is_visible,
+ 	.read = lm90_read,
++	.read_temp_checked = lm90_read_temp_checked,
+ 	.read_string = lm90_read_string,
+ 	.write = lm90_write,
+ };
+ 
+@@ -2917,8 +2978,11 @@ static int lm90_probe(struct i2c_client *client)
+ 	err = lm90_parse_channel_info(client, data);
+ 	if (err)
+ 		return err;
+ 
++	/* Allow a full conversion after leaving standby or changing range. */
++	data->checked_pending = true;
++	data->checked_since = jiffies;
+ 	hwmon_dev = devm_hwmon_device_register_with_info(dev, client->name,
+ 							 data, &data->chip,
+ 							 NULL);
+ 	if (IS_ERR(hwmon_dev))
+diff --git a/include/linux/hwmon.h b/include/linux/hwmon.h
+index dd713e193d0c3a7be354f311bf8f1b516911b9f7..06e94ce28dff9e769b9fdb4b52f59d647c06ab0c 100644
+--- a/include/linux/hwmon.h
++++ b/include/linux/hwmon.h
+@@ -13,10 +13,12 @@
+ #define _HWMON_H_
+ 
+ #include <linux/bitops.h>
+ #include <linux/cleanup.h>
++#include <linux/errno.h>
+ 
+ struct device;
++struct device_node;
+ struct attribute_group;
+ 
+ enum hwmon_sensor_types {
+ 	hwmon_chip,
+@@ -384,8 +386,11 @@ enum hwmon_intrusion_attributes {
+  *		@channel:
+  *			Channel number
+  *		The function returns the file permissions.
+  *		If the return value is 0, no attribute will be created.
++ * @read_temp_checked: Optional uncached temperature read in millidegrees
++ *		Celsius. Reject a sensor fault or a conversion period longer
++ *		than @max_ms. The hwmon core holds the chip lock.
+  * @read:	Read callback for data attributes. Mandatory if readable
+  *		data attributes are present.
+  *		Parameters are:
+  *		@dev:	Pointer to hardware monitoring device
+@@ -426,8 +431,10 @@ struct hwmon_ops {
+ 	int (*read_string)(struct device *dev, enum hwmon_sensor_types type,
+ 		    u32 attr, int channel, const char **str);
+ 	int (*write)(struct device *dev, enum hwmon_sensor_types type,
+ 		     u32 attr, int channel, long val);
++	int (*read_temp_checked)(struct device *dev, int channel,
++				 unsigned int max_ms, int *temp);
+ };
+ 
+ /**
+  * struct hwmon_channel_info - Channel information
+@@ -494,8 +501,19 @@ int hwmon_notify_event(struct device *dev, enum hwmon_sensor_types type,
+ 
+ char *hwmon_sanitize_name(const char *name);
+ char *devm_hwmon_sanitize_name(struct device *dev, const char *name);
+ 
++#if IS_REACHABLE(CONFIG_HWMON)
++int hwmon_read_temp_checked(const struct device_node *np, int channel,
++			    unsigned int max_ms, int *temp);
++#else
++static inline int hwmon_read_temp_checked(const struct device_node *np, int channel,
++					  unsigned int max_ms, int *temp)
++{
++	return -EOPNOTSUPP;
++}
++#endif
++
+ void hwmon_lock(struct device *dev);
+ void hwmon_unlock(struct device *dev);
+ 
+ DEFINE_GUARD(hwmon_lock, struct device *, hwmon_lock(_T), hwmon_unlock(_T))

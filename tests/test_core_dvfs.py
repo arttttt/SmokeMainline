@@ -190,6 +190,20 @@ class CompiledTree(unittest.TestCase):
         rates = sorted(dt.values(node, "opp-hz") for node in dt.children(table))
         self.assertEqual(rates, [[0, 150000000], [0, 300000000]])
 
+    def test_cold_floor(self):
+        dt = self.tree
+        opp = "/opp-table-core/opp-950000"
+        zone = "/thermal-zones/tmp451-cpu-thermal"
+        sensor = "/i2c@7000c000/temperature-sensor@4c"
+        self.assertEqual(dt.cell(CORE, "nvidia,cold-opp"), dt.cell(opp, "phandle"))
+        self.assertEqual(dt.cell(opp, "opp-level"), 950000)
+        self.assertEqual(dt.cell(opp, "opp-microvolt"), max(FLOOR, 950000))
+        self.assertEqual(dt.cell(CORE, "nvidia,cold-thermal-zone"), dt.cell(zone, "phandle"))
+        self.assertEqual(dt.values(zone, "thermal-sensors"), [dt.cell(sensor, "phandle"), 1])
+        self.assertIn("ti,tmp451", dt.read("-t", "s", dt.path, sensor, "compatible"))
+        self.assertEqual(dt.cell(CORE, "nvidia,cold-threshold-millicelsius"), 20000)
+        self.assertEqual(dt.cell(CORE, "nvidia,cold-hysteresis-millicelsius"), 1000)
+
     def test_sdio_divider(self):
         # T124 CAR U7.1, rounded toward the slower clock. Stage CLK_M
         # first, independent of the rate reported by the boot PLL.

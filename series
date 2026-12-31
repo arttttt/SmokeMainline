@@ -560,3 +560,9 @@ patches/core-video/0001-dt-bindings-tegra124-venc.patch
 patches/core-video/0002-soc-tegra-video-gates.patch
 patches/core-video/0003-arm-mocha-venc.patch
 patches/core-video/0004-soc-tegra-video-test.patch
+
+patches/core-thermal/0001-dt-bindings-tegra-core-cold.patch
+patches/core-thermal/0002-hwmon-tmp451-checked.patch
+patches/core-thermal/0003-soc-tegra-core-cold.patch
+patches/core-thermal/0004-soc-tegra-core-cold-test.patch
+patches/core-thermal/0005-arm-mocha-core-cold.patch

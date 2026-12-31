@@ -1,0 +1,140 @@
+From 69a0ee824e2be6d1be4eb2bbfcd334aa09aaccf2 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Thu, 31 Dec 2026 22:00:22 +0200
+Subject: [PATCH] soc: tegra: Exercise CORE cold transitions and recovery
+
+Test both hysteresis edges, stale samples, wraparound, competing
+votes, a suspend cycle and loss of acknowledgment while restoring
+the cold requirement.
+
+Assisted-by: LLM
+---
+ drivers/soc/tegra/core-supply-test.c | 108 +++++++++++++++++++++++++++
+ 1 file changed, 108 insertions(+)
+
+diff --git a/drivers/soc/tegra/core-supply-test.c b/drivers/soc/tegra/core-supply-test.c
+index 6db13d82e91e4c3e06294c4ec6f4a50cbc555c55..5a3db02bb9f8bcecb103537d0e9ebd6fd31bc526 100644
+--- a/drivers/soc/tegra/core-supply-test.c
++++ b/drivers/soc/tegra/core-supply-test.c
+@@ -919,6 +919,111 @@ static int core_sleep_event(struct core_test *ctx, unsigned long event)
+ 	return notifier_to_errno(tegra_core_sleep(&ctx->supply.sleep_nb, event, NULL));
+ }
+ 
++static void core_cold_edges(struct kunit *test)
++{
++	struct tegra_core_thermal t = {
++		.uv = 950000, .cold_mc = 20000, .release_mc = 21000,
++	};
++	const struct {
++		int temp;
++		bool valid;
++		unsigned int floor;
++	} samples[] = {
++		{ 30000, false, 950000 },
++		{ 20000, true, 950000 },
++		{ 20999, true, 950000 },
++		{ 21000, true, 0 },
++		{ 20001, true, 0 },
++		{ 20000, true, 950000 },
++		{ 19999, true, 950000 },
++		{ 21001, true, 0 },
++		{ 21001, false, 950000 },
++		{ 20500, true, 950000 },
++		{ 21000, true, 0 },
++	};
++	unsigned int i;
++
++	KUNIT_EXPECT_EQ(test, tegra_core_floor(&t, 0), 950000);
++	for (i = 0; i < ARRAY_SIZE(samples); i++) {
++		tegra_core_sample(&t, samples[i].temp, samples[i].valid, i, i + 2);
++		KUNIT_EXPECT_EQ(test, tegra_core_floor(&t, i), samples[i].floor);
++	}
++	tegra_core_sample(&t, 20500, true, i + 1, i + 3);
++	KUNIT_EXPECT_FALSE(test, t.warm);
++	tegra_core_sample(&t, 30000, true, i + 4, i + 4);
++	KUNIT_EXPECT_FALSE(test, t.warm);
++	tegra_core_sample(&t, 30000, true, ULONG_MAX, 1);
++	KUNIT_EXPECT_EQ(test, tegra_core_floor(&t, 0), 0);
++	KUNIT_EXPECT_EQ(test, tegra_core_floor(&t, 1), 950000);
++}
++
++static int core_temperature(struct core_test *ctx, int temp, bool valid)
++{
++	struct tegra_core_supply *s = &ctx->supply;
++
++	guard(mutex)(&s->lock);
++	tegra_core_sample(&s->thermal, temp, valid, jiffies, jiffies + HZ);
++	return tegra_core_update_floor(s);
++}
++
++static void core_cold_votes(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++	struct tegra_core_supply *s = &ctx->supply;
++	unsigned int writes;
++
++	s->thermal = (struct tegra_core_thermal) {
++		.uv = 950000, .cold_mc = 20000, .release_mc = 21000,
++	};
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 900000), 0);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 15);
++	KUNIT_ASSERT_EQ(test, core_temperature(ctx, 21000, true), 0);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 10);
++	KUNIT_ASSERT_EQ(test, core_temperature(ctx, 30000, false), 0);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 15);
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->b, 1000000), 0);
++	writes = ctx->writes;
++	KUNIT_ASSERT_EQ(test, core_temperature(ctx, 21000, true), 0);
++	KUNIT_ASSERT_EQ(test, core_temperature(ctx, 19000, true), 0);
++	KUNIT_EXPECT_EQ(test, ctx->writes, writes);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 20);
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->b, 0), 0);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 15);
++	KUNIT_ASSERT_EQ(test, core_temperature(ctx, 21000, true), 0);
++	KUNIT_ASSERT_EQ(test, core_sleep_event(ctx, PM_SUSPEND_PREPARE), 0);
++	KUNIT_EXPECT_FALSE(test, s->thermal.warm);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 35);
++	KUNIT_ASSERT_EQ(test, core_sleep_event(ctx, PM_POST_SUSPEND), 0);
++	KUNIT_ASSERT_EQ(test, core_temperature(ctx, 20500, true), 0);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 35);
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 900000), 0);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 35);
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 850000), 0);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 15);
++}
++
++static void core_cold_recovery(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++	struct tegra_core_supply *s = &ctx->supply;
++
++	s->thermal.hold_nominal = true;
++	KUNIT_ASSERT_EQ(test, tegra_core_apply(s, 900000), 0);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 35);
++	s->thermal = (struct tegra_core_thermal) {
++		.uv = 950000, .cold_mc = 20000, .release_mc = 21000,
++	};
++	KUNIT_ASSERT_EQ(test, core_temperature(ctx, 21000, true), 0);
++	KUNIT_ASSERT_EQ(test, tegra_core_apply(s, 900000), 0);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 10);
++	ctx->lost_ack = true;
++	KUNIT_EXPECT_EQ(test, core_temperature(ctx, 0, false), -EREMOTEIO);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 35);
++	KUNIT_EXPECT_EQ(test, s->client_uv, 0);
++	KUNIT_ASSERT_EQ(test, core_temperature(ctx, 21000, true), 0);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 35);
++}
++
+ static void core_sleep_abort(struct kunit *test)
+ {
+ 	struct core_test *ctx = test->priv;
+@@ -1981,6 +2086,9 @@ static struct kunit_case core_cases[] = {
+ 	KUNIT_CASE(core_gate_failure),
+ 	KUNIT_CASE(core_gate_release),
+ #endif
++	KUNIT_CASE(core_cold_edges),
++	KUNIT_CASE(core_cold_votes),
++	KUNIT_CASE(core_cold_recovery),
+ 	KUNIT_CASE(core_sleep_abort),
+ 	KUNIT_CASE(core_sleep_retry),
+ #ifdef CONFIG_PM_SLEEP

@@ -1,0 +1,45 @@
+From c66d87029b844252696d7fc2f9fcd729e644e93c Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Thu, 31 Dec 2026 22:00:22 +0200
+Subject: [PATCH] ARM: dts: tegra: Use the remote CPU diode for the Mocha CORE
+ floor
+
+Mocha uses Tegra124 SoC speedo ID 0. Request its 950 mV cold
+operating point through 20 degrees Celsius and release it at 21
+degrees. Use the external diode wired to the TMP451. Keep the
+existing board minimum and the independent hot cooling maps.
+
+Assisted-by: LLM
+---
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index cbd80a1aea8b8dff26550a0f3b09a80a4b798946..2b4bfd22cd9faa9242f15d434a5bc3ddab41e3f0 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -1761,8 +1761,13 @@
+ 
+ 		pd_core: core-domain {
+ 			#power-domain-cells = <0>;
+ 			operating-points-v2 = <&core_opp_table>;
++			/* Speedo 0 CORE cold profile, using the external CPU diode. */
++			nvidia,cold-opp = <&core_950>;
++			nvidia,cold-thermal-zone = <&tmp451_cpu>;
++			nvidia,cold-threshold-millicelsius = <20000>;
++			nvidia,cold-hysteresis-millicelsius = <1000>;
+ 		};
+ 
+ 		io-rails {
+ 			compatible = "nvidia,tegra124-pmc-io-rails";
+@@ -4268,9 +4273,9 @@
+ 				};
+ 			};
+ 		};
+ 
+-		tmp451-cpu-thermal {
++		tmp451_cpu: tmp451-cpu-thermal {
+ 			polling-delay-passive = <1000>; /* milliseconds */
+ 			polling-delay = <10000>; /* milliseconds */
+ 
+ 			thermal-sensors = <&temp_sensor 1>;

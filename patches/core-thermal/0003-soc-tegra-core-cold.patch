@@ -1,0 +1,466 @@
+From 356aa0ad603ff513c9d206e9614123bc7a86b449 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Thu, 31 Dec 2026 22:01:44 +0200
+Subject: [PATCH] soc: tegra: Keep a cold CORE vote until the remote diode is
+ warm
+
+Resolve the cold OPP before accepting the first client vote. Keep
+nominal if the board does not describe the requirement. Otherwise
+combine the mapped voltage with the active clients and regulator
+floor. Treat errors and expired samples as cold.
+
+Read the sensor outside the supply lock. Invalidate observations
+across suspend and abort, and never replay client requests after
+restoring nominal. Trace the source, sample status, cold vote and
+voltage constraints separately.
+
+Assisted-by: LLM
+---
+ drivers/soc/tegra/core-supply.h      |  50 ++++++++-
+ drivers/soc/tegra/core-thermal.h     |  54 ++++++++++
+ drivers/soc/tegra/pmc.c              | 156 +++++++++++++++++++++++++++
+ include/trace/events/tegra124_core.h |  48 +++++++++
+ 4 files changed, 305 insertions(+), 3 deletions(-)
+ create mode 100644 drivers/soc/tegra/core-thermal.h
+ create mode 100644 include/trace/events/tegra124_core.h
+
+diff --git a/drivers/soc/tegra/core-supply.h b/drivers/soc/tegra/core-supply.h
+index e9a4a013c4e75c96a4a71d19d7a801eafbb50b08..4abe447dfd923b56bd2579d853fef0e93ae7722a 100644
+--- a/drivers/soc/tegra/core-supply.h
++++ b/drivers/soc/tegra/core-supply.h
+@@ -2,6 +2,8 @@
+ #ifndef __TEGRA_CORE_SUPPLY_H__
+ #define __TEGRA_CORE_SUPPLY_H__
+ 
++#include "core-thermal.h"
++
+ #include <linux/delay.h>
+ #include <linux/device/bus.h>
+ #include <linux/devm-helpers.h>
+@@ -33,6 +35,8 @@ struct tegra_core_supply {
+ 	struct notifier_block reboot_nb;
+ 	struct notifier_block sleep_nb;
+ 	struct notifier_block range_nb;
++	struct tegra_core_thermal thermal;
++	unsigned int client_uv;
+ 	unsigned int retry_ms;
+ 	unsigned int boot_pending;
+ 	bool faulted;
+@@ -94,6 +98,8 @@ static inline int tegra_core_restore(struct tegra_core_supply *supply)
+ 	unsigned int nominal = supply->nominal_uv;
+ 	int err;
+ 
++	/* Never replay a client vote across recovery, unbind or sleep. */
++	supply->client_uv = 0;
+ 	supply->confirmed_min_uv = 0;
+ 	if (supply->minimum_uv == nominal) {
+ 		err = tegra_core_pin(supply);
+@@ -176,6 +182,9 @@ static inline int tegra_core_sleep(struct notifier_block *nb,
+ 		return prepare ? notifier_from_errno(-ESHUTDOWN) : NOTIFY_DONE;
+ 	if (supply->sleeping == prepare)
+ 		return NOTIFY_DONE;
++	/* Invalidate even a sample being read outside this lock. */
++	supply->thermal.generation++;
++	supply->thermal.warm = false;
+ 	if (prepare && !supply->reg && supply->faulted)
+ 		return notifier_from_errno(-ENODEV);
+ 
+@@ -217,7 +226,7 @@ static inline int tegra_core_reboot(struct notifier_block *nb,
+ 				    unsigned long action, void *data)
+ {
+ 	struct tegra_core_supply *supply;
+-	int attempt, err;
++	int attempt, err = 0;
+ 
+ 	if (action != SYS_RESTART && action != SYS_HALT && action != SYS_POWER_OFF)
+ 		return NOTIFY_DONE;
+@@ -229,7 +238,7 @@ static inline int tegra_core_reboot(struct notifier_block *nb,
+ 
+ 		supply->handoff = true;
+ 		if (!supply->reg || supply->sleeping)
+-			return NOTIFY_DONE; /* Already at nominal, adapter may be off. */
++			goto drain; /* Already at nominal, adapter may be off. */
+ 
+ 		for (attempt = 0; attempt < 2; attempt++) {
+ 			err = tegra_core_restore(supply);
+@@ -238,7 +247,12 @@ static inline int tegra_core_reboot(struct notifier_block *nb,
+ 		}
+ 	}
+ 
++drain:
+ 	/* A worker waiting on the same lock will now exit without I/O. */
++	if (supply->thermal.sensor) {
++		cancel_delayed_work_sync(&supply->thermal.poll);
++		cancel_delayed_work_sync(&supply->thermal.timeout);
++	}
+ 	cancel_delayed_work_sync(&supply->recovery);
+ 	if (err)
+ 		dev_crit(supply->dev, "Cannot confirm CORE at %u uV before shutdown: %d\n",
+@@ -424,14 +438,38 @@ static inline int tegra_core_disconnect(struct tegra_core_supply *supply)
+ 	return err;
+ }
+ 
++static inline int tegra_core_apply_locked(struct tegra_core_supply *supply,
++					  unsigned int min_uv);
++
+ static inline int tegra_core_apply(struct tegra_core_supply *supply,
+ 				   unsigned int min_uv)
++{
++	guard(mutex)(&supply->lock);
++	return tegra_core_apply_locked(supply, min_uv);
++}
++
++/* Sensor work must never acquire a genpd lock or replay a deferred vote. */
++static inline int tegra_core_update_floor(struct tegra_core_supply *supply)
++{
++	unsigned int uv;
++
++	lockdep_assert_held(&supply->lock);
++	uv = tegra_core_floor(&supply->thermal, jiffies);
++	if (!supply->client_uv ||
++	    max3(supply->client_uv, uv, supply->minimum_uv) == supply->confirmed_min_uv)
++		return 0;
++
++	return tegra_core_apply_locked(supply, supply->client_uv);
++}
++
++static inline int tegra_core_apply_locked(struct tegra_core_supply *supply,
++					  unsigned int min_uv)
+ {
+ 	unsigned int nominal;
+ 	bool raising;
+ 	int err;
+ 
+-	guard(mutex)(&supply->lock);
++	lockdep_assert_held(&supply->lock);
+ 	if (!supply->reg)
+ 		return -EIO;
+ 	nominal = supply->nominal_uv;
+@@ -448,6 +486,12 @@ static inline int tegra_core_apply(struct tegra_core_supply *supply,
+ 	    supply->minimum_uv == nominal)
+ 		return 0;
+ 
++	/* Resolve the two OPP voltages independently before taking the max. */
++	if (supply->thermal.hold_nominal || supply->thermal.uv > nominal)
++		min_uv = nominal;
++	supply->client_uv = supply->boot_pending ? 0 : min_uv;
++	if (min_uv < nominal)
++		min_uv = max(min_uv, tegra_core_floor(&supply->thermal, jiffies));
+ 	min_uv = max(min_uv, supply->minimum_uv);
+ 	if (supply->boot_pending)
+ 		min_uv = nominal;
+diff --git a/drivers/soc/tegra/core-thermal.h b/drivers/soc/tegra/core-thermal.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..68e0185ecc2021e929d2649aae55eae1a1fde84e
+--- /dev/null
++++ b/drivers/soc/tegra/core-thermal.h
+@@ -0,0 +1,54 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __TEGRA_CORE_THERMAL_H__
++#define __TEGRA_CORE_THERMAL_H__
++
++#include <linux/jiffies.h>
++#include <linux/workqueue.h>
++
++struct device_node;
++
++/* Zero initialization is the cold state, including before the first sample. */
++struct tegra_core_thermal {
++	struct delayed_work poll;
++	struct delayed_work timeout;
++	struct device_node *sensor;
++	unsigned int channel;
++	unsigned int poll_ms;
++	unsigned int level;
++	unsigned int uv;
++	int cold_mc;
++	int release_mc;
++	unsigned long expires;
++	unsigned int generation;
++	bool hold_nominal;
++	bool warm;
++};
++
++static inline unsigned int tegra_core_floor(struct tegra_core_thermal *t,
++					    unsigned long now)
++{
++	if (t->warm && time_after_eq(now, t->expires))
++		t->warm = false;
++
++	return t->warm ? 0 : t->uv;
++}
++
++/*
++ * Keep the whole cold range protected in both directions. Only the
++ * release edge is displaced by the hysteresis. An expired observation
++ * must not carry a warm decision into the dead band.
++ */
++static inline void tegra_core_sample(struct tegra_core_thermal *t, int temp,
++				     bool valid, unsigned long now,
++				     unsigned long expires)
++{
++	tegra_core_floor(t, now);
++	if (!valid || !time_before(now, expires) || temp <= t->cold_mc)
++		t->warm = false;
++	else if (temp >= t->release_mc)
++		t->warm = true;
++
++	t->expires = expires;
++}
++
++#endif
+diff --git a/drivers/soc/tegra/pmc.c b/drivers/soc/tegra/pmc.c
+index de33dae7f983322434c1e0e399556bdc19eec15c..876540107574ea8e86723f627dd6843e3dccd1eb 100644
+--- a/drivers/soc/tegra/pmc.c
++++ b/drivers/soc/tegra/pmc.c
+@@ -22,6 +22,7 @@
+ #include <linux/device.h>
+ #include <linux/err.h>
+ #include <linux/export.h>
++#include <linux/hwmon.h>
+ #include <linux/init.h>
+ #include <linux/interrupt.h>
+ #include <linux/io.h>
+@@ -68,6 +69,9 @@
+ #include <dt-bindings/gpio/nvidia,tegra264-gpio.h>
+ #include <dt-bindings/soc/tegra-pmc.h>
+ 
++#define CREATE_TRACE_POINTS
++#include <trace/events/tegra124_core.h>
++
+ #define PMC_CNTRL			0x0
+ #define  PMC_CNTRL_INTR_POLARITY	BIT(17) /* inverts INTR polarity */
+ #define  PMC_CNTRL_CPU_PWRREQ_OE	BIT(16) /* CPU pwr req enable */
+@@ -1808,6 +1812,147 @@ static void tegra124_core_put_client(void *data)
+ 
+ static void tegra124_core_sync(struct work_struct *work);
+ 
++/*
++ * The hwmon transaction may itself need clocks on CORE. Do it without
++ * the supply or domain lock and discard samples spanning sleep or abort.
++ * Only sample at the normal zone cadence when the board floor alone
++ * already covers cold operation.
++ */
++#define TEGRA_CORE_CONVERSION_MS	500
++
++static void tegra124_core_expire(struct work_struct *work)
++{
++	struct tegra_core_thermal *t = container_of(to_delayed_work(work),
++						   struct tegra_core_thermal, timeout);
++	struct tegra_core_supply *s = container_of(t, struct tegra_core_supply, thermal);
++	int err;
++
++	guard(mutex)(&s->lock);
++	if (s->sleeping || s->handoff || !t->warm || time_before(jiffies, t->expires))
++		return;
++
++	t->warm = false;
++	err = tegra_core_update_floor(s);
++	trace_tegra124_core_floor(t->sensor, t->channel, 0, -ETIMEDOUT, t->level,
++				  t->uv, s->client_uv, s->minimum_uv, err);
++}
++
++static void tegra124_core_poll(struct work_struct *work)
++{
++	struct tegra_core_thermal *t = container_of(to_delayed_work(work),
++						   struct tegra_core_thermal, poll);
++	struct tegra_core_supply *s = container_of(t, struct tegra_core_supply, thermal);
++	unsigned long start, interval, now;
++	unsigned int generation;
++	int temp = 0, status, err;
++
++	scoped_guard(mutex, &s->lock) {
++		if (s->handoff)
++			return;
++		interval = msecs_to_jiffies(t->poll_ms);
++		if (!s->step_uv || s->minimum_uv < t->uv)
++			interval = min(interval, msecs_to_jiffies(TEGRA_CORE_CONVERSION_MS));
++		if (s->sleeping)
++			goto requeue;
++		generation = t->generation;
++	}
++
++	start = jiffies;
++	status = hwmon_read_temp_checked(t->sensor, t->channel,
++					 TEGRA_CORE_CONVERSION_MS, &temp);
++
++	scoped_guard(mutex, &s->lock) {
++		if (s->handoff)
++			return;
++		if (s->sleeping || generation != t->generation)
++			goto requeue;
++		now = jiffies;
++		if (time_after_eq(now, start + interval))
++			status = -ETIMEDOUT;
++		tegra_core_sample(t, temp, !status, now, start + 2 * interval);
++		if (t->warm)
++			mod_delayed_work(system_freezable_wq, &t->timeout, t->expires - now);
++		err = tegra_core_update_floor(s);
++		trace_tegra124_core_floor(t->sensor, t->channel, temp, status,
++					  t->warm ? 0 : t->level, t->warm ? 0 : t->uv,
++					  s->client_uv, s->minimum_uv, err);
++	}
++requeue:
++	queue_delayed_work(system_freezable_wq, &t->poll, interval);
++}
++
++static int tegra124_core_monitor(struct tegra_pmc_core_pd *pd, struct device_node *np)
++{
++	struct device_node *zone __free(device_node) =
++		of_parse_phandle(np, "nvidia,cold-thermal-zone", 0);
++	struct tegra_core_thermal *t = &pd->supply.thermal;
++	struct device *dev = pd->pmc->dev;
++	struct of_phandle_args args;
++	u32 threshold, hyst, delay;
++	int err;
++
++	if (!t->level || !zone || !of_device_is_available(zone) ||
++	    of_property_read_u32(np, "nvidia,cold-threshold-millicelsius", &threshold) ||
++	    of_property_read_u32(np, "nvidia,cold-hysteresis-millicelsius", &hyst) ||
++	    !threshold || threshold > INT_MAX || !hyst || hyst > INT_MAX - threshold ||
++	    of_property_read_u32(zone, "polling-delay", &delay) ||
++	    delay < TEGRA_CORE_CONVERSION_MS ||
++	    msecs_to_jiffies(delay) > MAX_JIFFY_OFFSET / 2 ||
++	    of_parse_phandle_with_args(zone, "thermal-sensors", "#thermal-sensor-cells",
++				       0, &args))
++		return 0;
++
++	err = devm_add_action_or_reset(dev, tegra124_core_put_client, args.np);
++	if (err)
++		return err;
++	if (args.args_count != 1 || args.args[0] > INT_MAX ||
++	    !of_device_is_available(args.np))
++		return 0;
++
++	err = devm_delayed_work_autocancel(dev, &t->timeout, tegra124_core_expire);
++	if (err)
++		return err;
++	err = devm_delayed_work_autocancel(dev, &t->poll, tegra124_core_poll);
++	if (err)
++		return err;
++
++	guard(mutex)(&pd->supply.lock);
++	if (pd->supply.handoff)
++		return -ESHUTDOWN;
++	t->cold_mc = threshold;
++	t->release_mc = threshold + hyst;
++	t->poll_ms = delay;
++	t->channel = args.args[0];
++	t->sensor = args.np;
++	return 0;
++}
++
++/*
++ * A cold requirement is an independent OPP vote, including before any
++ * temperature is available. Keep nominal for a missing or invalid profile.
++ */
++static void tegra124_core_cold_opp(struct tegra_pmc_core_pd *pd,
++				   struct device_node *np, struct device_node *table)
++{
++	struct device_node *opp __free(device_node) =
++		of_parse_phandle(np, "nvidia,cold-opp", 0);
++	struct tegra_core_thermal *t = &pd->supply.thermal;
++	u32 level, uv;
++
++	if (!opp || opp->parent != table || !of_device_is_available(opp) ||
++	    of_property_count_u32_elems(opp, "opp-level") != 1 ||
++	    of_property_read_u32(opp, "opp-level", &level) || !level ||
++	    of_property_count_u32_elems(opp, "opp-microvolt") != 1 ||
++	    of_property_read_u32(opp, "opp-microvolt", &uv) ||
++	    uv < level || uv > INT_MAX) {
++		t->hold_nominal = true;
++		return;
++	}
++
++	t->level = level;
++	t->uv = uv;
++}
++
+ /*
+  * Even a forced sync_state cannot prove that a missing driver is safe.
+  * The EMC votes dynamically. Other clients declare a CORE OPP, including
+@@ -1825,6 +1970,7 @@ static int tegra124_core_watch(struct tegra_pmc_core_pd *pd, struct device_node
+ 	if (!table)
+ 		return -EINVAL;
+ 
++	tegra124_core_cold_opp(pd, np, table);
+ 	pd->supply.dev = dev;
+ 	mutex_init(&pd->supply.lock);
+ 	err = tegra_core_init_recovery(dev, &pd->supply);
+@@ -1835,5 +1981,9 @@ static int tegra124_core_watch(struct tegra_pmc_core_pd *pd, struct device_node
+ 	if (err)
+ 		return err;
+ 
++	err = tegra124_core_monitor(pd, np);
++	if (err)
++		return err;
++
+ 	pd->supply.boot_pending = 1; /* EMC is mandatory even if absent. */
+ 	INIT_LIST_HEAD(&pd->clients);
+@@ -1923,6 +2073,12 @@ static int tegra_pmc_core_pd_add(struct tegra_pmc *pmc, struct device_node *np,
+ 	if (pd->genpd.set_performance_state == tegra124_core_pd_set_level)
+ 		pmc->core_pd = pd;
+ 
++	if (pd->supply.thermal.sensor) {
++		guard(mutex)(&pd->supply.lock);
++		if (!pd->supply.handoff)
++			queue_delayed_work(system_freezable_wq, &pd->supply.thermal.poll, 0);
++	}
++
+ 	return 0;
+ 
+ remove_genpd:
+diff --git a/include/trace/events/tegra124_core.h b/include/trace/events/tegra124_core.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..5aa0a9c39849aee75eee536f5b5429af37286df9
+--- /dev/null
++++ b/include/trace/events/tegra124_core.h
+@@ -0,0 +1,48 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#undef TRACE_SYSTEM
++#define TRACE_SYSTEM tegra124_core
++
++#if !defined(_TRACE_TEGRA124_CORE_H) || defined(TRACE_HEADER_MULTI_READ)
++#define _TRACE_TEGRA124_CORE_H
++
++#include <linux/of.h>
++#include <linux/tracepoint.h>
++
++/* A vote and its OPP mapping, independent of the actual selector. */
++TRACE_EVENT(tegra124_core_floor,
++	TP_PROTO(const struct device_node *sensor, unsigned int channel,
++		 int temp, int status, unsigned int level, unsigned int uv,
++		 unsigned int client, unsigned int minimum, int err),
++	TP_ARGS(sensor, channel, temp, status, level, uv, client, minimum, err),
++
++	TP_STRUCT__entry(
++		__string(source, sensor->full_name)
++		__field(unsigned int, channel)
++		__field(int, temp)
++		__field(int, status)
++		__field(unsigned int, level)
++		__field(unsigned int, uv)
++		__field(unsigned int, client)
++		__field(unsigned int, minimum)
++		__field(int, err)
++	),
++
++	TP_fast_assign(
++		__assign_str(source);
++		__entry->channel = channel;
++		__entry->temp = temp;
++		__entry->status = status;
++		__entry->level = level;
++		__entry->uv = uv;
++		__entry->client = client;
++		__entry->minimum = minimum;
++		__entry->err = err;
++	),
++
++	TP_printk("source=%s channel=%u temp_mc=%d status=%d cold_level=%u cold_uv=%u client_uv=%u minimum_uv=%u err=%d",
++		  __get_str(source), __entry->channel, __entry->temp, __entry->status,
++		  __entry->level, __entry->uv, __entry->client, __entry->minimum, __entry->err)
++);
++#endif
++
++#include <trace/define_trace.h>

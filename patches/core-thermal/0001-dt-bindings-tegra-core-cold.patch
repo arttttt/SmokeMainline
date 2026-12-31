@@ -1,0 +1,47 @@
+From a6641ad778ebe5b07667f458f72794eaec908a11 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Thu, 31 Dec 2026 22:00:22 +0200
+Subject: [PATCH] dt-bindings: soc: tegra: Describe the CORE cold operating
+ point
+
+Allow a board to specify the cold requirement independently of
+client votes. Refer to an operating point so that board voltage
+constraints also apply to this requirement. Identify the source
+by its thermal zone and describe both temperature edges.
+
+Assisted-by: LLM
+---
+ .../bindings/soc/tegra/nvidia,tegra20-pmc.yaml | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/soc/tegra/nvidia,tegra20-pmc.yaml b/Documentation/devicetree/bindings/soc/tegra/nvidia,tegra20-pmc.yaml
+index 330ad3f5b570fd5714f18c3b637aefcd6a2e9e13..9c0b1a7e0ee7c91128a5925e72509f231f0b9ed8 100644
+--- a/Documentation/devicetree/bindings/soc/tegra/nvidia,tegra20-pmc.yaml
++++ b/Documentation/devicetree/bindings/soc/tegra/nvidia,tegra20-pmc.yaml
+@@ -132,8 +132,26 @@ properties:
+         description: Should contain level, voltages and opp-supported-hw
+           property. The supported-hw is a bitfield indicating SoC speedo or
+           process ID mask.
+ 
++      nvidia,cold-opp:
++        $ref: /schemas/types.yaml#/definitions/phandle
++        description: |
++          Minimum CORE operating point for cold silicon or when the
++          temperature is unavailable. Must refer to the CORE OPP table.
++
++      nvidia,cold-thermal-zone:
++        $ref: /schemas/types.yaml#/definitions/phandle
++        description: |
++          Thermal zone for the remote diode that determines the cold
++          requirement. Its sensor must provide checked readings.
++
++      nvidia,cold-threshold-millicelsius:
++        description: Temperature at or below which the cold OPP is required.
++
++      nvidia,cold-hysteresis-millicelsius:
++        description: Temperature rise above the threshold needed for release.
++
+       '#power-domain-cells':
+         const: 0
+ 
+     required:
