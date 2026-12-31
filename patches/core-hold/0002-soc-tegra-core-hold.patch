@@ -1,0 +1,192 @@
+From d663b21bc6942e90653d16ef28d6879c5d95e177 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Thu, 31 Dec 2026 22:41:05 +0200
+Subject: [PATCH] soc: tegra: Coalesce short reductions in the CORE request
+
+A CORE vote can return before a stepped regulator has even finished
+lowering the rail. Hold a confirmed reservation for one board-defined
+interval from the first reduction. Verify it before admitting a client
+and keep increases synchronous. At expiry resolve the latest OPP and
+the thermal floor under the supply lock.
+
+Invalidate pending reductions at nominal restoration and drain the
+work on provider removal or shutdown. An old callback blocked on the
+lock must leave a newly queued interval alone. Keep the existing
+fault recovery and require fresh demand after sleep or recovery.
+
+Assisted-by: LLM
+---
+ drivers/soc/tegra/core-supply.h | 71 ++++++++++++++++++++++++++++++---
+ drivers/soc/tegra/pmc.c         |  4 ++
+ 2 files changed, 69 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/soc/tegra/core-supply.h b/drivers/soc/tegra/core-supply.h
+index 578cd74bee9c33ed8cd5cb8f9a0156a868725ffb..99a65f4db81088a3bec1bf56afcc03ff64f863b0 100644
+--- a/drivers/soc/tegra/core-supply.h
++++ b/drivers/soc/tegra/core-supply.h
+@@ -29,6 +29,9 @@ struct tegra_core_supply {
+ 	unsigned int settle_us;
+ 	struct mutex lock; /* Serialize the provider with autonomous recovery. */
+ 	struct delayed_work recovery;
++	struct delayed_work drop;
++	unsigned long hold_delay;
++	bool drop_pending;
+ 	struct notifier_block reboot_nb;
+ 	struct notifier_block sleep_nb;
+ 	struct notifier_block range_nb;
+@@ -84,6 +87,15 @@ static inline int tegra_core_pin(struct tegra_core_supply *supply)
+ 	return err;
+ }
+ 
++static inline void tegra_core_cancel_drop(struct tegra_core_supply *supply)
++{
++	lockdep_assert_held(&supply->lock);
++	if (supply->drop_pending) {
++		supply->drop_pending = false;
++		cancel_delayed_work(&supply->drop);
++	}
++}
++
+ /*
+  * The regulator core can restore its cached request after a write that
+  * reached the device. Synchronize even an identical nominal request.
+@@ -96,6 +108,7 @@ static inline int tegra_core_restore(struct tegra_core_supply *supply)
+ 	int err;
+ 
+ 	/* Never replay a client vote across recovery, unbind or sleep. */
++	tegra_core_cancel_drop(supply);
+ 	supply->client_uv = 0;
+ 	supply->confirmed_min_uv = 0;
+ 	if (supply->minimum_uv == nominal) {
+@@ -250,6 +263,7 @@ drain:
+ 		cancel_delayed_work_sync(&supply->thermal.poll);
+ 		cancel_delayed_work_sync(&supply->thermal.timeout);
+ 	}
++	cancel_delayed_work_sync(&supply->drop);
+ 	cancel_delayed_work_sync(&supply->recovery);
+ 	if (err)
+ 		dev_crit(supply->dev, "Cannot confirm CORE at %u uV before shutdown: %d\n",
+@@ -318,6 +332,27 @@ static inline int tegra_core_boot_event(struct tegra_core_supply *supply,
+ 	return err;
+ }
+ 
++static inline int tegra_core_apply_locked(struct tegra_core_supply *supply,
++					  unsigned int min_uv, bool defer);
++
++static inline void tegra_core_drop(struct work_struct *work)
++{
++	struct tegra_core_supply *supply = container_of(to_delayed_work(work),
++						       struct tegra_core_supply, drop);
++	int err;
++
++	guard(mutex)(&supply->lock);
++	/* A cancelled invocation may have been waiting behind a new hold. */
++	if (!supply->drop_pending || delayed_work_pending(&supply->drop))
++		return;
++
++	supply->drop_pending = false;
++	/* Resolve the current client and thermal requirements together. */
++	err = tegra_core_apply_locked(supply, supply->client_uv, false);
++	if (err)
++		dev_warn_ratelimited(supply->dev, "CORE voltage reduction failed: %d\n", err);
++}
++
+ /*
+  * Register after the regulator and before admitting any variable votes.
+  * The PMIC bus must resume independently of the domain it supplies.
+@@ -333,6 +368,10 @@ static inline int tegra_core_init_recovery(struct device *dev,
+ 	if (err)
+ 		return err;
+ 
++	err = devm_delayed_work_autocancel(dev, &supply->drop, tegra_core_drop);
++	if (err)
++		return err;
++
+ 	supply->reboot_nb.notifier_call = tegra_core_reboot;
+ 	return devm_register_reboot_notifier(dev, &supply->reboot_nb);
+ }
+@@ -449,19 +488,17 @@ static inline int tegra_core_disconnect(struct tegra_core_supply *supply)
+ 		WRITE_ONCE(supply->reg, NULL);
+ 	}
+ 
++	cancel_delayed_work_sync(&supply->drop);
+ 	cancel_delayed_work_sync(&supply->recovery);
+ 	devm_regulator_put(reg);
+ 	return err;
+ }
+ 
+-static inline int tegra_core_apply_locked(struct tegra_core_supply *supply,
+-					  unsigned int min_uv);
+-
+ static inline int tegra_core_apply(struct tegra_core_supply *supply,
+ 				   unsigned int min_uv)
+ {
+ 	guard(mutex)(&supply->lock);
+-	return tegra_core_apply_locked(supply, min_uv);
++	return tegra_core_apply_locked(supply, min_uv, true);
+ }
+ 
+ /* Sensor work must never acquire a genpd lock or replay a deferred vote. */
+@@ -475,11 +512,11 @@ static inline int tegra_core_update_floor(struct tegra_core_supply *supply)
+ 	    max3(supply->client_uv, uv, supply->minimum_uv) == supply->confirmed_min_uv)
+ 		return 0;
+ 
+-	return tegra_core_apply_locked(supply, supply->client_uv);
++	return tegra_core_apply_locked(supply, supply->client_uv, true);
+ }
+ 
+ static inline int tegra_core_apply_locked(struct tegra_core_supply *supply,
+-					  unsigned int min_uv)
++					  unsigned int min_uv, bool defer)
+ {
+ 	unsigned int nominal;
+ 	bool raising;
+@@ -512,6 +549,28 @@ static inline int tegra_core_apply_locked(struct tegra_core_supply *supply,
+ 	if (supply->boot_pending)
+ 		min_uv = nominal;
+ 
++	/*
++	 * Keep the existing reservation only after a fresh read. A new
++	 * client may need more than the previous deferred target. Never
++	 * restart the timer for another request below the held voltage.
++	 */
++	if (defer && supply->hold_delay && min_uv < supply->confirmed_min_uv) {
++		int uv = regulator_get_voltage(supply->reg);
++
++		if (uv < 0 || uv < supply->confirmed_min_uv || uv > nominal) {
++			err = uv < 0 ? uv : -ERANGE;
++			goto recover;
++		}
++
++		if (!supply->drop_pending) {
++			supply->drop_pending = true;
++			queue_delayed_work(system_freezable_wq, &supply->drop,
++					   supply->hold_delay);
++		}
++		return 0;
++	}
++
++	tegra_core_cancel_drop(supply);
+ 	/*
+ 	 * Different performance states can share a regulator request.
+ 	 * Reuse the settled reservation only on an exact selector match.
+diff --git a/drivers/soc/tegra/pmc.c b/drivers/soc/tegra/pmc.c
+index cf96961cd7a837f6375a8136e0da344799af34bd..3f9067c795f231a722f6e395d8c45078673c1b37 100644
+--- a/drivers/soc/tegra/pmc.c
++++ b/drivers/soc/tegra/pmc.c
+@@ -2091,11 +2091,15 @@ static int tegra124_core_watch(struct tegra_pmc_core_pd *pd, struct device_node
+ 		of_parse_phandle(np, "operating-points-v2", 0);
+ 	struct device *dev = pd->pmc->dev;
+ 	struct device_node *node;
++	u32 hold_ms;
+ 	int err;
+ 
+ 	if (!table)
+ 		return -EINVAL;
+ 
++	if (!of_property_read_u32(np, "nvidia,voltage-hold-ms", &hold_ms) && hold_ms <= 100)
++		pd->supply.hold_delay = msecs_to_jiffies(hold_ms);
++
+ 	tegra124_core_cold_opp(pd, np, table);
+ 	pd->supply.dev = dev;
+ 	mutex_init(&pd->supply.lock);

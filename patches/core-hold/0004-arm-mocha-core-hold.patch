@@ -1,0 +1,32 @@
+From 9af11560e848fb2085b095a47f976b207e6310e3 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Thu, 31 Dec 2026 22:41:41 +0200
+Subject: [PATCH] ARM: dts: tegra: Hold the Mocha CORE request across short
+ gaps
+
+A return to the SDIO operating point can require fifteen SMPS7
+steps each way. With a 1100 mV floor, 47 of 86 gaps between genpd
+dropping below 1100 mV and returning to at least 1100 mV fit in
+30 ms during mixed storage and WLAN traffic. At 40 ms only three
+more gaps fit.
+
+Hold the confirmed request for 30 ms from the first reduction.
+Leave the controller power management and step timing unchanged.
+
+Assisted-by: LLM
+---
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index d7bbb46c15c5bfc8abdc293a775c2cef9675348b..ce0c34ada6437eb5ade62c8e1df064b313947ccc 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -1803,6 +1803,7 @@
+ 		pd_core: core-domain {
+ 			#power-domain-cells = <0>;
+ 			operating-points-v2 = <&core_opp_table>;
++			nvidia,voltage-hold-ms = <30>;
+ 			/* Speedo 0 CORE cold profile, using the external CPU diode. */
+ 			nvidia,cold-opp = <&core_950>;
+ 			nvidia,cold-thermal-zone = <&tmp451_cpu>;

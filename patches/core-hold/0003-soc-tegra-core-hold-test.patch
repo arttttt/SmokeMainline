@@ -1,0 +1,138 @@
+From 7437af2711d67d48732a65420d7381752943d27b Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Thu, 31 Dec 2026 22:41:41 +0200
+Subject: [PATCH] soc: tegra: Exercise deferred CORE reductions with KUnit
+
+Drive the existing regulator-backed test through changes of demand,
+thermal expiry, sleep, handoff and regulator failures. Flush the work
+explicitly and simulate a cancelled worker seeing a replacement timer.
+
+Assisted-by: LLM
+---
+ drivers/soc/tegra/core-supply-test.c | 112 +++++++++++++++++++++++++++
+ 1 file changed, 112 insertions(+)
+
+diff --git a/drivers/soc/tegra/core-supply-test.c b/drivers/soc/tegra/core-supply-test.c
+index a24507bcd075b1622773989c2b5245bdc024131e..9861fe65b28156f547f0d51fb385662e777c9c8e 100644
+--- a/drivers/soc/tegra/core-supply-test.c
++++ b/drivers/soc/tegra/core-supply-test.c
+@@ -2391,7 +2391,119 @@ static void core_automatic_cycles(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, ctx->largest, 1);
+ }
+ 
++/* Expire the hold with flush_delayed_work() instead of racing a short timer. */
++static void core_hold_votes(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++	struct tegra_core_supply *s = &ctx->supply;
++	struct regulator *reg = s->reg;
++	unsigned long expires;
++	unsigned int writes;
++
++	ctx->rdev->constraints->max_uV_step = 10000;
++	s->reg = NULL;
++	s->settle_us = 0;
++	s->hold_delay = 60 * HZ;
++	KUNIT_ASSERT_EQ(test, tegra_core_claim(s, reg, 1150000), 0);
++	KUNIT_ASSERT_EQ(test, tegra124_core_range(s, 950000, 10000, 1), 0);
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 900000), 0);
++	KUNIT_ASSERT_EQ(test, ctx->sel, 15);
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->b, 1125000), 0);
++	KUNIT_ASSERT_EQ(test, ctx->sel, 33);
++	writes = ctx->writes;
++
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->b, 0), 0);
++	KUNIT_ASSERT_TRUE(test, delayed_work_pending(&s->drop));
++	expires = s->drop.timer.expires;
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 1000000), 0);
++	KUNIT_EXPECT_EQ(test, s->drop.timer.expires, expires);
++	KUNIT_EXPECT_EQ(test, s->confirmed_min_uv, 1130000);
++	KUNIT_EXPECT_EQ(test, ctx->writes, writes);
++	KUNIT_ASSERT_TRUE(test, flush_delayed_work(&s->drop));
++	KUNIT_EXPECT_EQ(test, ctx->sel, 20);
++
++	/* Both a return to the held level and a higher vote cancel a drop. */
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 900000), 0);
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 1000000), 0);
++	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&s->drop));
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->a, 900000), 0);
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->b, 1150000), 0);
++	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&s->drop));
++	KUNIT_EXPECT_EQ(test, ctx->sel, 35);
++
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(ctx->b, 0), 0);
++	/* Simulate the old callback acquiring the lock after a new hold. */
++	tegra_core_drop(&s->drop.work);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 35);
++	KUNIT_ASSERT_TRUE(test, flush_delayed_work(&s->drop));
++	KUNIT_EXPECT_EQ(test, ctx->sel, 15);
++	KUNIT_EXPECT_EQ(test, ctx->largest, 1);
++}
++
++static void core_hold_sleep(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++	struct tegra_core_supply *s = &ctx->supply;
++
++	s->hold_delay = 60 * HZ;
++	s->thermal.uv = 950000;
++	s->thermal.warm = true;
++	s->thermal.expires = jiffies + HZ;
++	KUNIT_ASSERT_EQ(test, tegra_core_apply(s, 1000000), 0);
++	KUNIT_ASSERT_EQ(test, tegra_core_apply(s, 900000), 0);
++	s->thermal.expires = jiffies;
++	KUNIT_ASSERT_TRUE(test, flush_delayed_work(&s->drop));
++	KUNIT_EXPECT_EQ(test, ctx->sel, 15);
++
++	KUNIT_ASSERT_EQ(test, tegra_core_apply(s, 1000000), 0);
++	KUNIT_ASSERT_EQ(test, tegra_core_apply(s, 900000), 0);
++	KUNIT_ASSERT_TRUE(test, delayed_work_pending(&s->drop));
++	KUNIT_ASSERT_EQ(test, core_sleep_event(ctx, PM_SUSPEND_PREPARE), 0);
++	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&s->drop));
++	KUNIT_ASSERT_EQ(test, core_sleep_event(ctx, PM_POST_SUSPEND), 0);
++	tegra_core_drop(&s->drop.work);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 35);
++	KUNIT_ASSERT_EQ(test, tegra_core_apply(s, 1000000), 0);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 20);
++	KUNIT_ASSERT_EQ(test, tegra_core_apply(s, 900000), 0);
++	core_notify(test, SYS_RESTART);
++	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&s->drop));
++	KUNIT_EXPECT_EQ(test, ctx->sel, 35);
++}
++
++static void core_hold_fault(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++	struct tegra_core_supply *s = &ctx->supply;
++
++	s->hold_delay = 60 * HZ;
++	KUNIT_ASSERT_EQ(test, tegra_core_apply(s, 1000000), 0);
++	KUNIT_ASSERT_EQ(test, tegra_core_apply(s, 900000), 0);
++	ctx->fail_readback = true;
++	KUNIT_EXPECT_EQ(test, tegra_core_apply(s, 950000), -ETIMEDOUT);
++	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&s->drop));
++	KUNIT_EXPECT_EQ(test, ctx->sel, 35);
++
++	KUNIT_ASSERT_EQ(test, tegra_core_apply(s, 1000000), 0);
++	KUNIT_ASSERT_EQ(test, tegra_core_apply(s, 900000), 0);
++	ctx->lost_ack = true;
++	KUNIT_ASSERT_TRUE(test, flush_delayed_work(&s->drop));
++	KUNIT_EXPECT_EQ(test, ctx->sel, 35);
++	KUNIT_EXPECT_EQ(test, s->client_uv, 0);
++	KUNIT_EXPECT_FALSE(test, s->faulted);
++	KUNIT_ASSERT_EQ(test, tegra_core_apply(s, 1000000), 0);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 20);
++	KUNIT_ASSERT_EQ(test, tegra_core_apply(s, 900000), 0);
++	KUNIT_ASSERT_EQ(test, tegra_core_disconnect(s), 0);
++	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&s->drop));
++	tegra_core_drop(&s->drop.work);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 35);
++}
++
+ static struct kunit_case core_cases[] = {
++	KUNIT_CASE(core_hold_votes),
++	KUNIT_CASE(core_hold_sleep),
++	KUNIT_CASE(core_hold_fault),
+ 	KUNIT_CASE(core_disconnect),
+ 	KUNIT_CASE(core_disconnect_fault),
+ 	KUNIT_CASE(core_disconnect_before_sync),

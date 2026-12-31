@@ -1,0 +1,34 @@
+From e9233ab51f14c97f2820780db8929ac6671fef20 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Thu, 31 Dec 2026 22:40:13 +0200
+Subject: [PATCH] dt-bindings: soc: tegra: Describe the CORE voltage hold time
+
+Allow a board to specify a short delay before reducing the CORE
+request on a stepped supply. The delay applies to the shared
+domain, independently of the settling time of each regulator step.
+
+Assisted-by: LLM
+---
+ .../bindings/soc/tegra/nvidia,tegra20-pmc.yaml           | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/soc/tegra/nvidia,tegra20-pmc.yaml b/Documentation/devicetree/bindings/soc/tegra/nvidia,tegra20-pmc.yaml
+index 4a7688b2bd0f96c6e569212555c5e1d4b608518a..011d1b3012210a653a5cc7c1757a5cef6bac1332 100644
+--- a/Documentation/devicetree/bindings/soc/tegra/nvidia,tegra20-pmc.yaml
++++ b/Documentation/devicetree/bindings/soc/tegra/nvidia,tegra20-pmc.yaml
+@@ -133,6 +133,15 @@ properties:
+           property. The supported-hw is a bitfield indicating SoC speedo or
+           process ID mask.
+ 
++      nvidia,voltage-hold-ms:
++        description: |
++          Time to keep the confirmed CORE voltage request after the first
++          lower demand on Tegra124. Further lower requests share the same
++          interval. Increases are immediate. If omitted, reductions are
++          immediate too.
++        minimum: 1
++        maximum: 100
++
+       nvidia,cold-opp:
+         $ref: /schemas/types.yaml#/definitions/phandle
+         description: |

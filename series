@@ -566,3 +566,8 @@ patches/core-thermal/0002-hwmon-tmp451-checked.patch
 patches/core-thermal/0003-soc-tegra-core-cold.patch
 patches/core-thermal/0004-soc-tegra-core-cold-test.patch
 patches/core-thermal/0005-arm-mocha-core-cold.patch
+
+patches/core-hold/0001-dt-bindings-tegra-core-hold.patch
+patches/core-hold/0002-soc-tegra-core-hold.patch
+patches/core-hold/0003-soc-tegra-core-hold-test.patch
+patches/core-hold/0004-arm-mocha-core-hold.patch

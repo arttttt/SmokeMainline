@@ -114,6 +114,7 @@ class CompiledTree(unittest.TestCase):
         rtc = SMPS7.rsplit("/", 1)[0] + "/ldo8"
         for key in ("regulator-min-microvolt", "regulator-max-microvolt"):
             self.assertEqual(dt.cell(rtc, key), 950000)
+        self.assertEqual(dt.cell(CORE, "nvidia,voltage-hold-ms"), 30)
         self.assertEqual(dt.cell(SMPS7, "regulator-settling-time-us"), 1000)
         for key in ("regulator-settling-time-up-us", "regulator-settling-time-down-us",
                     "regulator-ramp-delay"):
