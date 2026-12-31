@@ -1,0 +1,144 @@
+From a7c0202855c63bde97a7febab94ebd5494c43885 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Thu, 31 Dec 2026 20:59:21 +0200
+Subject: [PATCH] ARM: dts: tegra: Use the Mocha EMC timing minima for CORE
+ votes
+
+The Tegra12 EMC driver replaces the generic voltage ladder with
+the validated timings. The Mocha 2 GiB Samsung and Hynix profiles
+agree at all twelve rates, including their derated counterparts.
+Split the six speedo-0 entries that differ from the shared table.
+PLL M at 924 MHz requires 900 mV, covered by the 1010 mV EMC vote.
+The 600 MHz PLL C backup has its own 910 mV entry.
+
+Provide exact logical CORE levels for the memory routes and for
+the 950 mV cold and 1000 mV peripheral constraints. Keep the
+common regulator minimum and nominal unchanged.
+
+Assisted-by: LLM
+---
+ .../boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 102 ++++++++++++++++++
+ 1 file changed, 102 insertions(+)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index 2707e2edc5b28fa638969a37a6d85e72eecf6ceb..737b1ab49cabdb17b3ddc09d345087cacc49f811 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -29,11 +29,46 @@
+ 			opp-microvolt = <MOCHA_CORE_UV(800000)>;
+ 		};
+ 
++		core_820: opp-820000 {
++			opp-level = <820000>;
++			opp-microvolt = <MOCHA_CORE_UV(820000)>;
++		};
++
+ 		core_850: opp-850000 {
+ 			opp-level = <850000>;
+ 			opp-microvolt = <MOCHA_CORE_UV(850000)>;
+ 		};
+ 
++		core_880: opp-880000 {
++			opp-level = <880000>;
++			opp-microvolt = <MOCHA_CORE_UV(880000)>;
++		};
++
++		core_910: opp-910000 {
++			opp-level = <910000>;
++			opp-microvolt = <MOCHA_CORE_UV(910000)>;
++		};
++
++		core_950: opp-950000 {
++			opp-level = <950000>;
++			opp-microvolt = <MOCHA_CORE_UV(950000)>;
++		};
++
++		core_980: opp-980000 {
++			opp-level = <980000>;
++			opp-microvolt = <MOCHA_CORE_UV(980000)>;
++		};
++
++		core_1000: opp-1000000 {
++			opp-level = <1000000>;
++			opp-microvolt = <MOCHA_CORE_UV(1000000)>;
++		};
++
++		core_1010: opp-1010000 {
++			opp-level = <1010000>;
++			opp-microvolt = <MOCHA_CORE_UV(1010000)>;
++		};
++
+ 		core_1100: opp-1100000 {
+ 			opp-level = <1100000>;
+ 			opp-microvolt = <MOCHA_CORE_UV(1100000)>;
+@@ -4323,3 +4358,70 @@
+ 		};
+ 	};
+ };
++
++/*
++ * The validated Mocha timings replace the generic EMC limits for SoC
++ * speedo 0. Both 2 GiB parts have the same normal and derated minima.
++ * Keep the shared entries for other speedos intact.
++ */
++&emc_icc_dvfs_opp_table {
++	opp-300000000-850 {
++		opp-supported-hw = <0x0002>;
++	};
++
++	opp-396000000-1000 {
++		opp-supported-hw = <0x0002>;
++	};
++
++	opp-528000000-1000 {
++		opp-supported-hw = <0x0002>;
++	};
++
++	opp-600000000-1000 {
++		opp-supported-hw = <0x0002>;
++	};
++
++	opp-792000000-1000 {
++		opp-supported-hw = <0x000a>;
++	};
++
++	opp-924000000-1100 {
++		opp-supported-hw = <0x0012>;
++	};
++
++	opp-300000000-820 {
++		opp-microvolt = <820000 820000 1150000>;
++		opp-hz = /bits/ 64 <300000000>;
++		opp-supported-hw = <0x0001>;
++	};
++
++	opp-396000000-850 {
++		opp-microvolt = <850000 850000 1150000>;
++		opp-hz = /bits/ 64 <396000000>;
++		opp-supported-hw = <0x0001>;
++	};
++
++	opp-528000000-880 {
++		opp-microvolt = <880000 880000 1150000>;
++		opp-hz = /bits/ 64 <528000000>;
++		opp-supported-hw = <0x0001>;
++	};
++
++	opp-600000000-910 {
++		opp-microvolt = <910000 910000 1150000>;
++		opp-hz = /bits/ 64 <600000000>;
++		opp-supported-hw = <0x0001>;
++	};
++
++	opp-792000000-980 {
++		opp-microvolt = <980000 980000 1150000>;
++		opp-hz = /bits/ 64 <792000000>;
++		opp-supported-hw = <0x0001>;
++	};
++
++	opp-924000000-1010 {
++		opp-microvolt = <1010000 1010000 1150000>;
++		opp-hz = /bits/ 64 <924000000>;
++		opp-supported-hw = <0x0001>;
++	};
++};

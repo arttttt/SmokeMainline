@@ -1,0 +1,87 @@
+From 1f04eec6b42ae15efab82316a2cf38e02d0667a7 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Thu, 31 Dec 2026 21:03:30 +0200
+Subject: [PATCH] soc/tegra: Test CORE arbitration for LP and unverified memory
+
+Check that an unqualified boot timing keeps the rail at nominal
+after storage releases its request. For known memory timings
+exercise a failed raise and a subsequent handoff from a nested
+domain to LP and then to memory alone. Map the logical 800 mV
+idle level to 810 mV to exercise an independent rail floor.
+
+Assisted-by: LLM
+---
+ drivers/soc/tegra/core-supply-test.c | 53 ++++++++++++++++++++++++++++
+ 1 file changed, 53 insertions(+)
+
+diff --git a/drivers/soc/tegra/core-supply-test.c b/drivers/soc/tegra/core-supply-test.c
+index de535b546a823ddedbbfabb074f3a3386939104b..7a2079f0dbf845122d3ab55ec6c0a0fe4c80a2d5 100644
+--- a/drivers/soc/tegra/core-supply-test.c
++++ b/drivers/soc/tegra/core-supply-test.c
+@@ -277,6 +277,57 @@ static int core_init(struct kunit *test)
+ 	return core_attach(test, &ctx->child, ctx->c);
+ }
+ 
++/* The PMC leaves EMC pending if it bound without a known boot timing. */
++static void core_boot_unknown_emc(struct kunit *test)
++{
++	struct core_test *ctx = test->priv;
++	struct device *emc = ctx->a, *host = ctx->b, *storage = ctx->c;
++
++	ctx->supply.boot_pending = 1;
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(emc, 0), 0);
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(host, 900000), 0);
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(storage, 1150000), 0);
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(storage, 0), 0);
++	KUNIT_EXPECT_EQ(test, ctx->pd.performance_state, 900000);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 35);
++	KUNIT_EXPECT_EQ(test, ctx->writes, 0);
++}
++
++/* Keep LP protected when a higher vote disappears during the trip. */
++static void core_lp_handoff(struct kunit *test)
++{
++	struct dev_pm_opp_data opps[] = {
++		/* Use a physical floor above the logical idle level. */
++		{ .freq = 1, .level = 800000, .u_volt = 810000 },
++		{ .freq = 2, .level = 850000, .u_volt = 850000 },
++		{ .freq = 3, .level = 1150000, .u_volt = 1150000 },
++	};
++	struct core_test *ctx = test->priv;
++	struct device *dev = &ctx->pd.dev;
++	struct device *emc = ctx->a, *lp = ctx->b, *other = ctx->c;
++	unsigned int i;
++
++	dev_pm_opp_remove_all_dynamic(dev);
++	for (i = 0; i < ARRAY_SIZE(opps); i++)
++		KUNIT_ASSERT_EQ(test, dev_pm_opp_add_dynamic(dev, &opps[i]), 0);
++
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(emc, 800000), 0);
++	KUNIT_ASSERT_EQ(test, ctx->sel, 1);
++	ctx->lost_ack = true;
++	KUNIT_EXPECT_EQ(test, dev_pm_genpd_set_performance_state(lp, 850000), -EREMOTEIO);
++	KUNIT_EXPECT_EQ(test, ctx->pd.performance_state, 800000);
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(lp, 850000), 0);
++	KUNIT_ASSERT_EQ(test, ctx->sel, 5);
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(other, 1150000), 0);
++	KUNIT_ASSERT_EQ(test, ctx->sel, 35);
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(other, 0), 0);
++	KUNIT_EXPECT_EQ(test, ctx->pd.performance_state, 850000);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 5);
++	KUNIT_ASSERT_EQ(test, dev_pm_genpd_set_performance_state(lp, 0), 0);
++	KUNIT_EXPECT_EQ(test, ctx->pd.performance_state, 800000);
++	KUNIT_EXPECT_EQ(test, ctx->sel, 1);
++}
++
+ static void core_votes(struct kunit *test)
+ {
+ 	struct core_test *ctx = test->priv;
+@@ -2125,6 +2176,8 @@ static struct kunit_case core_cases[] = {
+ 	KUNIT_CASE(core_autonomous_restore),
+ 	KUNIT_CASE(core_runtime_resume),
+ 	KUNIT_CASE(core_cached_votes),
++	KUNIT_CASE(core_boot_unknown_emc),
++	KUNIT_CASE(core_lp_handoff),
+ 	KUNIT_CASE(core_votes),
+ 	KUNIT_CASE(core_reject),
+ 	KUNIT_CASE(core_retry),

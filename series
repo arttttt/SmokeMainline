@@ -547,3 +547,11 @@ patches/core-profile/0001-soc-tegra-core-opp-range.patch
 patches/core-profile/0002-arm-mocha-core-floor.patch
 patches/core-profile/0003-soc-tegra-defer-emc.patch
 patches/core-profile/0004-soc-tegra-qualify-mocha.patch
+
+patches/core-consumers/0001-arm-tegra124-lp-core.patch
+patches/core-consumers/0002-dt-bindings-tegra124-se.patch
+patches/core-consumers/0003-soc-tegra124-se-core.patch
+patches/core-consumers/0004-arm-mocha-se-core.patch
+patches/core-consumers/0005-memory-tegra124-emc-boot.patch
+patches/core-consumers/0006-arm-mocha-memory-opps.patch
+patches/core-consumers/0007-soc-tegra-core-lp-test.patch

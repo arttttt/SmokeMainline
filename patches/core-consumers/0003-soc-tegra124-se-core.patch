@@ -1,0 +1,135 @@
+From 3b2e9e4d97b253645c8830b4fae635c3e5ffc4c2 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Thu, 31 Dec 2026 20:57:40 +0200
+Subject: [PATCH] soc/tegra: Keep CORE reserved for an outstanding SE
+ transaction
+
+The sleep notifier confirms nominal before LP0 preparation. An
+unconfirmed SE abort deliberately leaves the clocks and DMA live,
+but cancelling suspend removes the notifier's protection. Keep a
+separate genpd reference to that same level from before the clocks
+open until both are stopped. A stuck master has no safe release.
+
+Read the state from the required OPP and release the initial vote
+while idle. Older DTs with a dynamic CORE supply lack this link.
+Attach explicitly in that case and use the domain's own nominal
+state. No voltage transaction is needed during a normal round
+trip under the PMC reservation.
+
+Assisted-by: LLM
+---
+ drivers/soc/tegra/tegra124-se.c | 60 ++++++++++++++++++++++++++++++++-
+ 1 file changed, 59 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/soc/tegra/tegra124-se.c b/drivers/soc/tegra/tegra124-se.c
+index ffecc1ecfddae7484530cf04385d8ced690de903..61c06146af079d041e5ca3e266e17354e609429d 100644
+--- a/drivers/soc/tegra/tegra124-se.c
++++ b/drivers/soc/tegra/tegra124-se.c
+@@ -9,6 +9,8 @@
+ #include <linux/mm.h>
+ #include <linux/mod_devicetable.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_domain.h>
++#include <linux/pm_runtime.h>
+ #include <linux/reset.h>
+ #include <linux/scatterlist.h>
+ #include <linux/slab.h>
+@@ -89,6 +91,7 @@ struct tegra_se {
+ 	struct tegra_se_buffer *buf;
+ 	dma_addr_t dma;
+ 	phys_addr_t phys;
++	unsigned int core_state;
+ 	bool saved;
+ 	bool failed;
+ 	bool busy;
+@@ -222,13 +225,61 @@ static int tegra_se_save_image(struct tegra_se *se)
+ 	return tegra_se_seal(se, SE_CTX_MEMORY, SE_OFFSET(pattern));
+ }
+ 
++/*
++ * Normal suspend and resume run under the PMC sleep reservation. Give
++ * SE its own copy before opening the clocks: on an unconfirmed abort
++ * the DMA master outlives that reservation, with unknown hardware state.
++ */
++static int tegra_se_core(struct tegra_se *se, unsigned int level)
++{
++	if (!se->dev->pm_domain)
++		return 0;
++	if (pm_runtime_suspended(se->dev) || (level && !tegra124_pmc_core_ready()))
++		return -EAGAIN;
++
++	return dev_pm_genpd_set_performance_state(se->dev, level);
++}
++
++static void tegra_se_detach_core(void *data)
++{
++	pm_genpd_remove_device(data);
++}
++
++static int tegra_se_init_core(struct tegra_se *se)
++{
++	struct device *dev = se->dev;
++	bool attached = dev->pm_domain;
++	int err;
++
++	/* Verify the required OPP or supply the missing link on older DTs. */
++	err = tegra124_pmc_core_attach(dev, &se->core_state);
++	if (err || !dev->pm_domain)
++		return err;
++	if (!attached)
++		return devm_add_action_or_reset(dev, tegra_se_detach_core, dev);
++
++	/* Drop the default vote installed by genpd while SE is idle. */
++	return tegra_se_core(se, 0);
++}
++
++static void tegra_se_release_core(struct tegra_se *se)
++{
++	int err = tegra_se_core(se, 0);
++
++	if (err)
++		dev_warn(se->dev, "retaining CORE reservation: %d\n", err);
++}
++
+ static int tegra_se_enable(struct tegra_se *se)
+ {
+ 	int err;
+ 
+-	err = clk_prepare_enable(se->clk);
++	err = tegra_se_core(se, se->core_state);
+ 	if (err)
+ 		return err;
++	err = clk_prepare_enable(se->clk);
++	if (err)
++		goto release;
+ 
+ 	err = clk_prepare_enable(se->entropy);
+ 	if (err)
+@@ -249,6 +300,8 @@ static int tegra_se_enable(struct tegra_se *se)
+ 
+ disable_se:
+ 	clk_disable_unprepare(se->clk);
++release:
++	tegra_se_release_core(se);
+ 	return err;
+ }
+ 
+@@ -265,6 +318,7 @@ static void tegra_se_disable(struct tegra_se *se)
+ 	udelay(10);
+ 	clk_disable_unprepare(se->entropy);
+ 	clk_disable_unprepare(se->clk);
++	tegra_se_release_core(se);
+ }
+ 
+ static int tegra_se_suspend(struct device *dev)
+@@ -403,6 +457,10 @@ static int tegra_se_probe(struct platform_device *pdev)
+ 	if (err)
+ 		return dev_err_probe(dev, err, "LP0 requires a direct DMA page\n");
+ 
++	err = tegra_se_init_core(se);
++	if (err)
++		return dev_err_probe(dev, err, "invalid CORE reservation\n");
++
+ 	se->buf->src.length = SE_BLOCK_SIZE;
+ 	se->buf->dst.length = SE_BLOCK_SIZE;
+ 	platform_set_drvdata(pdev, se);

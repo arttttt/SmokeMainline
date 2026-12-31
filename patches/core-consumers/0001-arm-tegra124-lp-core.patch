@@ -1,0 +1,280 @@
+From 3950958075897f7e388d231e3818a37e753eb8b6 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Thu, 31 Dec 2026 20:57:09 +0200
+Subject: [PATCH] ARM: tegra: Hold the CORE performance state throughout an LP
+ trip
+
+The LP CPU shares VDD_CORE. The 102 MHz bridge fits at 800 mV
+but the 408 MHz running clock needs 850 mV on both speedo-0
+processes. Reserve the peak before preparing either clock. Use
+an active genpd client of its own since CPU0 also runs on G.
+
+Require a claimed supply before every trip. Keep the vote
+through retries and aborts, including fatal failures on LP. Only
+the G-side unwind can drop it. The provider keeps the previous
+vote on a failed drop.
+
+Assisted-by: LLM
+---
+ arch/arm/mach-tegra/cluster-tegra124.c | 62 +++++++++++++++++-
+ drivers/soc/tegra/pmc.c                | 91 ++++++++++++++++++++++++++
+ include/soc/tegra/pmc.h                |  3 +
+ 3 files changed, 155 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm/mach-tegra/cluster-tegra124.c b/arch/arm/mach-tegra/cluster-tegra124.c
+index ccdcc600b2a80c3ebe03d1f329722b482284982b..4f584e84b343e254bf4f3ebf9d79564035b83be6 100644
+--- a/arch/arm/mach-tegra/cluster-tegra124.c
++++ b/arch/arm/mach-tegra/cluster-tegra124.c
+@@ -23,9 +23,11 @@
+ #include <linux/moduleparam.h>
+ #include <linux/of.h>
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_domain.h>
+ #include <linux/pm_qos.h>
++#include <linux/pm_runtime.h>
+ #include <linux/reboot.h>
+ #include <linux/slab.h>
+ #include <linux/suspend.h>
+ #include <linux/syscalls.h>
+@@ -34,15 +36,18 @@
+ 
+ #include <soc/tegra/cpufreq.h>
+ #include <soc/tegra/cpuidle.h>
+ #include <soc/tegra/fuse.h>
++#include <soc/tegra/pmc.h>
+ #include <soc/tegra/thermal.h>
+ 
+ #include "cclk-tegra124.h"
+ #include "crail-tegra124.h"
+ #include "pm.h"
+ 
+ #define LP_KHZ			408000
++/* Both speedo-0 processes need the second CORE step above 312 MHz. */
++#define LP_CORE_UV		850000
+ #define LP_GPU_MAX_KHZ		708000	/* the LP temperature limits assume it */
+ 
+ /*
+  * CPUFreq shows the parked rate of G, so the CPU floor in devfreq has no effect
+@@ -78,8 +83,9 @@ static unsigned int lp_mode;
+ static unsigned long lp_stop;
+ static bool lp_busy;
+ static DECLARE_WAIT_QUEUE_HEAD(lp_wait);
+ 
++static struct device *lp_core;
+ static struct tegra124_crail lp_rail;
+ static struct pm_qos_request lp_idle_qos;
+ static struct dev_pm_qos_request lp_gpu_qos;
+ static struct dev_pm_qos_request lp_emc_qos;
+@@ -415,8 +421,59 @@ rail:
+ 
+ 	return err ?: put;
+ }
+ 
++/*
++ * The trip thread is the sole owner. Attach once, after the PMC has
++ * published CORE. Keep runtime PM disabled and active so no vote is deferred.
++ */
++static int lp_core_init(void)
++{
++	struct device *dev;
++	int err;
++
++	if (lp_core)
++		return 0;
++
++	dev = root_device_register("tegra-lp");
++	if (IS_ERR(dev))
++		return PTR_ERR(dev);
++
++	err = pm_runtime_set_active(dev);
++	if (!err) {
++		guard(device)(dev);
++		err = tegra124_pmc_core_attach(dev, NULL);
++	}
++	if (err) {
++		root_device_unregister(dev);
++		return err;
++	}
++
++	lp_core = dev;
++	return 0;
++}
++
++/*
++ * Reserve the peak before even preparing the 102 MHz bridge. lp_run()
++ * either stays on G or verifies the return to G before it can return.
++ * A failed return or an unknown clock is fatal with CORE still held.
++ */
++static int lp_with_core(void)
++{
++	int err, put;
++
++	if (!tegra124_pmc_core_ready() || pm_runtime_suspended(lp_core))
++		return -EAGAIN;
++	err = dev_pm_genpd_set_performance_state(lp_core, LP_CORE_UV);
++	if (err)
++		return err;
++
++	err = lp_must_stop(NULL) ? -ECANCELED : lp_with_clocks();
++	put = dev_pm_genpd_set_performance_state(lp_core, 0);
++
++	return err ?: put;
++}
++
+ static int lp_alone(void)
+ {
+ 	int err, put;
+ 
+@@ -426,9 +483,9 @@ static int lp_alone(void)
+ 	if (err)
+ 		return err;
+ 	/* No deeper idle states while clocks and power domains change. */
+ 	cpu_latency_qos_update_request(&lp_idle_qos, 0);
+-	err = lp_with_clocks();
++	err = lp_with_core();
+ 	cpu_latency_qos_update_request(&lp_idle_qos, PM_QOS_DEFAULT_VALUE);
+ 	put = tegra124_cpufreq_lp_release();
+ 
+ 	return err ?: put;
+@@ -462,8 +519,11 @@ static int lp_trip(void)
+ 	int err = 0;
+ 
+ 	if (!lp_cool())
+ 		return -ERANGE;
++	err = lp_core_init();
++	if (err)
++		return err;
+ 	cpumask_clear(&removed);
+ 	dev_pm_qos_update_request(&lp_gpu_qos, LP_GPU_MAX_KHZ);
+ 	lp_emc_min(LP_EMC_MIN_KHZ);
+ 	for_each_present_cpu(cpu) {
+diff --git a/drivers/soc/tegra/pmc.c b/drivers/soc/tegra/pmc.c
+index de33dae7f983322434c1e0e399556bdc19eec15c..c68452a1dbbb1ef3fcc35f83675065926abf982b 100644
+--- a/drivers/soc/tegra/pmc.c
++++ b/drivers/soc/tegra/pmc.c
+@@ -6733,8 +6733,99 @@ void tegra124_pmc_crail_unlock(void)
+ {
+ 	mutex_unlock(&tegra124_crail_pmc->powergates_lock);
+ }
+ 
++static struct tegra_pmc_core_pd *tegra124_pmc_core_domain(void)
++{
++	struct tegra_pmc *pmc;
++
++	/* Probe publishes the instance before the domains are ready. */
++	pmc = smp_load_acquire(&tegra124_crail_pmc);
++	if (!pmc)
++		return ERR_PTR(-EPROBE_DEFER);
++	/* Pair with publication of the complete topology in probe. */
++	if (!smp_load_acquire(&pmc->domains_ready))
++		return ERR_PTR(-EPROBE_DEFER);
++	if (!of_property_present(pmc->dev->of_node, "core-supply"))
++		return ERR_PTR(-ENODEV);
++	if (!pmc->core_pd)
++		return ERR_PTR(-EINVAL);
++
++	return pmc->core_pd;
++}
++
++/*
++ * Use the same nominal level for both legacy and explicit consumers.
++ * An explicit link must refer to the top OPP of this very domain.
++ */
++static int tegra124_pmc_core_nominal(struct device *dev, struct generic_pm_domain *pd,
++				     unsigned int *nominal)
++{
++	struct device_node *top __free(device_node) = NULL;
++	struct device_node *required __free(device_node) = NULL;
++	unsigned int level = UINT_MAX;
++	struct dev_pm_opp *opp;
++	unsigned long uv;
++
++	opp = dev_pm_opp_find_level_floor(&pd->dev, &level);
++	if (IS_ERR(opp))
++		return PTR_ERR(opp);
++	top = dev_pm_opp_get_of_node(opp);
++	uv = dev_pm_opp_get_voltage(opp);
++	dev_pm_opp_put(opp);
++	if (!top || !level || level > INT_MAX || level != uv)
++		return -EINVAL;
++
++	if (dev->pm_domain) {
++		required = of_parse_phandle(dev->of_node, "required-opps", 0);
++		if (dev->pm_domain != &pd->domain || required != top ||
++		    of_property_count_u32_elems(dev->of_node, "required-opps") != 1)
++			return -EINVAL;
++	} else if (of_property_present(dev->of_node, "power-domains") ||
++		   of_property_present(dev->of_node, "required-opps")) {
++		return -EINVAL;
++	}
++
++	*nominal = level;
++	return 0;
++}
++
++/* Caller holds device_lock. Verify an existing link or attach a legacy client. */
++int tegra124_pmc_core_attach(struct device *dev, unsigned int *nominal)
++{
++	struct tegra_pmc_core_pd *pd = tegra124_pmc_core_domain();
++	int err;
++
++	if (IS_ERR(pd)) {
++		/* Legacy SE on boards without a managed CORE supply. */
++		if (PTR_ERR(pd) == -ENODEV && nominal && !dev->pm_domain)
++			return 0;
++		return PTR_ERR(pd);
++	}
++
++	if (nominal) {
++		err = tegra124_pmc_core_nominal(dev, &pd->genpd, nominal);
++		if (err || dev->pm_domain)
++			return err;
++	}
++
++	return pm_genpd_add_device(&pd->genpd, dev);
++}
++
++/* A recorded pre-claim performance state cannot authorize a clock change. */
++bool tegra124_pmc_core_ready(void)
++{
++	struct tegra_pmc_core_pd *pd = tegra124_pmc_core_domain();
++	struct tegra_core_supply *supply;
++
++	if (IS_ERR(pd))
++		return false;
++
++	supply = &pd->supply;
++	guard(mutex)(&supply->lock);
++	return supply->reg && !supply->faulted && !supply->handoff;
++}
++
+ bool tegra_pmc_core_domain_state_synced(void)
+ {
+ 	return early_pmc->core_domain_state_synced;
+ }
+diff --git a/include/soc/tegra/pmc.h b/include/soc/tegra/pmc.h
+index 04a548978506be18bedd37aaaed052602875a937..96292665e14a7cfe3eae1fd832fb7967fbfc71dd 100644
+--- a/include/soc/tegra/pmc.h
++++ b/include/soc/tegra/pmc.h
+@@ -14,8 +14,9 @@
+ 
+ #include <soc/tegra/pm.h>
+ 
+ struct clk;
++struct device;
+ struct reset_control;
+ struct tegra_pmc;
+ 
+ /*
+@@ -264,8 +265,10 @@ struct tegra124_crail_clock {
+ 	u32 good_us;
+ 	u32 off_us;
+ };
+ 
++bool tegra124_pmc_core_ready(void);
++int tegra124_pmc_core_attach(struct device *dev, unsigned int *nominal);
+ int tegra124_pmc_crail_lock(struct tegra124_crail_clock *clk);
+ void tegra124_pmc_crail_unlock(void);
+ 
+ struct tegra_pmc_suspend_state {

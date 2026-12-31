@@ -105,8 +105,15 @@ class CompiledTree(unittest.TestCase):
             self.assertGreaterEqual(target, level)
             self.assertEqual(selector(target, target), target)
             levels[level] = target
-        self.assertEqual(levels, {800000: FLOOR, 850000: FLOOR,
-                                  FLOOR: FLOOR, NOMINAL: NOMINAL})
+        expected = set(RAM_FLOOR.values()) | {950000, 1000000, 1100000, NOMINAL}
+        self.assertEqual(levels, {level: max(level, FLOOR) for level in expected})
+        self.assertEqual(dt.cell("/crypto@70012000", "power-domains"),
+                         dt.cell(CORE, "phandle"))
+        self.assertEqual(dt.cell("/crypto@70012000", "required-opps"),
+                         dt.cell("/opp-table-core/opp-1150000", "phandle"))
+        rtc = SMPS7.rsplit("/", 1)[0] + "/ldo8"
+        for key in ("regulator-min-microvolt", "regulator-max-microvolt"):
+            self.assertEqual(dt.cell(rtc, key), 950000)
         self.assertEqual(dt.cell(SMPS7, "regulator-settling-time-us"), 1000)
         for key in ("regulator-settling-time-up-us", "regulator-settling-time-down-us",
                     "regulator-ramp-delay"):
@@ -185,6 +192,10 @@ class CompiledTree(unittest.TestCase):
         div = divider(12000000, target)
         self.assertEqual(div, 8)
         self.assertEqual(output(pll, div), 81600000)
+        self.assertEqual(output(pll, divider(pll, 82000000)), 81600000)
+        self.assertEqual(output(pll, divider(pll, 136000000)), 136000000)
+        self.assertLess(output(pll, divider(pll, 135999999)), 136000000)
+        self.assertGreater(output(pll, divider(pll, 163200000)), 136000000)
         self.assertEqual(output(pll, divider(1000000, target)), pll)
         # Include the 136 MHz CCF limit, DDR50 and DDR52 host clocks.
         for request in (400000, 82000000, 100000000, 104000000,
@@ -201,7 +212,8 @@ class CompiledTree(unittest.TestCase):
         # Select the actual T124 SoC speedo ID 0 profile, including shared rows.
         active = {}
         for node in dt.children("/opp-table-emc"):
-            if not dt.cell(node, "opp-supported-hw") & 1:
+            mask = dt.cell(node, "opp-supported-hw")
+            if not mask & 1:
                 continue
             high, rate = dt.values(node, "opp-hz")
             self.assertEqual(high, 0)
@@ -209,6 +221,8 @@ class CompiledTree(unittest.TestCase):
             target, low, high = dt.values(node, "opp-microvolt")
             self.assertLessEqual(low, target)
             self.assertLessEqual(selector(target, high), NOMINAL)
+            if rate in RAM_FLOOR and rate >= 300000000:
+                self.assertEqual(mask, 1)
             active[rate] = target
         rates = sorted(active)
         curve(rates, [active[r] for r in rates])
@@ -223,12 +237,14 @@ class CompiledTree(unittest.TestCase):
                 clocks = [dt.cell(t, "clock-frequency") for t in dt.children(group)]
                 self.assertCountEqual(clocks, RAM_FLOOR.keys(), (group, code))
                 for rate in clocks:
-                    self.assertGreaterEqual(active[rate], RAM_FLOOR[rate], (group, rate))
+                    self.assertEqual(active[rate], RAM_FLOOR[rate], (group, rate))
             self.assertEqual(profiles, {0, 3}, owner)
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3:
+        FLOOR = int(sys.argv.pop())
     if len(sys.argv) != 2:
-        sys.exit("Usage: test_core_dvfs.py tegra124-xiaomi-mocha.dtb")
+        sys.exit("Usage: test_core_dvfs.py tegra124-xiaomi-mocha.dtb [floor-uV]")
     CompiledTree.tree = Board(Path(sys.argv.pop()))
     unittest.main(verbosity=2)

@@ -1,0 +1,27 @@
+From 626031b7cd3555fcc31889d7485af78ace21427b Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Thu, 31 Dec 2026 21:01:51 +0200
+Subject: [PATCH] ARM: dts: tegra: Attach the Mocha Security Engine to CORE
+
+Let SE keep its own reservation if DMA cannot be quiesced on abort.
+
+Assisted-by: LLM
+---
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index eb9dead987851179f36c20f81222053f6999bd7d..2707e2edc5b28fa638969a37a6d85e72eecf6ceb 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -1928,8 +1928,10 @@
+ 		};
+ 	};
+ 
+ 	crypto@70012000 {
++		power-domains = <&pd_core>;
++		required-opps = <&core_nominal>;
+ 		status = "okay";
+ 	};
+ 
+ 	memory-controller@70019000 {

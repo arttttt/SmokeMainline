@@ -1,0 +1,63 @@
+From f704de4e15ab41a09647dcf7226eb86462e8835e Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Thu, 31 Dec 2026 22:01:26 +0200
+Subject: [PATCH] memory: tegra124: Keep CORE at nominal for unverified boot
+ timings
+
+The highest board timing minimum covers only a known route. For
+example, the Mocha table needs 1010 mV at 924 MHz but cannot
+describe an unrecognized boot parent or divider.
+
+Use the same boot interlock as for missing timings. Leave EMC
+without a performance state so the PMC keeps its boot reservation
+even when every other client has bound. ICC clients can continue
+to use the unchanged boot rate within its existing limits.
+
+Assisted-by: LLM
+---
+ drivers/memory/tegra/tegra124-emc.c | 17 ++++++++---------
+ 1 file changed, 8 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/memory/tegra/tegra124-emc.c b/drivers/memory/tegra/tegra124-emc.c
+index b1c972410a3900470aeeb1334194675bacb541ce..dc272679a7ccfc6d0abc7035947a7f41cee16390 100644
+--- a/drivers/memory/tegra/tegra124-emc.c
++++ b/drivers/memory/tegra/tegra124-emc.c
+@@ -2539,13 +2539,11 @@ static int tegra124_emc_config_clks(struct device *dev, struct opp_table *table,
+  */
+ static int tegra124_emc_boot_vote(struct tegra_emc *emc)
+ {
+-	unsigned long peak = 0;
+ 	unsigned int i;
+ 	int err;
+ 
+ 	for (i = 0; i < emc->num_timings; i++) {
+ 		unsigned long rate = emc->timings[i].rate;
+-		unsigned long uv;
+ 
+ 		if (tegra124_clk_emc_matches(emc->clk, rate, NULL) &&
+ 		    !emc_wait_ready(emc, &emc->timings[i])) {
+@@ -2555,16 +2553,17 @@ static int tegra124_emc_boot_vote(struct tegra_emc *emc)
+ 			mutex_unlock(&emc->reqs.rate_lock);
+ 			return err;
+ 		}
+-
+-		uv = tegra124_emc_opp_uv(emc->dev, rate);
+-		if (!uv)
+-			return -ENODATA;
+-		peak = max(peak, uv);
+ 	}
+ 
+-	dev_warn(emc->dev, "unknown boot timing, keeping EMC at %lu Hz\n",
++	/*
++	 * None of the board timing minima cover an unverified route.
++	 * Leave the EMC vote at zero: the PMC counts EMC as bound only
++	 * with a nonzero vote and otherwise keeps CORE at nominal.
++	 * No rate changes are allowed until a fresh boot.
++	 */
++	dev_warn(emc->dev, "unknown boot timing, keeping EMC at %lu Hz and CORE at nominal\n",
+ 		 clk_get_rate(emc->clk));
+-	return tegra124_emc_set_floor(emc, peak);
++	return tegra124_emc_set_floor(emc, 0);
+ }
+ 
+ static int tegra124_emc_opp_table_init(struct tegra_emc *emc)
