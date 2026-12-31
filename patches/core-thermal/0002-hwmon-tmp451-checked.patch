@@ -6,7 +6,10 @@ Subject: [PATCH] hwmon: Allow checked remote temperature reads on TMP451
 Supply decisions need to reject an open diode even if userspace
 already read the fault attribute. Keep a separate indication and
 check the hardware configuration, conversion rate and status on
-each request. Wait for a conversion after setup or rate changes.
+each request. After setup, rate changes or resume,
+reject checked reads for the allowed conversion period. Use
+monotonic time so that a partial tick cannot shorten this wait.
+A successful read does not prove that the ADC made progress.
 
 Add an optional hwmon operation and serialize it against removal.
 Skip providers that are still probing or going away. This allows
@@ -14,10 +17,10 @@ a built-in consumer to handle an absent or modular sensor.
 
 Assisted-by: LLM
 ---
- drivers/hwmon/hwmon.c | 47 +++++++++++++++++++++++++++++++
- drivers/hwmon/lm90.c  | 64 +++++++++++++++++++++++++++++++++++++++++++
- include/linux/hwmon.h | 18 ++++++++++++
- 3 files changed, 129 insertions(+)
+ drivers/hwmon/hwmon.c | 47 +++++++++++++++++++++++++++++++++
+ drivers/hwmon/lm90.c  | 72 +++++++++++++++++++++++++++++++++++++++++++++++++++
+ include/linux/hwmon.h | 18 +++++++++++++
+ 3 files changed, 137 insertions(+)
 
 diff --git a/drivers/hwmon/hwmon.c b/drivers/hwmon/hwmon.c
 index 47370b7074790b81c06aeed94135d833a7bdc570..fa934b75e8cec843b660b7dad907b37d00ed1263 100644
@@ -107,16 +110,25 @@ index 47370b7074790b81c06aeed94135d833a7bdc570..fa934b75e8cec843b660b7dad907b37d
  	} else
  		dev_dbg(dev->parent,
 diff --git a/drivers/hwmon/lm90.c b/drivers/hwmon/lm90.c
-index 4e94787f816a6b9d1fab5ec379aa8663921e449e..f6659d9f20b22e031bacbb942bccf83ae5d2309c 100644
+index 4e94787f816a6b9d1fab5ec379aa8663921e449e..13ffb1922c04005c2dabdfe6f8757ec1a088d52e 100644
 --- a/drivers/hwmon/lm90.c
 +++ b/drivers/hwmon/lm90.c
-@@ -738,8 +738,11 @@ struct lm90_data {
+@@ -107,8 +107,9 @@
+ #include <linux/interrupt.h>
+ #include <linux/jiffies.h>
+ #include <linux/hwmon.h>
+ #include <linux/kstrtox.h>
++#include <linux/ktime.h>
+ #include <linux/module.h>
+ #include <linux/property.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/slab.h>
+@@ -738,8 +739,10 @@ struct lm90_data {
  	struct delayed_work alert_work;
  	struct work_struct report_work;
  	bool shutdown;		/* true if shutting down */
  	bool valid;		/* true if register values are valid */
-+	unsigned long checked_since;
-+	bool checked_pending;
++	ktime_t checked_since;
 +	bool remote_fault;	/* Open diode since last checked read */
  	bool alarms_valid;	/* true if status register values are valid */
  	unsigned long last_updated; /* in jiffies */
@@ -127,8 +139,8 @@ index 4e94787f816a6b9d1fab5ec379aa8663921e449e..f6659d9f20b22e031bacbb942bccf83a
  			break;
  
  	err = lm90_write_convrate(data, i);
-+	data->checked_pending = true;
-+	data->checked_since = jiffies;
++	if (data->kind == tmp451)
++		data->checked_since = ktime_get();
  	data->update_interval = DIV_ROUND_CLOSEST(update_interval, 64);
  	return err;
  }
@@ -144,7 +156,7 @@ index 4e94787f816a6b9d1fab5ec379aa8663921e449e..f6659d9f20b22e031bacbb942bccf83a
  		check_enable = (client->irq || !(data->config_orig & 0x80)) &&
  			(data->config & 0x80);
  
-@@ -2776,11 +2783,65 @@ static int lm90_parse_channel_info(struct i2c_client *client,
+@@ -2776,11 +2783,67 @@ static int lm90_parse_channel_info(struct i2c_client *client,
  
  	return 0;
  }
@@ -180,11 +192,13 @@ index 4e94787f816a6b9d1fab5ec379aa8663921e449e..f6659d9f20b22e031bacbb942bccf83a
 +	    DIV_ROUND_UP(LM90_MAX_CONVRATE_MS, BIT(rate)) > max_ms)
 +		return -ERANGE;
 +
-+	if (data->checked_pending) {
-+		if (time_before(jiffies, data->checked_since + msecs_to_jiffies(max_ms)))
-+			return -EAGAIN;
-+		data->checked_pending = false;
-+	}
++	/*
++	 * Allow at least one nominal period, even at a tick boundary.
++	 * The rate check above bounds it by max_ms. Neither elapsed time
++	 * nor an idle ADC proves that the remote result was updated.
++	 */
++	if (ktime_before(ktime_get(), ktime_add_ms(data->checked_since, max_ms)))
++		return -EAGAIN;
 +
 +	raw = lm90_read16(client, LM90_REG_REMOTE_TEMPH, data->reg_remote_ext, true);
 +	if (raw < 0)
@@ -210,18 +224,33 @@ index 4e94787f816a6b9d1fab5ec379aa8663921e449e..f6659d9f20b22e031bacbb942bccf83a
  	.write = lm90_write,
  };
  
-@@ -2917,8 +2978,11 @@ static int lm90_probe(struct i2c_client *client)
+@@ -2917,8 +2980,11 @@ static int lm90_probe(struct i2c_client *client)
  	err = lm90_parse_channel_info(client, data);
  	if (err)
  		return err;
  
 +	/* Allow a full conversion after leaving standby or changing range. */
-+	data->checked_pending = true;
-+	data->checked_since = jiffies;
++	if (data->kind == tmp451)
++		data->checked_since = ktime_get();
  	hwmon_dev = devm_hwmon_device_register_with_info(dev, client->name,
  							 data, &data->chip,
  							 NULL);
  	if (IS_ERR(hwmon_dev))
+@@ -2987,8 +3053,14 @@ static int lm90_resume(struct device *dev)
+ {
+ 	struct lm90_data *data = dev_get_drvdata(dev);
+ 	struct i2c_client *client = data->client;
+ 
++	/* A retained remote result can predate suspend, even without an IRQ. */
++	if (data->kind == tmp451) {
++		guard(hwmon_lock)(data->hwmon_dev);
++		data->checked_since = ktime_get();
++	}
++
+ 	if (client->irq)
+ 		enable_irq(client->irq);
+ 
+ 	return 0;
 diff --git a/include/linux/hwmon.h b/include/linux/hwmon.h
 index dd713e193d0c3a7be354f311bf8f1b516911b9f7..06e94ce28dff9e769b9fdb4b52f59d647c06ab0c 100644
 --- a/include/linux/hwmon.h
