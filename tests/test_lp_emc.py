@@ -23,6 +23,7 @@ COMMON = r"""
 #include <stdbool.h>
 #include <stdint.h>
 #include <limits.h>
+#include <pthread.h>
 #include <stddef.h>
 typedef uint32_t u32;
 typedef int32_t s32;
@@ -100,7 +101,9 @@ enum failure { OK, OPP, NO_ICC, LOW_CLOCK, CAR, DLL, CORE, LATE_CAP, LATE_MIN };
 static enum failure fault;
 static unsigned long live, other;
 static unsigned rejected, writes, reads;
-static bool timed, fail_once;
+static _Thread_local bool timed;
+static bool fail_once, race;
+static void pause_transition(void);
 #define clk_get_rate(c) (assert(!timed), live)
 typedef uint8_t u8;
 struct emc_timing {
@@ -160,6 +163,7 @@ static int dev_pm_opp_set_opp(struct device *d, struct dev_pm_opp *o)
 {
     assert(!timed && df.lock);
     writes++;
+    if (race) pause_transition();
     if (fail_once) { fail_once = false; return -EIO; }
     if (fault == OPP) return -EIO;
     mem.reqs.requested_rate[0].min_rate = fault == NO_ICC ? 0 : o->rate;
@@ -176,6 +180,77 @@ static int devfreq_set_target(struct devfreq *df, unsigned long hz, u32 flags)
     return ret;
 }
 #define update_devfreq(d) devfreq_update_target(d,0)
+"""
+
+IRQ = r"""
+typedef int irqreturn_t;
+#define IRQ_HANDLED 1
+#define IRQ_NONE 0
+#define actmon_readl(t,r) ((t)->devices[MCCPU].config->irq_mask)
+static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
+static pthread_t worker;
+static bool updating, finish, emc_only;
+static void pause_transition(void)
+{
+    assert(df.lock == !emc_only);
+    mutex_lock(&mem.reqs.rate_lock);
+    pthread_mutex_lock(&gate);
+    updating = true;
+    pthread_cond_signal(&changed);
+    while (!finish)
+        pthread_cond_wait(&changed,&gate);
+    pthread_mutex_unlock(&gate);
+    if (emc_only)
+        mem.core_uv = 1010000;
+    mutex_unlock(&mem.reqs.rate_lock);
+}
+"""
+
+POLL = r"""
+static void *run_transition(void *data)
+{
+    if (emc_only)
+        pause_transition();
+    else
+        assert(actmon_thread_isr(100, data) == IRQ_HANDLED);
+    return NULL;
+}
+static void start_transition(void)
+{
+    updating = finish = false;
+    assert(!pthread_create(&worker,NULL,run_transition,&tg));
+    pthread_mutex_lock(&gate);
+    while (!updating)
+        pthread_cond_wait(&changed,&gate);
+    pthread_mutex_unlock(&gate);
+    assert(df.lock == !emc_only && mem.reqs.rate_lock && !actmon_lock);
+}
+static void finish_transition(void)
+{
+    assert(!actmon_lock && df.lock == !emc_only);
+    pthread_mutex_lock(&gate);
+    finish = true;
+    pthread_cond_signal(&changed);
+    pthread_mutex_unlock(&gate);
+    assert(!pthread_join(worker,NULL));
+}
+typedef long long ktime_t;
+static ktime_t now;
+static struct { unsigned uv, khz; } lp_point = {950000,408000};
+#define lp_running 408000
+#define lp_target 408000
+#define lp_mode 1
+#define LP_MODE_OFF 0
+#define lp_must_stop(p) false
+#define tegra124_cpufreq_lp_allowed(khz) true
+#define tegra124_cpu_therm_control_pending() false
+#define tegra124_lp_ref_valid() true
+#define ktime_get() now
+#define ktime_add_ms(t,d) ((t)+(d))
+#define ktime_ms_delta(t,b) ((t)-(b))
+#define ktime_before(t,end) ((t)<(end))
+#define usleep_range(lo,hi) do { assert(race && !finish); finish_transition(); now++; } while (0)
 """
 
 CASES = r"""
@@ -236,14 +311,14 @@ int main(void)
     for (unsigned i=0; i<3; i++) {
         assert(!tegra124_actmon_prepare(312000,leave) && live == 68000000);
         delayed_update(); /* A stale POSTCHANGE for parked G. */
-        assert(live == 68000000 && tegra124_actmon_lp_valid(312000));
+        assert(live == 68000000 && !tegra124_actmon_lp_check(312000,NULL));
         timed = true;
         unsigned before = writes, confirmations = reads;
         assert(!tegra124_actmon_lock(408000,true) && live == 68000000);
         assert(actmon_lock && df.lock && mem.reqs.rate_lock);
         assert(tegra124_actmon_unlock() && writes == before && reads == confirmations);
         timed = false;
-        assert(!tegra124_actmon_lp_valid(312000));
+        assert(tegra124_actmon_lp_check(312000,NULL) == -EAGAIN);
         irq = ACTMON_DEV_INTR_CONSECUTIVE_UPPER;
         actmon_isr_device(&tg, &tg.devices[MCCPU]);
         delayed_update();
@@ -268,17 +343,45 @@ int main(void)
     assert(!tegra124_actmon_prepare(408000,leave));
     timed = true;
     mem.core_uv = 1010000;
-    assert(!tegra124_emc_lp_guard(950000));
+    for (unsigned i = 0; i < 2; i++) {
+        /* Race the two checks either side of the sensor poll. */
+        irq = i ? ACTMON_DEV_INTR_CONSECUTIVE_LOWER : ACTMON_DEV_INTR_CONSECUTIVE_UPPER;
+        race = true;
+        start_transition();
+        unsigned before = writes;
+        assert(tegra124_actmon_lp_check(408000,NULL) == -EBUSY);
+        unsigned uv;
+        assert(tegra124_emc_lp_voltage(&uv) == -EBUSY);
+        assert(!lp_memory_check(250,25,i != 0));
+        assert(finish && !rejected && writes == before && !df.lock && !mem.reqs.rate_lock);
+        assert(live == (i ? 68000000 : 204000000));
+        race = false;
+    }
+    /* An independent EMC client can change CORE after the first sample. */
+    mem.core_uv = 800000;
+    race = emc_only = true;
+    start_transition();
+    assert(!lp_memory_check(250,25,false) && !finish);
+    assert(!lp_memory_check(250,25,true) && finish);
+    race = emc_only = false;
+    assert(!lp_memory_check(250,25,true));
     fault = CORE;
-    assert(tegra124_emc_lp_guard(950000) == -EIO);
+    assert(lp_memory_check(250,25,true) == -EIO);
     fault = OK;
     mem.core_uv = 800000;
-    assert(!tegra124_emc_lp_guard(1010000));
+    lp_point.uv = 1010000;
+    assert(!lp_memory_check(250,25,true));
+    mem.reqs.rate_error = -EBUSY;
+    assert(lp_memory_check(250,25,true) == -EIO);
+    mem.reqs.rate_error = 0;
+    mem.core_uv = 0;
+    assert(lp_memory_check(250,25,true) == -EIO);
+    mem.core_uv = 800000;
     for (unsigned i=0; i<3; i++) {
         int *l = i == 0 ? &actmon_lock : i == 1 ? &df.lock : &mem.reqs.rate_lock;
         *l = 1;
-        if (i<2) assert(!tegra124_actmon_lp_valid(408000));
-        else assert(tegra124_emc_lp_guard(1010000) == -EBUSY);
+        unsigned uv;
+        assert(tegra124_actmon_lp_check(408000,&uv) == -EBUSY);
         assert(tegra124_actmon_lock(408000,true) == -EBUSY);
         *l = 0;
         assert(!df.lock && !actmon_lock && !mem.reqs.rate_lock);
@@ -299,7 +402,7 @@ int main(void)
     assert(tegra124_actmon_lock(408000,true) == -ERANGE);
     timed = false;
     delayed_update();
-    assert(rejected == 1 && live == 40800000 && !tegra124_actmon_lp_valid(408000));
+    assert(rejected == 1 && live == 40800000 && tegra124_actmon_lp_check(408000,NULL) == -EAGAIN);
     act.qos[1] = INT_MAX;
     delayed_update();
     assert(tegra124_actmon_lock(408000,true) == -EAGAIN);
@@ -334,7 +437,7 @@ int main(void)
     act.qos[0] = 0;
     assert(!tegra124_actmon_prepare(408000,leave) && live == other);
     act.qos[1] = 60000;
-    assert(!tegra124_actmon_lp_valid(408000));
+    assert(tegra124_actmon_lp_check(408000,NULL) == -EAGAIN);
     assert(replay(408000) == -ERANGE);
     assert(df.previous_freq == 40800000 && live == other);
     assert(replay(1326000) == -ERANGE);
@@ -351,13 +454,13 @@ int main(void)
     mem.reqs.rate_error = 0;
     assert(!tegra124_actmon_prepare(408000,leave));
     profile.polling_ms = 0;
-    assert(!tegra124_actmon_lp_valid(408000));
+    assert(tegra124_actmon_lp_check(408000,NULL) == -EAGAIN);
     assert(tegra124_actmon_prepare(312000,leave) == -EAGAIN);
     assert(!tegra124_actmon_release() && !tg.trip_khz && live == rates[0]);
     profile.polling_ms = ACTMON_SAMPLING_PERIOD;
     assert(!tegra124_actmon_prepare(408000,leave));
     df.suspend_count = 1;
-    assert(!tegra124_actmon_lp_valid(408000));
+    assert(tegra124_actmon_lp_check(408000,NULL) == -EAGAIN);
     assert(tegra124_actmon_prepare(408000,leave) == -EAGAIN);
     assert(tegra124_actmon_release() == -EAGAIN && !tg.trip_khz);
     assert(tg.restore_pending);
@@ -369,13 +472,13 @@ int main(void)
     assert(!tegra124_actmon_prepare(408000,leave));
     unsigned last = rejected;
     tegra_actmon_monitoring(&tg,false);
-    assert(rejected == last+1 && !tegra124_actmon_lp_valid(408000));
+    assert(rejected == last+1 && tegra124_actmon_lp_check(408000,NULL) == -EAGAIN);
     assert(tegra124_actmon_lock(408000,true) == -EAGAIN);
     assert(!tegra124_actmon_release());
     tegra_actmon_monitoring(&tg,true);
     assert(!tegra124_actmon_prepare(408000,leave));
     tg.started = false;
-    assert(!tegra124_actmon_lp_valid(408000));
+    assert(tegra124_actmon_lp_check(408000,NULL) == -EAGAIN);
     assert(tegra124_actmon_prepare(408000,leave) == -EAGAIN);
     tg.started = true;
     fail_once = true;
@@ -383,6 +486,21 @@ int main(void)
     last = writes;
     assert(!tegra124_actmon_release() && live == rates[0] && writes == last+2);
     profile.polling_ms = ACTMON_SAMPLING_PERIOD;
+    assert(!tegra124_actmon_prepare(408000,leave));
+    /* A failed IRQ update revokes the trip even if the old vote survives. */
+    last = rejected;
+    irq = ACTMON_DEV_INTR_CONSECUTIVE_UPPER;
+    fault = OPP;
+    timed = race = true;
+    start_transition();
+    assert(lp_memory_check(250,25,true) == -EAGAIN);
+    assert(finish && rejected == last+1 && !tg.leave && live == 68000000);
+    timed = race = false;
+    fault = OK;
+    irq = ACTMON_DEV_INTR_CONSECUTIVE_LOWER;
+    assert(actmon_thread_isr(100,&tg) == IRQ_HANDLED);
+    assert(tegra124_actmon_lp_check(408000,NULL) == -EAGAIN);
+    assert(!tegra124_actmon_release());
     assert(!tegra124_actmon_prepare(408000,leave));
     last = rejected;
     tegra124_actmon_detach(&tg);
@@ -664,6 +782,7 @@ class LpEmc(unittest.TestCase):
         core = (drivers / "devfreq/devfreq.c").read_text()
         clk = (drivers / "clk/tegra/clk-tegra124-emc.c").read_text()
         emc = (drivers / "memory/tegra/tegra124-emc.c").read_text()
+        cluster = (self.kernel / "arch/arm/mach-tegra/cluster-tegra124.c").read_text()
         code = (COMMON + tg[tg.index("#define ACTMON_GLB_STATUS"):tg.index("static u32 actmon_readl")]
                 + tg[tg.index("static const struct tegra_devfreq_soc_data tegra124_soc"):
                      tg.index("static const struct of_device_id tegra_devfreq_of_match")]
@@ -678,13 +797,15 @@ class LpEmc(unittest.TestCase):
                 + clk[clk.index("static u8 emc_timing_divisor"):clk.index(
                     "#ifdef CONFIG_TEGRA124_LP_CLUSTER", clk.index("static u8 emc_timing_divisor"))]
                 + functions(clk, "tegra124_clk_emc_hw_matches")
-                + functions(emc, "tegra124_emc_lp_guard", "tegra124_emc_timing_active", "tegra124_emc_confirm",
+                + functions(emc, "tegra124_emc_lp_voltage", "tegra124_emc_timing_active", "tegra124_emc_confirm",
                             "tegra124_emc_lock", "tegra124_emc_unlock")
                 + tg[tg.index("static DEFINE_MUTEX(actmon_lock)"):tg.index("#endif", tg.index(
-                    "static DEFINE_MUTEX(actmon_lock)"))] + CASES)
+                    "static DEFINE_MUTEX(actmon_lock)"))]
+                + IRQ + functions(tg, "actmon_thread_isr") + POLL
+                + functions(cluster, "lp_memory_check") + CASES)
         with tempfile.TemporaryDirectory() as tmp:
             binary = Path(tmp) / "actmon"
-            subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", binary],
+            subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-pthread", "-x", "c", "-", "-o", binary],
                            input=code, text=True, check=True)
             subprocess.run([binary], check=True, timeout=5)
 

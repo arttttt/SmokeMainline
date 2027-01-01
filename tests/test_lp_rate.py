@@ -50,6 +50,8 @@ static struct tegra_soctherm sensors = {true, &chip}, *lp_soctherm = &sensors;
 #define last_thermal sensors.lp_progress
 #define ktime_get() ms
 #define ktime_add_ms(t,d) ((t)+(d))
+#define ktime_sub(t,d) ((t)-(d))
+#define ktime_sub_ms(t,d) ((t)-(d))
 #define ktime_ms_delta(t,b) ((t)-(b))
 #define ktime_before(t,end) ((t)<(end))
 #define msecs_to_jiffies(t) (t)
@@ -90,7 +92,9 @@ enum fault { OK, BUSY, BAD_CCF, SET_FAIL, IGNORED, TIMEOUT, NO_LOCK,
              INNER_LOCK, EXACT_LOCK, FIRST_READ, STALE_LOCK, LAST_CODE, LAST_READ, EXACT_READ, VALID_CODE,
              CPU_OK, CPU_EDGE, CPU_LOCK, CPU_CODE, CPU_READ, CPU_GROUP, CPU_FAIL,
              LATE_X, LATE_ENABLE, CANCEL_PARK, CANCEL_VOTE, LATE_CANCEL, LATE_STOP, SUPERSEDE, MAX_AT_MUX, NO_EMC, LOST_EMC, LATE_EMC,
-             LAST_STATE, LAST_PLLP };
+             LAST_STATE, LAST_PLLP, IRQ_ACTIVE, IRQ_SHARED, IRQ_DELAY, IRQ_STALE, IRQ_LATE,
+             IRQ_TARGET, IRQ_STOP, EMC_ACTIVE, EMC_STUCK, EMC_LATE, EMC_STOP,
+             EMC_CAP, EMC_HOT, EMC_REF, EMC_OVERRUN, EMC_INVALID, CORE_BUSY };
 static enum fault fault;
 static unsigned int held, checks, polls, lookups, samples, votes;
 static bool delayed;
@@ -117,7 +121,6 @@ static void writel(u32 value, void *p)
 
 CLOCKS = r"""
 static unsigned ceiling;
-#define tegra124_actmon_lp_valid(khz) true
 static bool emc_locked;
 static int tegra124_actmon_lock(unsigned khz, bool lp)
 {
@@ -392,13 +395,47 @@ static int tegra124_pmc_core_confirm(unsigned uv)
         ms += 170;
     if ((fault == LATE_GPU || fault == RETRY_GPU) && checks == 2)
         ms += 240;
+    if (fault == CORE_BUSY && polls) return -EBUSY;
     return fault == LOW && polls ? -EIO : 0;
 }
-#define tegra124_emc_lp_guard(uv) tegra124_pmc_core_confirm(uv)
+static unsigned contention;
+static int tegra124_emc_lp_voltage(unsigned *uv)
+{
+    *uv = 800000;
+    return 0;
+}
+static int tegra124_actmon_lp_check(unsigned khz, unsigned *uv)
+{
+    assert(khz == lp_running);
+    if (fault >= IRQ_ACTIVE && fault <= IRQ_STOP && !uv && contention++ < 17)
+        return -EBUSY;
+    if (fault == IRQ_SHARED && uv)
+        return -EBUSY;
+    if (fault >= EMC_ACTIVE && fault <= EMC_INVALID && uv) {
+        if (fault == EMC_STUCK || !contention++) {
+            if (fault == EMC_LATE) ms += 249;
+            return -EBUSY;
+        }
+        if (fault == EMC_INVALID) return -EAGAIN;
+    }
+    return uv ? tegra124_emc_lp_voltage(uv) : 0;
+}
 #define tegra124_pmc_core_ready() true
 static unsigned reads, changes;
 static bool locked, powered;
-#define usleep_range(lo,hi) (ms += (hi) / 1000)
+static void sleep_range(unsigned hi)
+{
+    ms += hi / 1000;
+    if (hi != 1500 || !contention)
+        return;
+    if (fault == IRQ_STOP || fault == EMC_STOP) stop = true;
+    if (fault == IRQ_TARGET) lp_target = 312000;
+    if (fault == IRQ_LATE) ms += 99;
+    if (fault == EMC_CAP) ceiling = 204000;
+    if (fault == EMC_REF) *CAR(0x50) = 0;
+    if (fault == EMC_OVERRUN) ms += 249;
+}
+#define usleep_range(lo,hi) sleep_range(hi)
 #define pm_runtime_suspended(d) (fault == SLEEPING && locked)
 #define dev_get_drvdata(d) ((d)->driver)
 static bool device_trylock(struct device *d)
@@ -446,7 +483,7 @@ static struct { struct device *dev; } lp_gpu_qos = {&client};
 #define DEV_PM_QOS_MIN_FREQUENCY GPU_MIN
 #define dev_pm_qos_read_value(d,q) (fault == (q) || (changes && (q)==GPU_MIN) ? 852000 : \
                                    (q)==GPU_MIN ? 0 : 708000)
-#define tegra124_cpu_therm_control_pending() (fault == THROTTLE)
+#define tegra124_cpu_therm_control_pending() (fault == THROTTLE || (fault == EMC_HOT && contention))
 #define smp_load_acquire(p) (*(p))
 #define TEGRA124_SOCTHERM_SENSOR_CPU 0
 #define for_each_set_bit(i,b,n) for (i = 0; i < (n); i++) if (*(b) & BIT(i))
@@ -504,6 +541,10 @@ static bool soctherm_sensor_moved(struct tegra_soctherm *ts, unsigned i)
 }
 static int soctherm_lp_temp(struct tegra_soctherm *ts, int *temp)
 {
+    if (polls && fault == IRQ_SHARED)
+        ms += 6;
+    if (polls && fault == IRQ_STALE)
+        ms += 83;
     if (polls && fault == FIRST_READ)
         ms += 110;
     if (polls && ms - scan_start == 498 && (fault == LAST_READ || fault == EXACT_READ))
@@ -615,6 +656,17 @@ static void tick(s64 wait)
         stop = polls == 2 || fault == NO_SLEEP;
         return;
     }
+    if (fault == IRQ_ACTIVE) {
+        /* Repeated 17 ms contention must not accumulate between scans. */
+        assert(wait == (polls ? 133 : 150));
+        assert(ms == 150 * (polls + 1));
+        if (polls) assert(contention == 18 && last_thermal == polls * 150 + 17);
+        contention = 0;
+        stop = ++polls == 100;
+        return;
+    }
+    if (fault == IRQ_DELAY)
+        ms += 45;
     if (fault == LONG_TRIP) {
         assert(lp_running == 408000 && lp_target == 408000 && held == 850000);
         assert(latency == PM_QOS_DEFAULT_VALUE && !on && !exclusive);
@@ -654,6 +706,7 @@ static int trip(enum fault f, unsigned khz)
 {
     fault = f;
     delayed = false;
+    contention = 0;
     ceiling = 408000;
     probes = guards = 0;
     polls = reads = changes = selections = ms = lookups = samples = votes = 0;
@@ -741,6 +794,31 @@ int main(void)
     *CAR(0x370) = 0x10000055;
     *CAR(0x518) = 8;
     *CAR(0x548) = *CAR(0x550) = 1;
+
+    steady = true;
+    assert(!trip(IRQ_ACTIVE, 408000) && polls == 100 && samples == 100);
+    /* 17 ms contention and 6 ms scanning leave only 2 ms of the same budget. */
+    assert(trip(IRQ_SHARED, 408000) == -EBUSY && samples == 2 && last_thermal == 173);
+    assert(ms == 174 && ms < 150 + LP_MEMORY_WAIT_MS);
+    assert(trip(IRQ_DELAY, 408000) == -EBUSY && samples == 1 && ms == 199);
+    assert(trip(IRQ_STALE, 408000) == -ETIMEDOUT && samples == 2 && !last_thermal && ms == 250);
+    assert(trip(IRQ_LATE, 408000) == -ETIMEDOUT && samples == 1 && !last_thermal && ms == 250);
+    assert(trip(IRQ_TARGET, 408000) == -ECANCELED && contention == 1 && samples == 1);
+    assert(trip(IRQ_STOP, 408000) == -ECANCELED && contention == 1 && ms == 151);
+    assert(!trip(EMC_ACTIVE, 408000) && polls == 2 && samples == 2 && contention == 2 && ms == 300);
+    assert(trip(EMC_STUCK, 408000) == -EBUSY && samples == 2);
+    assert(ms > last_thermal && ms - last_thermal <= LP_MEMORY_WAIT_MS);
+    assert(trip(EMC_LATE, 408000) == -EBUSY && ms - last_thermal == 249);
+    assert(trip(EMC_STOP, 408000) == -ECANCELED && contention == 1 && ms == last_thermal + 1);
+    assert(trip(EMC_OVERRUN, 408000) == -ETIMEDOUT && contention == 1 && samples == 2);
+    assert(ms == last_thermal + TEGRA124_LP_CHECK_MS);
+    assert(trip(EMC_CAP, 408000) == -ECANCELED && contention == 1);
+    assert(trip(EMC_HOT, 408000) == -EIO && contention == 1);
+    assert(trip(EMC_REF, 408000) == -EIO && contention == 1);
+    *CAR(0x50) = 0x80000011;
+    assert(trip(EMC_INVALID, 408000) == -EAGAIN && contention == 2);
+    assert(trip(CORE_BUSY, 408000) == -EBUSY && ms == last_thermal);
+    steady = false;
 
     assert(trip(NO_EMC, 408000) == -EBUSY && !selections && !polls);
     assert(trip(LATE_EMC, 408000) == -ETIMEDOUT && !selections && !polls);
@@ -894,7 +972,7 @@ class LpRate(unittest.TestCase):
                 POLICY + functions(therm, "soctherm_lp_wait", "tegra124_soctherm_lp_check",
                                    "soctherm_wait_cpu", "tegra124_soctherm_cpu_on") +
                 functions(cluster, "lp_get_point", "lp_get_points", "lp_gpu_limits", "lp_gpu_sample", "lp_gpu_check",
-                          "lp_guard", "lp_park", "lp_step", "lp_select", "lp_set_rate",
+                          "lp_memory_check", "lp_guard", "lp_park", "lp_step", "lp_select", "lp_set_rate",
                           "lp_wake", "lp_stay", "lp_sensors_on", "lp_run") + SCENARIOS + functions(cluster, "lp_with_core"))
         with tempfile.TemporaryDirectory() as tmp:
             binary = Path(tmp) / "lp"
