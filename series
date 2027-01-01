@@ -86,6 +86,8 @@ patches/emc-lpddr3/0002-arm-dts-tegra124-mocha-samsung-2gb.patch
 patches/cpu-dfll/0001-clk-tegra-dfll-range-step.patch
 patches/cpu-dfll/0002-clk-tegra-dfll-signed-force.patch
 
+patches/dfll-debugfs/0001-clk-tegra-dfll-limit-register-dump.patch
+
 patches/gpu-latency/0001-memory-tegra124-gpu-latency.patch
 
 patches/pllc-lock/0001-clk-tegra124-pllc-lock.patch

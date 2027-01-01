@@ -1,0 +1,40 @@
+From: arttttt <artem-bambalov@yandex.ru>
+Subject: [PATCH] clk: tegra: Skip the DFLL I2C controller and LUT in debugfs
+
+The CPU can collide with the DFLL when accessing the integrated I2C
+controller in closed loop. Reading the registers file touches the
+controller's clock divisor and every entry in the voltage lookup table
+while the DFLL may be using them to adjust the CPU supply.
+
+On Tegra124, CPU frequency excursions still occurred after resume when
+the dump skipped the divisor but still read the LUT. They did not
+recur in tests that skipped both. Limit the dump to the DFLL control,
+I2C output and interrupt registers, as on PWM systems.
+
+Fixes: c4fe70ada40f ("clk: tegra: Add closed loop support for the DFLL")
+Assisted-by: LLM
+---
+diff --git a/drivers/clk/tegra/clk-dfll.c b/drivers/clk/tegra/clk-dfll.c
+--- a/drivers/clk/tegra/clk-dfll.c
++++ b/drivers/clk/tegra/clk-dfll.c
+@@ -1342,20 +1342,8 @@ static int attr_registers_show(struct seq_file *s, void *data)
+ 	for (offs = DFLL_INTR_STS; offs <= DFLL_INTR_EN; offs += 4)
+ 		seq_printf(s, "[0x%02x] = 0x%08x\n", offs,
+ 			   dfll_i2c_readl(td, offs));
+ 
+-	if (td->pmu_if == TEGRA_DFLL_PMU_I2C) {
+-		seq_puts(s, "\nINTEGRATED I2C CONTROLLER REGISTERS:\n");
+-		offs = DFLL_I2C_CLK_DIVISOR;
+-		seq_printf(s, "[0x%02x] = 0x%08x\n", offs,
+-			   __raw_readl(td->i2c_controller_base + offs));
+-
+-		seq_puts(s, "\nLUT:\n");
+-		for (offs = 0; offs <  4 * MAX_DFLL_VOLTAGES; offs += 4)
+-			seq_printf(s, "[0x%02x] = 0x%08x\n", offs,
+-				   __raw_readl(td->lut_base + offs));
+-	}
+-
+ 	return 0;
+ }
+ 
+ DEFINE_SHOW_ATTRIBUTE(attr_registers);
