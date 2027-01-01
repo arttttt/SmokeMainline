@@ -13,8 +13,8 @@ Keep the same governor and ICC path through aborts and retries.
 On a Mi Pad with the display off, random access took 4.5 to 32 s
 at 12.75 MHz and 2.4 to 2.5 s at 68 MHz. Idle current was 140 and
 139 mA respectively. Keep the 68 MHz minimum at 312 and 408 MHz.
-Use the first MCCPU upper watermark to request at least 204 MHz
-only while the CPU boost is active. Leave its decay unchanged.
+Let ACTMON raise the request above that minimum using its usual
+activity estimate and boost decay.
 
 Apply the floor synchronously before selecting LP and accelerating
 G on return. Respect other minima and caps even between OPPs. A
@@ -63,7 +63,7 @@ Assisted-by: LLM
  drivers/clk/tegra/clk-tegra124-emc.c          |  14 +
  drivers/cpufreq/tegra124-cpufreq.c            |  59 ++-
  drivers/devfreq/devfreq.c                     |  19 +
- drivers/devfreq/tegra30-devfreq.c             | 385 +++++++++++++++++-
+ drivers/devfreq/tegra30-devfreq.c             | 382 +++++++++++++++++-
  .../gpu/drm/nouveau/nvkm/subdev/clk/gk20a.c   |   3 +
  .../gpu/drm/nouveau/nvkm/subdev/clk/gk20a.h   |   3 +
  .../nouveau/nvkm/subdev/clk/gk20a_devfreq.c   |  71 +++-
@@ -72,7 +72,7 @@ Assisted-by: LLM
  include/linux/devfreq.h                       |   7 +
  include/soc/tegra/cpufreq.h                   |  32 +-
  include/soc/tegra/mc.h                        |   3 +
- 15 files changed, 816 insertions(+), 70 deletions(-)
+ 15 files changed, 812 insertions(+), 71 deletions(-)
 
 diff --git a/arch/arm/mach-tegra/Kconfig b/arch/arm/mach-tegra/Kconfig
 index b5e92f7a0080d8280826822cefc439bc06cf4117..e0f82e26cb591288ddda647ee23d9ce5180164ba 100644
@@ -640,7 +640,7 @@ index 97f3cbde6fe02ee27ab36fdd9ea42680dafc2d9c..3f0295b1ff4411c6bc9839d9d7fb51b2
  /*
   * devfreq_get_devfreq_by_node - Get the devfreq device from devicetree
 diff --git a/drivers/devfreq/tegra30-devfreq.c b/drivers/devfreq/tegra30-devfreq.c
-index 4107b2d4de17e5e703862acc5c771f19c17f7899..e05e6ab7c8f61dadafd4216e4cb1ec3789c583be 100644
+index 4107b2d4de17e5e703862acc5c771f19c17f7899..4338eb256685e0f00b51194a157b90596e2e5bf2 100644
 --- a/drivers/devfreq/tegra30-devfreq.c
 +++ b/drivers/devfreq/tegra30-devfreq.c
 @@ -15,13 +15,18 @@
@@ -704,7 +704,7 @@ index 4107b2d4de17e5e703862acc5c771f19c17f7899..e05e6ab7c8f61dadafd4216e4cb1ec37
  static unsigned long actmon_device_target_freq(struct tegra_devfreq *tegra,
  					       struct tegra_devfreq_device *dev)
  {
-@@ -380,20 +406,19 @@ static bool actmon_cpu_freq_matters(struct tegra_devfreq *tegra,
+@@ -380,20 +406,14 @@ static bool actmon_cpu_freq_matters(struct tegra_devfreq *tegra,
  static void actmon_update_target(struct tegra_devfreq *tegra,
  				 struct tegra_devfreq_device *dev)
  {
@@ -717,24 +717,20 @@ index 4107b2d4de17e5e703862acc5c771f19c17f7899..e05e6ab7c8f61dadafd4216e4cb1ec37
 -	if (actmon_cpu_freq_matters(tegra, dev, dev->target_freq)) {
 -		cpu_freq = cpufreq_quick_get(0);
 -		static_cpu_emc_freq = actmon_cpu_to_emc_rate(tegra, cpu_freq);
-+	cpu = actmon_cpu_freq_matters(tegra, dev, dev->target_freq);
-+	dev->target_freq += dev->boost_freq;
-+	if (cpu)
-+		dev->target_freq = max(dev->target_freq, actmon_cpu_floor(tegra));
- 
+-
 -		dev->target_freq += dev->boost_freq;
 -		dev->target_freq = max(dev->target_freq, static_cpu_emc_freq);
 -	} else {
 -		dev->target_freq += dev->boost_freq;
 -	}
-+	/* The first MCCPU burst adds just 16 MHz, often hidden by the floor. */
-+	if (tegra->trip_lp && dev == &tegra->devices[MCCPU] &&
-+	    dev->boost_freq >= ACTMON_BOOST_FREQ_STEP)
-+		dev->target_freq = max(dev->target_freq, 204000UL);
++	cpu = actmon_cpu_freq_matters(tegra, dev, dev->target_freq);
++	dev->target_freq += dev->boost_freq;
++	if (cpu)
++		dev->target_freq = max(dev->target_freq, actmon_cpu_floor(tegra));
  }
  
  static irqreturn_t actmon_thread_isr(int irq, void *data)
-@@ -492,6 +517,11 @@ static int tegra_actmon_cpu_notify_cb(struct notifier_block *nb,
+@@ -492,6 +512,11 @@ static int tegra_actmon_cpu_notify_cb(struct notifier_block *nb,
  	 * at all, without blocking CPUFreq's core.
  	 */
  	if (mutex_trylock(&tegra->devfreq->lock)) {
@@ -746,7 +742,7 @@ index 4107b2d4de17e5e703862acc5c771f19c17f7899..e05e6ab7c8f61dadafd4216e4cb1ec37
  		old = tegra_actmon_cpufreq_contribution(tegra, freqs->old);
  		new = tegra_actmon_cpufreq_contribution(tegra, freqs->new);
  		mutex_unlock(&tegra->devfreq->lock);
-@@ -564,6 +594,24 @@ static void tegra_actmon_stop_devices(struct tegra_devfreq *tegra)
+@@ -564,6 +589,24 @@ static void tegra_actmon_stop_devices(struct tegra_devfreq *tegra)
  	}
  }
  
@@ -771,7 +767,7 @@ index 4107b2d4de17e5e703862acc5c771f19c17f7899..e05e6ab7c8f61dadafd4216e4cb1ec37
  static int tegra_actmon_resume(struct tegra_devfreq *tegra)
  {
  	unsigned int i;
-@@ -609,6 +657,7 @@ static int tegra_actmon_resume(struct tegra_devfreq *tegra)
+@@ -609,6 +652,7 @@ static int tegra_actmon_resume(struct tegra_devfreq *tegra)
  	}
  
  	enable_irq(tegra->irq);
@@ -779,7 +775,7 @@ index 4107b2d4de17e5e703862acc5c771f19c17f7899..e05e6ab7c8f61dadafd4216e4cb1ec37
  
  	return 0;
  
-@@ -637,9 +686,10 @@ static int tegra_actmon_start(struct tegra_devfreq *tegra)
+@@ -637,9 +681,10 @@ static int tegra_actmon_start(struct tegra_devfreq *tegra)
  
  static void tegra_actmon_pause(struct tegra_devfreq *tegra)
  {
@@ -791,7 +787,7 @@ index 4107b2d4de17e5e703862acc5c771f19c17f7899..e05e6ab7c8f61dadafd4216e4cb1ec37
  	disable_irq(tegra->irq);
  
  	cpufreq_unregister_notifier(&tegra->cpu_rate_change_nb,
-@@ -658,21 +708,76 @@ static void tegra_actmon_stop(struct tegra_devfreq *tegra)
+@@ -658,21 +703,76 @@ static void tegra_actmon_stop(struct tegra_devfreq *tegra)
  	tegra->started = false;
  }
  
@@ -870,7 +866,7 @@ index 4107b2d4de17e5e703862acc5c771f19c17f7899..e05e6ab7c8f61dadafd4216e4cb1ec37
  	return ret;
  }
  
-@@ -732,6 +837,14 @@ static int tegra_governor_get_target(struct devfreq *devfreq,
+@@ -732,6 +832,14 @@ static int tegra_governor_get_target(struct devfreq *devfreq,
  
  	tegra = stat->private_data;
  
@@ -885,7 +881,7 @@ index 4107b2d4de17e5e703862acc5c771f19c17f7899..e05e6ab7c8f61dadafd4216e4cb1ec37
  	for (i = 0; i < ARRAY_SIZE(tegra->devices); i++) {
  		dev = &tegra->devices[i];
  
-@@ -750,6 +863,35 @@ static int tegra_governor_get_target(struct devfreq *devfreq,
+@@ -750,6 +858,35 @@ static int tegra_governor_get_target(struct devfreq *devfreq,
  	return 0;
  }
  
@@ -921,7 +917,7 @@ index 4107b2d4de17e5e703862acc5c771f19c17f7899..e05e6ab7c8f61dadafd4216e4cb1ec37
  static int tegra_governor_event_handler(struct devfreq *devfreq,
  					unsigned int event, void *data)
  {
-@@ -758,18 +900,25 @@ static int tegra_governor_event_handler(struct devfreq *devfreq,
+@@ -758,18 +895,25 @@ static int tegra_governor_event_handler(struct devfreq *devfreq,
  	int ret = 0;
  
  	/*
@@ -950,7 +946,7 @@ index 4107b2d4de17e5e703862acc5c771f19c17f7899..e05e6ab7c8f61dadafd4216e4cb1ec37
  		tegra_actmon_stop(tegra);
  		devfreq_monitor_stop(devfreq);
  		break;
-@@ -796,6 +945,8 @@ static int tegra_governor_event_handler(struct devfreq *devfreq,
+@@ -796,6 +940,8 @@ static int tegra_governor_event_handler(struct devfreq *devfreq,
  
  	case DEVFREQ_GOV_RESUME:
  		devfreq_monitor_resume(devfreq);
@@ -959,7 +955,7 @@ index 4107b2d4de17e5e703862acc5c771f19c17f7899..e05e6ab7c8f61dadafd4216e4cb1ec37
  		ret = tegra_actmon_start(tegra);
  		break;
  	}
-@@ -854,6 +1005,195 @@ static int tegra_devfreq_config_clks_nop(struct device *dev,
+@@ -854,6 +1000,195 @@ static int tegra_devfreq_config_clks_nop(struct device *dev,
  	return 0;
  }
  
@@ -1155,7 +1151,7 @@ index 4107b2d4de17e5e703862acc5c771f19c17f7899..e05e6ab7c8f61dadafd4216e4cb1ec37
  static int tegra_devfreq_probe(struct platform_device *pdev)
  {
  	u32 hw_version = BIT(tegra_sku_info.soc_speedo_id);
-@@ -875,7 +1215,10 @@ static int tegra_devfreq_probe(struct platform_device *pdev)
+@@ -875,7 +1210,10 @@ static int tegra_devfreq_probe(struct platform_device *pdev)
  	if (!tegra)
  		return -ENOMEM;
  
@@ -1166,7 +1162,7 @@ index 4107b2d4de17e5e703862acc5c771f19c17f7899..e05e6ab7c8f61dadafd4216e4cb1ec37
  
  	tegra->regs = devm_platform_ioremap_resource(pdev, 0);
  	if (IS_ERR(tegra->regs))
-@@ -967,6 +1310,16 @@ static int tegra_devfreq_probe(struct platform_device *pdev)
+@@ -967,6 +1305,16 @@ static int tegra_devfreq_probe(struct platform_device *pdev)
  		return PTR_ERR(devfreq);
  	}
  

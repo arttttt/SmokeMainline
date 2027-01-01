@@ -300,6 +300,24 @@ static void delayed_update(void)
     guard(mutex)(&df.lock);
     assert(!update_devfreq(&df));
 }
+static void first_burst(void)
+{
+    irq = ACTMON_DEV_INTR_CONSECUTIVE_UPPER;
+    assert(actmon_thread_isr(100,&tg) == IRQ_HANDLED);
+    assert(tg.devices[MCCPU].boost_freq == 16000);
+    assert(tg.devices[MCCPU].target_freq == 68000 && live == 68000000);
+}
+static void finish_decay(void)
+{
+    /* The first lower watermark already took the boost below the LP floor. */
+    const unsigned remaining[] = {23040, 9216, 0};
+    assert(irq == ACTMON_DEV_INTR_CONSECUTIVE_LOWER);
+    assert(tg.devices[MCCPU].boost_freq == 57600 && live == 68000000);
+    for (unsigned i = 0; i < ARRAY_SIZE(remaining); i++) {
+        assert(actmon_thread_isr(100,&tg) == IRQ_HANDLED);
+        assert(tg.devices[MCCPU].boost_freq == remaining[i] && live == 68000000);
+    }
+}
 static void leave(void)
 {
     assert(df.lock);
@@ -360,17 +378,17 @@ int main(void)
         assert(tegra124_actmon_unlock() && writes == before && reads == confirmations);
         timed = false;
         assert(tegra124_actmon_lp_check(312000,NULL) == -EAGAIN);
-        irq = ACTMON_DEV_INTR_CONSECUTIVE_UPPER;
-        actmon_isr_device(&tg, &tg.devices[MCCPU]);
-        delayed_update();
-        assert(live == 204000000 && tg.devices[MCCPU].boost_freq == 16000);
+        first_burst();
+        /* The second boost reaches 144 MHz and rounds up to the 204 MHz OPP. */
+        assert(actmon_thread_isr(100,&tg) == IRQ_HANDLED);
+        assert(tg.devices[MCCPU].boost_freq == 144000);
+        assert(tg.devices[MCCPU].target_freq == 144000 && live == 204000000);
         act.qos[1] = 102000;
         delayed_update();
         assert(live == 102000000);
         irq = ACTMON_DEV_INTR_CONSECUTIVE_LOWER;
-        actmon_isr_device(&tg, &tg.devices[MCCPU]);
-        delayed_update();
-        assert(live == 68000000 && !tg.devices[MCCPU].boost_freq);
+        assert(actmon_thread_isr(100,&tg) == IRQ_HANDLED);
+        finish_decay();
         act.qos[1] = INT_MAX;
         assert(!replay(1326000) && live == 792000000);
         delayed_update();
@@ -382,6 +400,7 @@ int main(void)
         assert(live == rates[0]);
     }
     assert(!tegra124_actmon_prepare(408000,leave));
+    first_burst();
     timed = true;
     mem.core_uv = 1010000;
     for (unsigned i = 0; i < 2; i++) {
@@ -402,6 +421,9 @@ int main(void)
         assert(live == (i ? 68000000 : 204000000));
         race = false;
     }
+    timed = false;
+    finish_decay();
+    timed = true;
     /* An independent EMC client can change CORE after the first sample. */
     mem.core_uv = 800000;
     race = emc_only = true;
@@ -534,7 +556,7 @@ int main(void)
     assert(!tegra124_actmon_prepare(408000,leave));
     /* A failed IRQ update revokes the trip even if the old vote survives. */
     last = rejected;
-    irq = ACTMON_DEV_INTR_CONSECUTIVE_UPPER;
+    first_burst();
     fault = OPP;
     timed = race = true;
     start_transition();
@@ -545,6 +567,7 @@ int main(void)
     irq = ACTMON_DEV_INTR_CONSECUTIVE_LOWER;
     assert(actmon_thread_isr(100,&tg) == IRQ_HANDLED);
     assert(tegra124_actmon_lp_check(408000,NULL) == -EAGAIN);
+    finish_decay();
     assert(!tegra124_actmon_release());
     assert(!tegra124_actmon_prepare(408000,leave));
     last = rejected;
