@@ -105,7 +105,7 @@ class CompiledTree(unittest.TestCase):
             self.assertGreaterEqual(target, level)
             self.assertEqual(selector(target, target), target)
             levels[level] = target
-        expected = set(RAM_FLOOR.values()) | {950000, 1000000, 1100000, NOMINAL}
+        expected = set(RAM_FLOOR.values()) | {900000, 950000, 1000000, 1100000, NOMINAL}
         self.assertEqual(levels, {level: max(level, FLOOR) for level in expected})
         self.assertEqual(dt.cell("/crypto@70012000", "power-domains"),
                          dt.cell(CORE, "phandle"))

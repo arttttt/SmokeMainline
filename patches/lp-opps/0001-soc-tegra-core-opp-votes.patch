@@ -1,0 +1,39 @@
+From a550ccbc73969dfe401cf4c153707c485a1687a0 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Fri, 1 Jan 2027 03:39:57 +0200
+Subject: [PATCH] soc/tegra: Account for frequency OPP dependencies on CORE
+
+The low-power CPU table links individual clock rates to CORE states
+through required-opps. Do not wait for a driver to bind to each row.
+That would keep the boot vote at nominal indefinitely.
+
+Limit the exclusion to single-frequency rows under a standard OPP
+table. Keep counting devices and unrecognized clients as before.
+
+Assisted-by: LLM
+---
+ drivers/soc/tegra/pmc.c | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/drivers/soc/tegra/pmc.c b/drivers/soc/tegra/pmc.c
+index 3f9067c795f231a722f6e395d8c45078673c1b37..d566696d7f06dedbc4411e90a9306677c3e42fea 100644
+--- a/drivers/soc/tegra/pmc.c
++++ b/drivers/soc/tegra/pmc.c
+@@ -2140,6 +2140,17 @@ static int tegra124_core_watch(struct tegra_pmc_core_pd *pd, struct device_node
+ 		if (!opp || opp->parent != table || !of_device_is_available(node) ||
+ 		    of_device_is_compatible(node, "nvidia,tegra124-emc"))
+ 			continue;
++
++		/*
++		 * A frequency OPP describes a device's vote. No driver
++		 * binds to the row itself to release a boot vote.
++		 */
++		if (of_device_is_compatible(node->parent, "operating-points-v2") &&
++		    !of_property_present(node, "compatible") &&
++		    !of_property_present(node, "power-domains") &&
++		    of_property_count_u64_elems(node, "opp-hz") == 1)
++			continue;
++
+ 		/* PMC registers its own partitions. No platform driver binds them. */
+ 		if (tegra124_powergate_has_opp(pd->pmc, node) &&
+ 		    of_node_name_eq(node->parent, "powergates") &&

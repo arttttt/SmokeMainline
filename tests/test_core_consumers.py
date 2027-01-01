@@ -46,13 +46,73 @@ class CoreConsumers(unittest.TestCase):
         if not hasattr(self, "kernel"):
             self.skipTest("supply the path to the applied kernel")
 
-    def exercise(self, source):
+    def exercise(self, source, common=COMMON):
         with tempfile.TemporaryDirectory() as tmp:
             binary = Path(tmp) / "exercise"
             subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c",
-                            "-", "-o", binary], input=COMMON + source,
+                            "-", "-o", binary], input=common + source,
                            text=True, check=True)
             subprocess.run([binary], check=True)
+
+    def test_core_watch(self):
+        pmc = (self.kernel / "drivers/soc/tegra/pmc.c").read_text()
+        watch = function(pmc, "tegra124_core_watch")
+        start = watch.index('for_each_node_with_property(node, "required-opps")')
+        end = watch.index("err = devm_delayed_work_autocancel", start)
+        source = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <string.h>
+struct device_node {
+    struct device_node *parent;
+    const char *compatible;
+    int frequencies;
+    bool domains, disabled;
+};
+static struct device_node core, level = { .parent = &core };
+static struct device_node table_node = { .compatible = "operating-points-v2" };
+static struct device_node row = { &table_node, NULL, 1 };
+#define __free(name)
+#define for_each_node_with_property(n, prop) for (n = &row; n; n = NULL)
+#define of_parse_phandle(...) (&level)
+#define of_device_is_available(n) (!(n)->disabled)
+#define of_device_is_compatible(n, s) ((n)->compatible && !strcmp((n)->compatible, s))
+#define of_property_present(n, s) (!strcmp(s, "compatible") ? !!(n)->compatible : (n)->domains)
+#define of_property_count_u64_elems(n, s) ((n)->frequencies)
+#define tegra124_powergate_has_opp(...) false
+#define of_node_name_eq(...) false
+#define tegra124_core_add_client(...) 0
+#define of_node_put(n) ((void)0)
+
+static int pending(void)
+{
+    struct device_node *node, *table = &core;
+    struct { struct { int boot_pending; } supply; } domain = {{1}}, *pd = &domain;
+    struct { struct device_node *of_node; } *dev = NULL;
+    int err;
+""" + watch[start:end] + r"""
+    return pd->supply.boot_pending;
+}
+
+int main(void)
+{
+    assert(pending() == 1);
+    row.compatible = "vendor,unknown";
+    assert(pending() == 2);
+    row.compatible = NULL;
+    row.domains = true;
+    assert(pending() == 2);
+    row.domains = false;
+    row.frequencies = -1;
+    assert(pending() == 2);
+    row.frequencies = 1;
+    table_node.compatible = "vendor,unknown";
+    assert(pending() == 2);
+    row.disabled = true;
+    assert(pending() == 1);
+}
+"""
+        self.exercise(source, common="")
 
     def test_emc_boot(self):
         emc = (self.kernel / "drivers/memory/tegra/tegra124-emc.c").read_text()

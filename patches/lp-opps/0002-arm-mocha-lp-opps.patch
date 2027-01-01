@@ -1,0 +1,102 @@
+From c8342d0cbf8242c8b4626e7754b42398d0a3266a Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Fri, 1 Jan 2027 03:39:57 +0200
+Subject: [PATCH] ARM: dts: tegra: Describe low-power CPU operating points on
+ Mocha
+
+Keep the 408 MHz PLLP control separate from the PLLX/2 candidates.
+The divider used during cluster handover stays at 102 MHz. For a
+12 MHz reference the selected PLLX rates are exact and keep the VCO
+at or above 1.2 GHz with the existing clock driver.
+
+Use the original speedo-0 CORE requirements for each process. Add
+the missing 900 mV level through the shared floor expression. Leave
+PLLX points disabled until clock and thermal validation, and leave
+the fast cluster CPUFreq policy untouched.
+
+Assisted-by: LLM
+---
+ .../boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 63 +++++++++++++++++++
+ 1 file changed, 63 insertions(+)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index ce0c34ada6437eb5ade62c8e1df064b313947ccc..80cfdfbba0ab4f62f7a8a205cc8501aac95af09d 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -44,6 +44,11 @@
+ 			opp-microvolt = <MOCHA_CORE_UV(880000)>;
+ 		};
+ 
++		core_900: opp-900000 {
++			opp-level = <900000>;
++			opp-microvolt = <MOCHA_CORE_UV(900000)>;
++		};
++
+ 		core_910: opp-910000 {
+ 			opp-level = <910000>;
+ 			opp-microvolt = <MOCHA_CORE_UV(910000)>;
+@@ -83,6 +88,64 @@
+ 		};
+ 	};
+ 
++	/*
++	 * For SoC speedo 0, bit n selects SoC process n. Each clock
++	 * is the CCLK_LP parent before any pulse skipping.
++	 * Keep PLLX/2 points disabled until clock and thermal tests
++	 * on the board. Every running point covers the 102 MHz
++	 * handover on PLLP_OUT4.
++	 */
++	lp_opp_table: opp-table-lp {
++		compatible = "operating-points-v2";
++
++		opp-312000000 {
++			opp-hz = /bits/ 64 <312000000>;
++			clocks = <&tegra_car TEGRA124_CLK_PLL_X_OUT0>;
++			opp-supported-hw = <0x3>;
++			required-opps = <&core_800>;
++			status = "disabled";
++		};
++
++		opp-408000000 {
++			opp-hz = /bits/ 64 <408000000>;
++			clocks = <&tegra_car TEGRA124_CLK_PLL_P>;
++			opp-supported-hw = <0x3>;
++			required-opps = <&core_850>;
++		};
++
++		opp-660000000 {
++			opp-hz = /bits/ 64 <660000000>;
++			clocks = <&tegra_car TEGRA124_CLK_PLL_X_OUT0>;
++			opp-supported-hw = <0x1>;
++			required-opps = <&core_900>;
++			status = "disabled";
++		};
++
++		opp-696000000 {
++			opp-hz = /bits/ 64 <696000000>;
++			clocks = <&tegra_car TEGRA124_CLK_PLL_X_OUT0>;
++			opp-supported-hw = <0x2>;
++			required-opps = <&core_900>;
++			status = "disabled";
++		};
++
++		opp-804000000 {
++			opp-hz = /bits/ 64 <804000000>;
++			clocks = <&tegra_car TEGRA124_CLK_PLL_X_OUT0>;
++			opp-supported-hw = <0x1>;
++			required-opps = <&core_950>;
++			status = "disabled";
++		};
++
++		opp-828000000 {
++			opp-hz = /bits/ 64 <828000000>;
++			clocks = <&tegra_car TEGRA124_CLK_PLL_X_OUT0>;
++			opp-supported-hw = <0x2>;
++			required-opps = <&core_950>;
++			status = "disabled";
++		};
++	};
++
+ 	timer {
+ 		arm,no-tick-in-suspend;
+ 	};

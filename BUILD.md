@@ -437,6 +437,7 @@ from the specific build being tested.
 dtb="output/<build>/tegra124-xiaomi-mocha.dtb"
 python3 -B tests/test_core_dvfs.py "$dtb"
 python3 -B tests/test_core_profile.py "$dtb" 950000 1150000
+python3 -B tests/test_lp_opps.py "$dtb"
 ```
 
 The first test selects the speedo 0 EMC rows and matches each clock, MC and EMC
@@ -483,6 +484,25 @@ result in continuous mode. Checked reads report a diagnostic temperature with
 lowered. Operation below 950 mV also needs a verified limit on the
 voltage difference from the fixed 950 mV RTC rail. The active display
 and the 408 MHz LP cluster each require at least 850 mV.
+
+The LP test checks the parent clock, process mask and CORE vote for each
+row of `opp-table-lp`. The current cluster code still reserves 850 mV
+for the entire trip to LP and back. Only the 408 MHz PLLP row is enabled.
+The 102 MHz PLLP_OUT4 clock is reserved for handover.
+
+| SoC process | PLLX/2 candidates in MHz | Corresponding CORE levels in mV |
+| --- | --- | --- |
+| 0 | 312, 660, 804 | 800, 900, 950 |
+| 1 | 312, 696, 828 | 800, 900, 950 |
+
+The candidates use the original R24.1 `cpu_lp` limits. Linux selects
+process 0 through speedo value 2100, including 2061–2100 where R24.1
+selects process 1. With a 12 MHz reference, the selected rates keep
+the PLLX VCO at or above 1.2 GHz. The 528 and 564 MHz limits would
+give 1056 and 1128 MHz respectively with the current clock driver.
+All PLLX rows stay disabled pending clock and thermal tests. Run
+`python3 -B tests/test_core_consumers.py "$kernel"` against the patched
+kernel tree to check that OPP rows add no pending boot clients.
 
 For 500 ms after TMP451 resume, checked reads for CORE return
 `-EAGAIN` after the configuration and rate checks pass. To test signal

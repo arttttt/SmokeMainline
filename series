@@ -576,3 +576,6 @@ patches/core-hold/0004-arm-mocha-core-hold.patch
 
 patches/gk20a-cold/0001-thermal-tegra124-gpu-sample.patch
 patches/gk20a-cold/0002-drm-nouveau-gk20a-cold.patch
+
+patches/lp-opps/0001-soc-tegra-core-opp-votes.patch
+patches/lp-opps/0002-arm-mocha-lp-opps.patch
