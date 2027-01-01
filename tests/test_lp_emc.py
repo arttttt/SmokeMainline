@@ -236,7 +236,9 @@ static void finish_transition(void)
     assert(!pthread_join(worker,NULL));
 }
 typedef long long ktime_t;
-static ktime_t now;
+static ktime_t now, release_at;
+static unsigned scans, gpu_checks;
+static bool start_in_scan;
 static struct { unsigned uv, khz; } lp_point = {950000,408000};
 #define lp_running 408000
 #define lp_target 408000
@@ -250,10 +252,45 @@ static struct { unsigned uv, khz; } lp_point = {950000,408000};
 #define ktime_add_ms(t,d) ((t)+(d))
 #define ktime_ms_delta(t,b) ((t)-(b))
 #define ktime_before(t,end) ((t)<(end))
-#define usleep_range(lo,hi) do { assert(race && !finish); finish_transition(); now++; } while (0)
+#define ktime_sub_ms(t,d) ((t)-(d))
+#define ktime_sub(t,d) ((t)-(d))
+static void sleep_retry(void)
+{
+    assert(scans == 1 && race && !finish && !actmon_lock);
+    if (++now == release_at)
+        finish_transition();
+}
+#define usleep_range(lo,hi) sleep_retry()
+static int tegra124_soctherm_lp_check(bool starting, ktime_t *deadline)
+{
+    assert(!starting && now < *deadline && !actmon_lock && !scans++);
+    if (start_in_scan)
+        start_transition();
+    if (race)
+        assert(updating && !finish && df.lock == !emc_only && mem.reqs.rate_lock);
+    *deadline = ++now + 250;
+    return 0;
+}
+static int lp_gpu_check(ktime_t deadline)
+{
+    assert(scans && now < deadline && !actmon_lock);
+    gpu_checks++;
+    return 0;
+}
 """
 
 CASES = r"""
+static int poll_memory(unsigned duration)
+{
+    ktime_t deadline = 2, delay = -1;
+    now = scans = gpu_checks = 0;
+    release_at = duration + 1;
+    int err = lp_guard(false, &deadline, &delay);
+
+    assert(scans == 1 && !delay && now == release_at && deadline == 251);
+    assert(gpu_checks == !!duration + !err);
+    return err;
+}
 static void delayed_update(void)
 {
     guard(mutex)(&df.lock);
@@ -347,13 +384,17 @@ int main(void)
         /* Race the two checks either side of the sensor poll. */
         irq = i ? ACTMON_DEV_INTR_CONSECUTIVE_LOWER : ACTMON_DEV_INTR_CONSECUTIVE_UPPER;
         race = true;
-        start_transition();
+        start_in_scan = i != 0;
         unsigned before = writes;
-        assert(tegra124_actmon_lp_check(408000,NULL) == -EBUSY);
-        unsigned uv;
-        assert(tegra124_emc_lp_voltage(&uv) == -EBUSY);
-        assert(!lp_memory_check(250,25,i != 0));
-        assert(finish && !rejected && writes == before && !df.lock && !mem.reqs.rate_lock);
+        if (!start_in_scan) {
+            start_transition();
+            assert(tegra124_actmon_lp_check(408000,NULL) == -EBUSY);
+            unsigned uv;
+            assert(tegra124_emc_lp_voltage(&uv) == -EBUSY);
+        }
+        assert(!poll_memory(i ? 18 : 113));
+        assert(finish && !rejected && writes == before+1 && !df.lock && !mem.reqs.rate_lock);
+        start_in_scan = false;
         assert(live == (i ? 68000000 : 204000000));
         race = false;
     }
@@ -361,21 +402,21 @@ int main(void)
     mem.core_uv = 800000;
     race = emc_only = true;
     start_transition();
-    assert(!lp_memory_check(250,25,false) && !finish);
-    assert(!lp_memory_check(250,25,true) && finish);
+    assert(!tegra124_actmon_lp_check(408000,NULL) && !finish);
+    assert(!poll_memory(113) && finish);
     race = emc_only = false;
-    assert(!lp_memory_check(250,25,true));
+    assert(!poll_memory(0));
     fault = CORE;
-    assert(lp_memory_check(250,25,true) == -EIO);
+    assert(poll_memory(0) == -EIO);
     fault = OK;
     mem.core_uv = 800000;
     lp_point.uv = 1010000;
-    assert(!lp_memory_check(250,25,true));
+    assert(!poll_memory(0));
     mem.reqs.rate_error = -EBUSY;
-    assert(lp_memory_check(250,25,true) == -EIO);
+    assert(poll_memory(0) == -EIO);
     mem.reqs.rate_error = 0;
     mem.core_uv = 0;
-    assert(lp_memory_check(250,25,true) == -EIO);
+    assert(poll_memory(0) == -EIO);
     mem.core_uv = 800000;
     for (unsigned i=0; i<3; i++) {
         int *l = i == 0 ? &actmon_lock : i == 1 ? &df.lock : &mem.reqs.rate_lock;
@@ -493,7 +534,7 @@ int main(void)
     fault = OPP;
     timed = race = true;
     start_transition();
-    assert(lp_memory_check(250,25,true) == -EAGAIN);
+    assert(poll_memory(113) == -EAGAIN);
     assert(finish && rejected == last+1 && !tg.leave && live == 68000000);
     timed = race = false;
     fault = OK;
@@ -802,7 +843,8 @@ class LpEmc(unittest.TestCase):
                 + tg[tg.index("static DEFINE_MUTEX(actmon_lock)"):tg.index("#endif", tg.index(
                     "static DEFINE_MUTEX(actmon_lock)"))]
                 + IRQ + functions(tg, "actmon_thread_isr") + POLL
-                + functions(cluster, "lp_memory_check") + CASES)
+                + "".join(re.findall(r"^#define LP_(?:POLL_MARGIN|PREPARE_WAIT)_MS.*\n", cluster, re.M))
+                + functions(cluster, "lp_guard_status", "lp_memory_check", "lp_guard") + CASES)
         with tempfile.TemporaryDirectory() as tmp:
             binary = Path(tmp) / "actmon"
             subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-pthread", "-x", "c", "-", "-o", binary],

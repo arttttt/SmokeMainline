@@ -1,4 +1,4 @@
-From 642d9ef28847e6995c7483867fb9d54d46f024c6 Mon Sep 17 00:00:00 2001
+From 5771a5a3d7e5c033a131af33605e14f346767002 Mon Sep 17 00:00:00 2001
 From: arttttt <artem-bambalov@yandex.ru>
 Date: Fri, 1 Jan 2027 06:39:29 +0200
 Subject: [PATCH] PM / devfreq: tegra30: Follow the running Tegra124 CPU
@@ -29,12 +29,14 @@ existing CORE readback. Wake the LP thread before a conflicting cap,
 a pause or driver removal. Keep ICC bound until the thread returns
 to G, without holding the locks while waiting for it.
 
-An ACTMON interrupt can hold the devfreq mutex across a successful
-EMC transition. On LP these transitions have taken up to 17 ms.
-Retry only lock contention during polling. Share a 25 ms window
-across the sensor scan, cut it short to leave half the polling
-margin and deduct any pre-scan delay from idle. Keep the CPU mux
-trylocks immediate and check CORE once after dropping the locks.
+An ACTMON interrupt can hold the devfreq mutex across an EMC
+transition. A successful 528 to 300 MHz transition took 113 ms
+on LP. Probe the vote without waiting before the sensor scan.
+Retry contention only after a successful scan, using time that
+would otherwise go to idle. Preserve the full polling margin.
+Check the GPU before an extended wait and require a fresh vote,
+CORE readback and GPU check before returning to idle. Keep the
+CPU mux trylocks immediate.
 
 Serialize governor events through the full ACTMON restart so removal
 cannot miss a partially enabled monitor. If the EMC cap changes during
@@ -45,7 +47,7 @@ Assisted-by: LLM
 ---
  arch/arm/mach-tegra/Kconfig            |   1 +
  arch/arm/mach-tegra/cclk-tegra124.c    |  15 +-
- arch/arm/mach-tegra/cluster-tegra124.c |  90 +++++-
+ arch/arm/mach-tegra/cluster-tegra124.c | 134 +++++++--
  drivers/clk/tegra/clk-tegra124-emc.c   |  14 +
  drivers/cpufreq/tegra124-cpufreq.c     |  59 +++-
  drivers/devfreq/tegra30-devfreq.c      | 385 ++++++++++++++++++++++++-
@@ -53,7 +55,7 @@ Assisted-by: LLM
  include/linux/clk/tegra.h              |   1 +
  include/soc/tegra/cpufreq.h            |  32 +-
  include/soc/tegra/mc.h                 |   3 +
- 10 files changed, 644 insertions(+), 41 deletions(-)
+ 10 files changed, 680 insertions(+), 49 deletions(-)
 
 diff --git a/arch/arm/mach-tegra/Kconfig b/arch/arm/mach-tegra/Kconfig
 index b5e92f7a0080d8280826822cefc439bc06cf4117..e0f82e26cb591288ddda647ee23d9ce5180164ba 100644
@@ -94,7 +96,7 @@ index e000fe48883edd336c51c9ea42a81f188bb12b10..e062d6fa4d39635a816ca79d7f6659a1
  		return err ?: -EIO;
  
 diff --git a/arch/arm/mach-tegra/cluster-tegra124.c b/arch/arm/mach-tegra/cluster-tegra124.c
-index 1a2bb663a3305067d371ed3366c0b3521c9789d1..8fa451dacdd4c12569f310a626592d484bd85ba9 100644
+index 1a2bb663a3305067d371ed3366c0b3521c9789d1..2767bddada19ded9d29b25aca69010b721dbfde2 100644
 --- a/arch/arm/mach-tegra/cluster-tegra124.c
 +++ b/arch/arm/mach-tegra/cluster-tegra124.c
 @@ -43,6 +43,7 @@
@@ -109,8 +111,8 @@ index 1a2bb663a3305067d371ed3366c0b3521c9789d1..8fa451dacdd4c12569f310a626592d48
  #define LP_PAUSE_MAX		(60 * HZ)
  #define LP_ERRORS_MAX		3
  
-+/* Observed EMC transitions take up to 17 ms including CORE changes. */
-+#define LP_MEMORY_WAIT_MS	25
++/* Keep the short retry limit when preparing a new LP clock on OUT4. */
++#define LP_PREPARE_WAIT_MS	25
  /* Allow a runtime PM transition inside the LP sensor polling budget. */
  #define LP_GPU_WAIT_MS		25
  /* Longest single step, tegra124_soctherm_cpu_on() included. */
@@ -139,92 +141,132 @@ index 1a2bb663a3305067d371ed3366c0b3521c9789d1..8fa451dacdd4c12569f310a626592d48
  }
  
  /* A key most likely lights the screen, and LP takes seconds for that. */
-@@ -487,10 +490,74 @@ static int lp_gpu_check(ktime_t deadline)
+@@ -487,22 +490,114 @@ static int lp_gpu_check(ktime_t deadline)
  	}
  }
  
 -static int lp_guard(bool starting, ktime_t *deadline)
++static int lp_guard_status(unsigned int khz, ktime_t deadline, bool retry)
+ {
+-	int err;
+-
++	if (!ktime_before(ktime_get(), deadline))
++		return -ETIMEDOUT;
++	if (lp_must_stop(NULL) || READ_ONCE(lp_mode) == LP_MODE_OFF ||
++	    (khz && !tegra124_cpufreq_lp_allowed(khz)) ||
++	    (retry && READ_ONCE(lp_target) != lp_point.khz))
++		return -ECANCELED;
+ 	if (tegra124_cpu_therm_control_pending() || !tegra124_lp_ref_valid())
+ 		return -EIO;
+-	if (!ktime_before(ktime_get(), *deadline))
+-		return -ETIMEDOUT;
++
++	return 0;
++}
++
 +/*
-+ * The ACTMON IRQ holds the devfreq mutex across an EMC transition.
-+ * Let the owner run, without holding any locks or renewing the deadline.
-+ * Only a missed trylock is retryable, never a CORE readback failure.
++ * Retry only missed trylocks. The ACTMON IRQ holds the devfreq mutex
++ * across an EMC transition. Drop all locks before letting the owner run.
 + */
-+static int lp_memory_check(ktime_t deadline, ktime_t end, bool check_core)
++static int lp_memory_check(unsigned int khz, ktime_t deadline, ktime_t end, bool pending)
 +{
-+	unsigned int khz = READ_ONCE(lp_running);
-+	bool retry = false;
++	bool waiting = false;
 +	unsigned int uv;
 +	int err;
 +
 +	for (;;) {
-+		if (!ktime_before(ktime_get(), deadline))
-+			return -ETIMEDOUT;
-+		if (lp_must_stop(NULL) || READ_ONCE(lp_mode) == LP_MODE_OFF ||
-+		    (khz && !tegra124_cpufreq_lp_allowed(khz)))
-+			return -ECANCELED;
-+		if (tegra124_cpu_therm_control_pending() || !tegra124_lp_ref_valid())
-+			return -EIO;
-+		if (retry) {
-+			if (READ_ONCE(lp_target) != lp_point.khz)
-+				return -ECANCELED;
-+			if (!ktime_before(ktime_get(), end))
-+				return -EBUSY;
-+		}
++		err = lp_guard_status(khz, deadline, pending || waiting);
++		if (err)
++			return err;
++		if (waiting && !ktime_before(ktime_get(), end))
++			return -EBUSY;
 +
 +		/* On OUT4 the selector will check the new ACTMON vote. */
 +		if (khz)
-+			err = tegra124_actmon_lp_check(khz, check_core ? &uv : NULL);
++			err = tegra124_actmon_lp_check(khz, &uv);
 +		else
 +			err = tegra124_emc_lp_voltage(&uv);
 +		if (err != -EBUSY)
 +			break;
 +		if (ktime_ms_delta(end, ktime_get()) < 2)
 +			return -EBUSY;
-+		retry = true;
-+		usleep_range(1000, 1500);
++
++		/* Check the GPU before a long wait as well as after CORE. */
++		if (khz && !waiting) {
++			err = lp_guard_status(khz, deadline, true);
++			if (err)
++				return err;
++			err = lp_gpu_check(deadline);
++			if (err)
++				return err;
++		} else {
++			usleep_range(1000, 1500);
++		}
++		waiting = true;
 +	}
-+	if (err || !check_core)
++	if (err)
 +		return err;
-+	if (!ktime_before(ktime_get(), deadline))
-+		return -ETIMEDOUT;
++	err = lp_guard_status(khz, deadline, pending || waiting);
++	if (err)
++		return err;
 +
 +	return tegra124_pmc_core_confirm(max(uv, lp_point.uv));
 +}
 +
 +static int lp_guard(bool starting, ktime_t *deadline, ktime_t *delay)
- {
++{
++	unsigned int khz = READ_ONCE(lp_running);
 +	ktime_t start = ktime_get();
-+	ktime_t end = ktime_add_ms(start, LP_MEMORY_WAIT_MS);
-+	ktime_t limit = ktime_sub_ms(*deadline, LP_POLL_MARGIN_MS / 2);
- 	int err;
- 
-+	/*
-+	 * Share one retry window across the sensor scan. Reserve half the
-+	 * polling margin for the scan and GPU, even on a late wakeup.
-+	 * A late first try may still succeed without sleeping.
-+	 */
-+	if (ktime_before(limit, end))
-+		end = limit;
-+	if (!starting) {
-+		err = lp_memory_check(*deadline, end, false);
++	ktime_t end;
++	bool pending = false;
++	int err;
++
++	if (starting) {
++		ktime_t limit = ktime_sub_ms(*deadline, LP_POLL_MARGIN_MS / 2);
++
++		/* Preserve the shorter preparation window on OUT4. */
++		end = ktime_add_ms(start, LP_PREPARE_WAIT_MS);
++		if (ktime_before(limit, end))
++			end = limit;
++	} else {
++		/*
++		 * Detect a revoked vote early without delaying the sensor
++		 * scan. Resolve a missed probe in the full check below.
++		 */
++		err = lp_guard_status(khz, *deadline, false);
 +		if (err)
++			return err;
++		err = tegra124_actmon_lp_check(khz, NULL);
++		pending = err == -EBUSY;
++		if (err && !pending)
 +			return err;
 +		*delay = ktime_sub(ktime_get(), start);
 +	}
 +
- 	if (tegra124_cpu_therm_control_pending() || !tegra124_lp_ref_valid())
- 		return -EIO;
- 	if (!ktime_before(ktime_get(), *deadline))
-@@ -502,7 +569,7 @@ static int lp_guard(bool starting, ktime_t *deadline)
- 		return -ETIMEDOUT;
- 	if (lp_must_stop(NULL))
- 		return -ECANCELED;
++	err = lp_guard_status(khz, *deadline, pending);
++	if (err)
++		return err;
+ 	err = tegra124_soctherm_lp_check(starting, deadline);
+ 	if (err)
+ 		return err;
+-	if (!ktime_before(ktime_get(), *deadline))
+-		return -ETIMEDOUT;
+-	if (lp_must_stop(NULL))
+-		return -ECANCELED;
 -	err = tegra124_pmc_core_confirm(lp_point.uv);
-+	err = lp_memory_check(*deadline, end, true);
++
++	/*
++	 * Only the successful sensor scan renews the deadline. On a running
++	 * LP clock spend at most the time otherwise available for idle.
++	 * Keep the full polling margin for CORE, GPU and the next scan.
++	 */
++	if (!starting)
++		end = ktime_sub_ms(*deadline, LP_POLL_MARGIN_MS);
++	err = lp_memory_check(khz, *deadline, end, pending);
  	if (err)
  		return err;
  	err = lp_gpu_check(*deadline);
-@@ -582,7 +649,7 @@ static int lp_set_rate(unsigned int khz, ktime_t *deadline)
+@@ -582,7 +677,7 @@ static int lp_set_rate(unsigned int khz, ktime_t *deadline)
  	if (!err)
  		err = lp_step(khz, *deadline);
  	if (!err)
@@ -233,7 +275,7 @@ index 1a2bb663a3305067d371ed3366c0b3521c9789d1..8fa451dacdd4c12569f310a626592d48
  	if (!err)
  		err = lp_step(khz, *deadline);
  	if (!err)
-@@ -603,6 +670,7 @@ static bool lp_wake(unsigned int khz)
+@@ -603,6 +698,7 @@ static bool lp_wake(unsigned int khz)
  static int lp_stay(ktime_t deadline)
  {
  	unsigned int busy = 0, khz = 0;
@@ -241,14 +283,14 @@ index 1a2bb663a3305067d371ed3366c0b3521c9789d1..8fa451dacdd4c12569f310a626592d48
  	int err = 0;
  
  	while (!lp_must_stop(NULL)) {
-@@ -640,8 +708,12 @@ static int lp_stay(ktime_t deadline)
+@@ -640,8 +736,12 @@ static int lp_stay(ktime_t deadline)
  				cpu_latency_qos_update_request(&lp_idle_qos, PM_QOS_DEFAULT_VALUE);
  		}
  		lp_dog(LP_STEP_MS);
 -		/* CORE, GPU and clock checks share the sensor interval with idle. */
 -		left = ktime_ms_delta(deadline, ktime_get());
 +		/*
-+		 * Charge the pre-scan wait to idle. CORE and GPU checks
++		 * Charge the pre-scan probe to idle. CORE and GPU checks
 +		 * already count against the new sensor interval.
 +		 */
 +		left = ktime_ms_delta(ktime_sub(deadline, delay), ktime_get());
@@ -256,7 +298,7 @@ index 1a2bb663a3305067d371ed3366c0b3521c9789d1..8fa451dacdd4c12569f310a626592d48
  		if (left > LP_POLL_MARGIN_MS)
  			wait_event_idle_timeout(lp_wait, lp_wake(khz),
  						msecs_to_jiffies(left - LP_POLL_MARGIN_MS));
-@@ -663,7 +735,7 @@ static int lp_stay(ktime_t deadline)
+@@ -663,7 +763,7 @@ static int lp_stay(ktime_t deadline)
  			continue;
  		if (!tegra124_cpufreq_lp_allowed(khz))
  			break;
