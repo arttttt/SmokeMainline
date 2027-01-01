@@ -1,0 +1,843 @@
+From 78c58f582162c39825549f4932eeb309f1465a5e Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Fri, 1 Jan 2027 05:37:18 +0200
+Subject: [PATCH] cpufreq: tegra124: Follow the running cluster with one policy
+
+Keep the governor active and let the trip owner select a verified LP
+point for a non-strict request. Use the same single-CPU kHz as G.
+An unsupported or strict unmatched target requests a return through
+OUT4 without waiting under the policy lock. Drop superseded targets
+and check effective limits before selecting a source.
+
+Report the confirmed LP rate, leaving the temporary bridge outside
+the OPP table. Check the parked DFLL before reconnecting it, refresh
+limits and apply the latest request on G. Restrict the diagnostic
+floor to forced mode. Do not enable any additional operating points.
+
+Assisted-by: LLM
+---
+ arch/arm/mach-tegra/cclk-tegra124.c    |  22 +-
+ arch/arm/mach-tegra/cclk-tegra124.h    |   3 +-
+ arch/arm/mach-tegra/cluster-tegra124.c | 104 ++++++--
+ drivers/cpufreq/tegra124-cpufreq.c     | 334 +++++++++++++++++--------
+ include/soc/tegra/cpufreq.h            |  38 ++-
+ 5 files changed, 367 insertions(+), 134 deletions(-)
+
+diff --git a/arch/arm/mach-tegra/cclk-tegra124.c b/arch/arm/mach-tegra/cclk-tegra124.c
+index e88d2770da220c30562796d2094a4a7c74d4b268..e000fe48883edd336c51c9ea42a81f188bb12b10 100644
+--- a/arch/arm/mach-tegra/cclk-tegra124.c
++++ b/arch/arm/mach-tegra/cclk-tegra124.c
+@@ -14,7 +14,7 @@
+  * parent of both CPU clocks, of PLLP_OUT4 and of the clock G came from. Such a
+  * request fails with -EBUSY, except clk_set_rate() on a CPU clock. That one
+  * finds its parent fixed, rounds to the present rate and reports success. So
+- * CPUFreq has to be stopped before and must not trust its last rate.
++ * CPUFreq must defer G requests until these references are released.
+  */
+ 
+ #include <linux/bitfield.h>
+@@ -29,6 +29,7 @@
+ #include <linux/string.h>
+ #include <linux/timekeeping.h>
+ 
++#include <soc/tegra/cpufreq.h>
+ #include <soc/tegra/cpuidle.h>
+ 
+ #include <asm/cputype.h>
+@@ -329,7 +330,7 @@ static bool cclk_lp_policy_ok(u32 source)
+ }
+ 
+ /* The super mux only updates the active state. A cached parent can be a no-op. */
+-static int cclk_set_lp(struct clk *parent, u32 source, unsigned long rate)
++static int cclk_set_lp(struct clk *parent, u32 source, unsigned long rate, bool *attempted)
+ {
+ 	u32 v = readl(CAR(CAR_CCLKLP_POLICY));
+ 	u32 state = FIELD_GET(CCLK_STATE, v);
+@@ -338,6 +339,8 @@ static int cclk_set_lp(struct clk *parent, u32 source, unsigned long rate)
+ 	if ((state != CCLK_STATE_IDLE && state != CCLK_STATE_RUN) ||
+ 	    !cclk_idle_source_ok())
+ 		return -EIO;
++	if (attempted)
++		*attempted = true;
+ 	ret = clk_set_parent(cclk[CCLK_LP], parent);
+ 	if (ret)
+ 		return ret;
+@@ -399,7 +402,7 @@ int tegra124_cclk_lp_park(void)
+ 	if (!cclk_g_moved || cclk_on_g())
+ 		return -EBUSY;
+ 
+-	err = cclk_set_lp(cclk[CCLK_BRIDGE], CCLK_PLLP_OUT4, BRIDGE_RATE);
++	err = cclk_set_lp(cclk[CCLK_BRIDGE], CCLK_PLLP_OUT4, BRIDGE_RATE, NULL);
+ 	if (err || !cclk_parked() || !cclk_parked())
+ 		return -EIO;
+ 
+@@ -512,7 +515,8 @@ bool tegra124_cclk_lp_valid(struct clk *parent, unsigned long rate)
+ 	       cclk_matches(CCLK_LP, parent, rate);
+ }
+ 
+-int tegra124_cclk_lp_select(struct clk *parent, unsigned long rate, ktime_t deadline)
++int tegra124_cclk_lp_select(struct clk *parent, unsigned long rate, ktime_t deadline,
++			    bool *attempted)
+ {
+ 	int err;
+ 
+@@ -523,7 +527,9 @@ int tegra124_cclk_lp_select(struct clk *parent, unsigned long rate, ktime_t dead
+ 	/* The CCF checks above can sleep behind another clock user. */
+ 	if (!ktime_before(ktime_get(), deadline))
+ 		return -ETIMEDOUT;
+-	err = cclk_set_lp(parent, cclk_x ? CCLKLP_PLLX : CCLKLP_PLLP, rate);
++	if (!tegra124_cpufreq_lp_allowed(rate / 1000))
++		return -ECANCELED;
++	err = cclk_set_lp(parent, cclk_x ? CCLKLP_PLLX : CCLKLP_PLLP, rate, attempted);
+ 	if (err || !tegra124_cclk_lp_valid(parent, rate))
+ 		return err ?: -EIO;
+ 
+@@ -582,6 +588,7 @@ int tegra124_cclk_get(void)
+ 	ret = -EINVAL;
+ 	if (!cclk_on_g() || !cclk_lp_parent ||
+ 	    clk_get_rate(cclk[CCLK_BRIDGE]) != BRIDGE_RATE ||
++	    !tegra124_cpufreq_lp_parked(clk_get_rate(cclk_g_parent)) ||
+ 	    !tegra124_cclkg_source_matches(true) ||
+ 	    cclk_lp_policy != CCLKLP_UNUSED ||
+ 	    readl(CAR(CAR_CCLKLP_DIVIDER)))
+@@ -596,7 +603,7 @@ int tegra124_cclk_get(void)
+ 		goto release;
+ 	}
+ 
+-	ret = cclk_set_lp(cclk[CCLK_BRIDGE], CCLK_PLLP_OUT4, BRIDGE_RATE);
++	ret = cclk_set_lp(cclk[CCLK_BRIDGE], CCLK_PLLP_OUT4, BRIDGE_RATE, NULL);
+ 	if (!ret && cclk_bridge_ok())
+ 		return 0;
+ 
+@@ -645,7 +652,8 @@ int tegra124_cclk_leave(void)
+ 	if (!cclk_g_moved)
+ 		return 0;
+ 	/* In open loop the rate is not limited by anything. */
+-	if (!tegra124_dfll_is_locked())
++	if (!tegra124_dfll_is_locked() ||
++	    !tegra124_cpufreq_lp_parked(clk_get_rate(cclk_g_parent)))
+ 		return -EBUSY;
+ 	ret = clk_set_parent(cclk[CCLK_G], cclk_g_parent);
+ 	if (ret)
+diff --git a/arch/arm/mach-tegra/cclk-tegra124.h b/arch/arm/mach-tegra/cclk-tegra124.h
+index 97c02cf59326eb606b6a105d65a59f34e71e81d7..99d33760cdf79cdb4fb2fb188d4fa8b9ab1c2d4f 100644
+--- a/arch/arm/mach-tegra/cclk-tegra124.h
++++ b/arch/arm/mach-tegra/cclk-tegra124.h
+@@ -16,7 +16,8 @@ int tegra124_cclk_get(void);
+ int tegra124_cclk_lp_park(void);
+ int tegra124_cclk_lp_prepare(struct clk *parent, unsigned long rate, ktime_t deadline);
+ bool tegra124_cclk_lp_valid(struct clk *parent, unsigned long rate);
+-int tegra124_cclk_lp_select(struct clk *parent, unsigned long rate, ktime_t deadline);
++int tegra124_cclk_lp_select(struct clk *parent, unsigned long rate, ktime_t deadline,
++			    bool *attempted);
+ int tegra124_cclk_enter(void);
+ bool tegra124_cclk_ready(void);
+ int tegra124_cclk_leave(void);
+diff --git a/arch/arm/mach-tegra/cluster-tegra124.c b/arch/arm/mach-tegra/cluster-tegra124.c
+index c9999e039155eed49597dc132f516fbff7fc6153..1584ce8508287c6d3768e41359aebc33e1079937 100644
+--- a/arch/arm/mach-tegra/cluster-tegra124.c
++++ b/arch/arm/mach-tegra/cluster-tegra124.c
+@@ -4,7 +4,7 @@
+  * G cluster switched off.
+  *
+  * One thread owns the whole round trip. It takes CPU1-3 offline, parks
+- * CPUFreq, moves CPU0 to LP and removes the power of G. A frequency request,
++ * G, moves CPU0 to LP and removes the power of G. An unmet frequency request,
+  * system sleep, heat, load, a key or a lit screen bring everything back in the
+  * opposite order. If G cannot be brought back in a proven state only a restart
+  * is left.
+@@ -56,10 +56,7 @@
+ #define LP_TSENSE_MIN_UV	900000
+ #define LP_GPU_MAX_KHZ		708000	/* the LP temperature limits assume it */
+ 
+-/*
+- * CPUFreq shows the parked rate of G, so the CPU floor in devfreq has no effect
+- * on LP. Of the measured rates this is the highest without extra idle current.
+- */
++/* Highest measured EMC floor without extra idle current on LP. */
+ #define LP_EMC_MIN_KHZ		68000
+ 
+ /*
+@@ -104,6 +101,8 @@ static unsigned int lp_target = LP_PLLP_KHZ;
+ static unsigned int lp_running;
+ static struct lp_point lp_point, lp_other;
+ static struct device *lp_core;
++static unsigned int lp_override;
++static bool lp_slow, lp_fast;
+ static struct tegra124_crail lp_rail;
+ static struct pm_qos_request lp_idle_qos;
+ static struct dev_pm_qos_request lp_gpu_qos;
+@@ -143,7 +142,7 @@ static void __noreturn lp_fatal(const char *what, int err)
+ 
+ static bool lp_must_stop(void *unused)
+ {
+-	return READ_ONCE(lp_stop);
++	return READ_ONCE(lp_stop) || !READ_ONCE(lp_target);
+ }
+ 
+ static void lp_ask(unsigned int reason)
+@@ -154,12 +153,48 @@ static void lp_ask(unsigned int reason)
+ 	wake_up_all(&lp_wait);
+ }
+ 
+-/* Called with the CPUFreq policy locked, must not wait. */
+-static void lp_leave(void *unused)
++/* CPUFreq callbacks cannot wait for the trip thread. */
++static void lp_leave(void)
+ {
+ 	lp_ask(LP_STOP_LEAVE);
+ }
+ 
++/*
++ * Use single-CPU kHz directly. Only a non-strict request may round up.
++ * A diagnostic floor is effective only in forced mode and cannot make
++ * an unsupported request fit. Zero sends the owner back to G.
++ */
++static bool lp_request(unsigned int khz, bool strict, bool limits_only)
++{
++	unsigned int target = 0;
++
++	/* Only a new request can cancel a pending return to G. */
++	if (limits_only && !READ_ONCE(lp_target))
++		return false;
++
++	if (!strict && READ_ONCE(lp_mode) == LP_MODE_ALWAYS)
++		khz = max(khz, READ_ONCE(lp_override));
++
++	if (lp_slow && khz <= LP_PLLX_DIV2_KHZ &&
++	    tegra124_cpufreq_lp_allowed(LP_PLLX_DIV2_KHZ))
++		target = LP_PLLX_DIV2_KHZ;
++	else if (lp_fast && khz <= LP_PLLP_KHZ &&
++		 tegra124_cpufreq_lp_allowed(LP_PLLP_KHZ))
++		target = LP_PLLP_KHZ;
++
++	if (strict && target != khz)
++		target = 0;
++
++	if (target != READ_ONCE(lp_target)) {
++		if (!target && !READ_ONCE(lp_stop))
++			WRITE_ONCE(lp_stats.asked, ktime_get());
++		WRITE_ONCE(lp_target, target);
++		wake_up_all(&lp_wait);
++	}
++
++	return target != 0;
++}
++
+ /* A key most likely lights the screen, and LP takes seconds for that. */
+ static void lp_input_event(struct input_handle *handle, unsigned int type,
+ 			   unsigned int code, int value)
+@@ -485,7 +520,10 @@ static int lp_guard(bool starting, ktime_t *deadline)
+ 
+ static int lp_park(void)
+ {
+-	int err = tegra124_cclk_lp_park();
++	int err;
++
++	tegra124_cpufreq_lp_bridge();
++	err = tegra124_cclk_lp_park();
+ 
+ 	if (err && err != -EUCLEAN)
+ 		lp_fatal("LP clock", err);
+@@ -498,12 +536,20 @@ static int lp_step(unsigned int khz, ktime_t deadline)
+ {
+ 	if (!ktime_before(ktime_get(), deadline))
+ 		return -ETIMEDOUT;
+-	if (lp_must_stop(NULL) || khz != READ_ONCE(lp_target))
++	if (lp_must_stop(NULL) || khz != READ_ONCE(lp_target) ||
++	    !tegra124_cpufreq_lp_allowed(khz))
+ 		return -ECANCELED;
+ 
+ 	return 0;
+ }
+ 
++static int lp_select(unsigned int khz, ktime_t deadline, bool *attempted)
++{
++	int err = lp_step(khz, deadline);
++
++	return err ?: tegra124_cclk_lp_select(lp_point.parent, khz * 1000, deadline, attempted);
++}
++
+ /* Only the trip thread touches clocks and votes, with deep idle blocked. */
+ static int lp_set_rate(unsigned int khz, ktime_t *deadline)
+ {
+@@ -544,7 +590,7 @@ static int lp_set_rate(unsigned int khz, ktime_t *deadline)
+ 	if (!err)
+ 		err = lp_step(khz, *deadline);
+ 	if (!err)
+-		err = tegra124_cclk_lp_select(lp_point.parent, khz * 1000, *deadline);
++		err = tegra124_cpufreq_lp_select(khz, *deadline, lp_select);
+ 	if (!err)
+ 		err = lp_step(khz, *deadline);
+ 	if (!err)
+@@ -571,10 +617,21 @@ static int lp_stay(ktime_t deadline)
+ 			err = -ETIMEDOUT;
+ 			break;
+ 		}
++		if (!requested)
++			break;
+ 		if (khz != requested) {
+ 			cpu_latency_qos_update_request(&lp_idle_qos, 0);
+ 			khz = requested;
+ 			err = lp_set_rate(khz, &deadline);
++			/* A newer supported request can reuse OUT4 and the deadline. */
++			if (err == -ECANCELED && !lp_must_stop(NULL) &&
++			    khz != READ_ONCE(lp_target)) {
++				err = lp_park();
++				if (err)
++					break;
++				khz = 0;
++				continue;
++			}
+ 			if (err)
+ 				break;
+ 			busy = 0;
+@@ -608,6 +665,8 @@ static int lp_stay(ktime_t deadline)
+ 		}
+ 		if (khz != READ_ONCE(lp_target))
+ 			continue;
++		if (!tegra124_cpufreq_lp_allowed(khz))
++			break;
+ 		err = lp_guard(false, &deadline);
+ 		if (err || lp_must_stop(NULL))
+ 			break;
+@@ -791,12 +850,15 @@ static int lp_alone(void)
+ 
+ 	if (num_online_cpus() != 1)
+ 		return -EBUSY;
+-	err = tegra124_cpufreq_lp_hold(lp_leave, NULL);
++	/* The point structures can swap while a request arrives. */
++	lp_slow = lp_point.khz == LP_PLLX_DIV2_KHZ || lp_other.khz == LP_PLLX_DIV2_KHZ;
++	lp_fast = lp_point.khz == LP_PLLP_KHZ || lp_other.khz == LP_PLLP_KHZ;
++	err = tegra124_cpufreq_lp_hold(lp_request, lp_leave, lp_slow ? LP_PLLX_DIV2_KHZ : 0);
+ 	if (err)
+ 		return err;
+ 	/* No deeper idle states while clocks and power domains change. */
+ 	cpu_latency_qos_update_request(&lp_idle_qos, 0);
+-	err = lp_with_core();
++	err = READ_ONCE(lp_target) ? lp_with_core() : -EBUSY;
+ 	cpu_latency_qos_update_request(&lp_idle_qos, PM_QOS_DEFAULT_VALUE);
+ 	put = tegra124_cpufreq_lp_release();
+ 
+@@ -835,7 +897,9 @@ static int lp_trip(void)
+ 	err = lp_core_init();
+ 	if (err)
+ 		return err;
+-	err = lp_get_points(READ_ONCE(lp_target));
++	/* Clear an unmet request from the previous trip before the GPU check. */
++	WRITE_ONCE(lp_target, LP_PLLP_KHZ);
++	err = lp_get_points(LP_PLLP_KHZ);
+ 	if (err)
+ 		return err;
+ 	cpumask_clear(&removed);
+@@ -1014,7 +1078,7 @@ static const struct kernel_param_ops lp_mode_ops = {
+ module_param_cb(mode, &lp_mode_ops, &lp_mode, 0644);
+ MODULE_PARM_DESC(mode, "0 never use LP, 1 when idle with the screen off, 2 always (for tests)");
+ 
+-/* Diagnostic requests use the same path as an in-flight policy change. */
++/* Zero restores automatic selection. Only a verified LP OPP may be forced. */
+ static int lp_target_set(const char *val, const struct kernel_param *kp)
+ {
+ 	struct lp_point point;
+@@ -1024,7 +1088,7 @@ static int lp_target_set(const char *val, const struct kernel_param *kp)
+ 	err = kstrtouint(val, 0, &khz);
+ 	if (err)
+ 		return err;
+-	if (khz != LP_PLLP_KHZ) {
++	if (khz && khz != LP_PLLP_KHZ) {
+ 		if (khz != LP_PLLX_DIV2_KHZ || system_state != SYSTEM_RUNNING)
+ 			return -ERANGE;
+ 		err = lp_core_init();
+@@ -1036,8 +1100,8 @@ static int lp_target_set(const char *val, const struct kernel_param *kp)
+ 		clk_put(point.parent);
+ 	}
+ 
+-	WRITE_ONCE(lp_target, khz);
+-	wake_up_all(&lp_wait);
++	WRITE_ONCE(lp_override, khz);
++	tegra124_cpufreq_lp_recheck();
+ 	return 0;
+ }
+ 
+@@ -1045,8 +1109,8 @@ static const struct kernel_param_ops lp_target_ops = {
+ 	.set = lp_target_set,
+ 	.get = param_get_uint,
+ };
+-module_param_cb(target_khz, &lp_target_ops, &lp_target, 0644);
+-MODULE_PARM_DESC(target_khz, "Request an enabled LP operating point in kHz");
++module_param_cb(target_khz, &lp_target_ops, &lp_override, 0644);
++MODULE_PARM_DESC(target_khz, "Diagnostic LP floor in forced mode, zero for automatic");
+ module_param_named(running_khz, lp_running, uint, 0444);
+ MODULE_PARM_DESC(running_khz, "Last verified LP rate, zero outside a running point");
+ 
+diff --git a/drivers/cpufreq/tegra124-cpufreq.c b/drivers/cpufreq/tegra124-cpufreq.c
+index 533683b2fc4ad726587470c40a57d9fc1706e3b1..9123e7992768283b4c3b41baa79f964e4f9ae8aa 100644
+--- a/drivers/cpufreq/tegra124-cpufreq.c
++++ b/drivers/cpufreq/tegra124-cpufreq.c
+@@ -7,12 +7,13 @@
+ 
+ #include <linux/clk.h>
+ #include <linux/clk/tegra.h>
+-#include <linux/completion.h>
++#include <linux/cpu.h>
+ #include <linux/cpufreq.h>
+ #include <linux/err.h>
+ #include <linux/init.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
+@@ -93,101 +94,225 @@ static int tegra124_cpu_switch_to_dfll(struct tegra124_cpufreq_priv *priv)
+ }
+ 
+ /*
+- * The LP CPU has one fixed rate below the lowest OPP of G, so it is not an OPP
+- * and CPUFreq keeps to describe G. While LP is in use the governor is stopped
+- * and G is parked at its lowest OPP. New limits are accepted as usual. As long
+- * as the parked rate satisfies them nothing else happens. A request for any
+- * other rate passes the intermediate frequency step first, which brings the
+- * CPU back to G. If that fails so does the request. The clock framework would
+- * report success for it and change nothing.
++ * The governor work item may run without policy->rwsem. Serialize G
++ * transitions and ownership changes with it. Never take the policy lock
++ * under this mutex or wait for the trip thread from a target callback.
+  */
+-#define LP_LEAVE_TIMEOUT	msecs_to_jiffies(2000)
+-
++static DEFINE_MUTEX(lp_lock);
+ static struct {
+-	struct cpufreq_policy *policy;	/* set while LP may be in use */
+-	unsigned int parked;		/* kHz */
+-	void (*leave)(void *data);
+-	void *data;
+-	struct completion on_g;
+-} lp_hold = {
+-	.on_g = COMPLETION_INITIALIZER(lp_hold.on_g),
+-};
++	struct cpufreq_policy *policy;
++	unsigned int target;	/* last request in the G table */
++	unsigned int actual;	/* zero while crossing the bridge */
++	bool (*request)(unsigned int khz, bool strict, bool limits_only);
++	void (*leave)(void);
++} lp_hold;
++
++static unsigned int tegra124_get(unsigned int cpu)
++{
++	/* Pair with publication of the callbacks and initial rate at entry. */
++	if (smp_load_acquire(&lp_hold.policy))
++		return READ_ONCE(lp_hold.actual);
+ 
+-static int tegra124_cpufreq_leave_lp(void)
++	return cpufreq_generic_get(cpu);
++}
++
++/* Cooling can change the aggregate before the policy work runs. */
++static unsigned int tegra124_max(struct cpufreq_policy *policy)
+ {
+-	/* Pairs with the release in tegra124_cpufreq_lp_hold(). */
+-	if (!smp_load_acquire(&lp_hold.policy))
+-		return 0;
++	unsigned int limit = freq_qos_read_value(&policy->constraints, FREQ_QOS_MAX);
+ 
+-	lp_hold.leave(lp_hold.data);
+-	if (!wait_for_completion_timeout(&lp_hold.on_g, LP_LEAVE_TIMEOUT))
+-		return -ETIMEDOUT;
++	return clamp(limit, policy->cpuinfo.min_freq, READ_ONCE(policy->max));
++}
+ 
+-	return 0;
++static int tegra124_set_g(struct cpufreq_policy *policy, struct device *dev,
++			  unsigned int khz)
++{
++	struct cpufreq_freqs freqs = { .old = policy->cur, .new = khz };
++	int err;
++
++	if (khz == policy->cur)
++		return 0;
++	if (khz > tegra124_max(policy))
++		return -EAGAIN;
++
++	cpufreq_freq_transition_begin(policy, &freqs);
++	/* A PRECHANGE notifier may itself have lowered the ceiling. */
++	if (khz > tegra124_max(policy)) {
++		cpufreq_freq_transition_cancel(policy, &freqs);
++		return -EAGAIN;
++	}
++	err = dev_pm_opp_set_rate(dev, khz * 1000UL);
++	cpufreq_freq_transition_end(policy, &freqs, err);
++
++	return err;
+ }
+ 
+-static unsigned int tegra124_get_intermediate(struct cpufreq_policy *policy,
+-					      unsigned int index)
++static int tegra124_target(struct cpufreq_policy *policy, struct device *dev,
++			   unsigned int khz)
+ {
+-	return smp_load_acquire(&lp_hold.policy) ? lp_hold.parked : 0;
++	guard(mutex)(&lp_lock);
++	if (!lp_hold.policy)
++		return tegra124_set_g(policy, dev, khz);
++
++	lp_hold.target = khz;
++	lp_hold.request(khz, policy->strict_target, false);
++	return 0;
+ }
+ 
+-static int tegra124_target_intermediate(struct cpufreq_policy *policy,
+-					unsigned int index)
++/*
++ * The policy worker can run at any point in a trip. Apply limits to the
++ * queued request without replacing it with a clamp of the parked clock.
++ * A fresh load sample still goes through tegra124_target().
++ */
++static bool tegra124_apply_limits(struct cpufreq_policy *policy)
+ {
+-	unsigned int freq = policy->freq_table[index].frequency;
+-	int ret = tegra124_cpufreq_leave_lp();
++	unsigned int khz;
+ 
+-	/*
+-	 * The target is from before the wait. If a cooling device has lowered
+-	 * the maximum since then, leave it to the pending limits update.
+-	 */
+-	if (!ret && freq > lp_hold.parked &&
+-	    freq > freq_qos_read_value(&policy->constraints, FREQ_QOS_MAX))
+-		ret = -EAGAIN;
++	guard(mutex)(&lp_lock);
++	if (lp_hold.policy != policy)
++		return false;
+ 
+-	return ret;
++	khz = clamp(lp_hold.target, policy->min, policy->max);
++	lp_hold.request(khz, policy->strict_target, true);
++	return true;
+ }
+ 
+-/* On error the later suspend of the clock is refused and sleep with it. */
++/* The PM notifier normally brings G back before the freezer runs. */
+ static int tegra124_policy_suspend(struct cpufreq_policy *policy)
+ {
+-	return tegra124_cpufreq_leave_lp() ?: cpufreq_generic_suspend(policy);
++	/* Acquire the leave callback published by the trip owner. */
++	if (smp_load_acquire(&lp_hold.policy)) {
++		lp_hold.leave();
++		return -EBUSY;
++	}
++
++	return cpufreq_generic_suspend(policy);
+ }
+ 
+-/* The core waits for the reference held for LP next, and has no time limit. */
++/* The core waits for the reference after dropping the policy lock. */
+ static void tegra124_policy_exit(struct cpufreq_policy *policy)
+ {
+-	if (tegra124_cpufreq_leave_lp())
+-		pr_err("LP is still in use, removal waits for its owner\n");
++	if (lp_hold.policy)
++		lp_hold.leave();
+ }
+ 
+ static const struct cpufreq_dt_platform_data tegra124_cpufreq_dt_data = {
+-	.get_intermediate = tegra124_get_intermediate,
+-	.target_intermediate = tegra124_target_intermediate,
++	.flags = CPUFREQ_ASYNC_NOTIFICATION | CPUFREQ_ALWAYS_TARGET,
++	.target = tegra124_target,
++	.apply_limits = tegra124_apply_limits,
++	.get = tegra124_get,
+ 	.suspend = tegra124_policy_suspend,
+ 	.exit = tegra124_policy_exit,
+ };
+ 
+ #ifndef MODULE
+-/**
+- * tegra124_cpufreq_lp_hold() - park G and stop the governor before using LP
+- * @leave: asks the caller to return to G
+- * @data: passed to @leave
+- *
+- * @leave runs in the context of the request that needs G, mostly with the policy
+- * locked, and must not wait. It can be called more than once and before this
+- * function returns. The caller then has two seconds to return to G and call
+- * tegra124_cpufreq_lp_release(). Until then it must not touch the policy.
+- *
+- * CPU hotplug does not come through here in time. The caller has to exclude it
+- * and has to be able to run while tasks are frozen for system sleep.
+- *
+- * Returns: 0 if G runs at its lowest OPP and stays there. -EBUSY if the limits
+- * do not allow that rate or if the governor is a fixed one. The userspace
+- * governor would drop a new speed without an error while it is stopped.
++/* Called only while the trip owns the clocks. Check both sets of limits. */
++bool tegra124_cpufreq_lp_allowed(unsigned int khz)
++{
++	struct cpufreq_policy *policy = lp_hold.policy;
++	unsigned int floor = freq_qos_read_value(&policy->constraints, FREQ_QOS_MIN);
++
++	return khz >= max(READ_ONCE(policy->min), floor) && khz <= tegra124_max(policy);
++}
++
++/* The minimum G OPP fits every admissible MAX, even during a QoS update. */
++bool tegra124_cpufreq_lp_parked(unsigned long hz)
++{
++	return hz == lp_hold.policy->cpuinfo.min_freq * 1000UL;
++}
++
++void tegra124_cpufreq_lp_bridge(void)
++{
++	WRITE_ONCE(lp_hold.actual, 0);
++}
++
++/*
++ * All potentially long preparation has finished. Don't wait for the policy
++ * while CPU temperature sensors are off. The selector checks its deadline,
++ * the latest target and the limits again after PRECHANGE.
+  */
+-int tegra124_cpufreq_lp_hold(void (*leave)(void *data), void *data)
++int tegra124_cpufreq_lp_select(unsigned int khz, ktime_t deadline,
++			       int (*select)(unsigned int, ktime_t, bool *))
++{
++	struct cpufreq_policy *policy = lp_hold.policy;
++	struct cpufreq_freqs freqs = { .new = khz };
++	bool attempted = false;
++	int err = -EBUSY;
++
++	if (!down_write_trylock(&policy->rwsem))
++		return err;
++	if (!policy_is_inactive(policy) && !policy->suspended) {
++		freqs.old = policy->cur;
++		cpufreq_freq_transition_begin(policy, &freqs);
++		err = select(khz, deadline, &attempted);
++		if (!err)
++			WRITE_ONCE(lp_hold.actual, khz);
++		if (err && !attempted)
++			cpufreq_freq_transition_cancel(policy, &freqs);
++		else
++			cpufreq_freq_transition_end(policy, &freqs, err);
++	}
++	up_write(&policy->rwsem);
++
++	return err;
++}
++
++/* Re-evaluate the diagnostic floor without superseding a governor request. */
++void tegra124_cpufreq_lp_recheck(void)
++{
++	guard(mutex)(&lp_lock);
++	if (lp_hold.policy)
++		lp_hold.request(lp_hold.target, READ_ONCE(lp_hold.policy->strict_target), false);
++}
++
++/*
++ * Called under policy->rwsem and lp_lock. The limits callback may take
++ * governor locks above lp_lock and issue its own target. Keep accepting
++ * concurrent governor work, including requests for the current frequency.
++ */
++static int tegra124_replay(struct cpufreq_policy *policy)
++{
++	struct device *dev = get_cpu_device(0);
++	unsigned int khz, attempt, floor;
++	int ret;
++
++	/* Allow two successive cooling votes, but only one retry on error. */
++	for (attempt = 0; attempt < 3; attempt++) {
++		mutex_unlock(&lp_lock);
++		refresh_frequency_limits(policy);
++		mutex_lock(&lp_lock);
++
++		khz = clamp(lp_hold.target, policy->min, policy->max);
++		ret = tegra124_set_g(policy, dev, khz);
++		if (ret && attempt)
++			break;
++		floor = freq_qos_read_value(&policy->constraints, FREQ_QOS_MIN);
++		if (!ret && policy->cur <= tegra124_max(policy) &&
++		    (policy->cur >= floor || policy->cur == policy->max))
++			return 0;
++	}
++
++	/* A continuing race or failed correction must not mask a lower MAX. */
++	if (policy->cur > tegra124_max(policy)) {
++		int err;
++
++		khz = policy->min;
++		if (khz > tegra124_max(policy))
++			khz = policy->cpuinfo.min_freq;
++		err = tegra124_set_g(policy, dev, khz);
++		if (policy->cur > tegra124_max(policy) && khz != policy->cpuinfo.min_freq)
++			err = tegra124_set_g(policy, dev, policy->cpuinfo.min_freq);
++
++		if (err)
++			return err;
++	}
++
++	return ret ?: -EAGAIN;
++}
++
++/* CPU hotplug is excluded until release. Keep the same governor running. */
++int tegra124_cpufreq_lp_hold(bool (*request)(unsigned int, bool, bool),
++			     void (*leave)(void), unsigned int extra)
+ {
+ 	struct cpufreq_policy *policy = cpufreq_cpu_get(0);
+ 	unsigned int freq;
+@@ -197,67 +322,70 @@ int tegra124_cpufreq_lp_hold(void (*leave)(void *data), void *data)
+ 		return -ENODEV;
+ 
+ 	down_write(&policy->rwsem);
++	mutex_lock(&lp_lock);
+ 	freq = policy->cpuinfo.min_freq;
+ 	if (lp_hold.policy || policy_is_inactive(policy) || policy->suspended ||
+ 	    !policy->governor || policy->min > freq ||
+-	    !(policy->governor->flags & CPUFREQ_GOV_DYNAMIC_SWITCHING))
++	    freq_qos_read_value(&policy->constraints, FREQ_QOS_MIN) > freq)
+ 		goto unlock;
+ 
+-	cpufreq_stop_governor(policy);
+-	ret = __cpufreq_driver_target(policy, freq, CPUFREQ_RELATION_L);
+-	if (!ret && (policy->cur != freq ||
+-		     clk_get_rate(policy->clk) != freq * 1000UL ||
+-		     !tegra124_cclkg_source_matches(true)))
+-		ret = -EIO;
+-	if (ret) {
+-		if (cpufreq_start_governor(policy))
+-			pr_err("Cannot restart the governor\n");
+-		goto unlock;
++	if (extra) {
++		ret = cpufreq_stats_add_freq(policy, extra);
++		if (ret)
++			goto unlock;
+ 	}
+ 
+-	lp_hold.parked = freq;
++	lp_hold.target = policy->cur;
++	lp_hold.request = request;
+ 	lp_hold.leave = leave;
+-	lp_hold.data = data;
+-	reinit_completion(&lp_hold.on_g);
+-	/* The reference is kept until the release. */
++	lp_hold.actual = 0;
+ 	smp_store_release(&lp_hold.policy, policy);
+-	up_write(&policy->rwsem);
+-
+-	return 0;
++	/* Do not disturb G when even the initial request cannot fit. */
++	if (!request(lp_hold.target, policy->strict_target, false)) {
++		ret = -EBUSY;
++	} else {
++		ret = tegra124_set_g(policy, get_cpu_device(0), freq);
++		if (!ret && (clk_get_rate(policy->clk) != freq * 1000UL ||
++			     !tegra124_cclkg_source_matches(true))) {
++			if (tegra124_replay(policy))
++				pr_err("Failed to restore G after parking error\n");
++			ret = -EIO;
++		}
++	}
++	if (ret)
++		WRITE_ONCE(lp_hold.policy, NULL);
+ 
+ unlock:
++	mutex_unlock(&lp_lock);
+ 	up_write(&policy->rwsem);
+-	cpufreq_cpu_put(policy);
++	if (ret)
++		cpufreq_cpu_put(policy);
+ 
+ 	return ret;
+ }
+ 
+-/**
+- * tegra124_cpufreq_lp_release() - let CPUFreq control G again
+- *
+- * Call on G, with its clock back at the parked rate and free to change. A
+- * request that waits for it goes on at once. The governor starts with the
+- * limits that apply now.
+- */
++/* OUT4 and the minimum DFLL OPP cover even a late cooling request. */
+ int tegra124_cpufreq_lp_release(void)
+ {
+ 	struct cpufreq_policy *policy = lp_hold.policy;
++	struct cpufreq_freqs freqs = {};
+ 	int ret = 0;
+ 
+-	if (!policy)
+-		return -EINVAL;
+-
+-	WRITE_ONCE(lp_hold.policy, NULL);
+-	complete_all(&lp_hold.on_g);
+-
+-	/* The waiting request holds this lock, so not any earlier. */
+ 	down_write(&policy->rwsem);
+-	if (!policy_is_inactive(policy)) {
+-		refresh_frequency_limits(policy);
+-		/* Somebody may have started another governor meanwhile. */
+-		cpufreq_stop_governor(policy);
+-		ret = cpufreq_start_governor(policy);
++	if (!policy_is_inactive(policy) && !policy->suspended) {
++		freqs.old = policy->cur;
++		freqs.new = policy->cpuinfo.min_freq;
++		if (freqs.old != freqs.new) {
++			cpufreq_freq_transition_begin(policy, &freqs);
++			cpufreq_freq_transition_end(policy, &freqs, 0);
++		}
+ 	}
++
++	mutex_lock(&lp_lock);
++	if (!policy_is_inactive(policy) && !policy->suspended)
++		ret = tegra124_replay(policy);
++	WRITE_ONCE(lp_hold.policy, NULL);
++	mutex_unlock(&lp_lock);
+ 	up_write(&policy->rwsem);
+ 	cpufreq_cpu_put(policy);
+ 
+diff --git a/include/soc/tegra/cpufreq.h b/include/soc/tegra/cpufreq.h
+index 1c5533342e062ab23548c89267402aa8a7fb128f..04e62c380b1abc1e13cda23354376fd5d4d71bd9 100644
+--- a/include/soc/tegra/cpufreq.h
++++ b/include/soc/tegra/cpufreq.h
+@@ -4,13 +4,45 @@
+ 
+ #include <linux/errno.h>
+ #include <linux/kconfig.h>
++#include <linux/ktime.h>
+ 
+-/* A module cannot stop and start the governor. */
+ #if IS_BUILTIN(CONFIG_ARM_TEGRA124_CPUFREQ)
+-int tegra124_cpufreq_lp_hold(void (*leave)(void *data), void *data);
++bool tegra124_cpufreq_lp_allowed(unsigned int khz);
++bool tegra124_cpufreq_lp_parked(unsigned long hz);
++void tegra124_cpufreq_lp_bridge(void);
++int tegra124_cpufreq_lp_select(unsigned int khz, ktime_t deadline,
++			       int (*select)(unsigned int, ktime_t, bool *));
++void tegra124_cpufreq_lp_recheck(void);
++int tegra124_cpufreq_lp_hold(bool (*request)(unsigned int, bool, bool),
++			     void (*leave)(void), unsigned int extra);
+ int tegra124_cpufreq_lp_release(void);
+ #else
+-static inline int tegra124_cpufreq_lp_hold(void (*leave)(void *data), void *data)
++static inline bool tegra124_cpufreq_lp_allowed(unsigned int khz)
++{
++	return false;
++}
++
++static inline bool tegra124_cpufreq_lp_parked(unsigned long hz)
++{
++	return false;
++}
++
++static inline void tegra124_cpufreq_lp_bridge(void)
++{
++}
++
++static inline int tegra124_cpufreq_lp_select(unsigned int khz, ktime_t deadline,
++					     int (*select)(unsigned int, ktime_t, bool *))
++{
++	return -ENODEV;
++}
++
++static inline void tegra124_cpufreq_lp_recheck(void)
++{
++}
++
++static inline int tegra124_cpufreq_lp_hold(bool (*request)(unsigned int, bool, bool),
++					   void (*leave)(void), unsigned int extra)
+ {
+ 	return -ENODEV;
+ }

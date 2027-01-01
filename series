@@ -584,3 +584,6 @@ patches/lp-rate/0001-clk-tegra124-lp-pllx.patch
 patches/lp-rate/0002-soc-tegra-core-confirm.patch
 patches/lp-rate/0003-arm-mocha-lp-client.patch
 patches/lp-rate/0004-arm-tegra124-lp-rate.patch
+
+patches/lp-cpufreq/0001-cpufreq-deferred-targets.patch
+patches/lp-cpufreq/0002-cpufreq-tegra124-running-cluster.patch

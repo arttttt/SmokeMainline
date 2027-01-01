@@ -89,7 +89,8 @@ enum fault { OK, BUSY, BAD_CCF, SET_FAIL, IGNORED, TIMEOUT, NO_LOCK,
              LOOKUP, LATE_ENTRY, LATE_QOS, LATE_PARK, LATE_VOTE, LATE_CONFIRM, LATE_PREPARE, LATE_LOCK,
              INNER_LOCK, EXACT_LOCK, FIRST_READ, STALE_LOCK, LAST_CODE, LAST_READ, EXACT_READ, VALID_CODE,
              CPU_OK, CPU_EDGE, CPU_LOCK, CPU_CODE, CPU_READ, CPU_GROUP, CPU_FAIL,
-             LATE_X, LATE_ENABLE, CANCEL_PARK, CANCEL_VOTE, LATE_CANCEL, LATE_STOP };
+             LATE_X, LATE_ENABLE, CANCEL_PARK, CANCEL_VOTE, LATE_CANCEL, LATE_STOP, SUPERSEDE, MAX_AT_MUX,
+             LAST_STATE, LAST_PLLP };
 static enum fault fault;
 static unsigned int held, checks, polls, lookups, samples, votes;
 static bool delayed;
@@ -115,6 +116,34 @@ static void writel(u32 value, void *p)
 """
 
 CLOCKS = r"""
+static unsigned ceiling;
+#define tegra124_cpufreq_lp_allowed(khz) ((khz) <= ceiling)
+#define tegra124_cpufreq_lp_bridge() ((void)0)
+static bool selecting;
+static unsigned probes;
+#undef readl
+static u32 readl(const void *reg)
+{
+    u32 value = *(const u32 *)reg;
+
+    /* Both parked samples pass. Change only the final read before the mux. */
+    if (selecting && fault == LAST_STATE && reg == CAR(CAR_CCLKLP_POLICY) && ++probes == 3)
+        return value & ~CCLK_STATE;
+    if (selecting && fault == LAST_PLLP && reg == CAR(CAR_PLLP_BASE) && ++probes == 3)
+        return value & ~PLLP_LOCK;
+    return value;
+}
+static int tegra124_cpufreq_lp_select(unsigned khz, ktime_t deadline,
+                                     int (*select)(unsigned, ktime_t, bool *))
+{
+    unsigned before = selections;
+    bool attempted = false;
+    selecting = true;
+    int err = select(khz, deadline, &attempted);
+    selecting = false;
+    assert(attempted == (selections != before));
+    return err;
+}
 struct clk { struct clk *parent; unsigned long rate; const char *name; };
 static struct clk bridge = { NULL, BRIDGE_RATE }, pllp = { NULL, PLLP_RATE, "pll_p" };
 static struct clk x, half = { &x, 0, "pll_x_out0" }, g, lp;
@@ -259,6 +288,8 @@ static int clk_set_parent(struct clk *c, struct clk *p)
         assert(checks >= 2 && !stop);
         assert(ms - last_thermal < TEGRA124_LP_CHECK_MS);
         selections++;
+        if (fault == MAX_AT_MUX)
+            ceiling = 204000;
         if (fault == LATE_MUX)
             ms += 300;
         assert((p == &half && on && held >= 800000) || (p == &pllp && held >= 850000));
@@ -333,6 +364,8 @@ static int tegra124_pmc_core_confirm(unsigned uv)
 {
     assert(uv == voltage && held >= 800000);
     checks++;
+    if (fault == SUPERSEDE && votes == 1 && checks == 1)
+        lp_target = lp_target == 408000 ? 312000 : 408000;
     if (fault == LATE_CONFIRM && checks == 1 && polls)
         ms += 110;
     if ((fault == SLOW_CORE && checks == 2) || (fault == SLOW_RUN && checks == 3))
@@ -604,7 +637,8 @@ static int trip(enum fault f, unsigned khz)
 {
     fault = f;
     delayed = false;
-    guards = 0;
+    ceiling = 408000;
+    probes = guards = 0;
     polls = reads = changes = selections = ms = lookups = samples = votes = 0;
     if (f == BAD_CCF || f == SET_FAIL || f == IGNORED) {
         *CAR(0xe0) = 0x107401;
@@ -691,6 +725,7 @@ int main(void)
     *CAR(0x518) = 8;
     *CAR(0x548) = *CAR(0x550) = 1;
 
+    assert(trip(MAX_AT_MUX, 408000) == -ECANCELED && selections == 1 && !polls);
     assert(!trip(STOP, 408000));
     assert(lp_get_point(312000, &lp_point));
     diagnostic = true;
@@ -722,6 +757,9 @@ int main(void)
     const unsigned rates[] = {312000, 408000};
     for (unsigned i = 0; i < sizeof(rates)/sizeof(*rates); i++) {
         unsigned khz = rates[i];
+        assert(trip(LAST_STATE, khz) == -EIO && probes == 3 && !selections && !polls);
+        assert(trip(LAST_PLLP, khz) == -EIO && probes == 3 && !selections && !polls);
+        assert(trip(MUX_FAIL, khz) == -EIO && selections == 1 && !polls);
         sensor_limits(khz, false);
         sensor_limits(khz, true);
         assert(!trip(LOOKUP, khz) && lookups == 2 && selections == 3);
@@ -731,6 +769,7 @@ int main(void)
             assert(samples == 1 && selections == 1 && polls == 1);
             assert(votes == (f >= LATE_VOTE));
         }
+        assert(!trip(SUPERSEDE, khz) && votes == 3 && selections == 3);
         assert(trip(CANCEL_PARK, khz) == -ECANCELED && !votes && samples == 1);
         assert(trip(CANCEL_VOTE, khz) == -ECANCELED && votes == 1 && samples == 1);
         assert(trip(LATE_CANCEL, khz) == -ETIMEDOUT && samples == 1);
@@ -835,7 +874,7 @@ class LpRate(unittest.TestCase):
                 POLICY + functions(therm, "soctherm_lp_wait", "tegra124_soctherm_lp_check",
                                    "soctherm_wait_cpu", "tegra124_soctherm_cpu_on") +
                 functions(cluster, "lp_get_point", "lp_get_points", "lp_gpu_limits", "lp_gpu_sample", "lp_gpu_check",
-                          "lp_guard", "lp_park", "lp_step", "lp_set_rate",
+                          "lp_guard", "lp_park", "lp_step", "lp_select", "lp_set_rate",
                           "lp_wake", "lp_stay", "lp_sensors_on", "lp_run") + SCENARIOS + functions(cluster, "lp_with_core"))
         with tempfile.TemporaryDirectory() as tmp:
             binary = Path(tmp) / "lp"
