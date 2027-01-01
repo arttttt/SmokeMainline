@@ -25,7 +25,11 @@ COMMON = r"""
 #include <stdint.h>
 #include <string.h>
 typedef uint64_t u64, ktime_t;
+typedef int64_t s64;
 static u64 ticks;
+#ifndef EUCLEAN
+#define EUCLEAN 117
+#endif
 #define HZ 1000
 #define BIT(i) (1UL << (i))
 #define READ_ONCE(v) (v)
@@ -57,9 +61,10 @@ struct kernel_param { unsigned *arg; };
 """
 
 MODEL = r"""
-enum event { OFF, AUTO, ON, SLEEP, RESUME, REBOOT, KEY, RESUME_START, RESUME_END, END };
+enum event { OFF, AUTO, ON, SLEEP, RESUME, REBOOT, KEY, RESUME_START, RESUME_END, REVOKE, ZERO, END };
 struct event_at { u64 time; enum event what; };
 static struct event_at events[40];
+static unsigned wake_delay, park_delay, lp_running;
 static unsigned next, waits, nr, removed, added, online, holds;
 static u64 attempts[32];
 static int result[32];
@@ -91,6 +96,8 @@ static void dispatch(void)
         assert(lp_stop == BIT(LP_STOP_SLEEP));
         clear_bit(LP_STOP_SLEEP, &lp_stop);
         break;
+    case REVOKE: assert(lp_running); lp_leave(); break;
+    case ZERO: assert(lp_running); lp_target = 0; break;
     case REBOOT: lp_ask(LP_STOP_REBOOT); break;
     case KEY: lp_ask(LP_STOP_LEAVE); break;
     case END: assert(!lp_busy && !blocked); longjmp(done, 1);
@@ -102,7 +109,10 @@ static void dispatch(void)
 } while (0)
 #define wait_event_idle_timeout(q,cond,d) ({ \
     u64 end = ticks + (d); \
-    assert(++waits < 100 && (d) >= HZ); \
+    if (lp_busy) { \
+        assert(blocked && online == 1 && lp_running && (d) == 150); \
+        end += wake_delay; \
+    } else assert(++waits < 100 && (d) >= HZ); \
     while (!(cond) && events[next].time <= end && \
            events[next].what != RESUME_START) dispatch(); \
     if (!(cond)) ticks = end; \
@@ -119,7 +129,8 @@ static bool lp_cool(void)
     attempts[nr++] = ticks;
     return result[nr-1] != -ERANGE;
 }
-#define lp_load(scale) 0
+static unsigned lp_load(unsigned scale) { return 0; }
+#define MSEC_PER_SEC 1000
 #define lp_screen_off() (!screen_on)
 #define lp_core_init() 0
 #define lp_get_points(khz) 0
@@ -200,13 +211,13 @@ static int rail_off(bool (*veto)(void *), void *data)
     return veto(data) ? -ECANCELED : 0;
 }
 #define lp_run() lp_power_off(ticks + 250)
-static int lp_stay(ktime_t deadline)
-{
-    assert(blocked && lp_busy && online == 1);
-    dispatch();
-    assert(lp_stop_reason() == LP_WITHDRAWN);
-    return 0;
-}
+#define msecs_to_jiffies(ms) (ms)
+#define lp_set_rate(khz,d) (lp_running = (khz), 0)
+#define tegra124_cpufreq_lp_allowed(khz) true
+#define tegra124_cclk_lp_valid(...) true
+#define tegra124_cpufreq_lp_bridge() ((void)0)
+#define tegra124_cclk_lp_park() (ticks += park_delay, 0)
+#define lp_guard(start,d,delay) (*(d) = ticks + 250, 0)
 """
 
 CASES = r"""
@@ -281,6 +292,27 @@ int main(void)
     run(OK);
     assert(nr == 3 && lp_stats.aborted == 3 && lp_mode == OFF && lp_stats.error == -EIO);
 
+    for (int e = REVOKE; e <= ZERO; e++) {
+        /* Timely returns back off without switching off the mode. */
+        script({0, ON}, {1150, e}, {3300, e}, {7450, e}, {15000, END});
+        run(OK);
+        assert(nr == 3 && lp_stats.aborted == 3 && lp_stats.error == -ECANCELED);
+        assert(lp_mode == ON && waits == 4);
+
+        /* Add 110 ms to the 150 ms idle interval at wakeup or parking. */
+        for (int late = 0; late < 2; late++) {
+            wake_delay = late ? 110 : 0;
+            park_delay = late ? 0 : 110;
+            script({0, ON}, {1150 + wake_delay, e}, {3410 + wake_delay, e},
+                   {7670 + wake_delay, e}, {15000, END});
+            run(OK);
+            assert(nr == 3 && attempts[1] == 3260 && attempts[2] == 7520);
+            assert(lp_stats.trips == 3 && lp_stats.aborted == 3);
+            assert(lp_stats.error == -ETIMEDOUT && lp_mode == OFF && waits == 3);
+        }
+        wake_delay = park_delay = 0;
+    }
+
     /* Keep the retry limit even when mode is rewritten after a long pause. */
     for (unsigned i = 0; i < 7; ++i) result[i] = -EBUSY;
     script({0, ON}, {64000, OFF}, {65000, ON}, {182000, END});
@@ -349,7 +381,8 @@ class LpWait(unittest.TestCase):
                 + src[src.index("static struct {\n\tunsigned int trips"):src.index("/* Until G runs")]
                 + functions(src, "lp_stop_reason", "lp_veto", "lp_ask", "lp_leave",
                             "lp_mode_set", "lp_resume")
-                + MODEL + functions(src, "lp_gpu_check", "lp_power_off", "lp_retry", "lp_unwind",
+                + MODEL + functions(src, "lp_gpu_check", "lp_retry", "lp_step", "lp_park",
+                                    "lp_wake", "lp_stay", "lp_power_off", "lp_unwind",
                                     "lp_with_clocks", "lp_with_core", "lp_alone", "lp_add_cpus",
                                     "lp_cancelled", "lp_trip", "lp_quiet", "lp_enabled", "lp_thread")
                 + CASES)

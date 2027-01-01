@@ -128,7 +128,7 @@ static void writel(u32 value, void *p)
 """
 
 CLOCKS = r"""
-static unsigned ceiling;
+static unsigned ceiling, park_delay;
 static bool emc_locked;
 static int tegra124_actmon_lock(unsigned khz, bool lp)
 {
@@ -305,6 +305,7 @@ static int clk_set_parent(struct clk *c, struct clk *p)
     unsigned shift = (*policy >> 28) == 1 ? 0 : 4;
     assert(c == &lp && held);
     if (p == &bridge && polls && lp.parent != &bridge) {
+        ms += park_delay;
         if (fault == LATE_PARK)
             ms += 110;
         if (fault == CANCEL_PARK)
@@ -416,7 +417,7 @@ static int tegra124_pmc_core_confirm(unsigned uv)
 }
 static unsigned contention, cancel_at, cancel_reason;
 static unsigned lp_mode = LP_MODE_ALWAYS;
-enum cause { LEAVE, RESOURCE, ZERO, OFF_RESOURCE, OFF_ZERO, CAP, NEW_LEAVE, TRANSIENT_ZERO };
+enum cause { LEAVE, RESOURCE, ZERO, OFF_RESOURCE, OFF_ZERO, CAP, CAP_LEAVE, NEW_LEAVE, TRANSIENT_ZERO };
 static enum cause cause;
 static void request_stop(void)
 {
@@ -426,10 +427,10 @@ static void request_stop(void)
         lp_stop = BIT(LP_STOP_RESOURCE);
     if (cause == ZERO || cause == OFF_ZERO || cause == TRANSIENT_ZERO)
         lp_target = 0;
-    if (cause == CAP) ceiling = 204000;
+    if (cause == CAP || cause == CAP_LEAVE) ceiling = 204000;
     if (cause == NEW_LEAVE)
         lp_target = lp_running == 408000 ? 312000 : 408000;
-    if (cause == LEAVE || cause == NEW_LEAVE || lp_mode == LP_MODE_OFF)
+    if (cause == LEAVE || cause == CAP_LEAVE || cause == NEW_LEAVE || lp_mode == LP_MODE_OFF)
         lp_stop |= BIT(LP_STOP_LEAVE);
 }
 static int tegra124_emc_lp_voltage(unsigned *uv)
@@ -800,12 +801,12 @@ static void tick(s64 wait)
     assert(lp_running == (latency ? 408000 : 312000));
     if (fault == LATE_STOP) {
         ms += 110;
-        lp_stop = BIT(LP_STOP_LEAVE);
+        request_stop();
     } else if (fault == BAD_IDLE)
         *CAR(0x370) ^= 1;
     else if (fault == BAD_RUN)
         *CAR(0x370) ^= 16;
-    else if (fault == STOP && polls == 1)
+    else if ((fault == STOP || (fault == DROP_IDDQ && steady)) && polls == 1)
         request_stop();
     else if (polls == 3 || (steady && polls == 2) || fault == STUCK)
         lp_stop = BIT(LP_STOP_LEAVE);
@@ -1058,7 +1059,33 @@ int main(void)
             lp_mode = LP_MODE_ALWAYS;
             assert(trip(IRQ_STOP, khz) == expected && ms == 151);
             lp_mode = LP_MODE_ALWAYS;
+
+            /* Cross the same deadline in the wait or returning to OUT4. */
+            assert(trip(LATE_STOP, khz) == -ETIMEDOUT && ms == 260);
+            lp_mode = LP_MODE_ALWAYS;
+            park_delay = 99;
+            assert(trip(STOP, khz) == expected && ms == 249);
+            lp_mode = LP_MODE_ALWAYS;
+            park_delay = 100;
+            assert(trip(STOP, khz) == -ETIMEDOUT && ms == 250);
+            lp_mode = LP_MODE_ALWAYS;
+            park_delay = 110;
+            assert(trip(STOP, khz) == -ETIMEDOUT && ms == 260);
+            lp_mode = LP_MODE_ALWAYS;
+            if (khz == 312000) {
+                /* A failed PLLX shutdown takes priority even when late. */
+                assert(trip(DROP_IDDQ, khz) == -EUCLEAN && ms == 260);
+                lp_mode = LP_MODE_ALWAYS;
+            }
+            park_delay = 0;
         }
+        /* A missed deadline also outranks a retryable ACTMON veto. */
+        cause = LEAVE;
+        park_delay = 110;
+        assert(trip(IRQ_REVOKED, khz) == -ETIMEDOUT && ms == 260);
+        assert(trip(BAD_RUN, khz) == -EIO && ms == 260);
+        park_delay = 0;
+
         /* The wait condition saw zero before a fresh request replaced it. */
         cause = TRANSIENT_ZERO;
         assert(trip(STOP, khz) == -ECANCELED && polls == 1);
@@ -1236,7 +1263,8 @@ class LpRate(unittest.TestCase):
                 functions(cluster, "lp_stop_reason", "lp_get_point", "lp_get_points",
                           "lp_gpu_limits", "lp_gpu_sample", "lp_gpu_check",
                           "lp_guard_status", "lp_memory_check", "lp_guard", "lp_park", "lp_step", "lp_select", "lp_set_rate",
-                          "lp_wake", "lp_stay", "lp_sensors_on", "lp_run") + SCENARIOS + functions(cluster, "lp_retry", "lp_unwind", "lp_with_core"))
+                          "lp_retry", "lp_wake", "lp_stay", "lp_sensors_on", "lp_run") +
+                SCENARIOS + functions(cluster, "lp_unwind", "lp_with_core"))
         with tempfile.TemporaryDirectory() as tmp:
             binary = Path(tmp) / "lp"
             subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c",

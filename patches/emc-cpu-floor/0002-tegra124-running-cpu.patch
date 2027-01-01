@@ -109,7 +109,7 @@ index e000fe48883edd336c51c9ea42a81f188bb12b10..e062d6fa4d39635a816ca79d7f6659a1
  		return err ?: -EIO;
  
 diff --git a/arch/arm/mach-tegra/cluster-tegra124.c b/arch/arm/mach-tegra/cluster-tegra124.c
-index 76d91f66c012c233d67e00c399ce8e6be2b09fad..6a2d96ba1ccdcf2d758adf3f05341fed211d5195 100644
+index bdac66c1c6860018f02d5a69dded117f834969f0..3fae0507daf4678a0a037eb056c84cb12465c0d2 100644
 --- a/arch/arm/mach-tegra/cluster-tegra124.c
 +++ b/arch/arm/mach-tegra/cluster-tegra124.c
 @@ -44,6 +44,7 @@
@@ -315,15 +315,15 @@ index 76d91f66c012c233d67e00c399ce8e6be2b09fad..6a2d96ba1ccdcf2d758adf3f05341fed
  	if (!err)
  		err = lp_step(khz, *deadline);
  	if (!err)
-@@ -642,6 +744,7 @@ static int lp_stay(ktime_t deadline)
+@@ -648,6 +750,7 @@ static int lp_stay(ktime_t deadline)
  {
  	unsigned int busy = 0, khz = 0;
  	bool ran = false;
 +	ktime_t delay = 0;
- 	int err, stop;
+ 	int err, stop, park;
  
  	for (;;) {
-@@ -680,8 +783,12 @@ static int lp_stay(ktime_t deadline)
+@@ -686,8 +789,12 @@ static int lp_stay(ktime_t deadline)
  				cpu_latency_qos_update_request(&lp_idle_qos, PM_QOS_DEFAULT_VALUE);
  		}
  		lp_dog(LP_STEP_MS);
@@ -338,7 +338,7 @@ index 76d91f66c012c233d67e00c399ce8e6be2b09fad..6a2d96ba1ccdcf2d758adf3f05341fed
  		if (left > LP_POLL_MARGIN_MS)
  			wait_event_idle_timeout(lp_wait, lp_wake(khz, &err),
  						msecs_to_jiffies(left - LP_POLL_MARGIN_MS));
-@@ -711,7 +818,7 @@ static int lp_stay(ktime_t deadline)
+@@ -717,7 +824,7 @@ static int lp_stay(ktime_t deadline)
  			err = -ECANCELED;
  			break;
  		}
