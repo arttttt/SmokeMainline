@@ -1,4 +1,4 @@
-From 5771a5a3d7e5c033a131af33605e14f346767002 Mon Sep 17 00:00:00 2001
+From 0e1568344d14533d19b603ae3ac5bc8abe16fdc3 Mon Sep 17 00:00:00 2001
 From: arttttt <artem-bambalov@yandex.ru>
 Date: Fri, 1 Jan 2027 06:39:29 +0200
 Subject: [PATCH] PM / devfreq: tegra30: Follow the running Tegra124 CPU
@@ -38,6 +38,14 @@ Check the GPU before an extended wait and require a fresh vote,
 CORE readback and GPU check before returning to idle. Keep the
 CPU mux trylocks immediate.
 
+Avoid waiting for the same EMC transition through devfreq_summary
+or a GPU bandwidth vote. Look up the managed devfreq under the
+parent device lock and take an active runtime PM reference for a
+live GPC read. Trylock against targets, power state changes and
+PLL programming independently of the utilization callback. Retry
+a busy clock within the existing GPU limit, checking for a stop
+before each attempt.
+
 Serialize governor events through the full ACTMON restart so removal
 cannot miss a partially enabled monitor. If the EMC cap changes during
 an upward G write and parking fails, retry the lowest OPP once and
@@ -45,17 +53,22 @@ check the latest CPU cap before handing the floor back.
 
 Assisted-by: LLM
 ---
- arch/arm/mach-tegra/Kconfig            |   1 +
- arch/arm/mach-tegra/cclk-tegra124.c    |  15 +-
- arch/arm/mach-tegra/cluster-tegra124.c | 134 +++++++--
- drivers/clk/tegra/clk-tegra124-emc.c   |  14 +
- drivers/cpufreq/tegra124-cpufreq.c     |  59 +++-
- drivers/devfreq/tegra30-devfreq.c      | 385 ++++++++++++++++++++++++-
- drivers/memory/tegra/tegra124-emc.c    |  85 +++++-
- include/linux/clk/tegra.h              |   1 +
- include/soc/tegra/cpufreq.h            |  32 +-
- include/soc/tegra/mc.h                 |   3 +
- 10 files changed, 680 insertions(+), 49 deletions(-)
+ arch/arm/mach-tegra/Kconfig                   |   1 +
+ arch/arm/mach-tegra/cclk-tegra124.c           |  15 +-
+ arch/arm/mach-tegra/cluster-tegra124.c        | 142 ++++++-
+ drivers/clk/tegra/clk-tegra124-emc.c          |  14 +
+ drivers/cpufreq/tegra124-cpufreq.c            |  59 ++-
+ drivers/devfreq/devfreq.c                     |  19 +
+ drivers/devfreq/tegra30-devfreq.c             | 385 +++++++++++++++++-
+ .../gpu/drm/nouveau/nvkm/subdev/clk/gk20a.c   |   3 +
+ .../gpu/drm/nouveau/nvkm/subdev/clk/gk20a.h   |   3 +
+ .../nouveau/nvkm/subdev/clk/gk20a_devfreq.c   |  66 ++-
+ drivers/memory/tegra/tegra124-emc.c           |  85 +++-
+ include/linux/clk/tegra.h                     |   1 +
+ include/linux/devfreq.h                       |   5 +
+ include/soc/tegra/cpufreq.h                   |  32 +-
+ include/soc/tegra/mc.h                        |   3 +
+ 15 files changed, 780 insertions(+), 53 deletions(-)
 
 diff --git a/arch/arm/mach-tegra/Kconfig b/arch/arm/mach-tegra/Kconfig
 index b5e92f7a0080d8280826822cefc439bc06cf4117..e0f82e26cb591288ddda647ee23d9ce5180164ba 100644
@@ -96,7 +109,7 @@ index e000fe48883edd336c51c9ea42a81f188bb12b10..e062d6fa4d39635a816ca79d7f6659a1
  		return err ?: -EIO;
  
 diff --git a/arch/arm/mach-tegra/cluster-tegra124.c b/arch/arm/mach-tegra/cluster-tegra124.c
-index 1a2bb663a3305067d371ed3366c0b3521c9789d1..2767bddada19ded9d29b25aca69010b721dbfde2 100644
+index 1a2bb663a3305067d371ed3366c0b3521c9789d1..eb95d89b0ff2c20b90ab43ca783d5f69589623b5 100644
 --- a/arch/arm/mach-tegra/cluster-tegra124.c
 +++ b/arch/arm/mach-tegra/cluster-tegra124.c
 @@ -43,6 +43,7 @@
@@ -141,7 +154,37 @@ index 1a2bb663a3305067d371ed3366c0b3521c9789d1..2767bddada19ded9d29b25aca69010b7
  }
  
  /* A key most likely lights the screen, and LP takes seconds for that. */
-@@ -487,22 +490,114 @@ static int lp_gpu_check(ktime_t deadline)
+@@ -444,9 +447,9 @@ static int lp_gpu_sample(struct device *gpu)
+ 	err = -ENODEV;
+ 	if (!gpu->driver || !dev_get_drvdata(gpu))
+ 		goto unlock;
+-	df = devfreq_get_devfreq_by_node(gpu->of_node);
++	df = devm_devfreq_get_by_device(gpu);
+ 	if (IS_ERR_OR_NULL(df) || df->dev.parent != gpu || !df->profile ||
+-	    !df->profile->get_cur_freq)
++	    !df->profile->try_get_cur_freq)
+ 		goto unlock;
+ 
+ 	active = pm_runtime_get_if_active(gpu);
+@@ -454,7 +457,7 @@ static int lp_gpu_sample(struct device *gpu)
+ 		err = active ?: (pm_runtime_suspended(gpu) ? 0 : -EAGAIN);
+ 		goto unlock;
+ 	}
+-	err = df->profile->get_cur_freq(gpu, &hz);
++	err = df->profile->try_get_cur_freq(gpu, &hz);
+ 	pm_runtime_put(gpu);
+ 	if (!err && (!hz || hz > LP_GPU_MAX_KHZ * 1000UL))
+ 		err = -EAGAIN;
+@@ -472,6 +475,8 @@ static int lp_gpu_check(ktime_t deadline)
+ 	if (deadline && ktime_before(deadline, end))
+ 		end = deadline;
+ 	for (;;) {
++		if (lp_must_stop(NULL))
++			return -ECANCELED;
+ 		if (!ktime_before(ktime_get(), end))
+ 			return -ETIMEDOUT;
+ 		if (!gpu || !lp_gpu_limits(gpu))
+@@ -487,22 +492,114 @@ static int lp_gpu_check(ktime_t deadline)
  	}
  }
  
@@ -266,7 +309,7 @@ index 1a2bb663a3305067d371ed3366c0b3521c9789d1..2767bddada19ded9d29b25aca69010b7
  	if (err)
  		return err;
  	err = lp_gpu_check(*deadline);
-@@ -582,7 +677,7 @@ static int lp_set_rate(unsigned int khz, ktime_t *deadline)
+@@ -582,7 +679,7 @@ static int lp_set_rate(unsigned int khz, ktime_t *deadline)
  	if (!err)
  		err = lp_step(khz, *deadline);
  	if (!err)
@@ -275,7 +318,7 @@ index 1a2bb663a3305067d371ed3366c0b3521c9789d1..2767bddada19ded9d29b25aca69010b7
  	if (!err)
  		err = lp_step(khz, *deadline);
  	if (!err)
-@@ -603,6 +698,7 @@ static bool lp_wake(unsigned int khz)
+@@ -603,6 +700,7 @@ static bool lp_wake(unsigned int khz)
  static int lp_stay(ktime_t deadline)
  {
  	unsigned int busy = 0, khz = 0;
@@ -283,7 +326,7 @@ index 1a2bb663a3305067d371ed3366c0b3521c9789d1..2767bddada19ded9d29b25aca69010b7
  	int err = 0;
  
  	while (!lp_must_stop(NULL)) {
-@@ -640,8 +736,12 @@ static int lp_stay(ktime_t deadline)
+@@ -640,8 +738,12 @@ static int lp_stay(ktime_t deadline)
  				cpu_latency_qos_update_request(&lp_idle_qos, PM_QOS_DEFAULT_VALUE);
  		}
  		lp_dog(LP_STEP_MS);
@@ -298,7 +341,7 @@ index 1a2bb663a3305067d371ed3366c0b3521c9789d1..2767bddada19ded9d29b25aca69010b7
  		if (left > LP_POLL_MARGIN_MS)
  			wait_event_idle_timeout(lp_wait, lp_wake(khz),
  						msecs_to_jiffies(left - LP_POLL_MARGIN_MS));
-@@ -663,7 +763,7 @@ static int lp_stay(ktime_t deadline)
+@@ -663,7 +765,7 @@ static int lp_stay(ktime_t deadline)
  			continue;
  		if (!tegra124_cpufreq_lp_allowed(khz))
  			break;
@@ -486,6 +529,36 @@ index 9123e7992768283b4c3b41baa79f964e4f9ae8aa..61ed7a95f11ae2811880f87cc87cd0be
  	WRITE_ONCE(lp_hold.policy, NULL);
  	mutex_unlock(&lp_lock);
  	up_write(&policy->rwsem);
+diff --git a/drivers/devfreq/devfreq.c b/drivers/devfreq/devfreq.c
+index 97f3cbde6fe02ee27ab36fdd9ea42680dafc2d9c..3f0295b1ff4411c6bc9839d9d7fb51b2a168a490 100644
+--- a/drivers/devfreq/devfreq.c
++++ b/drivers/devfreq/devfreq.c
+@@ -1052,6 +1052,25 @@ struct devfreq *devm_devfreq_add_device(struct device *dev,
+ }
+ EXPORT_SYMBOL(devm_devfreq_add_device);
+ 
++/**
++ * devm_devfreq_get_by_device() - Look up the parent's managed devfreq
++ * @dev: Parent device with a single managed devfreq instance
++ *
++ * The caller must hold the device lock and exclude explicit removal
++ * throughout use of the borrowed pointer. Avoid devfreq_list_lock,
++ * which can be held while waiting for an unrelated frequency change.
++ *
++ * Return: The managed instance or ERR_PTR(-ENODEV) if absent.
++ */
++struct devfreq *devm_devfreq_get_by_device(struct device *dev)
++{
++	struct devfreq **ptr;
++
++	device_lock_assert(dev);
++	ptr = devres_find(dev, devm_devfreq_dev_release, NULL, NULL);
++	return ptr ? *ptr : ERR_PTR(-ENODEV);
++}
++
+ #ifdef CONFIG_OF
+ /*
+  * devfreq_get_devfreq_by_node - Get the devfreq device from devicetree
 diff --git a/drivers/devfreq/tegra30-devfreq.c b/drivers/devfreq/tegra30-devfreq.c
 index 4107b2d4de17e5e703862acc5c771f19c17f7899..e05e6ab7c8f61dadafd4216e4cb1ec3789c583be 100644
 --- a/drivers/devfreq/tegra30-devfreq.c
@@ -1030,6 +1103,189 @@ index 4107b2d4de17e5e703862acc5c771f19c17f7899..e05e6ab7c8f61dadafd4216e4cb1ec37
  	return 0;
  }
  
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a.c b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a.c
+index bb4f4af0eb26edcecbf5324f23e374e5f767519d..34c81c5b5f4ea098ceaeecd257de063088763ac7 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a.c
+@@ -530,6 +530,7 @@ gk20a_clk_prog(struct nvkm_clk *base)
+ 	struct gk20a_clk *clk = gk20a_clk(base);
+ 	int ret;
+ 
++	guard(mutex)(&clk->pll_lock);
+ 	ret = gk20a_pllg_program_mnp_slide(clk, &clk->pll);
+ 	if (ret)
+ 		ret = gk20a_pllg_program_mnp(clk, &clk->pll);
+@@ -584,6 +585,7 @@ gk20a_clk_fini(struct nvkm_clk *base)
+ 	struct nvkm_device *device = base->subdev.device;
+ 	struct gk20a_clk *clk = gk20a_clk(base);
+ 
++	guard(mutex)(&clk->pll_lock);
+ 	/* slide to VCO min */
+ 	if (gk20a_pllg_is_enabled(clk)) {
+ 		struct gk20a_pll pll;
+@@ -697,6 +699,7 @@ gk20a_clk_ctor(struct nvkm_device *device, enum nvkm_subdev_type type, int inst,
+ 		func->pstates[i].pstate = i + 1;
+ 	}
+ 
++	mutex_init(&clk->pll_lock);
+ 	clk->params = params;
+ 	clk->parent_rate = clk_get_rate(tdev->clk);
+ 
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a.h b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a.h
+index 03434c2c4b79b3b2631b95376d5649a65aa0ce6b..adeda1a77768c0dcb723667907122882d2908dd0 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a.h
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a.h
+@@ -24,6 +24,8 @@
+ #ifndef __NVKM_CLK_GK20A_H__
+ #define __NVKM_CLK_GK20A_H__
+ 
++#include <linux/mutex.h>
++
+ #define KHZ (1000)
+ #define MHZ (KHZ * 1000)
+ 
+@@ -116,6 +118,7 @@ struct gk20a_pll {
+ struct gk20a_clk {
+ 	struct nvkm_clk base;
+ 	const struct gk20a_clk_pllg_params *params;
++	struct mutex pll_lock;
+ 	struct gk20a_pll pll;
+ 	u32 parent_rate;
+ 	struct gk20a_devfreq *devfreq;
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c
+index 1ff55b8cead39980576e85644446cfce1d818a8c..bf5e209b4acf9499f4f9634f5e3a6f679541ee1b 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c
+@@ -66,6 +66,12 @@ struct gk20a_devfreq {
+ 	/** @lock: Serializes GPU access of the callbacks with suspend. */
+ 	struct mutex lock;
+ 
++	/**
++	 * @sample_lock: Excludes targets and changes to off or resuming
++	 * from live reads. Writers nest it inside @lock, never across ICC.
++	 */
++	struct mutex sample_lock;
++
+ 	/** @off: Do not access the GPU, protected by @lock. */
+ 	bool off;
+ 
+@@ -262,6 +268,7 @@ static int gk20a_devfreq_target(struct device *dev, unsigned long *freq,
+ 	int i, ret;
+ 
+ 	guard(mutex)(&gdevfreq->lock);
++	guard(mutex)(&gdevfreq->sample_lock);
+ 	if (gk20a_devfreq_is_off(drm, gdevfreq)) {
+ 		*freq = gdevfreq->cur_freq;
+ 		return 0;
+@@ -307,6 +314,54 @@ static int gk20a_devfreq_get_cur_freq(struct device *dev, unsigned long *freq)
+ 	return 0;
+ }
+ 
++/*
++ * A utilization sample may be waiting for EMC with gdevfreq->lock held.
++ * Only exclude power state changes, targets and actual PLL programming
++ * here. The NVKM worker can also program the PLL outside a target.
++ */
++static int gk20a_devfreq_try_get_cur_freq(struct device *dev, unsigned long *freq)
++{
++	struct nouveau_drm *drm = dev_get_drvdata(dev);
++	struct nvkm_subdev *subdev;
++	struct gk20a_devfreq *gdevfreq;
++	struct gk20a_clk *clk;
++	int ret = -EAGAIN;
++	int khz;
++
++	device_lock_assert(dev);
++	subdev = nvkm_device_subdev(drm->nvkm, NVKM_SUBDEV_CLK, 0);
++	if (!subdev || nvkm_clk(subdev)->func->prog != gk20a_clk_prog)
++		return -EOPNOTSUPP;
++
++	clk = gk20a_clk(nvkm_clk(subdev));
++	gdevfreq = clk->devfreq;
++	if (!gdevfreq)
++		return -ENODEV;
++	if (!mutex_trylock(&gdevfreq->sample_lock))
++		return -EAGAIN;
++	if (gk20a_devfreq_is_off(drm, gdevfreq) || READ_ONCE(drm->lost) ||
++	    READ_ONCE(drm->sleeps_off)) {
++		ret = -ENODEV;
++		goto unlock;
++	}
++	if (gdevfreq->resuming || !mutex_trylock(&clk->pll_lock))
++		goto unlock;
++
++	if (gk20a_pllg_is_enabled(clk)) {
++		khz = nvkm_clk_read(&clk->base, nv_clk_src_gpc);
++		if (khz > 0) {
++			*freq = khz * (unsigned long)GK20A_CLK_GPC_MDIV;
++			ret = 0;
++		} else if (khz < 0) {
++			ret = khz;
++		}
++	}
++	mutex_unlock(&clk->pll_lock);
++unlock:
++	mutex_unlock(&gdevfreq->sample_lock);
++	return ret;
++}
++
+ static void gk20a_devfreq_reset(struct gk20a_devfreq *gdevfreq)
+ {
+ 	gk20a_pmu_reset_idle_counter(gdevfreq, PWR_PMU_IDLE_COUNTER_BUSY);
+@@ -355,6 +410,7 @@ static struct devfreq_dev_profile gk20a_devfreq_profile = {
+ 	.polling_ms = 50,
+ 	.target = gk20a_devfreq_target,
+ 	.get_cur_freq = gk20a_devfreq_get_cur_freq,
++	.try_get_cur_freq = gk20a_devfreq_try_get_cur_freq,
+ 	.get_dev_status = gk20a_devfreq_get_dev_status,
+ };
+ 
+@@ -395,6 +451,7 @@ int gk20a_devfreq_init(struct nvkm_clk *base, struct gk20a_devfreq **gdevfreq)
+ 		return -ENOMEM;
+ 
+ 	mutex_init(&new_gdevfreq->lock);
++	mutex_init(&new_gdevfreq->sample_lock);
+ 	new_gdevfreq->regs = tdev->regs;
+ 	new_gdevfreq->emc_read = tdev->emc_read;
+ 	new_gdevfreq->emc_write = tdev->emc_write;
+@@ -461,6 +518,7 @@ void gk20a_devfreq_stop(struct device *dev)
+ 	devfreq_suspend_device(gdevfreq->devfreq);
+ 
+ 	guard(mutex)(&gdevfreq->lock);
++	guard(mutex)(&gdevfreq->sample_lock);
+ 	gdevfreq->off = true;
+ }
+ 
+@@ -473,6 +531,8 @@ int gk20a_devfreq_resume(struct device *dev)
+ 		return 0;
+ 
+ 	scoped_guard(mutex, &gdevfreq->lock) {
++		guard(mutex)(&gdevfreq->sample_lock);
++
+ 		gdevfreq->off = false;
+ 		gdevfreq->resuming = true;
+ 	}
+@@ -483,8 +543,11 @@ int gk20a_devfreq_resume(struct device *dev)
+ 	if (ret)
+ 		dev_warn(dev, "failed to restore the GPU clock: %d\n", ret);
+ 
+-	scoped_guard(mutex, &gdevfreq->lock)
++	scoped_guard(mutex, &gdevfreq->lock) {
++		guard(mutex)(&gdevfreq->sample_lock);
++
+ 		gdevfreq->resuming = false;
++	}
+ 
+ 	return devfreq_resume_device(gdevfreq->devfreq);
+ }
+@@ -503,6 +566,7 @@ int gk20a_devfreq_suspend(struct device *dev)
+ 
+ 	scoped_guard(mutex, &gdevfreq->lock) {
+ 		ret = gk20a_emc_vote(dev, gdevfreq, 0, 0);
++		guard(mutex)(&gdevfreq->sample_lock);
+ 		gdevfreq->off = !ret;
+ 	}
+ 	if (ret)
 diff --git a/drivers/memory/tegra/tegra124-emc.c b/drivers/memory/tegra/tegra124-emc.c
 index dc272679a7ccfc6d0abc7035947a7f41cee16390..f71861b78c327a0cda6b36ccb58a64ba924ce35e 100644
 --- a/drivers/memory/tegra/tegra124-emc.c
@@ -1145,6 +1401,36 @@ index db32cb05187ae811b8674a71743fd6abb0728ee5..a9656e6e34bd351b45c46a463aaa9693
  bool tegra124_clk_emc_matches(struct clk *clk, unsigned long rate,
  			     struct tegra124_emc_readback *state);
  #else
+diff --git a/include/linux/devfreq.h b/include/linux/devfreq.h
+index a1ed07cffec3ab51c4452f40146b137f9a40f221..f1128739f083020e2259600d5c7c2a2852cccf9e 100644
+--- a/include/linux/devfreq.h
++++ b/include/linux/devfreq.h
+@@ -105,6 +105,9 @@ struct devfreq_dev_status {
+  *                     cooling effect property.
+  * @dev_groups:		Optional device-specific sysfs attribute groups that to
+  *			be attached to the devfreq device.
++ * @try_get_cur_freq:	Optional live read without waiting for a transition.
++ *			The caller holds the device lock and an active runtime
++ *			PM reference. Return -EAGAIN if the clock is busy.
+  */
+ struct devfreq_dev_profile {
+ 	unsigned long initial_freq;
+@@ -123,6 +126,7 @@ struct devfreq_dev_profile {
+ 	bool is_cooling_device;
+ 
+ 	const struct attribute_group **dev_groups;
++	int (*try_get_cur_freq)(struct device *dev, unsigned long *freq);
+ };
+ 
+ /**
+@@ -240,6 +244,7 @@ struct devfreq *devm_devfreq_add_device(struct device *dev,
+ 				struct devfreq_dev_profile *profile,
+ 				const char *governor_name,
+ 				void *data);
++struct devfreq *devm_devfreq_get_by_device(struct device *dev);
+ void devm_devfreq_remove_device(struct device *dev, struct devfreq *devfreq);
+ 
+ /* Supposed to be called by PM callbacks */
 diff --git a/include/soc/tegra/cpufreq.h b/include/soc/tegra/cpufreq.h
 index 04e62c380b1abc1e13cda23354376fd5d4d71bd9..5a4dac225f6b5c6cb46d4599601fee72127d8c94 100644
 --- a/include/soc/tegra/cpufreq.h

@@ -94,7 +94,9 @@ enum fault { OK, BUSY, BAD_CCF, SET_FAIL, IGNORED, TIMEOUT, NO_LOCK,
              LATE_X, LATE_ENABLE, CANCEL_PARK, CANCEL_VOTE, LATE_CANCEL, LATE_STOP, SUPERSEDE, MAX_AT_MUX, NO_EMC, LOST_EMC, LATE_EMC,
              LAST_STATE, LAST_PLLP, IRQ_ACTIVE, IRQ_SHARED, IRQ_DELAY, IRQ_STALE, IRQ_LATE,
              IRQ_TARGET, IRQ_STOP, IRQ_REVOKED, IRQ_RELEASE, IRQ_POST, IRQ_LIMIT,
-             IRQ_BAD_GPU, IRQ_LATE_GPU, IRQ_SEEN_STOP, IRQ_SCAN_TARGET, IRQ_SCAN_STOP, IRQ_CANCEL, IRQ_CANCEL_POST,
+             IRQ_BAD_GPU, IRQ_LATE_GPU, IRQ_SEEN_STOP, IRQ_SCAN_TARGET, IRQ_SCAN_STOP,
+             IRQ_SUMMARY, IRQ_ICC, IRQ_SUSPENDED, IRQ_CLOCK, IRQ_HIGH, IRQ_ZERO, IRQ_PM_DISABLED,
+             IRQ_PM_TRANSITION, IRQ_CANCEL, IRQ_CANCEL_POST,
              PREPARE_BUSY, PREPARE_LATE,
              EMC_ACTIVE, EMC_STUCK, EMC_LATE, EMC_STOP,
              EMC_CAP, EMC_HOT, EMC_REF, EMC_OVERRUN, EMC_INVALID, CORE_BUSY };
@@ -332,7 +334,7 @@ cache:
 
 POLICY = r"""
 struct device { int driver; struct device *parent; };
-struct profile { int (*get_cur_freq)(struct device *, unsigned long *); };
+struct profile { int (*try_get_cur_freq)(struct device *, unsigned long *); };
 struct devfreq { struct device dev; struct profile *profile; };
 struct device_node { unsigned long hz; };
 struct dev_pm_opp { struct device_node *np; struct clk *clk; unsigned level; };
@@ -409,6 +411,7 @@ static int tegra124_emc_lp_voltage(unsigned *uv)
     *uv = 800000;
     return 0;
 }
+static unsigned irq_duration = 113;
 static int tegra124_actmon_lp_check(unsigned khz, unsigned *uv)
 {
     assert(khz == lp_running);
@@ -424,7 +427,7 @@ static int tegra124_actmon_lp_check(unsigned khz, unsigned *uv)
         assert(samples == polls + 1);
         contention++;
         if (fault == IRQ_RELEASE) return -EAGAIN;
-        unsigned duration = fault == IRQ_ACTIVE ? 17 : fault == IRQ_POST ? 18 : 113;
+        unsigned duration = fault == IRQ_ACTIVE ? 17 : fault == IRQ_POST ? 18 : irq_duration;
         if (fault == IRQ_LIMIT || fault == IRQ_CANCEL || fault == IRQ_CANCEL_POST ||
             ms - last_thermal < duration)
             return -EBUSY;
@@ -441,11 +444,17 @@ static int tegra124_actmon_lp_check(unsigned khz, unsigned *uv)
 #define tegra124_pmc_core_ready() true
 static unsigned reads, changes;
 static bool locked, powered;
+static unsigned gpu_stop, gpu_attempts, busy_ms;
+static bool gpu_sleeping(void)
+{
+    return fault == SLEEPING || fault == IRQ_SUSPENDED;
+}
 static void sleep_range(unsigned hi)
 {
     ms += hi / 1000;
     if (hi != 1500 || !contention)
         return;
+    if (gpu_stop && ms - last_thermal == gpu_stop) stop = true;
     if (fault == IRQ_STOP || fault == EMC_STOP) stop = true;
     if (fault == IRQ_TARGET) lp_target = 312000;
     if ((fault == IRQ_CANCEL || fault == IRQ_CANCEL_POST) && ms - last_thermal == cancel_at) {
@@ -458,8 +467,12 @@ static void sleep_range(unsigned hi)
     if (fault == EMC_OVERRUN) ms += 249;
 }
 #define usleep_range(lo,hi) sleep_range(hi)
-#define pm_runtime_suspended(d) (fault == SLEEPING && locked)
-#define dev_get_drvdata(d) ((d)->driver)
+#define pm_runtime_suspended(d) (gpu_sleeping() && locked)
+struct nouveau_drm { bool lost, sleeps_off, unplugged; };
+static struct nouveau_drm gpu_drm;
+#define dev_get_drvdata(d) ((d)->driver ? &gpu_drm : NULL)
+#define device_lock_assert(d) assert(locked && (d) == &client)
+#define drm_dev_is_unplugged(dev) (drm->unplugged)
 static bool device_trylock(struct device *d)
 {
     assert(!locked);
@@ -474,7 +487,9 @@ static void device_unlock(struct device *d)
 static int pm_runtime_get_if_active(struct device *d)
 {
     assert(locked && !powered);
-    powered = fault != SLEEPING;
+    if (contention && fault == IRQ_PM_DISABLED) return -EINVAL;
+    if (contention && fault == IRQ_PM_TRANSITION) return 0;
+    powered = !gpu_sleeping();
     return powered;
 }
 static void pm_runtime_put(struct device *d)
@@ -482,9 +497,45 @@ static void pm_runtime_put(struct device *d)
     assert(locked && powered);
     powered = false;
 }
-static int get_freq(struct device *d, unsigned long *hz)
+struct mutex { bool held; };
+struct gk20a_devfreq { struct mutex lock, sample_lock; bool off, resuming; };
+struct nvkm_subdev { int index; };
+struct nvkm_clk { struct clock_ops { int prog; } *func; };
+struct gk20a_clk { struct nvkm_clk base; struct mutex pll_lock; struct gk20a_devfreq *devfreq; };
+static struct gk20a_devfreq gd;
+static struct nvkm_subdev sub;
+static struct clock_ops ops = {1};
+static struct gk20a_clk gpc = {{&ops}, {false}, &gd};
+static struct mutex *busy_lock;
+static bool pll_disabled, summary;
+#define gk20a_clk_prog 1
+#define nvkm_device_subdev(dev,t,i) (&sub)
+#define nvkm_clk(s) (&gpc.base)
+#define gk20a_clk(b) (&gpc)
+#define gk20a_pllg_is_enabled(c) (!pll_disabled)
+static bool mutex_trylock(struct mutex *lock)
 {
-    assert(locked && powered && fault != SLEEPING);
+    assert(powered && locked);
+    if (lock == &gd.sample_lock) gpu_attempts++;
+    if (lock == &gpc.pll_lock) assert(gd.sample_lock.held);
+    if (lock->held || (contention && lock == busy_lock && ms - last_thermal < busy_ms))
+        return false;
+    lock->held = true;
+    return true;
+}
+static void mutex_unlock(struct mutex *lock)
+{
+    assert(lock->held);
+    if (lock == &gd.sample_lock) assert(!gpc.pll_lock.held);
+    lock->held = false;
+}
+#define nv_clk_src_gpc 0
+static int nvkm_clk_read(struct nvkm_clk *base, int src)
+{
+    assert(locked && powered && !gpu_sleeping() && !pll_disabled);
+    assert(gd.sample_lock.held && gpc.pll_lock.held && base == &gpc.base);
+    if (fault == IRQ_ICC && contention && ms - last_thermal < irq_duration)
+        assert(gd.lock.held && ms == last_thermal);
     reads++;
     if (fault == IRQ_BAD_GPU && contention) return -EIO;
     if (fault == IRQ_LATE_GPU && contention && ms - last_thermal >= 113) return -EIO;
@@ -496,12 +547,23 @@ static int get_freq(struct device *d, unsigned long *hz)
         ms += 30;
     if (fault == GPU_WAIT && polls)
         changes++;
-    *hz = fault == GPU_HIGH ? 852000000 : 708000000;
-    return fault == GPU_ERROR ? -EIO : 0;
+    if (fault == GPU_ERROR) return -EIO;
+    if (contention && fault == IRQ_ZERO) return 0;
+    return fault == GPU_HIGH || (contention && fault == IRQ_HIGH) ? 852000 : 708000;
 }
-static struct profile profile = {get_freq};
-static struct devfreq df_gpu = {{1, &client}, &profile};
-#define devfreq_get_devfreq_by_node(n) (fault == GPU_MISSING ? NULL : &df_gpu)
+"""
+GPU = r"""
+static struct profile profile = {gk20a_devfreq_try_get_cur_freq};
+static struct devfreq df_gpu = {{1, &client}, &profile}, *managed = &df_gpu;
+#define ERR_PTR(e) NULL
+#define devm_devfreq_dev_release 1
+static void *devres_find(struct device *dev, int release, void *match, void *data)
+{
+    device_lock_assert(dev);
+    if (summary && contention && ms - last_thermal < irq_duration)
+        assert(ms == last_thermal);
+    return fault == GPU_MISSING ? NULL : &managed;
+}
 static struct { struct device *dev; } lp_gpu_qos = {&client};
 #define DEV_PM_QOS_MAX_FREQUENCY GPU_MAX
 #define DEV_PM_QOS_MIN_FREQUENCY GPU_MIN
@@ -734,7 +796,9 @@ static int trip(enum fault f, unsigned khz)
 {
     fault = f;
     delayed = false;
-    contention = 0;
+    contention = gpu_attempts = 0;
+    summary = f == IRQ_SUMMARY || f == IRQ_SUSPENDED;
+    gd.lock.held = f == IRQ_ICC;
     ceiling = 408000;
     probes = guards = 0;
     polls = reads = changes = selections = ms = lookups = samples = votes = 0;
@@ -749,6 +813,8 @@ static int trip(enum fault f, unsigned khz)
     parked();
     assert(!lp_running && !held && !exclusive && !on && !latency && !emc_locked);
     assert(*CAR(0x368) == 0x20008858 && !locked && !powered);
+    assert(!gpc.pll_lock.held && !gd.sample_lock.held);
+    assert(gd.lock.held == (f == IRQ_ICC));
     if (fault == DROP_OFF || fault == DROP_TIMEOUT || fault == DROP_IDDQ) {
         assert(err == -EUCLEAN && *CAR(0x518) == 0);
         assert(clk_pll_is_enabled(&x) == (fault != DROP_IDDQ));
@@ -828,6 +894,59 @@ int main(void)
     /* The probe missed. Complete the scan before waiting out a long IRQ. */
     assert(!trip(IRQ_SHARED, 408000) && samples == 2 && last_thermal == 156);
     assert(ms == 306 && reads == 3 && checks == 3);
+    /* Summary holds the list lock or utilization holds the driver lock
+     * across the 113 ms ACTMON update. The GPC itself remains available. */
+    for (int f = IRQ_SUMMARY; f <= IRQ_SUSPENDED; f++) {
+        assert(!trip(f, 408000) && ms == 300 && samples == 2 && checks == 3);
+        assert(reads == (f == IRQ_SUSPENDED ? 0 : 3));
+        irq_duration = 260;
+        assert(trip(f, 408000) == -EBUSY && ms == 299 && samples == 2);
+        assert(reads == (f == IRQ_SUSPENDED ? 0 : 2));
+        gpu_stop = 10;
+        assert(trip(f, 408000) == -ECANCELED && ms == 160);
+        gpu_stop = 0;
+        irq_duration = 113;
+    }
+    for (int pll = 0; pll < 2; pll++) {
+        busy_lock = pll ? &gpc.pll_lock : &gd.sample_lock;
+        busy_ms = 24;
+        assert(!trip(IRQ_CLOCK, 408000) && ms == 300 && reads == 3);
+        busy_ms = 25;
+        assert(trip(IRQ_CLOCK, 408000) == -ETIMEDOUT && ms == 175 && reads == 1);
+        busy_ms = 260;
+        gpu_stop = 10;
+        assert(trip(IRQ_CLOCK, 408000) == -ECANCELED && ms == 160 && gpu_attempts == 11);
+        gpu_stop = 0;
+        busy_lock = NULL;
+    }
+    assert(trip(IRQ_HIGH, 408000) == -ETIMEDOUT && ms == 175 && reads == 26);
+    assert(trip(IRQ_ZERO, 408000) == -ETIMEDOUT && ms == 175 && reads == 26);
+    assert(trip(IRQ_PM_DISABLED, 408000) == -EINVAL && ms == 150 && reads == 1);
+    assert(trip(IRQ_PM_TRANSITION, 408000) == -ETIMEDOUT && ms == 175 && reads == 1);
+    gd.off = true;
+    assert(trip(STOP, 408000) == -ENODEV && !reads);
+    gd.off = false;
+    gd.resuming = true;
+    assert(trip(STOP, 408000) == -ETIMEDOUT && !reads);
+    gd.resuming = false;
+    pll_disabled = true;
+    assert(trip(STOP, 408000) == -ETIMEDOUT && !reads);
+    pll_disabled = false;
+    gpu_drm.sleeps_off = true;
+    assert(trip(STOP, 408000) == -ENODEV && !reads);
+    gpu_drm.sleeps_off = false;
+    gpu_drm.lost = true;
+    assert(trip(STOP, 408000) == -ENODEV && !reads);
+    gpu_drm.lost = false;
+    gpu_drm.unplugged = true;
+    assert(trip(STOP, 408000) == -ENODEV && !reads);
+    gpu_drm.unplugged = false;
+    ops.prog = 0;
+    assert(trip(STOP, 408000) == -EOPNOTSUPP && !reads);
+    ops.prog = gk20a_clk_prog;
+    profile.try_get_cur_freq = NULL;
+    assert(trip(STOP, 408000) == -ENODEV && !reads);
+    profile.try_get_cur_freq = gk20a_devfreq_try_get_cur_freq;
     /* One millisecond left on wakeup. Only success renews the interval. */
     assert(!trip(IRQ_DELAY, 408000) && samples == 2 && last_thermal == 249 && ms == 399);
     assert(trip(IRQ_STALE, 408000) == -ETIMEDOUT && samples == 2 && !last_thermal && ms == 250);
@@ -992,6 +1111,32 @@ int main(void)
 
 
 class LpRate(unittest.TestCase):
+    def test_gpc_writers(self):
+        if not hasattr(self, "kernel"):
+            self.skipTest("supply the path to the applied kernel")
+        nouveau = self.kernel / "drivers/gpu/drm/nouveau/nvkm/subdev/clk"
+        gpu = (nouveau / "gk20a_devfreq.c").read_text()
+        clock = (nouveau / "gk20a.c").read_text()
+        guard = "guard(mutex)(&gdevfreq->sample_lock);"
+        status = functions(gpu, "gk20a_devfreq_get_dev_status")
+        self.assertIn("gk20a_emc_vote(", status)
+        self.assertNotIn("sample_lock", status)
+        target = functions(gpu, "gk20a_devfreq_target")
+        self.assertLess(target.index(guard), target.index("nvkm_clk_ustate_both("))
+        suspend = functions(gpu, "gk20a_devfreq_suspend")
+        self.assertLess(suspend.index("gk20a_emc_vote("), suspend.index(guard))
+        for name in ("stop", "suspend", "resume"):
+            routine = functions(gpu, "gk20a_devfreq_" + name)
+            for write in re.finditer(r"gdevfreq->(?:off|resuming) = ", routine):
+                scope = routine[:write.start()].rsplit("}", 1)[-1]
+                self.assertIn(guard, scope)
+                self.assertLess(scope.index("&gdevfreq->lock"), scope.index(guard))
+        for name, first in (("prog", "gk20a_pllg_program_mnp_slide("),
+                            ("fini", "gk20a_pllg_is_enabled(")):
+            start = clock.index("\ngk20a_clk_" + name + "(")
+            routine = clock[start:clock.index("\n}", start)]
+            self.assertLess(routine.index("guard(mutex)(&clk->pll_lock);"), routine.index(first))
+
     def test_transitions(self):
         if not hasattr(self, "kernel"):
             self.skipTest("supply the path to the applied kernel")
@@ -1004,6 +1149,12 @@ class LpRate(unittest.TestCase):
         therm = (self.kernel / "drivers/thermal/tegra/soctherm.c").read_text()
         limits = (self.kernel / "include/soc/tegra/thermal.h").read_text()
         self.assertIn("pll_x_params.flags |= TEGRA_PLL_REQUIRE_LOCK | TEGRA_PLLX_T124;", provider)
+        nouveau = self.kernel / "drivers/gpu/drm/nouveau/nvkm/subdev/clk"
+        gpu = (nouveau / "gk20a_devfreq.c").read_text()
+        header = (nouveau / "gk20a.h").read_text()
+        devfreq = (self.kernel / "drivers/devfreq/devfreq.c").read_text()
+        start = devfreq.index("struct devfreq *devm_devfreq_get_by_device(")
+        lookup = devfreq[start:devfreq.index("\n}", start) + 2] + "\n"
         code = (COMMON + defines(limits, "TEGRA124_LP_.*?") +
                 defines(provider, "PLLX_.*?|PLL_BASE_LOCK|PLL_MISC_LOCK_ENABLE|"
                                  "T124_OSC_.*?|T124_PLLX_.*?") +
@@ -1019,7 +1170,9 @@ class LpRate(unittest.TestCase):
                 defines(cluster, "LP_.*?") +
                 cluster[cluster.index("enum lp_mode"):cluster.index("/* Reasons")] +
                 cluster[cluster.index("struct lp_point {"):cluster.index("static struct device *lp_core")] +
-                POLICY + functions(therm, "soctherm_lp_wait", "tegra124_soctherm_lp_check",
+                POLICY + defines(header, "GK20A_CLK_GPC_MDIV") +
+                functions(gpu, "gk20a_devfreq_is_off", "gk20a_devfreq_try_get_cur_freq") +
+                GPU + lookup + functions(therm, "soctherm_lp_wait", "tegra124_soctherm_lp_check",
                                    "soctherm_wait_cpu", "tegra124_soctherm_cpu_on") +
                 functions(cluster, "lp_get_point", "lp_get_points", "lp_gpu_limits", "lp_gpu_sample", "lp_gpu_check",
                           "lp_guard_status", "lp_memory_check", "lp_guard", "lp_park", "lp_step", "lp_select", "lp_set_rate",
