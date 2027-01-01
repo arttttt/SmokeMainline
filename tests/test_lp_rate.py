@@ -333,7 +333,7 @@ cache:
 """
 
 POLICY = r"""
-struct device { int driver; struct device *parent; };
+struct device { int driver; struct device *parent; void *driver_data; };
 struct profile { int (*try_get_cur_freq)(struct device *, unsigned long *); };
 struct devfreq { struct device dev; struct profile *profile; };
 struct device_node { unsigned long hz; };
@@ -343,7 +343,9 @@ static struct dev_pm_opp low = {&row312, &half, 800000}, high = {&row408, &pllp,
 static struct dev_pm_opp core_opp = {&dep_node};
 static unsigned voltage = 950000;
 static bool diagnostic;
-static struct device client = {1}, *lp_core = &client;
+struct nouveau_drm { bool lost, sleeps_off, unplugged; };
+static struct nouveau_drm gpu_drm;
+static struct device client = {.driver = 1, .driver_data = &gpu_drm}, *lp_core = &client;
 #define dev_to_genpd_dev(d) (d)
 #define dev_pm_opp_find_freq_exact(d,hz,avail) \
     ((hz) == 408000000 ? &high : (hz) == 312000000 && diagnostic && (avail) ? &low : NULL)
@@ -468,9 +470,7 @@ static void sleep_range(unsigned hi)
 }
 #define usleep_range(lo,hi) sleep_range(hi)
 #define pm_runtime_suspended(d) (gpu_sleeping() && locked)
-struct nouveau_drm { bool lost, sleeps_off, unplugged; };
-static struct nouveau_drm gpu_drm;
-#define dev_get_drvdata(d) ((d)->driver ? &gpu_drm : NULL)
+#define dev_get_drvdata(d) ((d)->driver_data)
 #define device_lock_assert(d) assert(locked && (d) == &client)
 #define drm_dev_is_unplugged(dev) (drm->unplugged)
 static bool device_trylock(struct device *d)
@@ -1068,6 +1068,9 @@ int main(void)
     client.driver = 0;
     assert(trip(STOP, 408000) == -ENODEV && !selections && !reads);
     client.driver = 1;
+    client.driver_data = NULL;
+    assert(trip(STOP, 408000) == -ENODEV && !selections && !reads);
+    client.driver_data = &gpu_drm;
     assert(trip(GPU_CHANGE, 408000) == -EIO && selections == 1);
     assert(trip(GPU_WAIT, 408000) == -EIO && selections == 1);
     assert(trip(GPU_HIGH, 408000) == -ETIMEDOUT && reads > 1 && !selections);
