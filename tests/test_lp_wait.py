@@ -34,7 +34,10 @@ static u64 ticks;
 #define smp_store_mb(v,x) WRITE_ONCE(v,x)
 #define smp_store_release(p,x) (*(p) = (x))
 #define set_bit(i,p) (*(p) |= BIT(i))
-#define clear_bit(i,p) (*(p) &= ~BIT(i))
+static bool defer_resume;
+#define clear_bit(i,p) do { \
+    if ((i) != LP_STOP_SLEEP || !defer_resume) *(p) &= ~BIT(i); \
+} while (0)
 #define test_and_clear_bit(i,p) ({ bool was = *(p) & BIT(i); clear_bit(i,p); was; })
 #define ktime_get() ticks
 #define get_jiffies_64() ticks
@@ -54,7 +57,7 @@ struct kernel_param { unsigned *arg; };
 """
 
 MODEL = r"""
-enum event { OFF, AUTO, ON, SLEEP, RESUME, REBOOT, KEY, END };
+enum event { OFF, AUTO, ON, SLEEP, RESUME, REBOOT, KEY, RESUME_START, RESUME_END, END };
 struct event_at { u64 time; enum event what; };
 static struct event_at events[40];
 static unsigned next, waits, nr, removed, added, online, holds;
@@ -76,16 +79,32 @@ static void dispatch(void)
     case OFF: case AUTO: case ON: mode(e.what); break;
     case SLEEP: lp_ask(LP_STOP_SLEEP); break;
     case RESUME: lp_resume(); break;
+    case RESUME_START:
+        assert(!lp_busy);
+        lp_ask(LP_STOP_SLEEP);
+        defer_resume = true;
+        lp_resume();
+        defer_resume = false;
+        assert(lp_stop == (BIT(LP_STOP_SLEEP) | BIT(LP_STOP_LEAVE)));
+        break;
+    case RESUME_END:
+        assert(lp_stop == BIT(LP_STOP_SLEEP));
+        clear_bit(LP_STOP_SLEEP, &lp_stop);
+        break;
     case REBOOT: lp_ask(LP_STOP_REBOOT); break;
     case KEY: lp_ask(LP_STOP_LEAVE); break;
     case END: assert(!lp_busy && !blocked); longjmp(done, 1);
     }
 }
-#define wait_event_idle(q,cond) do { while (!(cond)) dispatch(); } while (0)
+#define wait_event_idle(q,cond) do { \
+    while (!(cond)) dispatch(); \
+    if (events[next].time == ticks && events[next].what == RESUME_START) dispatch(); \
+} while (0)
 #define wait_event_idle_timeout(q,cond,d) ({ \
     u64 end = ticks + (d); \
     assert(++waits < 100 && (d) >= HZ); \
-    while (!(cond) && events[next].time <= end) dispatch(); \
+    while (!(cond) && events[next].time <= end && \
+           events[next].what != RESUME_START) dispatch(); \
     if (!(cond)) ticks = end; \
     !!(cond); \
 })
@@ -275,6 +294,15 @@ int main(void)
     script({0, AUTO}, {8000, END});
     run(SCREEN);
     assert(nr == 1 && attempts[0] == 6000 && removed == 1 && !holds && !lp_stats.aborted);
+
+    /* PM starts after lp_enabled() and resumes while LEAVE is consumed.
+     * Both orderings must discard the five pre-suspend windows. */
+    script({0, AUTO}, {5000, SLEEP}, {5000, RESUME}, {11100, OFF}, {12000, END});
+    run(OK);
+    assert(nr == 1 && attempts[0] == 11000);
+    script({0, AUTO}, {5000, RESUME_START}, {5000, RESUME_END}, {11100, OFF}, {12000, END});
+    run(OK);
+    assert(nr == 1 && attempts[0] == 11000);
 
     /* A withdrawal during preparation must preserve the previous fault. */
     script({0, ON}, {4000, END});

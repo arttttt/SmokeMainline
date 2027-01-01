@@ -9,8 +9,8 @@ Watch keys and switches, and go back to G at the first event.
 Assisted-by: LLM
 ---
  arch/arm/mach-tegra/Kconfig            |  2 +-
- arch/arm/mach-tegra/cluster-tegra124.c | 78 +++++++++++++++++++++++++++++++---
- 2 files changed, 74 insertions(+), 6 deletions(-)
+ arch/arm/mach-tegra/cluster-tegra124.c | 86 +++++++++++++++++++++++++++++++---
+ 2 files changed, 81 insertions(+), 7 deletions(-)
 
 diff --git a/arch/arm/mach-tegra/Kconfig b/arch/arm/mach-tegra/Kconfig
 index a2b80df..b5e92f7 100644
@@ -26,7 +26,7 @@ index a2b80df..b5e92f7 100644
  	depends on TICK_ONESHOT
  	help
 diff --git a/arch/arm/mach-tegra/cluster-tegra124.c b/arch/arm/mach-tegra/cluster-tegra124.c
-index 4012748..42a7e07 100644
+index 810f8dc..83ba138 100644
 --- a/arch/arm/mach-tegra/cluster-tegra124.c
 +++ b/arch/arm/mach-tegra/cluster-tegra124.c
 @@ -5,7 +5,7 @@
@@ -121,7 +121,7 @@ index 4012748..42a7e07 100644
  /* Busy share of all CPUs since the last call, @scale for one busy CPU. */
  static unsigned int lp_load(unsigned int scale)
  {
-@@ -476,12 +538,12 @@ put:
+@@ -479,12 +541,12 @@ put:
  }
  
  /* Little work on average while the screen was dark for LP_ENTER_WINDOWS. */
@@ -136,33 +136,41 @@ index 4012748..42a7e07 100644
  		windows = 0;
  	if (windows && windows < LP_ENTER_WINDOWS) {
  		windows++;
-@@ -506,6 +568,7 @@ static int lp_thread(void *unused)
+@@ -509,6 +571,7 @@ static int lp_thread(void *unused)
  	unsigned long pause = LP_G_POLL, delay;
  	unsigned int errors = 0, mode;
  	u64 retry = 0, now;
-+	bool disturbed;
++	bool disturbed = false;
  	int err;
  
  	/* Under load a normal thread gets the CPU too late for the time limits. */
-@@ -514,7 +577,7 @@ static int lp_thread(void *unused)
+@@ -517,7 +580,8 @@ static int lp_thread(void *unused)
  		wait_event_idle(lp_wait, lp_enabled());
  		/* Acknowledge old events only before starting a fresh sample. */
  		clear_bit(LP_STOP_RESOURCE, &lp_stop);
 -		test_and_clear_bit(LP_STOP_LEAVE, &lp_stop);
-+		disturbed = test_and_clear_bit(LP_STOP_LEAVE, &lp_stop);
++		/* A concurrent resume can still have SLEEP set below. */
++		disturbed |= test_and_clear_bit(LP_STOP_LEAVE, &lp_stop);
  		mode = READ_ONCE(lp_mode);
  		if (mode == LP_MODE_OFF)
  			continue;
-@@ -526,7 +589,7 @@ static int lp_thread(void *unused)
+@@ -529,8 +593,13 @@ static int lp_thread(void *unused)
  			delay = retry - now;
  		if (wait_event_idle_timeout(lp_wait, READ_ONCE(lp_stop), delay))
  			continue;
 -		if (mode == LP_MODE_AUTO && !lp_quiet())
-+		if (mode == LP_MODE_AUTO && !lp_quiet(disturbed))
- 			continue;
+-			continue;
++		if (mode == LP_MODE_AUTO) {
++			bool quiet = lp_quiet(disturbed);
++
++			disturbed = false;
++			if (!quiet)
++				continue;
++		}
  
  		/* Pairs with lp_wait_idle(). */
-@@ -685,11 +748,16 @@ static int __init tegra124_lp_init(void)
+ 		smp_store_mb(lp_busy, true);
+@@ -688,11 +757,16 @@ static int __init tegra124_lp_init(void)
  	err = register_reboot_notifier(&lp_reboot_nb);
  	if (err)
  		goto pm;

@@ -22,7 +22,7 @@ Assisted-by: LLM
  3 files changed, 155 insertions(+), 1 deletion(-)
 
 diff --git a/arch/arm/mach-tegra/cluster-tegra124.c b/arch/arm/mach-tegra/cluster-tegra124.c
-index 42a7e07abb5cdd19f55cf7c5ea961bc9c19ba468..fd4cc5d91ab68eb62359f66a2cb7458e98b673a6 100644
+index 83ba138d7f077ebb05a80c5a62cd55c95f4e355e..980d4b4effc0774b7e1aac610e8c2cba6aea3278 100644
 --- a/arch/arm/mach-tegra/cluster-tegra124.c
 +++ b/arch/arm/mach-tegra/cluster-tegra124.c
 @@ -25,7 +25,9 @@
@@ -60,7 +60,7 @@ index 42a7e07abb5cdd19f55cf7c5ea961bc9c19ba468..fd4cc5d91ab68eb62359f66a2cb7458e
  static struct tegra124_crail lp_rail;
  static struct pm_qos_request lp_idle_qos;
  static struct dev_pm_qos_request lp_gpu_qos;
-@@ -451,6 +457,57 @@ rail:
+@@ -454,6 +460,57 @@ rail:
  	return lp_unwind(err, put);
  }
  
@@ -118,7 +118,7 @@ index 42a7e07abb5cdd19f55cf7c5ea961bc9c19ba468..fd4cc5d91ab68eb62359f66a2cb7458e
  static int lp_alone(void)
  {
  	int err, put;
-@@ -462,7 +519,7 @@ static int lp_alone(void)
+@@ -465,7 +522,7 @@ static int lp_alone(void)
  		return err;
  	/* No deeper idle states while clocks and power domains change. */
  	cpu_latency_qos_update_request(&lp_idle_qos, 0);
@@ -127,7 +127,7 @@ index 42a7e07abb5cdd19f55cf7c5ea961bc9c19ba468..fd4cc5d91ab68eb62359f66a2cb7458e
  	cpu_latency_qos_update_request(&lp_idle_qos, PM_QOS_DEFAULT_VALUE);
  	put = tegra124_cpufreq_lp_release();
  
-@@ -502,6 +559,9 @@ static int lp_trip(unsigned int mode)
+@@ -505,6 +562,9 @@ static int lp_trip(unsigned int mode)
  
  	if (!lp_cool())
  		return -ERANGE;

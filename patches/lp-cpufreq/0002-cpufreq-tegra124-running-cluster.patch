@@ -18,10 +18,10 @@ Assisted-by: LLM
 ---
  arch/arm/mach-tegra/cclk-tegra124.c    |  22 ++-
  arch/arm/mach-tegra/cclk-tegra124.h    |   3 +-
- arch/arm/mach-tegra/cluster-tegra124.c |  99 ++++++++--
+ arch/arm/mach-tegra/cluster-tegra124.c |  120 ++++++++--
  drivers/cpufreq/tegra124-cpufreq.c     | 334 +++++++++++++++++++++++----------
  include/soc/tegra/cpufreq.h            |  38 +++-
- 5 files changed, 366 insertions(+), 130 deletions(-)
+ 5 files changed, 379 insertions(+), 138 deletions(-)
 
 diff --git a/arch/arm/mach-tegra/cclk-tegra124.c b/arch/arm/mach-tegra/cclk-tegra124.c
 index e88d2770da220c30562796d2094a4a7c74d4b268..e000fe48883edd336c51c9ea42a81f188bb12b10 100644
@@ -134,7 +134,7 @@ index 97c02cf59326eb606b6a105d65a59f34e71e81d7..99d33760cdf79cdb4fb2fb188d4fa8b9
  bool tegra124_cclk_ready(void);
  int tegra124_cclk_leave(void);
 diff --git a/arch/arm/mach-tegra/cluster-tegra124.c b/arch/arm/mach-tegra/cluster-tegra124.c
-index c21288ee491e362cd5cc1198f04ff1a7a04fa43c..90c21727a1723ff5f1d047a0cb329c05364e0959 100644
+index 143caee4ce4c5ed23012790ba07907dc8eb44fb8..76d91f66c012c233d67e00c399ce8e6be2b09fad 100644
 --- a/arch/arm/mach-tegra/cluster-tegra124.c
 +++ b/arch/arm/mach-tegra/cluster-tegra124.c
 @@ -4,7 +4,7 @@
@@ -146,7 +146,18 @@ index c21288ee491e362cd5cc1198f04ff1a7a04fa43c..90c21727a1723ff5f1d047a0cb329c05
   * system sleep, heat, load, a key or a lit screen bring everything back in the
   * opposite order. If G cannot be brought back in a proven state only a restart
   * is left.
-@@ -102,6 +102,8 @@ static unsigned int lp_target = LP_PLLP_KHZ;
+@@ -83,8 +83,9 @@ enum lp_mode { LP_MODE_OFF, LP_MODE_AUTO, LP_MODE_ALWAYS };
+ /* Reasons to stay on G or to return to it. */
+ enum { LP_STOP_LEAVE, LP_STOP_SLEEP, LP_STOP_REBOOT, LP_STOP_RESOURCE };
+ 
+-/* Private trip result. No driver errno denotes a voluntary return. */
++/* Keep withdrawals and superseded OPPs distinct from driver errors. */
+ #define LP_WITHDRAWN		1
++#define LP_RETARGET		2
+ 
+ static unsigned int lp_mode;
+ static unsigned long lp_stop;
+@@ -102,6 +103,8 @@ static unsigned int lp_target = LP_PLLP_KHZ;
  static unsigned int lp_running;
  static struct lp_point lp_point, lp_other;
  static struct device *lp_core;
@@ -155,7 +166,7 @@ index c21288ee491e362cd5cc1198f04ff1a7a04fa43c..90c21727a1723ff5f1d047a0cb329c05
  static struct tegra124_crail lp_rail;
  static struct pm_qos_request lp_idle_qos;
  static struct dev_pm_qos_request lp_gpu_qos;
-@@ -142,7 +144,7 @@ static int lp_stop_reason(void)
+@@ -142,7 +145,7 @@ static int lp_stop_reason(void)
  {
  	unsigned long stop = READ_ONCE(lp_stop);
  
@@ -164,7 +175,7 @@ index c21288ee491e362cd5cc1198f04ff1a7a04fa43c..90c21727a1723ff5f1d047a0cb329c05
  		return -ECANCELED;
  	return stop ? LP_WITHDRAWN : 0;
  }
-@@ -165,12 +167,48 @@ static void lp_ask(unsigned int reason)
+@@ -165,12 +168,48 @@ static void lp_ask(unsigned int reason)
  	wake_up_all(&lp_wait);
  }
  
@@ -215,7 +226,7 @@ index c21288ee491e362cd5cc1198f04ff1a7a04fa43c..90c21727a1723ff5f1d047a0cb329c05
  /* A key most likely lights the screen, and LP takes seconds for that. */
  static void lp_input_event(struct input_handle *handle, unsigned int type,
  			   unsigned int code, int value)
-@@ -506,7 +544,10 @@ static int lp_guard(bool starting, ktime_t *deadline)
+@@ -506,7 +545,10 @@ static int lp_guard(bool starting, ktime_t *deadline)
  
  static int lp_park(void)
  {
@@ -227,29 +238,35 @@ index c21288ee491e362cd5cc1198f04ff1a7a04fa43c..90c21727a1723ff5f1d047a0cb329c05
  
  	if (err && err != -EUCLEAN)
  		lp_fatal("LP clock", err);
-@@ -519,12 +560,20 @@ static int lp_step(unsigned int khz, ktime_t deadline)
+@@ -517,12 +559,25 @@ static int lp_park(void)
+ /* Keep the previous deadline through the entire change, including OUT4. */
+ static int lp_step(unsigned int khz, ktime_t deadline)
  {
++	unsigned int target = READ_ONCE(lp_target);
++	int err;
++
  	if (!ktime_before(ktime_get(), deadline))
  		return -ETIMEDOUT;
 -	if (khz != READ_ONCE(lp_target))
-+	if (khz != READ_ONCE(lp_target) ||
-+	    !tegra124_cpufreq_lp_allowed(khz))
++	if (!target || !tegra124_cpufreq_lp_allowed(khz))
  		return -ECANCELED;
- 
- 	return lp_stop_reason();
- }
- 
++	err = lp_stop_reason();
++	if (err)
++		return err;
++
++	return khz == target ? 0 : LP_RETARGET;
++}
++
 +static int lp_select(unsigned int khz, ktime_t deadline, bool *attempted)
 +{
 +	int err = lp_step(khz, deadline);
-+
+ 
+-	return lp_stop_reason();
 +	return err ?: tegra124_cclk_lp_select(lp_point.parent, khz * 1000, deadline, attempted);
-+}
-+
+ }
+ 
  /* Only the trip thread touches clocks and votes, with deep idle blocked. */
- static int lp_set_rate(unsigned int khz, ktime_t *deadline)
- {
-@@ -565,7 +614,7 @@ static int lp_set_rate(unsigned int khz, ktime_t *deadline)
+@@ -565,7 +620,7 @@ static int lp_set_rate(unsigned int khz, ktime_t *deadline)
  	if (!err)
  		err = lp_step(khz, *deadline);
  	if (!err)
@@ -258,19 +275,24 @@ index c21288ee491e362cd5cc1198f04ff1a7a04fa43c..90c21727a1723ff5f1d047a0cb329c05
  	if (!err)
  		err = lp_step(khz, *deadline);
  	if (!err)
-@@ -593,10 +642,21 @@ static int lp_stay(ktime_t deadline)
- 			err = -ETIMEDOUT;
- 			break;
- 		}
-+		if (!requested)
-+			break;
- 		if (khz != requested) {
+@@ -604,12 +659,20 @@ static int lp_stay(ktime_t deadline)
  			cpu_latency_qos_update_request(&lp_idle_qos, 0);
  			khz = requested;
  			err = lp_set_rate(khz, &deadline);
+-			if (err)
+-				break;
+-			ran = true;
+-			busy = 0;
+-			lp_load(khz);
+-			err = lp_step(khz, deadline);
++			if (!err) {
++				ran = true;
++				busy = 0;
++				lp_load(khz);
++				err = lp_step(khz, deadline);
++			}
 +			/* A newer supported request can reuse OUT4 and the deadline. */
-+			if (err == -ECANCELED && !lp_stop_reason() &&
-+			    khz != READ_ONCE(lp_target)) {
++			if (err == LP_RETARGET) {
 +				err = lp_park();
 +				if (err)
 +					break;
@@ -279,17 +301,19 @@ index c21288ee491e362cd5cc1198f04ff1a7a04fa43c..90c21727a1723ff5f1d047a0cb329c05
 +			}
  			if (err)
  				break;
- 			ran = true;
-@@ -631,6 +691,8 @@ static int lp_stay(ktime_t deadline)
+ 			/* Retention of the PLLX path has not been qualified. */
+@@ -644,6 +707,10 @@ static int lp_stay(ktime_t deadline)
  		}
- 		if (khz != READ_ONCE(lp_target))
+ 		if (khz != requested)
  			continue;
-+		if (!tegra124_cpufreq_lp_allowed(khz))
++		if (!tegra124_cpufreq_lp_allowed(khz)) {
++			err = -ECANCELED;
 +			break;
++		}
  		err = lp_guard(false, &deadline);
- 		if (err || lp_stop_reason())
- 			break;
-@@ -842,12 +904,15 @@ static int lp_alone(void)
+ 		err = err ?: lp_stop_reason();
+ 		if (err)
+@@ -857,12 +924,15 @@ static int lp_alone(void)
  
  	if (num_online_cpus() != 1)
  		return -EBUSY;
@@ -307,7 +331,7 @@ index c21288ee491e362cd5cc1198f04ff1a7a04fa43c..90c21727a1723ff5f1d047a0cb329c05
  	cpu_latency_qos_update_request(&lp_idle_qos, PM_QOS_DEFAULT_VALUE);
  	put = tegra124_cpufreq_lp_release();
  
-@@ -890,7 +955,9 @@ static int lp_trip(unsigned int mode)
+@@ -905,7 +975,9 @@ static int lp_trip(unsigned int mode)
  	err = lp_core_init();
  	if (err)
  		return err;
@@ -318,7 +342,7 @@ index c21288ee491e362cd5cc1198f04ff1a7a04fa43c..90c21727a1723ff5f1d047a0cb329c05
  	if (err)
  		return err;
  	cpumask_clear(&removed);
-@@ -1096,7 +1163,7 @@ static const struct kernel_param_ops lp_mode_ops = {
+@@ -1117,7 +1189,7 @@ static const struct kernel_param_ops lp_mode_ops = {
  module_param_cb(mode, &lp_mode_ops, &lp_mode, 0644);
  MODULE_PARM_DESC(mode, "0 never use LP, 1 when idle with the screen off, 2 always (for tests)");
  
@@ -327,7 +351,7 @@ index c21288ee491e362cd5cc1198f04ff1a7a04fa43c..90c21727a1723ff5f1d047a0cb329c05
  static int lp_target_set(const char *val, const struct kernel_param *kp)
  {
  	struct lp_point point;
-@@ -1106,7 +1173,7 @@ static int lp_target_set(const char *val, const struct kernel_param *kp)
+@@ -1127,7 +1199,7 @@ static int lp_target_set(const char *val, const struct kernel_param *kp)
  	err = kstrtouint(val, 0, &khz);
  	if (err)
  		return err;
@@ -336,7 +360,7 @@ index c21288ee491e362cd5cc1198f04ff1a7a04fa43c..90c21727a1723ff5f1d047a0cb329c05
  		if (khz != LP_PLLX_DIV2_KHZ || system_state != SYSTEM_RUNNING)
  			return -ERANGE;
  		err = lp_core_init();
-@@ -1118,8 +1185,8 @@ static int lp_target_set(const char *val, const struct kernel_param *kp)
+@@ -1139,8 +1211,8 @@ static int lp_target_set(const char *val, const struct kernel_param *kp)
  		clk_put(point.parent);
  	}
  
@@ -347,7 +371,7 @@ index c21288ee491e362cd5cc1198f04ff1a7a04fa43c..90c21727a1723ff5f1d047a0cb329c05
  	return 0;
  }
  
-@@ -1127,8 +1194,8 @@ static const struct kernel_param_ops lp_target_ops = {
+@@ -1148,8 +1220,8 @@ static const struct kernel_param_ops lp_target_ops = {
  	.set = lp_target_set,
  	.get = param_get_uint,
  };

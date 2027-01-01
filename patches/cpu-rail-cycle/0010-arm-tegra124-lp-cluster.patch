@@ -26,10 +26,10 @@ Assisted-by: LLM
  arch/arm/configs/mocha_defconfig       |    2 
  arch/arm/mach-tegra/Kconfig            |   12 +
  arch/arm/mach-tegra/Makefile           |    1 
- arch/arm/mach-tegra/cluster-tegra124.c |  696 ++++++++++++++++++++++++++++++++
+ arch/arm/mach-tegra/cluster-tegra124.c |  699 ++++++++++++++++++++++++++++++++
  arch/arm/mach-tegra/pm.c               |  121 ++++++
  arch/arm/mach-tegra/pm.h               |    2 
- 6 files changed, 834 insertions(+)
+ 6 files changed, 837 insertions(+)
 
 diff --git a/arch/arm/configs/mocha_defconfig b/arch/arm/configs/mocha_defconfig
 index f5320f571db0..69887310fe5b 100644
@@ -78,10 +78,10 @@ index 05ef3e2b0f26..e165be91ca74 100644
  obj-$(CONFIG_PM_SLEEP)			+= wb0.o
 diff --git a/arch/arm/mach-tegra/cluster-tegra124.c b/arch/arm/mach-tegra/cluster-tegra124.c
 new file mode 100644
-index 0000..c60c
+index 0000..cda4
 --- /dev/null
 +++ b/arch/arm/mach-tegra/cluster-tegra124.c
-@@ -0,0 +1,696 @@
+@@ -0,0 +1,699 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Run Linux from the LP CPU while there is little to do, with the rail of the
@@ -321,7 +321,7 @@ index 0000..c60c
 +static int lp_stay(void)
 +{
 +	unsigned int busy = 0;
-+	int err;
++	int err, stop;
 +
 +	err = tegra124_cclk_lp_fast(true);
 +	if (err)
@@ -341,8 +341,11 @@ index 0000..c60c
 +		if (busy == LP_LEAVE_WINDOWS || !lp_screen_off())
 +			break;
 +	}
-+	if (!lp_stop_reason())
++	stop = lp_stop_reason();
++	if (!stop)
 +		WRITE_ONCE(lp_stats.asked, ktime_get());
++	else if (!err && stop < 0)
++		err = stop;
 +slow:
 +	/* G can only take over on the common clock. */
 +	if (tegra124_cclk_lp_fast(false))

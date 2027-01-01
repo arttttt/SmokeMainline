@@ -15,7 +15,7 @@ Assisted-by: LLM
  2 files changed, 36 insertions(+), 20 deletions(-)
 
 diff --git a/arch/arm/mach-tegra/cluster-tegra124.c b/arch/arm/mach-tegra/cluster-tegra124.c
-index c60c2b3f98d9..4012748f04a2 100644
+index cda42448044e..810f8dcf1b61 100644
 --- a/arch/arm/mach-tegra/cluster-tegra124.c
 +++ b/arch/arm/mach-tegra/cluster-tegra124.c
 @@ -243,6 +243,8 @@ static int lp_stay(void)
@@ -32,10 +32,10 @@ index c60c2b3f98d9..4012748f04a2 100644
  			break;
  	}
 +	cpu_latency_qos_update_request(&lp_idle_qos, 0);
- 	if (!lp_stop_reason())
+ 	stop = lp_stop_reason();
+ 	if (!stop)
  		WRITE_ONCE(lp_stats.asked, ktime_get());
- slow:
-@@ -395,7 +398,7 @@ static int lp_alone(void)
+@@ -398,7 +401,7 @@ static int lp_alone(void)
  	err = tegra124_cpufreq_lp_hold(lp_leave, NULL);
  	if (err)
  		return err;

@@ -844,7 +844,7 @@ class LpEmc(unittest.TestCase):
                 + tg[tg.index("static DEFINE_MUTEX(actmon_lock)"):tg.index("#endif", tg.index(
                     "static DEFINE_MUTEX(actmon_lock)"))]
                 + IRQ + functions(tg, "actmon_thread_isr") + POLL
-                + "".join(re.findall(r"^#define LP_(?:POLL_MARGIN|PREPARE_WAIT)_MS.*\n", cluster, re.M))
+                + "".join(re.findall(r"^#define LP_(?:(?:POLL_MARGIN|PREPARE_WAIT)_MS|RETARGET).*\n", cluster, re.M))
                 + functions(cluster, "lp_guard_status", "lp_memory_check", "lp_guard") + CASES)
         with tempfile.TemporaryDirectory() as tmp:
             binary = Path(tmp) / "actmon"

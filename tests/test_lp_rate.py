@@ -91,7 +91,9 @@ enum fault { OK, BUSY, BAD_CCF, SET_FAIL, IGNORED, TIMEOUT, NO_LOCK,
              LOOKUP, LATE_ENTRY, LATE_QOS, LATE_PARK, LATE_VOTE, LATE_CONFIRM, LATE_PREPARE, LATE_LOCK,
              INNER_LOCK, EXACT_LOCK, FIRST_READ, STALE_LOCK, LAST_CODE, LAST_READ, EXACT_READ, VALID_CODE,
              CPU_OK, CPU_EDGE, CPU_LOCK, CPU_CODE, CPU_READ, CPU_GROUP, CPU_FAIL,
-             LATE_X, LATE_ENABLE, CANCEL_PARK, CANCEL_VOTE, LATE_CANCEL, LATE_STOP, SUPERSEDE, MAX_AT_MUX, NO_EMC, LOST_EMC, LATE_EMC,
+             LATE_X, LATE_ENABLE, CANCEL_PARK, CANCEL_VOTE, LATE_CANCEL, LATE_STOP,
+             SUPERSEDE, SUPERSEDE_LEAVE, SUPERSEDE_LATE, SUPERSEDE_ERROR, SUPERSEDE_DRIVER, SUPERSEDE_EMC,
+             MAX_AT_MUX, NO_EMC, LOST_EMC, LATE_EMC,
              LAST_STATE, LAST_PLLP, IRQ_ACTIVE, IRQ_SHARED, IRQ_DELAY, IRQ_STALE, IRQ_LATE,
              IRQ_TARGET, IRQ_STOP, IRQ_REVOKED, IRQ_RELEASE, IRQ_POST, IRQ_LIMIT,
              IRQ_BAD_GPU, IRQ_LATE_GPU, IRQ_SEEN_STOP, IRQ_SCAN_TARGET, IRQ_SCAN_STOP,
@@ -103,7 +105,8 @@ enum fault { OK, BUSY, BAD_CCF, SET_FAIL, IGNORED, TIMEOUT, NO_LOCK,
 static enum fault fault;
 static unsigned int held, checks, polls, lookups, samples, votes;
 static bool delayed;
-static bool exclusive, on, stop;
+static bool exclusive, on;
+static unsigned long lp_stop;
 static jmp_buf restart;
 static void writel(u32 value, void *p)
 {
@@ -305,11 +308,11 @@ static int clk_set_parent(struct clk *c, struct clk *p)
         if (fault == LATE_PARK)
             ms += 110;
         if (fault == CANCEL_PARK)
-            stop = true;
+            lp_stop = BIT(LP_STOP_LEAVE);
     }
     if (p != &bridge) {
         parked();
-        assert(emc_locked && checks >= 2 && !stop);
+        assert(emc_locked && checks >= 2 && !lp_stop);
         assert(ms - last_thermal < TEGRA124_LP_CHECK_MS);
         selections++;
         if (fault == MAX_AT_MUX)
@@ -378,7 +381,7 @@ static int dev_pm_genpd_set_performance_state(struct device *d, unsigned level)
     if (level && polls) {
         votes++;
         if (fault == CANCEL_VOTE || fault == LATE_CANCEL)
-            stop = true;
+            lp_stop = BIT(LP_STOP_LEAVE);
         if (fault == LATE_VOTE || fault == LATE_CANCEL)
             ms += 110;
     }
@@ -390,8 +393,14 @@ static int tegra124_pmc_core_confirm(unsigned uv)
 {
     assert(uv == voltage && held >= 800000);
     checks++;
-    if (fault == SUPERSEDE && votes == 1 && checks == 1)
+    if (fault >= SUPERSEDE && fault <= SUPERSEDE_DRIVER && votes == 1 && checks == 1) {
         lp_target = lp_target == 408000 ? 312000 : 408000;
+        if (fault == SUPERSEDE_LATE) ms += 110;
+        if (fault >= SUPERSEDE_LEAVE && fault <= SUPERSEDE_ERROR)
+            lp_stop = BIT(LP_STOP_LEAVE);
+        if (fault == SUPERSEDE_ERROR || fault == SUPERSEDE_DRIVER)
+            return -ECANCELED;
+    }
     if (fault == LATE_CONFIRM && checks == 1 && polls)
         ms += 110;
     if ((fault == SLOW_CORE && checks == 2) || (fault == SLOW_RUN && checks == 3))
@@ -406,8 +415,29 @@ static int tegra124_pmc_core_confirm(unsigned uv)
     return fault == LOW && polls ? -EIO : 0;
 }
 static unsigned contention, cancel_at, cancel_reason;
+static unsigned lp_mode = LP_MODE_ALWAYS;
+enum cause { LEAVE, RESOURCE, ZERO, OFF_RESOURCE, OFF_ZERO, CAP, NEW_LEAVE, TRANSIENT_ZERO };
+static enum cause cause;
+static void request_stop(void)
+{
+    if (cause == OFF_RESOURCE || cause == OFF_ZERO)
+        lp_mode = LP_MODE_OFF;
+    if (cause == RESOURCE || cause == OFF_RESOURCE)
+        lp_stop = BIT(LP_STOP_RESOURCE);
+    if (cause == ZERO || cause == OFF_ZERO || cause == TRANSIENT_ZERO)
+        lp_target = 0;
+    if (cause == CAP) ceiling = 204000;
+    if (cause == NEW_LEAVE)
+        lp_target = lp_running == 408000 ? 312000 : 408000;
+    if (cause == LEAVE || cause == NEW_LEAVE || lp_mode == LP_MODE_OFF)
+        lp_stop |= BIT(LP_STOP_LEAVE);
+}
 static int tegra124_emc_lp_voltage(unsigned *uv)
 {
+    if (fault == SUPERSEDE_EMC && votes == 1 && !lp_running) {
+        lp_target = lp_target == 408000 ? 312000 : 408000;
+        return -EBUSY;
+    }
     if (fault == PREPARE_BUSY || fault == PREPARE_LATE)
         return -EBUSY;
     *uv = 800000;
@@ -422,7 +452,7 @@ static int tegra124_actmon_lp_check(unsigned khz, unsigned *uv)
             assert(!contention && samples == polls);
             if (fault == IRQ_REVOKED) return -EAGAIN;
             if (fault == IRQ_POST || fault == IRQ_CANCEL_POST) return 0;
-            if (fault == IRQ_SEEN_STOP) stop = true;
+            if (fault == IRQ_SEEN_STOP) lp_stop = BIT(LP_STOP_LEAVE);
             if (fault == IRQ_LATE) ms += 100;
             return -EBUSY;
         }
@@ -456,11 +486,11 @@ static void sleep_range(unsigned hi)
     ms += hi / 1000;
     if (hi != 1500 || !contention)
         return;
-    if (gpu_stop && ms - last_thermal == gpu_stop) stop = true;
-    if (fault == IRQ_STOP || fault == EMC_STOP) stop = true;
+    if (gpu_stop && ms - last_thermal == gpu_stop) lp_stop = BIT(LP_STOP_LEAVE);
+    if (fault == IRQ_STOP || fault == EMC_STOP) request_stop();
     if (fault == IRQ_TARGET) lp_target = 312000;
     if ((fault == IRQ_CANCEL || fault == IRQ_CANCEL_POST) && ms - last_thermal == cancel_at) {
-        if (cancel_reason == 0) stop = true;
+        if (cancel_reason == 0) lp_stop = BIT(LP_STOP_LEAVE);
         if (cancel_reason == 1) lp_target = lp_running == 408000 ? 312000 : 408000;
         if (cancel_reason == 2) ceiling = 204000;
     }
@@ -629,7 +659,7 @@ static int soctherm_lp_temp(struct tegra_soctherm *ts, int *temp)
 {
     if (polls && fault == IRQ_SHARED) ms += 6;
     if (polls && fault == IRQ_POST) ms += 12;
-    if (polls && fault == IRQ_SCAN_STOP) stop = true;
+    if (polls && fault == IRQ_SCAN_STOP) lp_stop = BIT(LP_STOP_LEAVE);
     if (polls && fault == IRQ_SCAN_TARGET) lp_target = 312000;
     if (polls && fault == IRQ_STALE)
         ms += 100;
@@ -640,7 +670,7 @@ static int soctherm_lp_temp(struct tegra_soctherm *ts, int *temp)
     if (fault == GPU_CHANGE && polls)
         changes++;
     if (fault == CANCEL)
-        stop = true;
+        lp_stop = BIT(LP_STOP_LEAVE);
     *temp = fault == HOT ? 61000 : fault == OVERHEAT && polls ? 71000 : 60000;
     return fault == LOST && polls ? -ENODATA : 0;
 }
@@ -711,11 +741,9 @@ static int lp_power_off(ktime_t deadline)
     return 0;
 }
 static struct { int asked; } lp_stats;
-static unsigned lp_mode = LP_MODE_ALWAYS;
 static int latency;
 #define lp_fatal(msg,err) do { fatal_error = (err); longjmp(restart,1); } while (0)
 #define pr_err(...) ((void)0)
-static int lp_stop_reason(void) { return stop ? LP_WITHDRAWN : 0; }
 static unsigned int lp_load(unsigned int scale)
 {
     (void)scale;
@@ -724,11 +752,14 @@ static unsigned int lp_load(unsigned int scale)
 #define lp_screen_off() false
 #define lp_dog(ms) ((void)0)
 #define cpu_latency_qos_update_request(req,v) do { \
-    if (fault == LATE_QOS && polls && lp_running && !stop) ms += 110; \
+    if (fault == LATE_QOS && polls && lp_running && !lp_stop) ms += 110; \
     latency = (v); \
 } while (0)
 #define PM_QOS_DEFAULT_VALUE (-1)
-#define wait_event_idle_timeout(q,w,t) do { tick(t); assert((w) || !stop); } while (0)
+#define wait_event_idle_timeout(q,w,t) do { \
+    tick(t); assert((w) || !lp_stop); \
+    if (cause == TRANSIENT_ZERO) lp_target = lp_running; \
+} while (0)
 static void tick(s64 wait)
 {
     assert(wait > 0 && wait <= 150);
@@ -742,7 +773,7 @@ static void tick(s64 wait)
             assert(checks == 3);
         if (fault == LATE_WAKE)
             ms += 120;
-        stop = polls == 2 || fault == NO_SLEEP;
+        if (polls == 2 || fault == NO_SLEEP) lp_stop = BIT(LP_STOP_LEAVE);
         return;
     }
     if (fault == IRQ_ACTIVE) {
@@ -751,7 +782,7 @@ static void tick(s64 wait)
         assert(ms == 150 * (polls + 1));
         if (polls) assert(contention >= 18 && last_thermal == polls * 150);
         contention = 0;
-        stop = ++polls == 100;
+        if (++polls == 100) lp_stop = BIT(LP_STOP_LEAVE);
         return;
     }
     if (fault == IRQ_DELAY && !polls)
@@ -761,7 +792,7 @@ static void tick(s64 wait)
         assert(latency == PM_QOS_DEFAULT_VALUE && !on && !exclusive);
         assert((*CAR(0x370) & 0x100ff) == 0x44 && !*CAR(0x374));
         *CAR(0x370) ^= 0x30000000;
-        stop = ++polls == 10000;
+        if (++polls == 10000) lp_stop = BIT(LP_STOP_LEAVE);
         return;
     }
     assert(++polls <= 3);
@@ -769,13 +800,15 @@ static void tick(s64 wait)
     assert(lp_running == (latency ? 408000 : 312000));
     if (fault == LATE_STOP) {
         ms += 110;
-        stop = true;
+        lp_stop = BIT(LP_STOP_LEAVE);
     } else if (fault == BAD_IDLE)
         *CAR(0x370) ^= 1;
     else if (fault == BAD_RUN)
         *CAR(0x370) ^= 16;
-    else if (polls == 3 || (steady && polls == 2) || fault == STOP || fault == STUCK)
-        stop = true;
+    else if (fault == STOP && polls == 1)
+        request_stop();
+    else if (polls == 3 || (steady && polls == 2) || fault == STUCK)
+        lp_stop = BIT(LP_STOP_LEAVE);
     else if (!steady && fault != LOST && fault != OVERHEAT)
         lp_target = lp_running == 408000 ? 312000 : 408000;
 }
@@ -807,7 +840,7 @@ static int trip(enum fault f, unsigned khz)
         *CAR(0xe0) = 0x107401;
         x.rate = 696000000;
     }
-    stop = false;
+    lp_stop = 0;
     lp_target = khz;
     assert(!lp_get_points(khz));
     int err = lp_with_core();
@@ -1018,6 +1051,18 @@ int main(void)
     for (unsigned i = 0; i < sizeof(rates)/sizeof(*rates); i++) {
         unsigned khz = rates[i];
         steady = true;
+        /* Same outcome in the idle wait and during the ACTMON retry. */
+        for (cause = LEAVE; cause <= NEW_LEAVE; cause++) {
+            int expected = cause == LEAVE || cause == NEW_LEAVE ? 0 : -ECANCELED;
+            assert(trip(STOP, khz) == expected && polls == 1);
+            lp_mode = LP_MODE_ALWAYS;
+            assert(trip(IRQ_STOP, khz) == expected && ms == 151);
+            lp_mode = LP_MODE_ALWAYS;
+        }
+        /* The wait condition saw zero before a fresh request replaced it. */
+        cause = TRANSIENT_ZERO;
+        assert(trip(STOP, khz) == -ECANCELED && polls == 1);
+        cause = LEAVE;
         for (int f = IRQ_CANCEL; f <= IRQ_CANCEL_POST; ++f)
             for (cancel_reason = 0; cancel_reason < 3; cancel_reason++)
                 for (cancel_at = 1; cancel_at < TEGRA124_LP_CHECK_MS - LP_POLL_MARGIN_MS; cancel_at++) {
@@ -1039,6 +1084,11 @@ int main(void)
             assert(votes == (f >= LATE_VOTE));
         }
         assert(!trip(SUPERSEDE, khz) && votes == 3 && selections == 3);
+        assert(!trip(SUPERSEDE_EMC, khz) && votes == 3 && selections == 3);
+        assert(trip(SUPERSEDE_LATE, khz) == -ETIMEDOUT && selections == 1);
+        assert(!trip(SUPERSEDE_LEAVE, khz) && votes == 1 && selections == 1);
+        assert(trip(SUPERSEDE_ERROR, khz) == -ECANCELED && selections == 1);
+        assert(trip(SUPERSEDE_DRIVER, khz) == -ECANCELED && selections == 1);
         assert(!trip(CANCEL_PARK, khz) && !votes && samples == 1);
         assert(!trip(CANCEL_VOTE, khz) && votes == 1 && samples == 1);
         assert(trip(LATE_CANCEL, khz) == -ETIMEDOUT && samples == 1);
@@ -1170,6 +1220,7 @@ class LpRate(unittest.TestCase):
                 functions(provider, "tegra124_pllx_sw_control", "tegra124_lp_ref_valid",
                           "tegra124_pllx_matches") +
                 car[car.index("#define CAR_PLLP_BASE"):car.index("static const char * const cclk_name")] +
+                cluster[cluster.index("enum lp_mode"):cluster.index("#define LP_WITHDRAWN")] +
                 CLOCKS + functions(pll, "_clk_pll_set_iddq", "_clk_pll_disable", "clk_pll_enable",
                                    "tegra124_pllx_rewrite") +
                 functions(provider, "tegra124_pllx_stage", "tegra124_pllx_unstage") +
@@ -1177,13 +1228,13 @@ class LpRate(unittest.TestCase):
                           "cclk_put_one") +
                 car[car.index("static bool cclk_matches"):car.index("/* The clock driver restores")] +
                 defines(cluster, "LP_.*?") +
-                cluster[cluster.index("enum lp_mode"):cluster.index("/* Reasons")] +
                 cluster[cluster.index("struct lp_point {"):cluster.index("static struct device *lp_core")] +
                 POLICY + defines(header, "GK20A_CLK_GPC_MDIV") +
                 functions(gpu, "gk20a_devfreq_is_off", "gk20a_devfreq_try_get_cur_freq") +
                 GPU + lookup + functions(therm, "soctherm_lp_wait", "tegra124_soctherm_lp_check",
                                    "soctherm_wait_cpu", "tegra124_soctherm_cpu_on") +
-                functions(cluster, "lp_get_point", "lp_get_points", "lp_gpu_limits", "lp_gpu_sample", "lp_gpu_check",
+                functions(cluster, "lp_stop_reason", "lp_get_point", "lp_get_points",
+                          "lp_gpu_limits", "lp_gpu_sample", "lp_gpu_check",
                           "lp_guard_status", "lp_memory_check", "lp_guard", "lp_park", "lp_step", "lp_select", "lp_set_rate",
                           "lp_wake", "lp_stay", "lp_sensors_on", "lp_run") + SCENARIOS + functions(cluster, "lp_retry", "lp_unwind", "lp_with_core"))
         with tempfile.TemporaryDirectory() as tmp:
