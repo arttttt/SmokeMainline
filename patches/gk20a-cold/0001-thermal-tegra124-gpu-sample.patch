@@ -1,0 +1,134 @@
+From 57e139df6b6285ed6011026af747f8eb965ce2dd Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Fri, 1 Jan 2027 03:40:29 +0200
+Subject: [PATCH] thermal: tegra: Report a checked GPU temperature and capture
+ on Tegra124
+
+The GPU voltage floor needs to distinguish an unchanged temperature
+from a converter that stopped with VALID set. Return the group value
+and a stable raw code together. Reject incomplete conversions and
+software overrides. Serialize lookup with teardown and avoid taking
+a thermal zone lock on a path used for voltage control.
+
+Assisted-by: LLM
+---
+ drivers/thermal/tegra/soctherm.c | 64 ++++++++++++++++++++++++++++++++
+ include/soc/tegra/thermal.h      |  2 +
+ 2 files changed, 66 insertions(+)
+
+diff --git a/drivers/thermal/tegra/soctherm.c b/drivers/thermal/tegra/soctherm.c
+index 6563ace47cf1152b2ce9fced787a18f4548958e8..ad9d95fa35df33b66b3907a27b5f8be6bd85df34 100644
+--- a/drivers/thermal/tegra/soctherm.c
++++ b/drivers/thermal/tegra/soctherm.c
+@@ -394,6 +394,10 @@ struct tegra_soctherm {
+ /* The one instance that can serve the LP CPU, set at the end of probe. */
+ static struct tegra_soctherm *lp_soctherm;
+ 
++/* GPU monitoring is independent of the LP CPU's sleep callbacks. */
++static DEFINE_MUTEX(gpu_sample_lock);
++static struct tegra_soctherm *gpu_soctherm;
++
+ struct soctherm_oc_irq_chip_data {
+ 	struct mutex		irq_lock; /* serialize OC IRQs */
+ 	struct irq_chip		irq_chip;
+@@ -701,6 +705,56 @@ static bool soctherm_sensor_read(struct tegra_soctherm *ts,
+ 	return true;
+ }
+ 
++/**
++ * tegra124_soctherm_gpu_sample() - sample the GPU group for voltage scaling
++ * @temp: GPU group temperature in millicelsius
++ * @capture: raw converter code for detecting a stalled sensor
++ *
++ * A valid temperature register can outlive the last conversion. Take the
++ * raw code from the single GPU sensor as well, independently of the LP
++ * CPU's progress check. Never enter the GPU cooling path from here.
++ *
++ * Return: 0 on success or a negative error if the sample is unavailable.
++ */
++int tegra124_soctherm_gpu_sample(int *temp, u32 *capture)
++{
++	struct tegra_soctherm *ts;
++	unsigned int i;
++
++	guard(mutex)(&gpu_sample_lock);
++	ts = gpu_soctherm;
++	if (!ts)
++		return -ENODEV;
++
++	scoped_cond_guard(mutex_try, return -EAGAIN, &ts->thermctl_lock) {
++		if (!soctherm_accessible(ts) || ts->tsensors_pending ||
++		    (readl(ts->regs + SENSOR_TEMP_SW_OVERRIDE) & SENSOR_TEMP_SW_OVERRIDE_EN))
++			return -EAGAIN;
++
++		for (i = 0; i < ts->soc->num_tsensors; i++) {
++			const struct tegra_tsensor *sensor = &ts->soc->tsensors[i];
++			const struct tegra_tsensor_group *sg = sensor->group;
++			void __iomem *reg = ts->regs + sensor->base + SENSOR_STATUS0;
++			u32 raw, val;
++
++			if (sg->id != TEGRA124_SOCTHERM_SENSOR_GPU)
++				continue;
++
++			raw = readl(reg);
++			val = readl(ts->regs + sg->sensor_temp_offset);
++			if (!(raw & SENSOR_STATUS0_VALID_MASK) ||
++			    !soctherm_sensor_read(ts, sensor, temp) || raw != readl(reg))
++				return -EAGAIN;
++
++			*temp = translate_temp(REG_GET_MASK(val, sg->sensor_temp_mask));
++			*capture = raw & SENSOR_STATUS0_CAPTURE_MASK;
++			return 0;
++		}
++	}
++	return -ENODEV;
++}
++EXPORT_SYMBOL_GPL(tegra124_soctherm_gpu_sample);
++
+ /*
+  * VALID stays set when a converter hangs. Only a change of the raw code
+  * proves a new conversion. Ignore a code that changes while it is read.
+@@ -2963,6 +3017,11 @@ static int tegra_soctherm_probe(struct platform_device *pdev)
+ 	    !WARN_ON(soc->num_tsensors > TEGRA124_NUM_TSENSORS))
+ 		smp_store_release(&lp_soctherm, tegra);
+ 
++	if (of_device_is_compatible(pdev->dev.of_node, "nvidia,tegra124-soctherm")) {
++		guard(mutex)(&gpu_sample_lock);
++		gpu_soctherm = tegra;
++	}
++
+ 	return 0;
+ }
+ 
+@@ -2970,6 +3029,11 @@ static void tegra_soctherm_remove(struct platform_device *pdev)
+ {
+ 	struct tegra_soctherm *tegra = platform_get_drvdata(pdev);
+ 
++	scoped_guard(mutex, &gpu_sample_lock) {
++		if (gpu_soctherm == tegra)
++			gpu_soctherm = NULL;
++	}
++
+ 	if (tegra->soc->set_cpu_therm_pending)
+ 		tegra->soc->set_cpu_therm_pending(true);
+ 	debugfs_remove_recursive(tegra->debugfs_dir);
+diff --git a/include/soc/tegra/thermal.h b/include/soc/tegra/thermal.h
+index d0611c36fe6435d35dde7d8ee081c04e688a54d5..ef460ce4e30567764dda9ebc2d899e8e615a8faa 100644
+--- a/include/soc/tegra/thermal.h
++++ b/include/soc/tegra/thermal.h
+@@ -2,6 +2,7 @@
+ #ifndef __SOC_TEGRA_THERMAL_H__
+ #define __SOC_TEGRA_THERMAL_H__
+ 
++#include <linux/types.h>
+ #include <linux/units.h>
+ 
+ /* Limits on the hottest sensor outside of the G cluster, in millicelsius. */
+@@ -11,6 +12,7 @@
+ #define TEGRA124_LP_CHECK_MS	250
+ #define TEGRA124_LP_STALE_MS	500
+ 
++int tegra124_soctherm_gpu_sample(int *temp, u32 *capture);
+ int tegra124_soctherm_cpu_off(void);
+ int tegra124_soctherm_lp_check(void);
+ int tegra124_soctherm_cpu_on(void);

@@ -1,0 +1,483 @@
+From 70a225aac3cfcf89ecec727f3664e402042401a7 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Fri, 1 Jan 2027 03:40:29 +0200
+Subject: [PATCH] drm/nouveau/volt: Keep GK20A above its cold voltage floor on
+ Mocha
+
+Mocha requires at least 950 mV on VDD_GPU below 15 degrees C.
+Apply that limit before starting the clocks and keep it until a
+working sensor reaches 16 degrees. Preserve the CVB table and the
+higher of the two requirements while changing frequency.
+
+The thermal governor can call devfreq under the zone lock. Poll
+independently of both and serialize only the voltage votes. Keep
+the previous requirement on PLL failure. Drain the poller before
+power loss and discard any warm decision across suspend. Disable
+polling permanently after the final runtime resume at shutdown.
+
+Assisted-by: LLM
+---
+ .../gpu/drm/nouveau/include/nvkm/core/tegra.h |  19 ++
+ .../drm/nouveau/include/nvkm/subdev/volt.h    |   2 +
+ drivers/gpu/drm/nouveau/nouveau_platform.c    |  45 +++-
+ .../drm/nouveau/nvkm/engine/device/tegra.c    |   8 +
+ .../gpu/drm/nouveau/nvkm/subdev/clk/base.c    |   2 +-
+ .../gpu/drm/nouveau/nvkm/subdev/volt/gk20a.c  | 202 +++++++++++++++++-
+ 6 files changed, 270 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/gpu/drm/nouveau/include/nvkm/core/tegra.h b/drivers/gpu/drm/nouveau/include/nvkm/core/tegra.h
+index befeef2b02f88975238e27833663c7fd48af0195..48bee25aaa059a38b4c589d3279a5e52dfe8991e 100644
+--- a/drivers/gpu/drm/nouveau/include/nvkm/core/tegra.h
++++ b/drivers/gpu/drm/nouveau/include/nvkm/core/tegra.h
+@@ -4,6 +4,19 @@
+ #include <core/device.h>
+ #include <core/mm.h>
+ 
++struct gk20a_cold {
++	struct delayed_work poll;
++	struct mutex lock;
++	unsigned long expires;
++	u32 capture;
++	int cvb_uv;
++	int applied_uv;
++	bool enabled;
++	bool sampled;
++	bool live;
++	bool warm;
++};
++
+ struct nvkm_device_tegra {
+ 	const struct nvkm_device_tegra_func *func;
+ 	struct nvkm_device device;
+@@ -18,6 +31,7 @@ struct nvkm_device_tegra {
+ 	struct clk *clk_pwr;
+ 
+ 	struct regulator *vdd;
++	struct gk20a_cold cold;
+ 	struct icc_path *emc_read;
+ 	struct icc_path *emc_write;
+ 
+@@ -68,6 +82,11 @@ struct nvkm_device_tegra_func {
+ 	bool loses_context_in_lp0;
+ };
+ 
++void gk20a_volt_monitor_init(struct nvkm_device_tegra *tdev);
++void gk20a_volt_monitor_start(struct nvkm_device_tegra *tdev);
++int gk20a_volt_monitor_stop(struct nvkm_device_tegra *tdev);
++int gk20a_volt_cold(struct nvkm_device_tegra *tdev);
++
+ int nvkm_device_tegra_reset(struct nvkm_device_tegra *);
+ int nvkm_device_tegra_power_up(struct nvkm_device_tegra *);
+ int nvkm_device_tegra_power_down(struct nvkm_device_tegra *);
+diff --git a/drivers/gpu/drm/nouveau/include/nvkm/subdev/volt.h b/drivers/gpu/drm/nouveau/include/nvkm/subdev/volt.h
+index 0be86d5f0158e2447d1c3739c688b85a508eba0b..a89ee57ca3d44f8da2a0a06059a60ee8a6d8251c 100644
+--- a/drivers/gpu/drm/nouveau/include/nvkm/subdev/volt.h
++++ b/drivers/gpu/drm/nouveau/include/nvkm/subdev/volt.h
+@@ -7,6 +7,8 @@ struct nvkm_volt {
+ 	const struct nvkm_volt_func *func;
+ 	struct nvkm_subdev subdev;
+ 
++	/* Keep the pre-change vote if clock programming fails. */
++	bool keep_on_error;
+ 	u8 vid_mask;
+ 	u8 vid_nr;
+ 	struct {
+diff --git a/drivers/gpu/drm/nouveau/nouveau_platform.c b/drivers/gpu/drm/nouveau/nouveau_platform.c
+index 9b9c8cd2900a994a05e11aa8d80ce8e695180348..ab4f7f2386970c322ca01621e0601f5c7422476f 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_platform.c
++++ b/drivers/gpu/drm/nouveau/nouveau_platform.c
+@@ -73,6 +73,7 @@ static int nouveau_platform_probe(struct platform_device *pdev)
+ 	if (IS_ERR(drm))
+ 		return PTR_ERR(drm);
+ 
++	gk20a_volt_monitor_start(device->func->tegra(device));
+ 	nouveau_platform_rpm_init(nouveau_drm(drm));
+ 	return 0;
+ }
+@@ -105,6 +106,7 @@ static int nouveau_platform_stop(struct nouveau_drm *drm)
+ static void nouveau_platform_remove(struct platform_device *pdev)
+ {
+ 	struct nouveau_drm *drm = platform_get_drvdata(pdev);
++	struct nvkm_device_tegra *tdev = drm->nvkm->func->tegra(drm->nvkm);
+ 	struct device *dev = drm->rpm_dev;
+ 	int ret = 0;
+ 
+@@ -114,6 +116,9 @@ static void nouveau_platform_remove(struct platform_device *pdev)
+ 		cancel_work_sync(&drm->lost_work);
+ 	}
+ 
++	if (!tdev->off && gk20a_volt_monitor_stop(tdev))
++		dev_warn(&pdev->dev, "failed to restore cold GPU voltage\n");
++
+ 	/* This waits for running calls and keeps the clients off the GPU. */
+ 	nouveau_platform_unplug(drm);
+ 	if (dev)
+@@ -186,6 +191,29 @@ static void nouveau_platform_set_lost(struct nouveau_drm *drm)
+ 	__module_get(THIS_MODULE);
+ }
+ 
++static int nouveau_platform_suspend_dvfs(struct device *dev)
++{
++	struct nvkm_device_tegra *tdev = nouveau_platform_tegra(dev);
++	int ret;
++
++	ret = gk20a_devfreq_suspend(dev);
++	if (ret)
++		return ret;
++
++	ret = gk20a_volt_monitor_stop(tdev);
++	if (ret) {
++		gk20a_volt_monitor_start(tdev);
++		gk20a_devfreq_resume(dev);
++	}
++	return ret;
++}
++
++static int nouveau_platform_resume_dvfs(struct device *dev)
++{
++	gk20a_volt_monitor_start(nouveau_platform_tegra(dev));
++	return gk20a_devfreq_resume(dev);
++}
++
+ static int nouveau_platform_restore(struct device *dev)
+ {
+ 	struct nouveau_drm *drm = dev_get_drvdata(dev);
+@@ -199,7 +227,7 @@ static int nouveau_platform_restore(struct device *dev)
+ 		return -ENODEV;
+ 	}
+ 
+-	ret = gk20a_devfreq_resume(dev);
++	ret = nouveau_platform_resume_dvfs(dev);
+ 	if (ret)
+ 		dev_warn(dev, "failed to resume devfreq: %d\n", ret);
+ 	return 0;
+@@ -216,13 +244,13 @@ static int nouveau_platform_runtime_suspend(struct device *dev)
+ 	if (!drm->rpm_dev || !nouveau_runtime_pm || drm->lost || drm_dev_is_unplugged(drm->dev))
+ 		return -EBUSY;
+ 
+-	ret = gk20a_devfreq_suspend(dev);
++	ret = nouveau_platform_suspend_dvfs(dev);
+ 	if (ret)
+ 		goto busy;
+ 
+ 	ret = nouveau_do_suspend(drm, true);
+ 	if (ret) {
+-		gk20a_devfreq_resume(dev);
++		nouveau_platform_resume_dvfs(dev);
+ 		goto busy;
+ 	}
+ 
+@@ -293,7 +321,7 @@ static int nouveau_platform_suspend(struct device *dev)
+ 			goto put;
+ 	}
+ 
+-	ret = gk20a_devfreq_suspend(dev);
++	ret = nouveau_platform_suspend_dvfs(dev);
+ 	if (ret)
+ 		goto put;
+ 	if (!off)
+@@ -301,7 +329,7 @@ static int nouveau_platform_suspend(struct device *dev)
+ 
+ 	ret = nouveau_do_suspend(drm, false);
+ 	if (ret) {
+-		gk20a_devfreq_resume(dev);
++		nouveau_platform_resume_dvfs(dev);
+ 		goto put;
+ 	}
+ 
+@@ -378,7 +406,7 @@ static int nouveau_platform_resume(struct device *dev)
+ 		goto put;
+ 	}
+ 
+-	ret = gk20a_devfreq_resume(dev);
++	ret = nouveau_platform_resume_dvfs(dev);
+ put:
+ 	pm_runtime_put_autosuspend(dev);
+ 	return ret;
+@@ -434,8 +462,13 @@ MODULE_DEVICE_TABLE(of, nouveau_platform_match);
+ /* The GPU supply must not change any more when the PMIC turns the system off. */
+ static void nouveau_platform_shutdown(struct platform_device *pdev)
+ {
++	struct nvkm_device_tegra *tdev = nouveau_platform_tegra(&pdev->dev);
++
+ 	/* A later resume would turn the supply on and change the clock. */
+ 	pm_runtime_get_sync(&pdev->dev);
++	/* Resume may have restarted polling. Block even a concurrent requeue. */
++	if (tdev->cold.enabled)
++		disable_delayed_work_sync(&tdev->cold.poll);
+ 	gk20a_devfreq_stop(&pdev->dev);
+ }
+ 
+diff --git a/drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c b/drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c
+index 90a4e77b04e90df89b7d4ebbc160ba99fec443dd..422ee8c022ed98ea03627508c305201d4ba23405 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c
+@@ -107,6 +107,10 @@ nvkm_device_tegra_start(struct nvkm_device_tegra *tdev)
+ 		ret = regulator_is_enabled(tdev->vdd);
+ 		if (ret <= 0)
+ 			return ret ?: -EIO;
++
++		ret = gk20a_volt_cold(tdev);
++		if (ret)
++			return ret;
+ 	}
+ 
+ 	ret = clk_prepare_enable(tdev->clk);
+@@ -364,6 +368,10 @@ nvkm_device_tegra_new(const struct nvkm_device_tegra_func *func,
+ 		}
+ 	}
+ 
++	if (tdev->vdd && of_machine_is_compatible("xiaomi,mocha") &&
++	    of_device_is_compatible(pdev->dev.of_node, "nvidia,gk20a"))
++		gk20a_volt_monitor_init(tdev);
++
+ 	/* Resolve paths at probe time so the provider can defer us. */
+ 	if (of_device_is_compatible(pdev->dev.of_node, "nvidia,gk20a") &&
+ 	    of_property_present(pdev->dev.of_node, "interconnects")) {
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/base.c b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/base.c
+index eec69a1d98a49d06114316ddaab23f849d7c2fe7..8e3f95353fd63ca635894517149817712504b549 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/base.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/base.c
+@@ -198,7 +198,7 @@ nvkm_cstate_prog(struct nvkm_clk *clk, struct nvkm_pstate *pstate, int cstatei)
+ 		clk->func->tidy(clk);
+ 	}
+ 
+-	if (volt) {
++	if (volt && (!ret || !volt->keep_on_error)) {
+ 		int err = nvkm_volt_set_id(volt, cstate->voltage,
+ 					   pstate->base.voltage, clk->temp, -1);
+ 
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/volt/gk20a.c b/drivers/gpu/drm/nouveau/nvkm/subdev/volt/gk20a.c
+index 81245ab197272ec1106682dc0f218319a7c520c3..9a380373c8252727569af5478e7881ad329d142f 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/volt/gk20a.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/volt/gk20a.c
+@@ -23,6 +23,7 @@
+ #include "priv.h"
+ 
+ #include <core/tegra.h>
++#include <soc/tegra/thermal.h>
+ 
+ #include "gk20a.h"
+ 
+@@ -89,6 +90,182 @@ gk20a_volt_calc_voltage(const struct cvb_coef *coef, int speedo)
+ 	return mv * 1000;
+ }
+ 
++#define GK20A_COLD_UV		950000
++#define GK20A_COLD_MC		15000
++#define GK20A_HYST_MC		1000
++#define GK20A_POLL_MS		100
++#define GK20A_STALE_MS		1000
++
++static void
++gk20a_volt_sample(struct gk20a_cold *cold, int err, int temp, u32 raw,
++		  unsigned long now)
++{
++	if (cold->live && time_after_eq(now, cold->expires)) {
++		cold->live = false;
++		cold->warm = false;
++	}
++	if (err) {
++		cold->live = false;
++		cold->sampled = false;
++		cold->warm = false;
++		return;
++	}
++
++	/* Require progress after probe, a read failure or a power cycle. */
++	if (!cold->sampled) {
++		cold->sampled = true;
++		cold->capture = raw;
++		cold->warm = false;
++		return;
++	}
++
++	if (cold->capture != raw) {
++		cold->capture = raw;
++		cold->expires = now + msecs_to_jiffies(GK20A_STALE_MS);
++		cold->live = true;
++	}
++
++	if (!cold->live || temp < GK20A_COLD_MC)
++		cold->warm = false;
++	else if (temp >= GK20A_COLD_MC + GK20A_HYST_MC)
++		cold->warm = true;
++}
++
++/* Keep the CVB request even when two states share the same cold voltage. */
++static int
++gk20a_volt_apply(struct nvkm_device_tegra *tdev, int cvb_uv, bool verify)
++{
++	struct gk20a_cold *cold = &tdev->cold;
++	int uv, ret;
++
++	lockdep_assert_held(&cold->lock);
++	if (cold->warm && time_after_eq(jiffies, cold->expires))
++		cold->warm = false;
++	uv = cold->warm ? cvb_uv : max(cvb_uv, GK20A_COLD_UV);
++	if (!verify && cold->applied_uv == uv)
++		return 0;
++
++	cold->applied_uv = 0;
++	ret = regulator_set_voltage(tdev->vdd, uv, 1200000);
++	if (ret)
++		return ret;
++
++	/* The regulator core can cache a vote across a power cycle. */
++	ret = regulator_get_voltage(tdev->vdd);
++	if (ret >= 0 && ret < uv) {
++		ret = regulator_sync_voltage(tdev->vdd);
++		if (!ret)
++			ret = regulator_get_voltage(tdev->vdd);
++	}
++	if (ret < uv)
++		return -EIO;
++
++	cold->applied_uv = uv;
++	return 0;
++}
++
++static int
++gk20a_volt_request(struct nvkm_device_tegra *tdev, int uv, int condition)
++{
++	struct gk20a_cold *cold = &tdev->cold;
++	int ret;
++
++	guard(mutex)(&cold->lock);
++	if (condition > 0) {
++		/* Preserve the boot voltage until the first clock change. */
++		if (!cold->cvb_uv) {
++			ret = regulator_get_voltage(tdev->vdd);
++			if (ret < 0)
++				return -EIO;
++			if (ret >= max(uv, GK20A_COLD_UV))
++				return 0;
++		}
++		/* The poller may run between the two halves of a change. */
++		uv = max(uv, cold->cvb_uv);
++	}
++
++	ret = gk20a_volt_apply(tdev, uv, condition > 0);
++	/* After a successful clock change, retry a failed drop at the new rate. */
++	if (!ret || condition < 0)
++		cold->cvb_uv = uv;
++
++	/* The clock code ignores -ENODEV. */
++	return ret == -ENODEV ? -EIO : ret;
++}
++
++static void
++gk20a_volt_poll(struct work_struct *work)
++{
++	struct nvkm_device_tegra *tdev = container_of(to_delayed_work(work),
++						      struct nvkm_device_tegra, cold.poll);
++	struct gk20a_cold *cold = &tdev->cold;
++	unsigned long now = jiffies;
++	int ret = -ENODEV, temp = 0;
++	u32 raw = 0;
++
++	/* Never nest sensor locks inside a voltage or devfreq lock. */
++	if (IS_REACHABLE(CONFIG_TEGRA_SOCTHERM))
++		ret = tegra124_soctherm_gpu_sample(&temp, &raw);
++
++	scoped_guard(mutex, &cold->lock) {
++		gk20a_volt_sample(cold, ret, temp, raw, now);
++		if (cold->cvb_uv) {
++			ret = gk20a_volt_apply(tdev, cold->cvb_uv, false);
++			if (ret)
++				dev_err_ratelimited(&tdev->pdev->dev,
++						    "GPU voltage update failed: %d\n", ret);
++		}
++	}
++	schedule_delayed_work(&cold->poll, msecs_to_jiffies(GK20A_POLL_MS));
++}
++
++void
++gk20a_volt_monitor_init(struct nvkm_device_tegra *tdev)
++{
++	mutex_init(&tdev->cold.lock);
++	INIT_DELAYED_WORK(&tdev->cold.poll, gk20a_volt_poll);
++	tdev->cold.enabled = true;
++}
++
++void
++gk20a_volt_monitor_start(struct nvkm_device_tegra *tdev)
++{
++	if (tdev->cold.enabled && IS_REACHABLE(CONFIG_TEGRA_SOCTHERM))
++		schedule_delayed_work(&tdev->cold.poll, 0);
++}
++
++/* The monitor is quiescent before power-up and throughout suspend. */
++int
++gk20a_volt_cold(struct nvkm_device_tegra *tdev)
++{
++	struct gk20a_cold *cold = &tdev->cold;
++	int uv;
++
++	if (!cold->enabled)
++		return 0;
++
++	guard(mutex)(&cold->lock);
++	cold->sampled = false;
++	cold->live = false;
++	cold->warm = false;
++	if (!cold->cvb_uv) {
++		uv = regulator_get_voltage(tdev->vdd);
++		if (uv < 0)
++			return uv;
++		if (uv >= GK20A_COLD_UV)
++			return 0;
++	}
++	return gk20a_volt_apply(tdev, cold->cvb_uv, true);
++}
++
++int
++gk20a_volt_monitor_stop(struct nvkm_device_tegra *tdev)
++{
++	if (tdev->cold.enabled)
++		cancel_delayed_work_sync(&tdev->cold.poll);
++	return gk20a_volt_cold(tdev);
++}
++
+ static int
+ gk20a_volt_vid_get(struct nvkm_volt *base)
+ {
+@@ -150,6 +327,27 @@ gk20a_volt = {
+ 	.set_id = gk20a_volt_set_id,
+ };
+ 
++static int
++gk20a_cold_set_id(struct nvkm_volt *base, u8 id, int condition)
++{
++	struct nvkm_device *device = base->subdev.device;
++
++	return gk20a_volt_request(device->func->tegra(device), base->vid[id].uv, condition);
++}
++
++static int
++gk20a_cold_vid_set(struct nvkm_volt *base, u8 vid)
++{
++	return gk20a_cold_set_id(base, vid, 0);
++}
++
++static const struct nvkm_volt_func
++gk20a_cold_volt = {
++	.vid_get = gk20a_volt_vid_get,
++	.vid_set = gk20a_cold_vid_set,
++	.set_id = gk20a_cold_set_id,
++};
++
+ int
+ gk20a_volt_ctor(struct nvkm_device *device, enum nvkm_subdev_type type, int inst,
+ 		const struct cvb_coef *coefs, int nb_coefs,
+@@ -158,7 +356,9 @@ gk20a_volt_ctor(struct nvkm_device *device, enum nvkm_subdev_type type, int inst
+ 	struct nvkm_device_tegra *tdev = device->func->tegra(device);
+ 	int i, uv;
+ 
+-	nvkm_volt_ctor(&gk20a_volt, device, type, inst, &volt->base);
++	nvkm_volt_ctor(tdev->cold.enabled ? &gk20a_cold_volt : &gk20a_volt,
++		       device, type, inst, &volt->base);
++	volt->base.keep_on_error = tdev->cold.enabled;
+ 
+ 	uv = regulator_get_voltage(tdev->vdd);
+ 	nvkm_debug(&volt->base.subdev, "the default voltage is %duV\n", uv);

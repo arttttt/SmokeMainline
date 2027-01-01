@@ -282,6 +282,38 @@ red, draw a green triangle and read the corner and center pixels. Expect
 `edge=255,0,0 center=0,255,0` and `result=pass`. Both use `glFinish`.
 The live scene uses KMS page flips without an explicit `glFinish`.
 
+### Check the GK20A cold voltage floor
+
+Run `python3 -B tests/test_gk20a_cold.py "$kernel"` on the applied Linux
+tree to exercise the voltage code with simulated sensors, clocks and
+regulator I/O. For hardware measurements use the same tablet and the
+matching Nouveau module for each kernel.
+
+1. With the original kernel and then the patched kernel above 16 °C,
+   record the GPU voltage at each devfreq rate. Find `57000000.gpu` under
+   `/sys/class/devfreq`, the `gpu-thermal` zone by its `type` under
+   `/sys/class/thermal` and the `vdd_gpu` regulator by its `name` under
+   `/sys/class/regulator`. This is SMPS45. CORE is a separate supply.
+2. Save the GPU's `power/control` and the devfreq limits. Set the GPU
+   device's `power/control` to `on`. For each rate in `available_frequencies`,
+   set `min_freq` and `max_freq` to that rate. Raise the upper limit first
+   when stepping up and lower the minimum first when stepping down.
+   After settling, log `cur_freq`, zone `temp`, regulator `state`,
+   `num_users` and `microvolts`. Compare active samples at matching rates.
+   Expect the same warm voltages after the sensor reports fresh conversions.
+3. In a disposable build only, raise `GK20A_COLD_MC` in
+   `nvkm/subdev/volt/gk20a.c` slightly above the observed idle temperature
+   in millicelsius. Leave the hysteresis and thermal trips unchanged.
+   Below the threshold expect at least 950000 µV and preserve any higher
+   voltage. At a fixed low rate, warm the tablet under normal load and
+   let it cool again. The floor releases 1000 m°C above the threshold and
+   returns below it. A constant raw sensor code for one second or a failed
+   sample also restores the floor.
+4. Restore the limits and allow runtime PM with `auto`. Check for
+   `runtime_status=suspended` after idle, then wake the GPU with a pixel
+   check and repeat the low-rate measurement. Restore the original power
+   setting and return to the normal build.
+
 ## Recover from a test kernel hang
 
 In regular `--boot-img` and `--boot-gpu` images, the

@@ -573,3 +573,6 @@ patches/core-hold/0001-dt-bindings-tegra-core-hold.patch
 patches/core-hold/0002-soc-tegra-core-hold.patch
 patches/core-hold/0003-soc-tegra-core-hold-test.patch
 patches/core-hold/0004-arm-mocha-core-hold.patch
+
+patches/gk20a-cold/0001-thermal-tegra124-gpu-sample.patch
+patches/gk20a-cold/0002-drm-nouveau-gk20a-cold.patch
