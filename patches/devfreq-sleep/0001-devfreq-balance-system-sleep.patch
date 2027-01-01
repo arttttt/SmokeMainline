@@ -1,0 +1,73 @@
+From 2282eb003f2680160b44d70c8f9f35055d313c71 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Fri, 1 Jan 2027 07:09:31 +0200
+Subject: [PATCH] PM / devfreq: Balance system sleep requests after a prepare
+ failure
+
+When dpm_prepare() fails, dpm_suspend_start() skips dpm_suspend().
+The recovery path still calls dpm_resume_end(), so devfreq_resume()
+runs without a matching devfreq_suspend(). This takes suspend_count
+negative on active devices and can resume a runtime-suspended device
+while its driver still needs it suspended.
+
+Track the system sleep request for each devfreq instance under
+devfreq_list_lock. Only release requests acquired by the system sleep
+walk. This also skips devices registered between the two walks.
+A failed devfreq_suspend_device() still increments suspend_count, so
+keep the request until the matching resume even in that case.
+
+Fixes: 6e863844ad6e ("PM: sleep: call devfreq suspend/resume")
+Assisted-by: LLM
+---
+ drivers/devfreq/devfreq.c | 10 ++++++++++
+ include/linux/devfreq.h   |  2 ++
+ 2 files changed, 12 insertions(+)
+
+diff --git a/drivers/devfreq/devfreq.c b/drivers/devfreq/devfreq.c
+index 82dd9a43dc621806558760c91a35d1a2886bad2d..97f3cbde6fe02ee27ab36fdd9ea42680dafc2d9c 100644
+--- a/drivers/devfreq/devfreq.c
++++ b/drivers/devfreq/devfreq.c
+@@ -1225,6 +1225,11 @@ void devfreq_suspend(void)
+ 
+ 	mutex_lock(&devfreq_list_lock);
+ 	list_for_each_entry(devfreq, &devfreq_list, node) {
++		if (devfreq->system_suspended)
++			continue;
++
++		/* Even on error, devfreq_suspend_device() took a reference. */
++		devfreq->system_suspended = true;
+ 		ret = devfreq_suspend_device(devfreq);
+ 		if (ret)
+ 			dev_err(&devfreq->dev,
+@@ -1246,6 +1251,11 @@ void devfreq_resume(void)
+ 
+ 	mutex_lock(&devfreq_list_lock);
+ 	list_for_each_entry(devfreq, &devfreq_list, node) {
++		/* dpm_resume() also runs after a failed dpm_prepare(). */
++		if (!devfreq->system_suspended)
++			continue;
++
++		devfreq->system_suspended = false;
+ 		ret = devfreq_resume_device(devfreq);
+ 		if (ret)
+ 			dev_warn(&devfreq->dev,
+diff --git a/include/linux/devfreq.h b/include/linux/devfreq.h
+index dc1075dc344606877e3e54c4c39e2150f8b0fb37..a1ed07cffec3ab51c4452f40146b137f9a40f221 100644
+--- a/include/linux/devfreq.h
++++ b/include/linux/devfreq.h
+@@ -164,6 +164,7 @@ struct devfreq_stats {
+  * @scaling_min_freq:	Limit minimum frequency requested by OPP interface
+  * @scaling_max_freq:	Limit maximum frequency requested by OPP interface
+  * @stop_polling:	 devfreq polling status of a device.
++ * @system_suspended: System sleep request held under devfreq_list_lock.
+  * @suspend_freq:	 frequency of a device set during suspend phase.
+  * @resume_freq:	 frequency of a device set in resume phase.
+  * @suspend_count:	 suspend requests counter for a device.
+@@ -206,6 +207,7 @@ struct devfreq {
+ 	unsigned long scaling_min_freq;
+ 	unsigned long scaling_max_freq;
+ 	bool stop_polling;
++	bool system_suspended;
+ 
+ 	unsigned long suspend_freq;
+ 	unsigned long resume_freq;

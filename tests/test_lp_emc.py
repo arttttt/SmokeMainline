@@ -407,6 +407,11 @@ struct tegra_devfreq_device { int dummy; };
 struct devfreq {
     struct mutex lock;
     struct profile { unsigned polling_ms; } *profile;
+    struct governor { int (*event_handler)(struct devfreq *, unsigned, void *); } *governor;
+    int suspend_count;
+    bool system_suspended;
+    unsigned long suspend_freq, resume_freq;
+    struct devfreq *next;
 };
 enum { DEVFREQ_GOV_START, DEVFREQ_GOV_STOP, DEVFREQ_GOV_UPDATE_INTERVAL,
        DEVFREQ_GOV_SUSPEND, DEVFREQ_GOV_RESUME };
@@ -434,7 +439,9 @@ static struct mutex *lock(struct mutex *m)
     return m;
 }
 static void unlock(struct mutex **m) { assert(!pthread_mutex_unlock(&(*m)->raw)); }
-#define guard(type) struct mutex *held __attribute__((cleanup(unlock))) = lock
+#define guard_at(n) struct mutex *held##n __attribute__((cleanup(unlock))) = lock
+#define unique(n) guard_at(n)
+#define guard(type) unique(__LINE__)
 #define lockdep_assert_held(m) assert(pthread_mutex_trylock(&(m)->raw) == EBUSY)
 static void draining(void)
 {
@@ -481,6 +488,110 @@ static void devfreq_update_interval(struct devfreq *d, unsigned *delay)
 }
 """
 
+SLEEP = r"""
+static struct mutex devfreq_list_lock = { PTHREAD_MUTEX_INITIALIZER };
+static struct devfreq *devfreq_list = &df;
+#define list_for_each_entry(d,head,node) for (d = *(head); d; d = d->next)
+#define mutex_lock(m) ((void)lock(m))
+#define mutex_unlock(m) assert(!pthread_mutex_unlock(&(m)->raw))
+#define atomic_read(p) (*(p))
+#define atomic_inc_return(p) (++*(p))
+#define atomic_dec_return(p) (--*(p))
+#define dev_warn(...) ((void)0)
+static unsigned target_errors;
+#define devfreq_set_target(d,hz,flags) (target_errors++, -EIO)
+
+static struct mutex actmon_lock = { PTHREAD_MUTEX_INITIALIZER };
+static struct tegra_devfreq *cpu_actmon = &tg;
+#define WRITE_ONCE(v,x) ((v) = (x))
+#define wake_up_all(q) ((void)0)
+#define tegra124_actmon_pin(t,fast) 0
+#define tegra124_emc_unlock() ((void)0)
+#define tegra_actmon_restore(t) 0
+"""
+
+SLEEP_CASES = r"""
+static void leave(void) { assert(false); }
+static void check_lp(bool ready)
+{
+    assert(tg.started == ready && tg.monitoring == ready);
+    assert(irq_on == ready && cpu_on == ready && clk_on == ready);
+    assert(tegra124_actmon_prepare(408000, leave) == (ready ? 0 : -EAGAIN));
+    assert(tg.trip_khz == (ready ? 408000 : 0));
+    assert(!tegra124_actmon_release() && !tg.trip_khz);
+}
+
+int main(void)
+{
+    struct governor gov = {tegra_governor_event_handler};
+    struct devfreq late = {0};
+
+    df.governor = &gov;
+    tg.lp_cluster = true;
+    assert(!pthread_mutex_init(&tg.event_lock.raw, NULL));
+    assert(!tegra_governor_event_handler(&df, DEVFREQ_GOV_START, NULL));
+    check_lp(true);
+    for (unsigned i = 0; i < 2; i++) {
+        /* dpm_prepare failed, so dpm_resume runs without dpm_suspend. */
+        devfreq_resume();
+        assert(df.suspend_count == 0);
+        check_lp(true);
+    }
+    for (unsigned i = 0; i < 2; i++) {
+        devfreq_suspend();
+        assert(df.suspend_count == 1);
+        check_lp(false);
+        devfreq_resume();
+        assert(df.suspend_count == 0);
+        check_lp(true);
+    }
+
+    /* A cancelled system transition cannot release a runtime PM hold. */
+    assert(!devfreq_suspend_device(&df));
+    devfreq_resume();
+    assert(df.suspend_count == 1);
+    check_lp(false);
+    devfreq_suspend();
+    assert(df.suspend_count == 2);
+    df.next = &late; /* Registered after the system suspend walk. */
+    devfreq_resume();
+    assert(df.suspend_count == 1 && late.suspend_count == 0);
+    check_lp(false);
+    assert(!devfreq_resume_device(&df));
+    check_lp(true);
+
+    /* A target error still leaves the suspend reference to unwind. */
+    df.suspend_freq = 68000000;
+    devfreq_suspend();
+    assert(target_errors == 1 && df.suspend_count == 1);
+    check_lp(false);
+    devfreq_resume();
+    assert(df.suspend_count == 0 && late.suspend_count == 0);
+    check_lp(true);
+
+    /* An unmatched resume must not retry a failed resume or start ACTMON. */
+    df.suspend_freq = 0;
+    df.resume_freq = 68000000;
+    devfreq_suspend();
+    devfreq_resume();
+    devfreq_resume();
+    assert(target_errors == 2 && df.suspend_count == 0);
+    check_lp(false);
+    df.resume_freq = 0;
+    devfreq_suspend();
+    devfreq_resume();
+    check_lp(true);
+
+    devfreq_suspend();
+    assert(!tegra_governor_event_handler(&df, DEVFREQ_GOV_STOP, NULL));
+    devfreq_resume();
+    devfreq_resume();
+    assert(df.suspend_count == 0 && tg.stopped);
+    check_lp(false);
+    return 0;
+}
+"""
+
 STOP = r"""
 static void *restart(void *arg)
 {
@@ -516,27 +627,40 @@ int main(void)
 
 
 class LpEmc(unittest.TestCase):
-    def test_monitor_stop(self):
+    def setUp(self):
         if not hasattr(self, "kernel"):
             self.skipTest("supply the path to the applied kernel")
-        tg = (self.kernel / "drivers/devfreq/tegra30-devfreq.c").read_text()
+        self.drivers = self.kernel / "drivers"
+        self.tg = (self.drivers / "devfreq/tegra30-devfreq.c").read_text()
+
+    def run_monitor(self, cases):
+        tg = self.tg
         state = tg[tg.index("struct tegra_devfreq {"):tg.index(
             "static const struct tegra_actmon_emc_ratio actmon_emc_ratios")]
         code = (MONITOR + state + EVENTS
                 + functions(tg, "tegra_actmon_abort_lp", "tegra_actmon_monitoring", "tegra_actmon_resume",
                             "tegra_actmon_start", "tegra_actmon_pause", "tegra_actmon_stop",
-                            "tegra_governor_event_handler") + STOP)
+                            "tegra_governor_event_handler"))
+        code += cases
         with tempfile.TemporaryDirectory() as tmp:
             binary = Path(tmp) / "monitor"
             subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-pthread", "-x", "c", "-", "-o", binary],
                            input=code, text=True, check=True)
             subprocess.run([binary], check=True, timeout=5)
 
+    def test_monitor_stop(self):
+        self.run_monitor(STOP)
+
+    def test_system_sleep(self):
+        core = (self.drivers / "devfreq/devfreq.c").read_text()
+        self.run_monitor(SLEEP + functions(core, "devfreq_suspend_device", "devfreq_resume_device",
+                                           "devfreq_suspend", "devfreq_resume")
+                         + functions(self.tg, "tegra124_actmon_ready", "tegra124_actmon_prepare",
+                                     "tegra124_actmon_release") + SLEEP_CASES)
+
     def test_floor(self):
-        if not hasattr(self, "kernel"):
-            self.skipTest("supply the path to the applied kernel")
-        drivers = self.kernel / "drivers"
-        tg = (drivers / "devfreq/tegra30-devfreq.c").read_text()
+        drivers = self.drivers
+        tg = self.tg
         core = (drivers / "devfreq/devfreq.c").read_text()
         clk = (drivers / "clk/tegra/clk-tegra124-emc.c").read_text()
         emc = (drivers / "memory/tegra/tegra124-emc.c").read_text()

@@ -587,4 +587,6 @@ patches/lp-rate/0004-arm-tegra124-lp-rate.patch
 patches/lp-cpufreq/0001-cpufreq-deferred-targets.patch
 patches/lp-cpufreq/0002-cpufreq-tegra124-running-cluster.patch
 
+patches/devfreq-sleep/0001-devfreq-balance-system-sleep.patch
+
 patches/emc-cpu-floor/0002-tegra124-running-cpu.patch
