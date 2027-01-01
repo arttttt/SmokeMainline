@@ -99,6 +99,8 @@ class LowPower(unittest.TestCase):
         dt = self.tree
         self.assertEqual(dt.read("-t", "s", dt.path, LP, "compatible"),
                          ["operating-points-v2"])
+        self.assertEqual(dt.cell("/cpu-cluster-lp", "operating-points-v2"),
+                         dt.cell(LP, "phandle"))
         self.assertIn("nvidia,tegra124-car", dt.read("-t", "s", dt.path, CAR, "compatible"))
         car = dt.cell(CAR, "phandle")
         expected = set.union(*CANDIDATES)

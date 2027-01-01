@@ -1,0 +1,261 @@
+From a60fa1fae2219a2062c482a45e08cce03879f571 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Fri, 1 Jan 2027 04:35:44 +0200
+Subject: [PATCH] clk: tegra124: Qualify PLLX before use by the low-power CPU
+
+Follow the PLLX startup sequence in TRM 5.3.2.1, including a
+fresh M/N/P write after IDDQ on cache hits. Verify software
+control, reference, output and dividers before switching.
+
+Roll back a lock timeout and verify shutdown before asserting
+IDDQ. Check the hardware even when CCF did not acquire an
+enable reference.
+
+Assisted-by: LLM
+---
+ drivers/clk/tegra/clk-pll.c      |  24 ++++++
+ drivers/clk/tegra/clk-tegra124.c | 127 ++++++++++++++++++++++++++++---
+ drivers/clk/tegra/clk.h          |   3 +
+ include/linux/clk/tegra.h        |   4 +
+ 4 files changed, 149 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/clk/tegra/clk-pll.c b/drivers/clk/tegra/clk-pll.c
+index 4f53ab87420bda9f4b3520d692d634a0deaeb94c..e6efa351795467891a348491c0c16e8f241ac6ea 100644
+--- a/drivers/clk/tegra/clk-pll.c
++++ b/drivers/clk/tegra/clk-pll.c
+@@ -411,6 +411,11 @@ static void _clk_pll_disable(struct clk_hw *hw)
+ 	val &= ~PLL_BASE_ENABLE;
+ 	pll_writel_base(val, pll);
+ 
++	/* Never assert IDDQ on a still running PLLX, even on lock timeout. */
++	if ((pll->params->flags & TEGRA_PLLX_T124) &&
++	    (pll_readl_base(pll) & PLL_BASE_ENABLE))
++		return;
++
+ 	if (pll->params->flags & TEGRA_PLLM) {
+ 		val = readl_relaxed(pll->pmc + PMC_PLLP_WB0_OVERRIDE);
+ 		val &= ~PMC_PLLP_WB0_OVERRIDE_PLLM_ENABLE;
+@@ -1404,6 +1409,25 @@ out:
+ 	return err;
+ }
+ 
++/* The LP owner has woken PLLX but has not enabled it yet. */
++int tegra124_pllx_rewrite(struct clk_hw *hw, unsigned long rate, unsigned long ref)
++{
++	struct tegra_clk_pll *pll = to_clk_pll(hw);
++	struct tegra_clk_pll_freq_table cfg;
++	int err;
++
++	if (!(pll->params->flags & TEGRA_PLLX_T124) || clk_pll_is_enabled(hw) ||
++	    (pll_readl(pll->params->iddq_reg, pll) & BIT(pll->params->iddq_bit_idx)))
++		return -EBUSY;
++
++	err = _pll_ramp_calc_pll(hw, &cfg, rate, ref);
++	if (err)
++		return err;
++
++	_update_pll_mnp(pll, &cfg);
++	return 0;
++}
++
+ static int clk_pllxc_set_rate(struct clk_hw *hw, unsigned long rate,
+ 				unsigned long parent_rate)
+ {
+diff --git a/drivers/clk/tegra/clk-tegra124.c b/drivers/clk/tegra/clk-tegra124.c
+index 4a79acf3674ba1e50c51ccc6750b31e024ff568c..72761bf31f306ce665825ccfab8a9c1ac64bc69e 100644
+--- a/drivers/clk/tegra/clk-tegra124.c
++++ b/drivers/clk/tegra/clk-tegra124.c
+@@ -1423,18 +1423,10 @@ static bool tegra124_write_cclkg_divider(u32 div)
+ 	return !((readl(reg) ^ div) & mask) && !((readl(reg) ^ div) & mask);
+ }
+ 
+-static bool tegra124_cpu_therm_idle(u32 div)
++static bool tegra124_pllx_sw_control(void)
+ {
+ 	u32 status;
+ 
+-	/* Reject active throttling and a latent software ratio. */
+-	if ((div & (T124_CDIV_ENABLE | T124_CDIV_THERM)) &&
+-	    FIELD_GET(T124_CDIV_M, div) != FIELD_GET(T124_CDIV_N, div))
+-		return false;
+-
+-	if ((readl(clk_base + CCLKG_BURST_POLICY) & T124_CCLK_RUN_MASK) != T124_CCLK_PLLP)
+-		return false;
+-
+ 	if (!(readl(clk_base + T124_PLLX_HW_CTRL_CFG) & T124_PLLX_SWCTL))
+ 		return false;
+ 
+@@ -1445,6 +1437,121 @@ static bool tegra124_cpu_therm_idle(u32 div)
+ 			   T124_PLLX_HW_THROTTLE));
+ }
+ 
++/* The LP table assumes the 12 MHz oscillator with no reference divider. */
++bool tegra124_lp_ref_valid(void)
++{
++	return clk_base && pll_ref_freq == 12000000 &&
++	       (readl(clk_base + T124_OSC_CTRL) & T124_OSC_MASK) == (8U << 28);
++}
++
++#define T124_PLLX_ENABLE		BIT(30)
++#define T124_PLLX_REF_DIS		BIT(29)
++#define T124_PLLX_FO_LP_DISABLE	BIT(29)
++#define T124_PLLX_RAMP_MASK		(BIT(4) | BIT(1) | BIT(0))
++#define T124_PLLX_IDDQ			BIT(3)
++
++/*
++ * Confirm even a disabled PLL before relying on a cached rate. PLLX has
++ * IDDQ in MISC3 and LOCK_OVERRIDE in MISC2, unlike PLLC. The LP path
++ * uses M = 1 and only the first two post-dividers. A zero rate asks
++ * for the powered down state. A staged rate requires IDDQ clear.
++ */
++bool tegra124_pllx_matches(unsigned long rate, bool enabled)
++{
++	u32 base = readl(clk_base + PLLX_BASE);
++	u32 misc = readl(clk_base + PLLX_MISC);
++	u32 p = FIELD_GET(GENMASK(23, 20), base);
++	u32 n = FIELD_GET(GENMASK(15, 8), base);
++
++	if (!tegra124_lp_ref_valid() || !tegra124_pllx_sw_control() ||
++	    (base & (BIT(31) | T124_PLLX_REF_DIS)) ||
++	    (misc & T124_PLLX_FO_LP_DISABLE) ||
++	    (readl(clk_base + PLLX_MISC2) & T124_PLLX_RAMP_MASK) ||
++	    !!(readl(clk_base + PLLX_MISC3) & T124_PLLX_IDDQ) != !rate ||
++	    !!(base & T124_PLLX_ENABLE) != enabled)
++		return false;
++
++	if (enabled && (!(base & PLL_BASE_LOCK) ||
++			!(misc & BIT(PLL_MISC_LOCK_ENABLE))))
++		return false;
++
++	if (!rate)
++		return !enabled;
++
++	return (base & 0xff) == 1 && p <= 1 && n >= 100 && n <= 250 &&
++	       rate == pll_ref_freq * n / (p + 1);
++}
++
++/*
++ * TRM 5.3.2.1 requires a fresh write of the parameters after leaving
++ * IDDQ, even when the previous trip used the same rate. CCF can skip
++ * .set_rate on a cache hit and the driver can skip identical dividers.
++ * Only the exclusive LP owner calls this with both clusters on OUT4.
++ */
++int tegra124_pllx_stage(struct clk *x, unsigned long rate)
++{
++	bool rewrite;
++	u32 misc;
++	int err;
++
++	if (!rate || !clk_is_match(x, clks[TEGRA124_CLK_PLL_X]) ||
++	    !tegra124_pllx_matches(0, false))
++		return -EBUSY;
++
++	misc = readl(clk_base + PLLX_MISC3);
++	writel(misc & ~T124_PLLX_IDDQ, clk_base + PLLX_MISC3);
++	if (readl(clk_base + PLLX_MISC3) & T124_PLLX_IDDQ)
++		return -EIO;
++	udelay(2);
++
++	if (!tegra124_pllx_sw_control() || (readl(clk_base + PLLX_BASE) & T124_PLLX_ENABLE))
++		return -EBUSY;
++	rewrite = clk_get_rate(x) == rate || tegra124_pllx_matches(rate, false);
++	err = clk_set_rate(x, rate);
++	/* clk_change_rate() ignores the return value of .set_rate(). */
++	if (err || clk_get_rate(x) != rate)
++		return err ?: -EIO;
++	if (rewrite) {
++		err = tegra124_pllx_rewrite(__clk_get_hw(x), rate, pll_ref_freq);
++		if (err)
++			return err;
++	}
++
++	return tegra124_pllx_matches(rate, false) ? 0 : -EIO;
++}
++
++/* CCF disable is void. Also unwind a staged rate that never reached enable. */
++bool tegra124_pllx_unstage(void)
++{
++	u32 misc;
++
++	if (readl(clk_base + PLLX_BASE) & T124_PLLX_ENABLE)
++		return false;
++	misc = readl(clk_base + PLLX_MISC3);
++	if (!(misc & T124_PLLX_IDDQ)) {
++		if (!tegra124_pllx_sw_control())
++			return false;
++		writel(misc | T124_PLLX_IDDQ, clk_base + PLLX_MISC3);
++		udelay(2);
++	}
++
++	return !(readl(clk_base + PLLX_BASE) & T124_PLLX_ENABLE) &&
++	       (readl(clk_base + PLLX_MISC3) & T124_PLLX_IDDQ);
++}
++
++static bool tegra124_cpu_therm_idle(u32 div)
++{
++	/* Reject active throttling and a latent software ratio. */
++	if ((div & (T124_CDIV_ENABLE | T124_CDIV_THERM)) &&
++	    FIELD_GET(T124_CDIV_M, div) != FIELD_GET(T124_CDIV_N, div))
++		return false;
++
++	if ((readl(clk_base + CCLKG_BURST_POLICY) & T124_CCLK_RUN_MASK) != T124_CCLK_PLLP)
++		return false;
++
++	return tegra124_pllx_sw_control();
++}
++
+ bool tegra124_cpu_therm_held(void)
+ {
+ 	u32 div;
+@@ -2070,6 +2177,8 @@ static void __init tegra124_clock_init(struct device_node *np)
+ 	pll_c_params.flags |= TEGRA_PLL_REQUIRE_LOCK | TEGRA_PLL_VERIFY_RATE;
+ 	pll_c2_params.flags |= TEGRA_PLL_REQUIRE_LOCK;
+ 	pll_c3_params.flags |= TEGRA_PLL_REQUIRE_LOCK;
++	/* A lock timeout must not leave PLLX enabled without a CCF user. */
++	pll_x_params.flags |= TEGRA_PLL_REQUIRE_LOCK | TEGRA_PLLX_T124;
+ 	/* A failed modeset can retry PLLD without a rate change. */
+ 	pll_d_params.flags |= TEGRA_PLL_REQUIRE_LOCK;
+ 	tegra124_132_clock_init_pre(np);
+diff --git a/drivers/clk/tegra/clk.h b/drivers/clk/tegra/clk.h
+index 12457fe0b7efe4ee61731baa63c1ad241dbfc74c..ea37d3a404256580be7037eb7a48e7873502a549 100644
+--- a/drivers/clk/tegra/clk.h
++++ b/drivers/clk/tegra/clk.h
+@@ -295,6 +295,7 @@ struct tegra_clk_pll;
+  *     it may be more accurate (especially if SDM present)
+  * TEGRA_PLLMB - PLLMB has should be treated similar to PLLM. This
+  *     flag indicated that it is PLLMB.
++ * TEGRA_PLLX_T124 - Write M/N/P after exiting IDDQ, verify shutdown before IDDQ
+  * TEGRA_PLL_VERIFY_RATE - Check the Tegra124 shared PLLC rate at enable
+  * TEGRA_PLL_REQUIRE_LOCK - Verify running PLLs and undo a failed enable
+  * TEGRA_PLL_VCO_OUT - Used to indicate that the PLL has a VCO output
+@@ -368,6 +369,7 @@ struct tegra_clk_pll_params {
+ #define TEGRA_PLL_VCO_OUT BIT(13)
+ #define TEGRA_PLL_REQUIRE_LOCK BIT(14)
+ #define TEGRA_PLL_VERIFY_RATE BIT(15)
++#define TEGRA_PLLX_T124 BIT(16)
+ 
+ /**
+  * struct tegra_clk_pll_context - PLL registers lost with the core power
+@@ -900,6 +902,7 @@ void tegra_super_clk_gen5_init(void __iomem *clk_base,
+ 			void __iomem *pmc_base, struct tegra_clk *tegra_clks,
+ 			struct tegra_clk_pll_params *pll_params);
+ 
++int tegra124_pllx_rewrite(struct clk_hw *hw, unsigned long rate, unsigned long ref);
+ long tegra124_pllc_timing_rate(struct clk_hw *hw, unsigned long rate);
+ unsigned long tegra124_emc_pllc_rate(struct clk *emc);
+ #ifdef CONFIG_TEGRA124_CLK_EMC
+diff --git a/include/linux/clk/tegra.h b/include/linux/clk/tegra.h
+index 9291f5426ebc37163b1715394de82a6df1fc3822..db32cb05187ae811b8674a71743fd6abb0728ee5 100644
+--- a/include/linux/clk/tegra.h
++++ b/include/linux/clk/tegra.h
+@@ -209,6 +209,10 @@ int tegra124_cpu_set_therm_control(bool enable);
+ void tegra124_set_cpu_therm_pending(bool pending);
+ bool tegra124_cpu_therm_held(void);
+ #if defined(CONFIG_ARCH_TEGRA_124_SOC) && defined(CONFIG_PM_SLEEP)
++bool tegra124_lp_ref_valid(void);
++int tegra124_pllx_stage(struct clk *x, unsigned long rate);
++bool tegra124_pllx_unstage(void);
++bool tegra124_pllx_matches(unsigned long rate, bool enabled);
+ bool tegra124_cclkg_source_matches(bool dfll);
+ bool tegra124_cpu_therm_control_pending(void);
+ #else

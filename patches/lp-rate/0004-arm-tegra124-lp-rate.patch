@@ -1,0 +1,1144 @@
+From 335b66b69606fa7bbc8661582450c7ab7573752d Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Fri, 1 Jan 2027 05:02:23 +0200
+Subject: [PATCH] ARM: tegra124: Switch LP clocks through a verified common
+ source
+
+Use the available LP OPP and its CORE dependency. Check the effective
+voltage even for an unchanged vote. Stay at 102 MHz across changes of
+source and hold the vote through the confirmed return to G.
+
+Only program an idle PLLX with both CPUs parked. Keep a separate
+enable reference until hardware and CCF agree on the return to OUT4.
+Verify inactive selectors and PLLX shutdown on the way back.
+
+Resolve both OPPs on G. Carry the sensor deadline from CPU sensor
+shutdown through the first poll, and from each poll through idle,
+parking, voting and preparation to the next poll. Reject a late
+transition before replacing the previous deadline.
+
+Check the active GPU clock after the sensor wait. A QoS update can
+succeed even when the driver failed to lower the clock.
+
+Keep CORE above the sensor cutoff. Restrict the thermal policy to
+PLLP and the slower PLLX/2 test point. Keep deep idle disabled on
+the latter until retention is tested.
+
+Expose target_khz and running_khz for testing with a DT enabling
+312 MHz. Keep the 408 MHz default.
+
+Assisted-by: LLM
+---
+ arch/arm/mach-tegra/cclk-tegra124.c    | 251 ++++++++++++--
+ arch/arm/mach-tegra/cclk-tegra124.h    |   7 +-
+ arch/arm/mach-tegra/cluster-tegra124.c | 443 ++++++++++++++++++++++---
+ drivers/thermal/tegra/soctherm.c       |  43 ++-
+ include/soc/tegra/thermal.h            |   4 +-
+ 5 files changed, 665 insertions(+), 83 deletions(-)
+
+diff --git a/arch/arm/mach-tegra/cclk-tegra124.c b/arch/arm/mach-tegra/cclk-tegra124.c
+index 7dc33c0318da8365d2dc5fcc35be6900660ba9a8..e88d2770da220c30562796d2094a4a7c74d4b268 100644
+--- a/arch/arm/mach-tegra/cclk-tegra124.c
++++ b/arch/arm/mach-tegra/cclk-tegra124.c
+@@ -7,8 +7,8 @@
+  * and the DFLL are not usable on both sides. Besides the CPU clocks only SCLK
+  * could use PLLP_OUT4, and the clock tree puts it on PLLP_OUT2.
+  *
+- * LP alone may use PLLP in between. Its voltage does not depend on the rate, so
+- * the sooner the work is done the longer LP can be powered down.
++ * Only change PLLX with both clusters on the bridge. Hold both sources
++ * through the handover, including a failed mux write.
+  *
+  * Exclusive references keep everybody else from changing the rate or the
+  * parent of both CPU clocks, of PLLP_OUT4 and of the clock G came from. Such a
+@@ -27,6 +27,7 @@
+ #include <linux/io.h>
+ #include <linux/kernel.h>
+ #include <linux/string.h>
++#include <linux/timekeeping.h>
+ 
+ #include <soc/tegra/cpuidle.h>
+ 
+@@ -63,6 +64,12 @@
+ #define  CCLK_DFLL		15
+ #define  CCLK_PLLP_OUT4		5
+ #define  CCLKLP_PLLP		4
++#define  CCLKLP_PLLX		8
++#define  CCLKLP_DIV2_BYPASS	BIT(16)
++#define  CCLK_AUTO_WAKE		GENMASK(27, 24)
++#define  CCLK_IRQ_SOURCES	GENMASK(15, 8)
++#define  CCLK_SOURCES		GENMASK(15, 0)
++#define  CCLK_G_PARKED		0x5555	/* FIQ, IRQ, RUN and IDLE */
+ #define  CCLKLP_UNUSED		FIELD_PREP(CCLK_STATE, CCLK_STATE_IDLE)	/* on clk_m */
+ 
+ #define BRIDGE_RATE		102000000
+@@ -78,6 +85,8 @@ static struct clk *cclk[CCLK_NUM];
+ static struct clk *cclk_g_parent, *cclk_lp_parent;
+ static u32 cclk_g_policy, cclk_lp_policy;
+ static bool cclk_g_moved;
++static struct clk *cclk_x;
++static bool cclk_x_enabled;
+ 
+ static __always_inline bool cclk_on_g(void)
+ {
+@@ -238,7 +247,10 @@ bool tegra124_cclk_ready(void)
+ 	u32 g = readl(CAR(CAR_CCLKG_POLICY));
+ 	u32 lp = readl(CAR(CAR_CCLKLP_POLICY));
+ 
+-	return cclk_g_moved && cclk_bridge_ok() &&
++	return cclk_g_moved && cclk_idle_source_ok() &&
++	       !(lp & (CCLK_AUTO_WAKE | CCLK_IRQ_SOURCES | CCLKLP_DIV2_BYPASS)) &&
++	       (FIELD_GET(CCLK_STATE, lp) == CCLK_STATE_IDLE ||
++		FIELD_GET(CCLK_STATE, lp) == CCLK_STATE_RUN) &&
+ 	       (readl(CAR(CAR_CLK_OUT_ENB_V)) & CAR_V_CPUS) == CAR_V_CPUS &&
+ 	       FIELD_GET(CCLK_STATE, g) == CCLK_STATE_RUN &&
+ 	       FIELD_GET(CCLK_RUN_SOURCE, g) == CCLK_PLLP_OUT4 &&
+@@ -297,43 +309,225 @@ static struct clk *cclk_get_g_parent(void)
+ 	return parent;
+ }
+ 
+-/*
+- * clk_set_parent() sets the source of the IDLE state, and LP stays in that state
+- * even while it executes. Set RUN as well, so that the state does not matter.
+- */
+-static int cclk_set_lp(unsigned int parent, u32 source, unsigned long rate)
++static bool cclk_matches(unsigned int cpu, struct clk *parent, unsigned long rate)
++{
++	return clk_is_match(clk_get_parent(cclk[cpu]), parent) &&
++	       clk_get_rate(parent) == rate && clk_get_rate(cclk[cpu]) == rate;
++}
++
++/* IRQ and FIQ must still select clk_m, as they did before entry. */
++static bool cclk_lp_policy_ok(u32 source)
++{
++	u32 v = readl(CAR(CAR_CCLKLP_POLICY));
++	u32 state = FIELD_GET(CCLK_STATE, v);
++
++	return (state == CCLK_STATE_IDLE || state == CCLK_STATE_RUN) &&
++	       !(v & (CCLK_AUTO_WAKE | CCLK_IRQ_SOURCES | CCLKLP_DIV2_BYPASS)) &&
++	       FIELD_GET(CCLK_RUN_SOURCE, v) == source &&
++	       FIELD_GET(CCLK_IDLE_SOURCE, v) == source &&
++	       !readl(CAR(CAR_CCLKLP_DIVIDER));
++}
++
++/* The super mux only updates the active state. A cached parent can be a no-op. */
++static int cclk_set_lp(struct clk *parent, u32 source, unsigned long rate)
+ {
+-	int ret = clk_set_parent(cclk[CCLK_LP], cclk[parent]);
+-	u32 v;
++	u32 v = readl(CAR(CAR_CCLKLP_POLICY));
++	u32 state = FIELD_GET(CCLK_STATE, v);
++	int ret;
+ 
++	if ((state != CCLK_STATE_IDLE && state != CCLK_STATE_RUN) ||
++	    !cclk_idle_source_ok())
++		return -EIO;
++	ret = clk_set_parent(cclk[CCLK_LP], parent);
+ 	if (ret)
+ 		return ret;
+-	v = readl(CAR(CAR_CCLKLP_POLICY)) & ~CCLK_RUN_SOURCE;
+-	writel(v | FIELD_PREP(CCLK_RUN_SOURCE, source), CAR(CAR_CCLKLP_POLICY));
+-	udelay(2);
++	if (!cclk_matches(CCLK_LP, parent, rate))
++		return -EIO;
++
+ 	v = readl(CAR(CAR_CCLKLP_POLICY));
+-	if (FIELD_GET(CCLK_RUN_SOURCE, v) != source ||
+-	    FIELD_GET(CCLK_IDLE_SOURCE, v) != source ||
+-	    clk_get_rate(cclk[CCLK_LP]) != rate)
++	/* Only the return to OUT4 may repair a stale active selector. */
++	if (source != CCLK_PLLP_OUT4 &&
++	    ((v & (CCLK_AUTO_WAKE | CCLKLP_DIV2_BYPASS)) ||
++	     FIELD_GET(CCLK_STATE, v) != state ||
++	     (state == CCLK_STATE_IDLE ? FIELD_GET(CCLK_IDLE_SOURCE, v) :
++					 FIELD_GET(CCLK_RUN_SOURCE, v)) != source))
++		return -EIO;
++	v &= ~(CCLK_RUN_SOURCE | CCLK_IDLE_SOURCE);
++	v |= FIELD_PREP(CCLK_RUN_SOURCE, source) | FIELD_PREP(CCLK_IDLE_SOURCE, source);
++	writel(v, CAR(CAR_CCLKLP_POLICY));
++	udelay(2);
++	return cclk_lp_policy_ok(source) && cclk_lp_policy_ok(source) ? 0 : -EIO;
++}
++
++static u32 cclk_g_bridge_policy(bool all)
++{
++	if (all)
++		return (cclk_g_policy & ~CCLK_SOURCES) | CCLK_G_PARKED;
++
++	return (cclk_g_policy & ~CCLK_RUN_SOURCE) |
++	       FIELD_PREP(CCLK_RUN_SOURCE, CCLK_PLLP_OUT4);
++}
++
++static bool cclk_g_set_bridge(bool all)
++{
++	u32 v = cclk_g_bridge_policy(all);
++
++	writel(v, CAR(CAR_CCLKG_POLICY));
++	udelay(2);
++	return readl(CAR(CAR_CCLKG_POLICY)) == v && readl(CAR(CAR_CCLKG_POLICY)) == v;
++}
++
++static bool cclk_g_parked(void)
++{
++	return cclk_g_moved && !cclk_on_g() && cclk_idle_source_ok() &&
++	       cclk_g_runs_on(CCLK_PLLP_OUT4) &&
++	       cclk_matches(CCLK_G, cclk[CCLK_BRIDGE], BRIDGE_RATE) &&
++	       readl(CAR(CAR_CCLKG_POLICY)) == cclk_g_bridge_policy(!!cclk_x);
++}
++
++static bool cclk_parked(void)
++{
++	return cclk_g_parked() && cclk_lp_policy_ok(CCLK_PLLP_OUT4) &&
++	       cclk_matches(CCLK_LP, cclk[CCLK_BRIDGE], BRIDGE_RATE);
++}
++
++/* Never let migration of the LP enable count shut down a live parent. */
++int tegra124_cclk_lp_park(void)
++{
++	int err;
++
++	if (!cclk_g_moved || cclk_on_g())
++		return -EBUSY;
++
++	err = cclk_set_lp(cclk[CCLK_BRIDGE], CCLK_PLLP_OUT4, BRIDGE_RATE);
++	if (err || !cclk_parked() || !cclk_parked())
+ 		return -EIO;
+ 
++	if (cclk_x) {
++		bool off;
++
++		if (cclk_x_enabled)
++			clk_disable_unprepare(cclk_x);
++		cclk_x_enabled = false;
++		off = !clk_hw_is_prepared(__clk_get_hw(cclk_x)) &&
++		      !__clk_get_enable_count(cclk_x) && tegra124_pllx_unstage();
++		cclk_put_one(&cclk_x, false);
++		if (!cclk_g_set_bridge(false) || !cclk_parked())
++			return -EIO;
++		/* OUT4 is proven. Abort the trip but allow the return to G. */
++		if (!off)
++			return -EUCLEAN;
++	}
++
+ 	return 0;
+ }
+ 
+-/**
+- * tegra124_cclk_lp_fast() - run LP from PLLP or from the common clock
+- * @fast: 408 MHz if true, 102 MHz if false
+- *
+- * Call on LP. Go back to the common clock before the switch to G.
++static bool cclk_x_ok(struct clk *parent, unsigned long rate)
++{
++	return cclk_x && cclk_x_enabled &&
++	       clk_is_match(clk_get_parent(parent), cclk_x) &&
++	       clk_get_rate(parent) == rate && clk_get_rate(cclk_x) == 2 * rate &&
++	       tegra124_pllx_matches(2 * rate, true);
++}
++
++/*
++ * G is powered down, with its RUN mux on OUT4. Its inactive selectors
++ * can still name PLLX. Park those too until LP has let go of PLLX.
++ * The caller must park even after a failure.
+  */
+-int tegra124_cclk_lp_fast(bool fast)
++int tegra124_cclk_lp_prepare(struct clk *parent, unsigned long rate, ktime_t deadline)
+ {
+-	if (!cclk[CCLK_LP] || !cclk_g_moved || cclk_on_g())
++	struct clk *x;
++	int err;
++
++	if (cclk_x || !cclk_parked())
++		return -EBUSY;
++	if (clk_is_match(parent, cclk[CCLK_PLLP]))
++		return rate == PLLP_RATE ? 0 : -EINVAL;
++	if (__clk_get_hw(parent) != clk_hw_get_parent_by_index(__clk_get_hw(cclk[CCLK_LP]), 9))
++		return -EINVAL;
++
++	if (!ktime_before(ktime_get(), deadline))
++		return -ETIMEDOUT;
++	x = clk_get_sys(NULL, "pll_x");
++	if (IS_ERR(x))
++		return PTR_ERR(x);
++	err = ktime_before(ktime_get(), deadline) ? clk_rate_exclusive_get(x) : -ETIMEDOUT;
++	if (err) {
++		clk_put(x);
++		return err;
++	}
++	if (!clk_is_match(clk_get_parent(parent), x) ||
++	    clk_hw_is_prepared(__clk_get_hw(x)) || __clk_get_enable_count(x) ||
++	    !tegra124_pllx_matches(0, false) || !cclk_parked()) {
++		cclk_put_one(&x, false);
+ 		return -EBUSY;
+-	if (fast)
+-		return cclk_set_lp(CCLK_PLLP, CCLKLP_PLLP, PLLP_RATE);
++	}
++
++	if (!ktime_before(ktime_get(), deadline)) {
++		cclk_put_one(&x, false);
++		return -ETIMEDOUT;
++	}
++	if (!cclk_g_set_bridge(true)) {
++		cclk_g_set_bridge(false);
++		cclk_put_one(&x, false);
++		return -EIO;
++	}
++	cclk_x = x;
++	if (!cclk_parked() || !cclk_parked() || !tegra124_pllx_matches(0, false) ||
++	    clk_hw_is_prepared(__clk_get_hw(x)) || __clk_get_enable_count(x))
++		return -EIO;
++
++	if (!ktime_before(ktime_get(), deadline))
++		return -ETIMEDOUT;
++	err = tegra124_pllx_stage(x, 2 * rate);
++	if (err || clk_get_rate(parent) != rate || !cclk_parked() ||
++	    !tegra124_pllx_matches(2 * rate, false))
++		return err ?: -EIO;
++
++	if (!ktime_before(ktime_get(), deadline))
++		return -ETIMEDOUT;
++	err = clk_prepare_enable(x);
++	if (err)
++		return err;
++	cclk_x_enabled = true;
++	if (!ktime_before(ktime_get(), deadline))
++		return -ETIMEDOUT;
++
++	return cclk_x_ok(parent, rate) ? 0 : -EIO;
++}
++
++static bool cclk_lp_source_ok(struct clk *parent, unsigned long rate)
++{
++	if (cclk_x)
++		return cclk_x_ok(parent, rate);
++
++	return clk_is_match(parent, cclk[CCLK_PLLP]) && rate == PLLP_RATE;
++}
++
++bool tegra124_cclk_lp_valid(struct clk *parent, unsigned long rate)
++{
++	return cclk_g_parked() && cclk_lp_source_ok(parent, rate) &&
++	       cclk_lp_policy_ok(cclk_x ? CCLKLP_PLLX : CCLKLP_PLLP) &&
++	       cclk_matches(CCLK_LP, parent, rate);
++}
++
++int tegra124_cclk_lp_select(struct clk *parent, unsigned long rate, ktime_t deadline)
++{
++	int err;
++
++	if (!cclk_parked() || !cclk_lp_source_ok(parent, rate) ||
++	    !cclk_parked() || !cclk_lp_source_ok(parent, rate))
++		return -EIO;
++
++	/* The CCF checks above can sleep behind another clock user. */
++	if (!ktime_before(ktime_get(), deadline))
++		return -ETIMEDOUT;
++	err = cclk_set_lp(parent, cclk_x ? CCLKLP_PLLX : CCLKLP_PLLP, rate);
++	if (err || !tegra124_cclk_lp_valid(parent, rate))
++		return err ?: -EIO;
+ 
+-	return cclk_set_lp(CCLK_BRIDGE, CCLK_PLLP_OUT4, BRIDGE_RATE);
++	return ktime_before(ktime_get(), deadline) ? 0 : -ETIMEDOUT;
+ }
+ 
+ /* The clock driver restores the source of the present state, which is IDLE. */
+@@ -402,7 +596,7 @@ int tegra124_cclk_get(void)
+ 		goto release;
+ 	}
+ 
+-	ret = cclk_set_lp(CCLK_BRIDGE, CCLK_PLLP_OUT4, BRIDGE_RATE);
++	ret = cclk_set_lp(cclk[CCLK_BRIDGE], CCLK_PLLP_OUT4, BRIDGE_RATE);
+ 	if (!ret && cclk_bridge_ok())
+ 		return 0;
+ 
+@@ -428,7 +622,8 @@ int tegra124_cclk_enter(void)
+ 		return -EBUSY;
+ 	cclk_g_moved = true;
+ 	ret = clk_set_parent(cclk[CCLK_G], cclk[CCLK_BRIDGE]);
+-	if (!ret && tegra124_cclk_ready())
++	if (!ret && tegra124_cclk_ready() &&
++	    cclk_matches(CCLK_G, cclk[CCLK_BRIDGE], BRIDGE_RATE))
+ 		return 0;
+ 
+ 	return tegra124_cclk_leave() ?: ret ?: -EIO;
+diff --git a/arch/arm/mach-tegra/cclk-tegra124.h b/arch/arm/mach-tegra/cclk-tegra124.h
+index 0ab34117ecf76147d14dcc995f4610f9afa1c9e9..97c02cf59326eb606b6a105d65a59f34e71e81d7 100644
+--- a/arch/arm/mach-tegra/cclk-tegra124.h
++++ b/arch/arm/mach-tegra/cclk-tegra124.h
+@@ -4,6 +4,8 @@
+ 
+ #include <linux/types.h>
+ 
++struct clk;
++
+ int tegra124_cclk_idle_prepare(void);
+ bool tegra124_cclk_idle_available(void);
+ bool tegra124_cclk_idle_enter(void);
+@@ -11,7 +13,10 @@ bool tegra124_cclk_idle_ready(void);
+ bool tegra124_cclk_idle_exit(void);
+ 
+ int tegra124_cclk_get(void);
+-int tegra124_cclk_lp_fast(bool fast);
++int tegra124_cclk_lp_park(void);
++int tegra124_cclk_lp_prepare(struct clk *parent, unsigned long rate, ktime_t deadline);
++bool tegra124_cclk_lp_valid(struct clk *parent, unsigned long rate);
++int tegra124_cclk_lp_select(struct clk *parent, unsigned long rate, ktime_t deadline);
+ int tegra124_cclk_enter(void);
+ bool tegra124_cclk_ready(void);
+ int tegra124_cclk_leave(void);
+diff --git a/arch/arm/mach-tegra/cluster-tegra124.c b/arch/arm/mach-tegra/cluster-tegra124.c
+index 4f584e84b343e254bf4f3ebf9d79564035b83be6..c9999e039155eed49597dc132f516fbff7fc6153 100644
+--- a/arch/arm/mach-tegra/cluster-tegra124.c
++++ b/arch/arm/mach-tegra/cluster-tegra124.c
+@@ -12,19 +12,25 @@
+ #define pr_fmt(fmt) "tegra-lp: " fmt
+ 
+ #include <linux/backlight.h>
++#include <linux/clk.h>
++#include <linux/clk/tegra.h>
++#include <linux/clk-provider.h>
+ #include <linux/cpu.h>
+ #include <linux/cpufreq.h>
+ #include <linux/delay.h>
++#include <linux/devfreq.h>
+ #include <linux/hrtimer.h>
+ #include <linux/init.h>
+ #include <linux/input.h>
+ #include <linux/kthread.h>
+ #include <linux/math64.h>
+ #include <linux/moduleparam.h>
++#include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_domain.h>
++#include <linux/pm_opp.h>
+ #include <linux/pm_qos.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/reboot.h>
+@@ -44,9 +50,10 @@
+ #include "crail-tegra124.h"
+ #include "pm.h"
+ 
+-#define LP_KHZ			408000
+-/* Both speedo-0 processes need the second CORE step above 312 MHz. */
+-#define LP_CORE_UV		850000
++#define LP_PLLP_KHZ		408000
++#define LP_PLLX_DIV2_KHZ	312000
++/* Below this voltage the vendor driver stops GPU and MEM sensors. */
++#define LP_TSENSE_MIN_UV	900000
+ #define LP_GPU_MAX_KHZ		708000	/* the LP temperature limits assume it */
+ 
+ /*
+@@ -57,8 +64,8 @@
+ 
+ /*
+  * The G frequency changes too often to turn its busy time into kHz, so entry
+- * looks at the time alone: 10% of one CPU. LP stays at one rate. Nobody waits
+- * for work that is done in the dark, so only a long load is worth a return to G.
++ * looks at the time alone: 10% of one CPU. Reset the load sample after
++ * changing rate. Only a long load is worth a return to G in the dark.
+  */
+ #define LP_ENTER_BUSY_MS	100	/* per second, all CPUs together */
+ #define LP_LEAVE_LOAD		240000	/* kHz */
+@@ -66,10 +73,12 @@
+ #define LP_LEAVE_WINDOWS	10
+ 
+ #define LP_G_POLL		HZ
+-#define LP_POLL			msecs_to_jiffies(150)	/* TEGRA124_LP_CHECK_MS */
++#define LP_POLL_MARGIN_MS	100	/* Leave time for wakeup and clock checks. */
+ #define LP_PAUSE_MAX		(60 * HZ)
+ #define LP_ERRORS_MAX		3
+ 
++/* Allow a runtime PM transition inside the LP sensor polling budget. */
++#define LP_GPU_WAIT_MS		25
+ /* Longest single step, tegra124_soctherm_cpu_on() included. */
+ #define LP_STEP_MS		2000
+ #define LP_RESTART_MS		10000
+@@ -84,6 +93,16 @@ static unsigned long lp_stop;
+ static bool lp_busy;
+ static DECLARE_WAIT_QUEUE_HEAD(lp_wait);
+ 
++struct lp_point {
++	struct clk *parent;
++	unsigned int khz;
++	unsigned int level;
++	unsigned int uv;
++};
++
++static unsigned int lp_target = LP_PLLP_KHZ;
++static unsigned int lp_running;
++static struct lp_point lp_point, lp_other;
+ static struct device *lp_core;
+ static struct tegra124_crail lp_rail;
+ static struct pm_qos_request lp_idle_qos;
+@@ -288,43 +307,324 @@ static void lp_dfll_start(void)
+ 		lp_fatal("G clock", err);
+ }
+ 
+-static int lp_stay(void)
++/*
++ * Only these two clock paths have a thermal policy. Both cover OUT4.
++ * Do not interpret additional enabled rows as permission to run faster.
++ */
++static int lp_get_point(unsigned int khz, struct lp_point *point)
+ {
+-	unsigned int busy = 0;
++	struct device *core = dev_to_genpd_dev(lp_core);
++	struct device_node *np __free(device_node) = NULL;
++	struct device_node *required __free(device_node) = NULL;
++	struct device_node *actual __free(device_node) = NULL;
++	struct dev_pm_opp *opp __free(put_opp) = NULL;
++	struct dev_pm_opp *dep __free(put_opp) = NULL;
++	unsigned int level;
++	const char *name;
++	struct clk *clk;
++	u64 hz;
++
++	if (IS_ERR(core))
++		return PTR_ERR(core);
++	switch (khz) {
++	case LP_PLLP_KHZ:
++		name = "pll_p";
++		break;
++	case LP_PLLX_DIV2_KHZ:
++		name = "pll_x_out0";
++		break;
++	default:
++		return -ERANGE;
++	}
++
++	opp = dev_pm_opp_find_freq_exact(lp_core, khz * 1000, true);
++	if (IS_ERR(opp))
++		return PTR_ERR(opp);
++	np = dev_pm_opp_get_of_node(opp);
++	if (!of_device_is_available(np) || of_property_count_u64_elems(np, "opp-hz") != 1 ||
++	    of_property_read_u64(np, "opp-hz", &hz) || hz != khz * 1000 ||
++	    of_property_count_u32_elems(np, "opp-supported-hw") != 1 ||
++	    of_property_count_u32_elems(np, "required-opps") != 1 ||
++	    of_count_phandle_with_args(np, "clocks", "#clock-cells") != 1)
++		return -EINVAL;
++
++	level = dev_pm_opp_get_required_pstate(opp, 0);
++	if (!level)
++		return -ERANGE;
++	dep = dev_pm_opp_find_level_exact(core, level);
++	if (IS_ERR(dep))
++		return PTR_ERR(dep);
++	required = of_parse_phandle(np, "required-opps", 0);
++	actual = dev_pm_opp_get_of_node(dep);
++	if (!required || required != actual ||
++	    dev_pm_opp_get_voltage(dep) < max(level, LP_TSENSE_MIN_UV))
++		return -EINVAL;
++
++	clk = of_clk_get(np, 0);
++	if (IS_ERR(clk))
++		return PTR_ERR(clk);
++	if (strcmp(__clk_get_name(clk), name)) {
++		clk_put(clk);
++		return -EINVAL;
++	}
++
++	point->parent = clk;
++	point->khz = khz;
++	point->level = level;
++	point->uv = dev_pm_opp_get_voltage(dep);
++	return 0;
++}
++
++/* Resolve both static OPP dependencies on G. The second row is optional. */
++static int lp_get_points(unsigned int khz)
++{
++	unsigned int other = khz == LP_PLLP_KHZ ? LP_PLLX_DIV2_KHZ : LP_PLLP_KHZ;
+ 	int err;
+ 
+-	err = tegra124_cclk_lp_fast(true);
++	err = lp_get_point(khz, &lp_point);
+ 	if (err)
+-		goto slow;
+-	lp_load(LP_KHZ);
+-	/* Nothing but this CPU is powered now, let it go down as well. */
+-	cpu_latency_qos_update_request(&lp_idle_qos, PM_QOS_DEFAULT_VALUE);
++		return err;
++	if (lp_get_point(other, &lp_other))
++		lp_other = (struct lp_point) {};
++
++	return 0;
++}
++
++static bool lp_gpu_limits(struct device *gpu)
++{
++	return dev_pm_qos_read_value(gpu, DEV_PM_QOS_MAX_FREQUENCY) <= LP_GPU_MAX_KHZ &&
++	       dev_pm_qos_read_value(gpu, DEV_PM_QOS_MIN_FREQUENCY) <= LP_GPU_MAX_KHZ;
++}
++
++/*
++ * A QoS notifier can log a failed devfreq update and still report success.
++ * Serialize with platform remove while using the borrowed devfreq pointer.
++ * Keep an active GPU awake for the GPC read. Never wake a suspended GPU
++ * or use the frequency cached by Nouveau while the GPU is powered down.
++ */
++static int lp_gpu_sample(struct device *gpu)
++{
++	struct devfreq *df;
++	unsigned long hz;
++	int active, err;
++
++	if (!device_trylock(gpu))
++		return -EAGAIN;
++	err = -ENODEV;
++	if (!gpu->driver || !dev_get_drvdata(gpu))
++		goto unlock;
++	df = devfreq_get_devfreq_by_node(gpu->of_node);
++	if (IS_ERR_OR_NULL(df) || df->dev.parent != gpu || !df->profile ||
++	    !df->profile->get_cur_freq)
++		goto unlock;
++
++	active = pm_runtime_get_if_active(gpu);
++	if (active <= 0) {
++		err = active ?: (pm_runtime_suspended(gpu) ? 0 : -EAGAIN);
++		goto unlock;
++	}
++	err = df->profile->get_cur_freq(gpu, &hz);
++	pm_runtime_put(gpu);
++	if (!err && (!hz || hz > LP_GPU_MAX_KHZ * 1000UL))
++		err = -EAGAIN;
++unlock:
++	device_unlock(gpu);
++	return err;
++}
++
++static int lp_gpu_check(ktime_t deadline)
++{
++	struct device *gpu = lp_gpu_qos.dev;
++	ktime_t end = ktime_add_ms(ktime_get(), LP_GPU_WAIT_MS);
++	int err;
++
++	if (deadline && ktime_before(deadline, end))
++		end = deadline;
+ 	for (;;) {
+-		err = tegra124_soctherm_lp_check();
+-		if (err || lp_must_stop(NULL))
++		if (!ktime_before(ktime_get(), end))
++			return -ETIMEDOUT;
++		if (!gpu || !lp_gpu_limits(gpu))
++			return -EIO;
++		err = lp_gpu_sample(gpu);
++		if (lp_must_stop(NULL))
++			return -ECANCELED;
++		if (!ktime_before(ktime_get(), end))
++			return -ETIMEDOUT;
++		if (err != -EAGAIN)
++			return err ?: (lp_gpu_limits(gpu) ? 0 : -EIO);
++		usleep_range(1000, 1500);
++	}
++}
++
++static int lp_guard(bool starting, ktime_t *deadline)
++{
++	int err;
++
++	if (tegra124_cpu_therm_control_pending() || !tegra124_lp_ref_valid())
++		return -EIO;
++	if (!ktime_before(ktime_get(), *deadline))
++		return -ETIMEDOUT;
++	err = tegra124_soctherm_lp_check(starting, deadline);
++	if (err)
++		return err;
++	if (!ktime_before(ktime_get(), *deadline))
++		return -ETIMEDOUT;
++	if (lp_must_stop(NULL))
++		return -ECANCELED;
++	err = tegra124_pmc_core_confirm(lp_point.uv);
++	if (err)
++		return err;
++	err = lp_gpu_check(*deadline);
++	if (err)
++		return err;
++	if (tegra124_cpu_therm_control_pending() || !tegra124_lp_ref_valid())
++		return -EIO;
++
++	return ktime_before(ktime_get(), *deadline) ? 0 : -ETIMEDOUT;
++}
++
++static int lp_park(void)
++{
++	int err = tegra124_cclk_lp_park();
++
++	if (err && err != -EUCLEAN)
++		lp_fatal("LP clock", err);
++	WRITE_ONCE(lp_running, 0);
++	return err;
++}
++
++/* Keep the previous deadline through the entire change, including OUT4. */
++static int lp_step(unsigned int khz, ktime_t deadline)
++{
++	if (!ktime_before(ktime_get(), deadline))
++		return -ETIMEDOUT;
++	if (lp_must_stop(NULL) || khz != READ_ONCE(lp_target))
++		return -ECANCELED;
++
++	return 0;
++}
++
++/* Only the trip thread touches clocks and votes, with deep idle blocked. */
++static int lp_set_rate(unsigned int khz, ktime_t *deadline)
++{
++	int err;
++
++	err = lp_step(khz, *deadline);
++	if (err)
++		return err;
++	if (khz != lp_point.khz) {
++		if (khz != lp_other.khz)
++			return -ERANGE;
++		err = lp_park();
++		if (err)
++			return err;
++		err = lp_step(khz, *deadline);
++		if (err)
++			return err;
++		err = dev_pm_genpd_set_performance_state(lp_core, lp_other.level);
++		if (err)
++			return err;
++		swap(lp_point, lp_other);
++		err = lp_step(khz, *deadline);
++		if (err)
++			return err;
++		err = tegra124_pmc_core_confirm(lp_point.uv);
++		if (err)
++			return err;
++		err = lp_step(khz, *deadline);
++		if (err)
++			return err;
++	}
++
++	err = tegra124_cclk_lp_prepare(lp_point.parent, khz * 1000, *deadline);
++	if (!err)
++		err = lp_step(khz, *deadline);
++	if (!err)
++		err = lp_guard(true, deadline);
++	if (!err)
++		err = lp_step(khz, *deadline);
++	if (!err)
++		err = tegra124_cclk_lp_select(lp_point.parent, khz * 1000, *deadline);
++	if (!err)
++		err = lp_step(khz, *deadline);
++	if (!err)
++		WRITE_ONCE(lp_running, khz);
++
++	return err;
++}
++
++static bool lp_wake(unsigned int khz)
++{
++	return lp_must_stop(NULL) || khz != READ_ONCE(lp_target);
++}
++
++static int lp_stay(ktime_t deadline)
++{
++	unsigned int busy = 0, khz = 0;
++	int err = 0;
++
++	while (!lp_must_stop(NULL)) {
++		unsigned int requested = READ_ONCE(lp_target);
++		s64 left;
++
++		if (!ktime_before(ktime_get(), deadline)) {
++			err = -ETIMEDOUT;
+ 			break;
++		}
++		if (khz != requested) {
++			cpu_latency_qos_update_request(&lp_idle_qos, 0);
++			khz = requested;
++			err = lp_set_rate(khz, &deadline);
++			if (err)
++				break;
++			busy = 0;
++			lp_load(khz);
++			err = lp_step(khz, deadline);
++			if (err)
++				break;
++			/* Retention of the PLLX path has not been qualified. */
++			if (khz == LP_PLLP_KHZ)
++				cpu_latency_qos_update_request(&lp_idle_qos, PM_QOS_DEFAULT_VALUE);
++		}
+ 		lp_dog(LP_STEP_MS);
+-		wait_event_idle_timeout(lp_wait, lp_must_stop(NULL), LP_POLL);
+-		if (READ_ONCE(lp_mode) == LP_MODE_OFF)
++		/* CORE, GPU and clock checks share the sensor interval with idle. */
++		left = ktime_ms_delta(deadline, ktime_get());
++		if (left > LP_POLL_MARGIN_MS)
++			wait_event_idle_timeout(lp_wait, lp_wake(khz),
++						msecs_to_jiffies(left - LP_POLL_MARGIN_MS));
++		if (lp_must_stop(NULL) || READ_ONCE(lp_mode) == LP_MODE_OFF)
++			break;
++		if (!ktime_before(ktime_get(), deadline)) {
++			err = -ETIMEDOUT;
++			break;
++		}
++		if (!tegra124_cclk_lp_valid(lp_point.parent, khz * 1000)) {
++			err = -EIO;
++			break;
++		}
++		if (!ktime_before(ktime_get(), deadline)) {
++			err = -ETIMEDOUT;
++			break;
++		}
++		if (khz != READ_ONCE(lp_target))
++			continue;
++		err = lp_guard(false, &deadline);
++		if (err || lp_must_stop(NULL))
+ 			break;
+ 		if (READ_ONCE(lp_mode) == LP_MODE_ALWAYS)
+ 			continue;
+-		busy = lp_load(LP_KHZ) > LP_LEAVE_LOAD ? busy + 1 : 0;
++		busy = lp_load(khz) > LP_LEAVE_LOAD ? busy + 1 : 0;
+ 		if (busy == LP_LEAVE_WINDOWS || !lp_screen_off())
+ 			break;
+ 	}
+ 	cpu_latency_qos_update_request(&lp_idle_qos, 0);
+ 	if (!lp_must_stop(NULL))
+ 		WRITE_ONCE(lp_stats.asked, ktime_get());
+-slow:
+-	/* G can only take over on the common clock. */
+-	if (tegra124_cclk_lp_fast(false))
+-		lp_fatal("LP clock", -EIO);
+-
+-	return err;
++	err = lp_park() ?: err;
++	return err ?: (ktime_before(ktime_get(), deadline) ? 0 : -ETIMEDOUT);
+ }
+ 
+-static int lp_power_off(void)
++static int lp_power_off(ktime_t deadline)
+ {
+ 	unsigned int i = 0;
+ 	ktime_t start;
+@@ -334,7 +634,7 @@ static int lp_power_off(void)
+ 	start = ktime_get();
+ 	if (!err) {
+ 		lp_stats.trips++;
+-		err = lp_stay();
++		err = lp_stay(deadline);
+ 	}
+ 	lp_dog(LP_STEP_MS);
+ 	/* This sends one command. Further calls only look for its result. */
+@@ -363,7 +663,7 @@ static void lp_sensors_on(void)
+ 		if (err != -EAGAIN)
+ 			break;
+ 		/* Too warm is no reason to give up, G has to come back. */
+-		err = tegra124_soctherm_lp_check();
++		err = tegra124_soctherm_lp_check(false, NULL);
+ 		if (err && err != -ERANGE)
+ 			break;
+ 		usleep_range(10000, 11000);
+@@ -374,6 +674,7 @@ static void lp_sensors_on(void)
+ /* G runs from the common clock, before and after. */
+ static int lp_run(void)
+ {
++	ktime_t deadline;
+ 	int err, back;
+ 
+ 	err = lp_dfll_stop();
+@@ -384,9 +685,9 @@ static int lp_run(void)
+ 		return err;
+ 
+ 	lp_dog(LP_STEP_MS);
+-	err = tegra124_soctherm_cpu_off();
++	err = tegra124_soctherm_cpu_off(&deadline);
+ 	if (!err) {
+-		err = lp_power_off();
++		err = ktime_before(ktime_get(), deadline) ? lp_power_off(deadline) : -ETIMEDOUT;
+ 		lp_sensors_on();
+ 	}
+ 	lp_dog(LP_STEP_MS);
+@@ -422,28 +723,41 @@ rail:
+ 	return err ?: put;
+ }
+ 
+-/*
+- * The trip thread is the sole owner. Attach once, after the PMC has
+- * published CORE. Keep runtime PM disabled and active so no vote is deferred.
+- */
++/* CPU0 also runs on G. Use an active genpd client with a separate OPP table. */
+ static int lp_core_init(void)
+ {
++	static DEFINE_MUTEX(lock);
++	struct device_node *np __free(device_node) = NULL;
+ 	struct device *dev;
++	u32 hw;
+ 	int err;
+ 
++	guard(mutex)(&lock);
+ 	if (lp_core)
+ 		return 0;
+ 
++	hw = tegra124_pmc_core_supported_hw();
++	np = of_find_node_by_path("/cpu-cluster-lp");
++	if (!hw || !tegra124_lp_ref_valid() || !of_device_is_available(np))
++		return -ENODEV;
++
+ 	dev = root_device_register("tegra-lp");
+ 	if (IS_ERR(dev))
+ 		return PTR_ERR(dev);
+ 
+-	err = pm_runtime_set_active(dev);
++	err = device_add_of_node(dev, np);
++	if (!err)
++		err = devm_pm_opp_set_supported_hw(dev, &hw, 1);
++	if (!err)
++		err = devm_pm_opp_of_add_table(dev);
++	if (!err)
++		err = pm_runtime_set_active(dev);
+ 	if (!err) {
+ 		guard(device)(dev);
+ 		err = tegra124_pmc_core_attach(dev, NULL);
+ 	}
+ 	if (err) {
++		device_remove_of_node(dev);
+ 		root_device_unregister(dev);
+ 		return err;
+ 	}
+@@ -452,22 +766,20 @@ static int lp_core_init(void)
+ 	return 0;
+ }
+ 
+-/*
+- * Reserve the peak before even preparing the 102 MHz bridge. lp_run()
+- * either stays on G or verifies the return to G before it can return.
+- * A failed return or an unknown clock is fatal with CORE still held.
+- */
++/* Keep the last vote through all retries until the verified return to G. */
+ static int lp_with_core(void)
+ {
+ 	int err, put;
+ 
+ 	if (!tegra124_pmc_core_ready() || pm_runtime_suspended(lp_core))
+ 		return -EAGAIN;
+-	err = dev_pm_genpd_set_performance_state(lp_core, LP_CORE_UV);
++	err = dev_pm_genpd_set_performance_state(lp_core, lp_point.level);
+ 	if (err)
+ 		return err;
+ 
+-	err = lp_must_stop(NULL) ? -ECANCELED : lp_with_clocks();
++	err = tegra124_pmc_core_confirm(lp_point.uv);
++	if (!err)
++		err = lp_must_stop(NULL) ? -ECANCELED : lp_with_clocks();
+ 	put = dev_pm_genpd_set_performance_state(lp_core, 0);
+ 
+ 	return err ?: put;
+@@ -521,10 +833,18 @@ static int lp_trip(void)
+ 	if (!lp_cool())
+ 		return -ERANGE;
+ 	err = lp_core_init();
++	if (err)
++		return err;
++	err = lp_get_points(READ_ONCE(lp_target));
+ 	if (err)
+ 		return err;
+ 	cpumask_clear(&removed);
+-	dev_pm_qos_update_request(&lp_gpu_qos, LP_GPU_MAX_KHZ);
++	err = dev_pm_qos_update_request(&lp_gpu_qos, LP_GPU_MAX_KHZ);
++	if (err < 0)
++		goto put;
++	err = lp_gpu_check(0);
++	if (err)
++		goto put;
+ 	lp_emc_min(LP_EMC_MIN_KHZ);
+ 	for_each_present_cpu(cpu) {
+ 		if (!cpu || !cpu_online(cpu))
+@@ -543,7 +863,10 @@ static int lp_trip(void)
+ 	lp_stats.back_ms = ktime_ms_delta(ktime_get(), READ_ONCE(lp_stats.asked));
+ 	lp_add_cpus(&removed);
+ 	lp_emc_min(PM_QOS_MIN_FREQUENCY_DEFAULT_VALUE);
++put:
+ 	dev_pm_qos_update_request(&lp_gpu_qos, PM_QOS_MAX_FREQUENCY_DEFAULT_VALUE);
++	clk_put(lp_other.parent);
++	clk_put(lp_point.parent);
+ 
+ 	return err;
+ }
+@@ -691,6 +1014,42 @@ static const struct kernel_param_ops lp_mode_ops = {
+ module_param_cb(mode, &lp_mode_ops, &lp_mode, 0644);
+ MODULE_PARM_DESC(mode, "0 never use LP, 1 when idle with the screen off, 2 always (for tests)");
+ 
++/* Diagnostic requests use the same path as an in-flight policy change. */
++static int lp_target_set(const char *val, const struct kernel_param *kp)
++{
++	struct lp_point point;
++	unsigned int khz;
++	int err;
++
++	err = kstrtouint(val, 0, &khz);
++	if (err)
++		return err;
++	if (khz != LP_PLLP_KHZ) {
++		if (khz != LP_PLLX_DIV2_KHZ || system_state != SYSTEM_RUNNING)
++			return -ERANGE;
++		err = lp_core_init();
++		if (err)
++			return err;
++		err = lp_get_point(khz, &point);
++		if (err)
++			return err;
++		clk_put(point.parent);
++	}
++
++	WRITE_ONCE(lp_target, khz);
++	wake_up_all(&lp_wait);
++	return 0;
++}
++
++static const struct kernel_param_ops lp_target_ops = {
++	.set = lp_target_set,
++	.get = param_get_uint,
++};
++module_param_cb(target_khz, &lp_target_ops, &lp_target, 0644);
++MODULE_PARM_DESC(target_khz, "Request an enabled LP operating point in kHz");
++module_param_named(running_khz, lp_running, uint, 0444);
++MODULE_PARM_DESC(running_khz, "Last verified LP rate, zero outside a running point");
++
+ static int lp_stats_get(char *buf, const struct kernel_param *kp)
+ {
+ 	return sysfs_emit(buf, "active %d\ntrips %u\naborted %u\nerror %d\noff_ms %llu\nback_ms %u\nback_max_ms %u\n",
+diff --git a/drivers/thermal/tegra/soctherm.c b/drivers/thermal/tegra/soctherm.c
+index 0a49ace8a4f817f4d564eec64a3b1081dcab76ea..35d6c9c52761031e4441de02bd87ccedbd7f4460 100644
+--- a/drivers/thermal/tegra/soctherm.c
++++ b/drivers/thermal/tegra/soctherm.c
+@@ -3773,7 +3773,8 @@ static bool soctherm_lp_verify(struct tegra_soctherm *ts)
+  * call would take a healthy sensor for a frozen one, so poll. Do not wait
+  * any longer once the temperature is above @limit.
+  */
+-static int soctherm_lp_wait(struct tegra_soctherm *ts, int *temp, int limit)
++static int soctherm_lp_wait(struct tegra_soctherm *ts, int *temp, int limit,
++			    const ktime_t *deadline)
+ {
+ 	ktime_t end = ktime_add_ms(ktime_get(), TEGRA124_LP_STALE_MS);
+ 	unsigned long todo = 0;
+@@ -3788,6 +3789,8 @@ static int soctherm_lp_wait(struct tegra_soctherm *ts, int *temp, int limit)
+ 	for (;;) {
+ 		scoped_guard(mutex, &ts->thermctl_lock) {
+ 			now = ktime_get();
++			if (deadline && !ktime_before(now, *deadline))
++				return -ETIMEDOUT;
+ 			if (!ktime_before(now, end))
+ 				return -ENODATA;
+ 
+@@ -3797,6 +3800,8 @@ static int soctherm_lp_wait(struct tegra_soctherm *ts, int *temp, int limit)
+ 			err = soctherm_lp_temp(ts, temp);
+ 			/* A delayed read must not renew sensor progress. */
+ 			now = ktime_get();
++			if (deadline && !ktime_before(now, *deadline))
++				return -ETIMEDOUT;
+ 			if (!ktime_before(now, end))
+ 				return -ENODATA;
+ 			if (err || *temp > limit)
+@@ -3806,6 +3811,8 @@ static int soctherm_lp_wait(struct tegra_soctherm *ts, int *temp, int limit)
+ 				return 0;
+ 			}
+ 		}
++		/* Only the first scan has to meet the previous deadline. */
++		deadline = NULL;
+ 		/* A conversion takes 41 ms and LP is slow. */
+ 		usleep_range(4000, 6000);
+ 	}
+@@ -3823,11 +3830,12 @@ static int soctherm_lp_start(struct tegra_soctherm *ts, int *temp)
+ 			if (!soctherm_sensor_baseline(ts, i))
+ 				return -EIO;
+ 
+-	return soctherm_lp_wait(ts, temp, TEGRA124_LP_ENTER_MAX);
++	return soctherm_lp_wait(ts, temp, TEGRA124_LP_ENTER_MAX, NULL);
+ }
+ 
+ /**
+  * tegra124_soctherm_cpu_off() - prepare for a loss of the G cluster rail
++ * @deadline: first LP check deadline on success
+  *
+  * Call it on the LP CPU, before the rail goes off. The CPU sensors are on
+  * that rail and can give false temperatures when it moves, so stop them.
+@@ -3841,7 +3849,7 @@ static int soctherm_lp_start(struct tegra_soctherm *ts, int *temp)
+  * error if the remaining protection is not complete. After an error the CPU
+  * sensors stay in use.
+  */
+-int tegra124_soctherm_cpu_off(void)
++int tegra124_soctherm_cpu_off(ktime_t *deadline)
+ {
+ 	struct tegra_soctherm *ts = smp_load_acquire(&lp_soctherm);
+ 	int temp, err;
+@@ -3872,8 +3880,10 @@ int tegra124_soctherm_cpu_off(void)
+ 	soctherm_defer_l0(ts, soctherm_cpu_group(ts));
+ 	soctherm_stop_cpu(ts, true);
+ 	/* The rail may go off after this. Do not rely on a single read. */
+-	if (soctherm_cpu_stopped(ts) && soctherm_cpu_stopped(ts))
++	if (soctherm_cpu_stopped(ts) && soctherm_cpu_stopped(ts)) {
++		*deadline = ktime_add_ms(ts->lp_progress, TEGRA124_LP_CHECK_MS);
+ 		return 0;
++	}
+ 
+ 	soctherm_stop_cpu(ts, false);
+ 	ts->cpu_off = false;
+@@ -3884,16 +3894,21 @@ int tegra124_soctherm_cpu_off(void)
+ 
+ /**
+  * tegra124_soctherm_lp_check() - check that the LP CPU can go on
++ * @starting: apply the entry limit when leaving the common clock
++ * @deadline: previous deadline, renewed on success, or NULL during G recovery
+  *
+  * Call it at least every TEGRA124_LP_CHECK_MS between tegra124_soctherm_cpu_off()
+- * and tegra124_soctherm_cpu_on(), counted from the return of the last call. It
+- * sleeps until all sensors have delivered, for TEGRA124_LP_STALE_MS at most.
++ * and tegra124_soctherm_cpu_on(), counted from the last successful reading. It
++ * must complete the first scan before @deadline, then may poll for new
++ * codes until TEGRA124_LP_STALE_MS from the beginning of the wait.
+  *
+  * Returns: 0 if the LP CPU can go on. -ERANGE if the chip is too warm.
+- * -ENODATA if the sensors do not deliver. Return to G on any error.
++ * -ETIMEDOUT for a late first scan, -ENODATA for stale codes. Return to G
++ * on any error.
+  */
+-int tegra124_soctherm_lp_check(void)
++int tegra124_soctherm_lp_check(bool starting, ktime_t *deadline)
+ {
++	int limit = starting ? TEGRA124_LP_ENTER_MAX : TEGRA124_LP_LEAVE;
+ 	struct tegra_soctherm *ts = smp_load_acquire(&lp_soctherm);
+ 	int temp, err;
+ 
+@@ -3904,11 +3919,19 @@ int tegra124_soctherm_lp_check(void)
+ 		if (!ts->cpu_off)
+ 			return -EINVAL;
+ 
+-	err = soctherm_lp_wait(ts, &temp, TEGRA124_LP_LEAVE);
++	/* Include time spent waiting for thermctl_lock before the poll. */
++	if (deadline && !ktime_before(ktime_get(), *deadline))
++		return -ETIMEDOUT;
++	err = soctherm_lp_wait(ts, &temp, limit, deadline);
+ 	if (err)
+ 		return err;
+ 
+-	return temp > TEGRA124_LP_LEAVE ? -ERANGE : 0;
++	if (temp > limit)
++		return -ERANGE;
++	if (deadline)
++		*deadline = ktime_add_ms(ts->lp_progress, TEGRA124_LP_CHECK_MS);
++
++	return 0;
+ }
+ 
+ /* One new conversion does not vouch for the other three sensors. */
+diff --git a/include/soc/tegra/thermal.h b/include/soc/tegra/thermal.h
+index ef460ce4e30567764dda9ebc2d899e8e615a8faa..08da8e9b9fa741fa1384db721c37ef42838f2a18 100644
+--- a/include/soc/tegra/thermal.h
++++ b/include/soc/tegra/thermal.h
+@@ -13,8 +13,8 @@
+ #define TEGRA124_LP_STALE_MS	500
+ 
+ int tegra124_soctherm_gpu_sample(int *temp, u32 *capture);
+-int tegra124_soctherm_cpu_off(void);
+-int tegra124_soctherm_lp_check(void);
++int tegra124_soctherm_cpu_off(ktime_t *deadline);
++int tegra124_soctherm_lp_check(bool starting, ktime_t *deadline);
+ int tegra124_soctherm_cpu_on(void);
+ 
+ #endif /* __SOC_TEGRA_THERMAL_H__ */

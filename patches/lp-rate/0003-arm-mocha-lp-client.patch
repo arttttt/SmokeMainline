@@ -1,0 +1,30 @@
+From cf98a34e7297efe88f71a3e5f54cc61c97284094 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Fri, 1 Jan 2027 04:13:08 +0200
+Subject: [PATCH] ARM: dts: tegra: Link the companion CPU to its Mocha OPP
+ table
+
+Give the LP clock domain a separate OPP consumer. The logical CPU
+continues to use the G CPUFreq policy during cluster handover.
+
+Assisted-by: LLM
+---
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index 80cfdfbba0ab4f62f7a8a205cc8501aac95af09d..1b5c0f953b1aef45347935a672f0487e6c984c2e 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -88,6 +88,11 @@
+ 		};
+ 	};
+ 
++	/* CPU0 on the companion cluster has its own frequency domain. */
++	cpu-cluster-lp {
++		operating-points-v2 = <&lp_opp_table>;
++	};
++
+ 	/*
+ 	 * For SoC speedo 0, bit n selects SoC process n. Each clock
+ 	 * is the CCLK_LP parent before any pulse skipping.

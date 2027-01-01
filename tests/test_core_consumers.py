@@ -158,8 +158,14 @@ int main(void)
 
     def test_lp(self):
         lp = (self.kernel / "arch/arm/mach-tegra/cluster-tegra124.c").read_text()
-        level = re.search(r"^#define LP_CORE_UV\s+\d+", lp, re.M).group()
-        self.exercise(level + r"""
+        self.exercise(r"""
+static struct { int level, uv; } lp_point = { 850000, 950000 };
+static int confirm_error;
+static int tegra124_pmc_core_confirm(int uv)
+{
+    assert(held == 850000 && uv == 950000);
+    return confirm_error;
+}
 static struct device *lp_core = &client;
 static jmp_buf fatal;
 static int stop, entry, back, attempts, trips, power_error;
@@ -168,7 +174,11 @@ static int other = 800000; /* EMC 68 MHz */
 #define lp_dfll_stop() 0
 #define lp_dog(ms) ((void)0)
 #define lp_sensors_on() ((void)0)
-#define tegra124_soctherm_cpu_off() 0
+typedef int ktime_t;
+static ktime_t now;
+#define ktime_get() now
+#define ktime_before(t,d) ((t)<(d))
+#define tegra124_soctherm_cpu_off(d) ((*(d) = 250), 0)
 #define hrtimer_cancel(timer) ((void)0)
 #define usleep_range(lo, hi) ((void)0)
 #define lp_fatal(msg, err) longjmp(fatal, 1)
@@ -185,8 +195,9 @@ static int tegra124_switch_cluster(bool lp)
     return 0;
 }
 
-static int lp_power_off(void)
+static int lp_power_off(ktime_t deadline)
 {
+    assert(now < deadline);
     assert(on_lp && held == 850000);
     other = 1150000; /* storage opens, then closes before G is back */
     assert(held < other);
@@ -212,6 +223,9 @@ int main(void)
     suspended = 0;
     failed_vote = 1;
     assert(lp_with_core() == -EIO && !trips && !held);
+    confirm_error = -ERANGE;
+    assert(lp_with_core() == -ERANGE && !trips && !held);
+    confirm_error = 0;
     stop = 1;
     assert(lp_with_core() == -ECANCELED && !trips && !held);
     stop = 0;
@@ -220,6 +234,9 @@ int main(void)
     stop = entry = 0;
     back = -EAGAIN;
     assert(!lp_with_core() && attempts == 3 && !held);
+    now = 250;
+    assert(lp_with_core() == -ETIMEDOUT && !held && !on_lp);
+    now = 0;
     power_error = -EIO;
     assert(lp_with_core() == -EIO && !on_lp && !held);
     power_error = 0;

@@ -1,0 +1,67 @@
+From b2c79333a492f1f012d0bfb306ca321a840b8726 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Fri, 1 Jan 2027 04:13:08 +0200
+Subject: [PATCH] soc/tegra: Provide the CORE process mask and confirm active
+ votes
+
+Share the qualification used for the CORE range with frequency
+consumers. Let a client verify the regulator setting even when
+another vote already covered its performance state.
+
+Assisted-by: LLM
+---
+ drivers/soc/tegra/pmc.c | 27 +++++++++++++++++++++++++++
+ include/soc/tegra/pmc.h |  2 ++
+ 2 files changed, 29 insertions(+)
+
+diff --git a/drivers/soc/tegra/pmc.c b/drivers/soc/tegra/pmc.c
+index d566696d7f06dedbc4411e90a9306677c3e42fea..fe4eea359712d8d5dd6111a65e469e72a29c3a28 100644
+--- a/drivers/soc/tegra/pmc.c
++++ b/drivers/soc/tegra/pmc.c
+@@ -7123,6 +7123,33 @@ int tegra124_pmc_core_attach(struct device *dev, unsigned int *nominal)
+ 	return pm_genpd_add_device(&pd->genpd, dev);
+ }
+ 
++/* Use the same board, full RAM strap and speedo checks as the CORE supply. */
++u32 tegra124_pmc_core_supported_hw(void)
++{
++	if (!of_machine_is_compatible("xiaomi,mocha") ||
++	    !tegra124_core_bin(&tegra_sku_info, (tegra_read_straps() >> 4) & 0xf))
++		return 0;
++
++	return BIT(tegra_sku_info.soc_process_id);
++}
++
++/* An unchanged aggregate may have skipped the regulator transaction. */
++int tegra124_pmc_core_confirm(unsigned int min_uv)
++{
++	struct tegra_pmc_core_pd *pd = tegra124_pmc_core_domain();
++	struct tegra_core_supply *supply;
++
++	if (IS_ERR(pd))
++		return PTR_ERR(pd);
++
++	supply = &pd->supply;
++	guard(mutex)(&supply->lock);
++	if (!supply->reg || supply->faulted || supply->handoff || supply->sleeping)
++		return -EAGAIN;
++
++	return tegra_core_confirm(supply, min_uv);
++}
++
+ /* A recorded pre-claim performance state cannot authorize a clock change. */
+ bool tegra124_pmc_core_ready(void)
+ {
+diff --git a/include/soc/tegra/pmc.h b/include/soc/tegra/pmc.h
+index 96292665e14a7cfe3eae1fd832fb7967fbfc71dd..236c44472210324fa2e8c45d909ed77d21a5bd41 100644
+--- a/include/soc/tegra/pmc.h
++++ b/include/soc/tegra/pmc.h
+@@ -266,6 +266,8 @@ struct tegra124_crail_clock {
+ 	u32 off_us;
+ };
+ 
++u32 tegra124_pmc_core_supported_hw(void);
++int tegra124_pmc_core_confirm(unsigned int min_uv);
+ bool tegra124_pmc_core_ready(void);
+ int tegra124_pmc_core_attach(struct device *dev, unsigned int *nominal);
+ int tegra124_pmc_crail_lock(struct tegra124_crail_clock *clk);

@@ -579,3 +579,8 @@ patches/gk20a-cold/0002-drm-nouveau-gk20a-cold.patch
 
 patches/lp-opps/0001-soc-tegra-core-opp-votes.patch
 patches/lp-opps/0002-arm-mocha-lp-opps.patch
+
+patches/lp-rate/0001-clk-tegra124-lp-pllx.patch
+patches/lp-rate/0002-soc-tegra-core-confirm.patch
+patches/lp-rate/0003-arm-mocha-lp-client.patch
+patches/lp-rate/0004-arm-tegra124-lp-rate.patch

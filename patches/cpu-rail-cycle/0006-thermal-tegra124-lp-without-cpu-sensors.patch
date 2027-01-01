@@ -37,12 +37,12 @@ See Tegra K1 TRM sections 37.4.32 and 37.4.81-86.
 
 Assisted-by: LLM
 ---
- drivers/thermal/tegra/soctherm.c | 422 ++++++++++++++++++++++++++++++++++++++-
+ drivers/thermal/tegra/soctherm.c | 437 ++++++++++++++++++++++++++++++++++-
  include/soc/tegra/thermal.h      |  18 ++
- 2 files changed, 438 insertions(+), 2 deletions(-)
+ 2 files changed, 453 insertions(+), 2 deletions(-)
 
 diff --git a/drivers/thermal/tegra/soctherm.c b/drivers/thermal/tegra/soctherm.c
-index 4dfe635f40c9..ecf1fa001402 100644
+index 87358f2729b2..effd78466638 100644
 --- a/drivers/thermal/tegra/soctherm.c
 +++ b/drivers/thermal/tegra/soctherm.c
 @@ -34,6 +34,8 @@
@@ -242,7 +242,7 @@ index 4dfe635f40c9..ecf1fa001402 100644
  	return 0;
  }
  
-@@ -3320,6 +3452,7 @@ static int soctherm_suspend(struct device *dev)
+@@ -3381,6 +3513,7 @@ static int soctherm_suspend(struct device *dev)
  {
  	struct tegra_soctherm *ts = dev_get_drvdata(dev);
  	int err, ret;
@@ -250,7 +250,7 @@ index 4dfe635f40c9..ecf1fa001402 100644
  
  	/* Do not release the CPUFreq fallback after a failed handoff. */
  	if (ts->throttle_held)
-@@ -3341,8 +3474,19 @@ static int soctherm_suspend(struct device *dev)
+@@ -3402,8 +3535,19 @@ static int soctherm_suspend(struct device *dev)
  		if (ts->edp_irq)
  			disable_irq(ts->edp_irq);
  
@@ -272,7 +272,7 @@ index 4dfe635f40c9..ecf1fa001402 100644
  	}
  
  	/* CPUs can still execute in s2idle. Leave both clocks and trips live. */
-@@ -3410,6 +3554,278 @@ static int __maybe_unused soctherm_resume(struct device *dev)
+@@ -3453,6 +3597,293 @@ static int __maybe_unused soctherm_resume(struct device *dev)
  	return 0;
  }
  
@@ -334,6 +334,7 @@ index 4dfe635f40c9..ecf1fa001402 100644
 +{
 +	ktime_t end = ktime_add_ms(ktime_get(), TEGRA124_LP_STALE_MS);
 +	unsigned long todo = 0;
++	ktime_t now;
 +	unsigned int i;
 +	int err;
 +
@@ -343,19 +344,25 @@ index 4dfe635f40c9..ecf1fa001402 100644
 +
 +	for (;;) {
 +		scoped_guard(mutex, &ts->thermctl_lock) {
++			now = ktime_get();
++			if (!ktime_before(now, end))
++				return -ENODATA;
++
 +			for_each_set_bit(i, &todo, ts->soc->num_tsensors)
 +				if (soctherm_sensor_moved(ts, i))
 +					__clear_bit(i, &todo);
 +			err = soctherm_lp_temp(ts, temp);
++			/* A delayed read must not renew sensor progress. */
++			now = ktime_get();
++			if (!ktime_before(now, end))
++				return -ENODATA;
 +			if (err || *temp > limit)
 +				return err;
 +			if (!todo) {
-+				ts->lp_progress = ktime_get();
++				ts->lp_progress = now;
 +				return 0;
 +			}
 +		}
-+		if (ktime_after(ktime_get(), end))
-+			return -ENODATA;
 +		/* A conversion takes 41 ms and LP is slow. */
 +		usleep_range(4000, 6000);
 +	}
@@ -473,30 +480,38 @@ index 4dfe635f40c9..ecf1fa001402 100644
 +		if (ts->soc->tsensors[i].group->id == TEGRA124_SOCTHERM_SENSOR_CPU)
 +			todo |= BIT(i);
 +
-+	scoped_guard(mutex, &ts->thermctl_lock)
++	scoped_guard(mutex, &ts->thermctl_lock) {
++		if (!ktime_before(ktime_get(), end))
++			return -ETIMEDOUT;
 +		soctherm_stop_cpu(ts, false);
++	}
 +
 +	/*
 +	 * The startup margin of soctherm_capture_baseline(). A code that changes
 +	 * within it can be a leftover of the power up, so compare from here.
 +	 */
 +	usleep_range(1000, 2000);
-+	scoped_guard(mutex, &ts->thermctl_lock)
++	scoped_guard(mutex, &ts->thermctl_lock) {
++		if (!ktime_before(ktime_get(), end))
++			return -ETIMEDOUT;
 +		for_each_set_bit(i, &todo, ts->soc->num_tsensors)
 +			if (!soctherm_sensor_baseline(ts, i))
 +				return -EIO;
++	}
 +
 +	for (;;) {
 +		scoped_guard(mutex, &ts->thermctl_lock) {
++			if (!ktime_before(ktime_get(), end))
++				return -ETIMEDOUT;
 +			for_each_set_bit(i, &todo, ts->soc->num_tsensors)
 +				if (soctherm_sensor_read(ts, &ts->soc->tsensors[i], &temp) &&
 +				    soctherm_sensor_moved(ts, i))
 +					__clear_bit(i, &todo);
 +			if (!todo && !(soctherm_unready_groups(ts) &
 +				       BIT(TEGRA124_SOCTHERM_SENSOR_CPU)))
-+				return 0;
++				return ktime_before(ktime_get(), end) ? 0 : -ETIMEDOUT;
 +		}
-+		if (ktime_after(ktime_get(), end))
++		if (!ktime_before(ktime_get(), end))
 +			return -ETIMEDOUT;
 +		usleep_range(500, 1000);
 +	}
@@ -551,7 +566,7 @@ index 4dfe635f40c9..ecf1fa001402 100644
  /* CPUFreq switches to PLLP in suspend and back to DFLL in resume. */
  static bool soctherm_late_pm(struct device *dev)
  {
-@@ -3451,6 +3867,8 @@ static struct platform_driver tegra_soctherm_driver = {
+@@ -3494,6 +3925,8 @@ static struct platform_driver tegra_soctherm_driver = {
  		.name = "tegra_soctherm",
  		.pm = &tegra_soctherm_pm,
  		.of_match_table = tegra_soctherm_of_match,
