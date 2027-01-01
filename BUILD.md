@@ -443,18 +443,20 @@ After resume or recovery, the first new request applies immediately.
 No hold applies while `confirmed_min_uv` is zero.
 
 The driver requests 950 mV when the TMP451 remote diode reads 20 °C or
-less, or when samples are missing, invalid or expired. A valid reading
-at or above 21 °C releases only that request. The board floor still
-applies. Operation below 950 mV needs evidence of fresh conversions and
-a verified limit on the voltage difference from the fixed 950 mV RTC
-rail. The active display and the 408 MHz LP cluster each require at
-least 850 mV.
+less, or when samples are missing, invalid or expired. Releasing this
+request at or above 21 °C requires a verified fresh conversion. The
+TMP451 has no way to confirm a new conversion from an unchanged remote
+result in continuous mode. Checked reads report a diagnostic temperature with
+`-ESTALE`, keeping the cold request active even if the board floor is
+lowered. Operation below 950 mV also needs a verified limit on the
+voltage difference from the fixed 950 mV RTC rail. The active display
+and the 408 MHz LP cluster each require at least 850 mV.
 
 For 500 ms after TMP451 resume, checked reads for CORE return
-`-EAGAIN` after the configuration and rate checks pass. The cold
-floor stays active until a valid warm reading. To test with simulated
-I/O, run `python3 -B tests/test_core_tmp451.py "$kernel"` with
-`kernel` set to the patched Linux source directory.
+`-EAGAIN` after the configuration and rate checks pass. To test signal
+loss and recovery with simulated I/O, run
+`python3 -B tests/test_core_tmp451.py "$kernel"` with `kernel` set to
+the patched Linux source directory.
 
 SMPS7 uses a 10 mV maximum step and a 1000 µs settling interval per
 write, both supplied by the DT. A full rise from 950 to 1150 mV takes

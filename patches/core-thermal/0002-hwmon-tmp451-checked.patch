@@ -9,7 +9,9 @@ check the hardware configuration, conversion rate and status on
 each request. After setup, rate changes or resume,
 reject checked reads for the allowed conversion period. Use
 monotonic time so that a partial tick cannot shorten this wait.
-A successful read does not prove that the ADC made progress.
+A read can still return a retained remote result. Report its value
+with -ESTALE so consumers can use it for diagnostics while keeping
+the cold protection active.
 
 Add an optional hwmon operation and serialize it against removal.
 Skip providers that are still probing or going away. This allows
@@ -17,13 +19,13 @@ a built-in consumer to handle an absent or modular sensor.
 
 Assisted-by: LLM
 ---
- drivers/hwmon/hwmon.c | 47 +++++++++++++++++++++++++++++++++
- drivers/hwmon/lm90.c  | 72 +++++++++++++++++++++++++++++++++++++++++++++++++++
- include/linux/hwmon.h | 18 +++++++++++++
- 3 files changed, 137 insertions(+)
+ drivers/hwmon/hwmon.c | 48 ++++++++++++++++++++++++++++++++
+ drivers/hwmon/lm90.c  | 77 +++++++++++++++++++++++++++++++++++++++++++++++++++
+ include/linux/hwmon.h | 20 +++++++++++++
+ 3 files changed, 145 insertions(+)
 
 diff --git a/drivers/hwmon/hwmon.c b/drivers/hwmon/hwmon.c
-index 47370b7074790b81c06aeed94135d833a7bdc570..fa934b75e8cec843b660b7dad907b37d00ed1263 100644
+index 47370b7074790b81c06aeed94135d833a7bdc570..435e2a88469667f25f86c9d9777d8dea7a489360 100644
 --- a/drivers/hwmon/hwmon.c
 +++ b/drivers/hwmon/hwmon.c
 @@ -39,8 +39,9 @@ struct hwmon_device {
@@ -36,7 +38,7 @@ index 47370b7074790b81c06aeed94135d833a7bdc570..fa934b75e8cec843b660b7dad907b37d
  	struct attribute_group group;
  	const struct attribute_group **groups;
  };
-@@ -148,8 +149,49 @@ static const struct class hwmon_class = {
+@@ -148,8 +149,50 @@ static const struct class hwmon_class = {
  	.dev_groups = hwmon_dev_attr_groups,
  	.dev_release = hwmon_dev_release,
  };
@@ -52,7 +54,8 @@ index 47370b7074790b81c06aeed94135d833a7bdc570..fa934b75e8cec843b660b7dad907b37d
 + * unregister, and skip providers still probing or going away. Never wait
 + * for the parent lock under the hwmon lock.
 + *
-+ * Return: zero on success or a negative error if the sample is unavailable.
++ * Return: zero for a fresh sample, -ESTALE with a diagnostic temperature
++ * if freshness could not be verified, or another error if the read failed.
 + */
 +int hwmon_read_temp_checked(const struct device_node *np, int channel,
 +			    unsigned int max_ms, int *temp)
@@ -86,7 +89,7 @@ index 47370b7074790b81c06aeed94135d833a7bdc570..fa934b75e8cec843b660b7dad907b37d
  
  static umode_t hwmon_is_visible(const struct hwmon_ops *ops,
  				const void *drvdata,
-@@ -1028,8 +1070,11 @@ __hwmon_device_register(struct device *dev, const char *name, void *drvdata,
+@@ -1028,8 +1071,11 @@ __hwmon_device_register(struct device *dev, const char *name, void *drvdata,
  			}
  		}
  	}
@@ -98,7 +101,7 @@ index 47370b7074790b81c06aeed94135d833a7bdc570..fa934b75e8cec843b660b7dad907b37d
  
  free_hwmon:
  	hwmon_dev_release(hdev);
-@@ -1144,8 +1189,10 @@ void hwmon_device_unregister(struct device *dev)
+@@ -1144,8 +1190,10 @@ void hwmon_device_unregister(struct device *dev)
  {
  	int id;
  
@@ -110,7 +113,7 @@ index 47370b7074790b81c06aeed94135d833a7bdc570..fa934b75e8cec843b660b7dad907b37d
  	} else
  		dev_dbg(dev->parent,
 diff --git a/drivers/hwmon/lm90.c b/drivers/hwmon/lm90.c
-index 4e94787f816a6b9d1fab5ec379aa8663921e449e..13ffb1922c04005c2dabdfe6f8757ec1a088d52e 100644
+index 4e94787f816a6b9d1fab5ec379aa8663921e449e..dd81020a858e9afd584ebec0d408d7a88e855b65 100644
 --- a/drivers/hwmon/lm90.c
 +++ b/drivers/hwmon/lm90.c
 @@ -107,8 +107,9 @@
@@ -156,7 +159,7 @@ index 4e94787f816a6b9d1fab5ec379aa8663921e449e..13ffb1922c04005c2dabdfe6f8757ec1
  		check_enable = (client->irq || !(data->config_orig & 0x80)) &&
  			(data->config & 0x80);
  
-@@ -2776,11 +2783,67 @@ static int lm90_parse_channel_info(struct i2c_client *client,
+@@ -2776,11 +2783,72 @@ static int lm90_parse_channel_info(struct i2c_client *client,
  
  	return 0;
  }
@@ -213,7 +216,12 @@ index 4e94787f816a6b9d1fab5ec379aa8663921e449e..13ffb1922c04005c2dabdfe6f8757ec1
 +	}
 +
 +	*temp = lm90_temp_from_reg(data->flags, raw, data->resolution);
-+	return 0;
++	/*
++	 * Continuous mode provides no indication that this remote result
++	 * was updated. Keep the value available for diagnostics, withhold
++	 * it from callers that require a fresh conversion.
++	 */
++	return -ESTALE;
 +}
 +
  static const struct hwmon_ops lm90_ops = {
@@ -224,7 +232,7 @@ index 4e94787f816a6b9d1fab5ec379aa8663921e449e..13ffb1922c04005c2dabdfe6f8757ec1
  	.write = lm90_write,
  };
  
-@@ -2917,8 +2980,11 @@ static int lm90_probe(struct i2c_client *client)
+@@ -2917,8 +2985,11 @@ static int lm90_probe(struct i2c_client *client)
  	err = lm90_parse_channel_info(client, data);
  	if (err)
  		return err;
@@ -236,7 +244,7 @@ index 4e94787f816a6b9d1fab5ec379aa8663921e449e..13ffb1922c04005c2dabdfe6f8757ec1
  							 data, &data->chip,
  							 NULL);
  	if (IS_ERR(hwmon_dev))
-@@ -2987,8 +3053,14 @@ static int lm90_resume(struct device *dev)
+@@ -2987,8 +3058,14 @@ static int lm90_resume(struct device *dev)
  {
  	struct lm90_data *data = dev_get_drvdata(dev);
  	struct i2c_client *client = data->client;
@@ -252,7 +260,7 @@ index 4e94787f816a6b9d1fab5ec379aa8663921e449e..13ffb1922c04005c2dabdfe6f8757ec1
  
  	return 0;
 diff --git a/include/linux/hwmon.h b/include/linux/hwmon.h
-index dd713e193d0c3a7be354f311bf8f1b516911b9f7..06e94ce28dff9e769b9fdb4b52f59d647c06ab0c 100644
+index dd713e193d0c3a7be354f311bf8f1b516911b9f7..79a933bc324ae57ac32eb119e6daadb2effb91bc 100644
 --- a/include/linux/hwmon.h
 +++ b/include/linux/hwmon.h
 @@ -13,10 +13,12 @@
@@ -268,19 +276,21 @@ index dd713e193d0c3a7be354f311bf8f1b516911b9f7..06e94ce28dff9e769b9fdb4b52f59d64
  
  enum hwmon_sensor_types {
  	hwmon_chip,
-@@ -384,8 +386,11 @@ enum hwmon_intrusion_attributes {
+@@ -384,8 +386,13 @@ enum hwmon_intrusion_attributes {
   *		@channel:
   *			Channel number
   *		The function returns the file permissions.
   *		If the return value is 0, no attribute will be created.
 + * @read_temp_checked: Optional uncached temperature read in millidegrees
 + *		Celsius. Reject a sensor fault or a conversion period longer
-+ *		than @max_ms. The hwmon core holds the chip lock.
++ *		than @max_ms. Return -ESTALE with the diagnostic temperature
++ *		when the freshness of the conversion cannot be verified.
++ *		The hwmon core holds the chip lock.
   * @read:	Read callback for data attributes. Mandatory if readable
   *		data attributes are present.
   *		Parameters are:
   *		@dev:	Pointer to hardware monitoring device
-@@ -426,8 +431,10 @@ struct hwmon_ops {
+@@ -426,8 +433,10 @@ struct hwmon_ops {
  	int (*read_string)(struct device *dev, enum hwmon_sensor_types type,
  		    u32 attr, int channel, const char **str);
  	int (*write)(struct device *dev, enum hwmon_sensor_types type,
@@ -291,7 +301,7 @@ index dd713e193d0c3a7be354f311bf8f1b516911b9f7..06e94ce28dff9e769b9fdb4b52f59d64
  
  /**
   * struct hwmon_channel_info - Channel information
-@@ -494,8 +501,19 @@ int hwmon_notify_event(struct device *dev, enum hwmon_sensor_types type,
+@@ -494,8 +503,19 @@ int hwmon_notify_event(struct device *dev, enum hwmon_sensor_types type,
  
  char *hwmon_sanitize_name(const char *name);
  char *devm_hwmon_sanitize_name(struct device *dev, const char *name);
