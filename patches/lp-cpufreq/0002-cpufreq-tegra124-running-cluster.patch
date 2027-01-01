@@ -134,7 +134,7 @@ index 97c02cf59326eb606b6a105d65a59f34e71e81d7..99d33760cdf79cdb4fb2fb188d4fa8b9
  bool tegra124_cclk_ready(void);
  int tegra124_cclk_leave(void);
 diff --git a/arch/arm/mach-tegra/cluster-tegra124.c b/arch/arm/mach-tegra/cluster-tegra124.c
-index 7d7303ddc237afb814e246eab0250082a4d36114..1a2bb663a3305067d371ed3366c0b3521c9789d1 100644
+index c21288ee491e362cd5cc1198f04ff1a7a04fa43c..90c21727a1723ff5f1d047a0cb329c05364e0959 100644
 --- a/arch/arm/mach-tegra/cluster-tegra124.c
 +++ b/arch/arm/mach-tegra/cluster-tegra124.c
 @@ -4,7 +4,7 @@
@@ -146,7 +146,7 @@ index 7d7303ddc237afb814e246eab0250082a4d36114..1a2bb663a3305067d371ed3366c0b352
   * system sleep, heat, load, a key or a lit screen bring everything back in the
   * opposite order. If G cannot be brought back in a proven state only a restart
   * is left.
-@@ -98,6 +98,8 @@ static unsigned int lp_target = LP_PLLP_KHZ;
+@@ -102,6 +102,8 @@ static unsigned int lp_target = LP_PLLP_KHZ;
  static unsigned int lp_running;
  static struct lp_point lp_point, lp_other;
  static struct device *lp_core;
@@ -155,16 +155,16 @@ index 7d7303ddc237afb814e246eab0250082a4d36114..1a2bb663a3305067d371ed3366c0b352
  static struct tegra124_crail lp_rail;
  static struct pm_qos_request lp_idle_qos;
  static struct dev_pm_qos_request lp_gpu_qos;
-@@ -136,7 +138,7 @@ static void __noreturn lp_fatal(const char *what, int err)
- 
- static bool lp_must_stop(void *unused)
+@@ -142,7 +144,7 @@ static int lp_stop_reason(void)
  {
--	return READ_ONCE(lp_stop);
-+	return READ_ONCE(lp_stop) || !READ_ONCE(lp_target);
- }
+ 	unsigned long stop = READ_ONCE(lp_stop);
  
- static void lp_ask(unsigned int reason)
-@@ -147,12 +149,48 @@ static void lp_ask(unsigned int reason)
+-	if (stop & BIT(LP_STOP_RESOURCE))
++	if ((stop & BIT(LP_STOP_RESOURCE)) || !READ_ONCE(lp_target))
+ 		return -ECANCELED;
+ 	return stop ? LP_WITHDRAWN : 0;
+ }
+@@ -165,12 +167,48 @@ static void lp_ask(unsigned int reason)
  	wake_up_all(&lp_wait);
  }
  
@@ -173,7 +173,7 @@ index 7d7303ddc237afb814e246eab0250082a4d36114..1a2bb663a3305067d371ed3366c0b352
 +/* CPUFreq callbacks cannot wait for the trip thread. */
 +static void lp_leave(void)
  {
- 	lp_ask(LP_STOP_LEAVE);
+ 	lp_ask(LP_STOP_RESOURCE);
  }
  
 +/*
@@ -215,7 +215,7 @@ index 7d7303ddc237afb814e246eab0250082a4d36114..1a2bb663a3305067d371ed3366c0b352
  /* A key most likely lights the screen, and LP takes seconds for that. */
  static void lp_input_event(struct input_handle *handle, unsigned int type,
  			   unsigned int code, int value)
-@@ -478,7 +516,10 @@ static int lp_guard(bool starting, ktime_t *deadline)
+@@ -506,7 +544,10 @@ static int lp_guard(bool starting, ktime_t *deadline)
  
  static int lp_park(void)
  {
@@ -227,16 +227,16 @@ index 7d7303ddc237afb814e246eab0250082a4d36114..1a2bb663a3305067d371ed3366c0b352
  
  	if (err && err != -EUCLEAN)
  		lp_fatal("LP clock", err);
-@@ -491,12 +532,20 @@ static int lp_step(unsigned int khz, ktime_t deadline)
+@@ -519,12 +560,20 @@ static int lp_step(unsigned int khz, ktime_t deadline)
  {
  	if (!ktime_before(ktime_get(), deadline))
  		return -ETIMEDOUT;
--	if (lp_must_stop(NULL) || khz != READ_ONCE(lp_target))
-+	if (lp_must_stop(NULL) || khz != READ_ONCE(lp_target) ||
+-	if (khz != READ_ONCE(lp_target))
++	if (khz != READ_ONCE(lp_target) ||
 +	    !tegra124_cpufreq_lp_allowed(khz))
  		return -ECANCELED;
  
- 	return 0;
+ 	return lp_stop_reason();
  }
  
 +static int lp_select(unsigned int khz, ktime_t deadline, bool *attempted)
@@ -249,7 +249,7 @@ index 7d7303ddc237afb814e246eab0250082a4d36114..1a2bb663a3305067d371ed3366c0b352
  /* Only the trip thread touches clocks and votes, with deep idle blocked. */
  static int lp_set_rate(unsigned int khz, ktime_t *deadline)
  {
-@@ -537,7 +586,7 @@ static int lp_set_rate(unsigned int khz, ktime_t *deadline)
+@@ -565,7 +614,7 @@ static int lp_set_rate(unsigned int khz, ktime_t *deadline)
  	if (!err)
  		err = lp_step(khz, *deadline);
  	if (!err)
@@ -258,7 +258,7 @@ index 7d7303ddc237afb814e246eab0250082a4d36114..1a2bb663a3305067d371ed3366c0b352
  	if (!err)
  		err = lp_step(khz, *deadline);
  	if (!err)
-@@ -564,10 +613,21 @@ static int lp_stay(ktime_t deadline)
+@@ -593,10 +642,21 @@ static int lp_stay(ktime_t deadline)
  			err = -ETIMEDOUT;
  			break;
  		}
@@ -269,7 +269,7 @@ index 7d7303ddc237afb814e246eab0250082a4d36114..1a2bb663a3305067d371ed3366c0b352
  			khz = requested;
  			err = lp_set_rate(khz, &deadline);
 +			/* A newer supported request can reuse OUT4 and the deadline. */
-+			if (err == -ECANCELED && !lp_must_stop(NULL) &&
++			if (err == -ECANCELED && !lp_stop_reason() &&
 +			    khz != READ_ONCE(lp_target)) {
 +				err = lp_park();
 +				if (err)
@@ -279,17 +279,17 @@ index 7d7303ddc237afb814e246eab0250082a4d36114..1a2bb663a3305067d371ed3366c0b352
 +			}
  			if (err)
  				break;
- 			busy = 0;
-@@ -601,6 +661,8 @@ static int lp_stay(ktime_t deadline)
+ 			ran = true;
+@@ -631,6 +691,8 @@ static int lp_stay(ktime_t deadline)
  		}
  		if (khz != READ_ONCE(lp_target))
  			continue;
 +		if (!tegra124_cpufreq_lp_allowed(khz))
 +			break;
  		err = lp_guard(false, &deadline);
- 		if (err || lp_must_stop(NULL))
+ 		if (err || lp_stop_reason())
  			break;
-@@ -784,12 +846,15 @@ static int lp_alone(void)
+@@ -842,12 +904,15 @@ static int lp_alone(void)
  
  	if (num_online_cpus() != 1)
  		return -EBUSY;
@@ -307,7 +307,7 @@ index 7d7303ddc237afb814e246eab0250082a4d36114..1a2bb663a3305067d371ed3366c0b352
  	cpu_latency_qos_update_request(&lp_idle_qos, PM_QOS_DEFAULT_VALUE);
  	put = tegra124_cpufreq_lp_release();
  
-@@ -821,7 +886,9 @@ static int lp_trip(void)
+@@ -890,7 +955,9 @@ static int lp_trip(unsigned int mode)
  	err = lp_core_init();
  	if (err)
  		return err;
@@ -318,7 +318,7 @@ index 7d7303ddc237afb814e246eab0250082a4d36114..1a2bb663a3305067d371ed3366c0b352
  	if (err)
  		return err;
  	cpumask_clear(&removed);
-@@ -998,7 +1065,7 @@ static const struct kernel_param_ops lp_mode_ops = {
+@@ -1096,7 +1163,7 @@ static const struct kernel_param_ops lp_mode_ops = {
  module_param_cb(mode, &lp_mode_ops, &lp_mode, 0644);
  MODULE_PARM_DESC(mode, "0 never use LP, 1 when idle with the screen off, 2 always (for tests)");
  
@@ -327,7 +327,7 @@ index 7d7303ddc237afb814e246eab0250082a4d36114..1a2bb663a3305067d371ed3366c0b352
  static int lp_target_set(const char *val, const struct kernel_param *kp)
  {
  	struct lp_point point;
-@@ -1008,7 +1075,7 @@ static int lp_target_set(const char *val, const struct kernel_param *kp)
+@@ -1106,7 +1173,7 @@ static int lp_target_set(const char *val, const struct kernel_param *kp)
  	err = kstrtouint(val, 0, &khz);
  	if (err)
  		return err;
@@ -336,7 +336,7 @@ index 7d7303ddc237afb814e246eab0250082a4d36114..1a2bb663a3305067d371ed3366c0b352
  		if (khz != LP_PLLX_DIV2_KHZ || system_state != SYSTEM_RUNNING)
  			return -ERANGE;
  		err = lp_core_init();
-@@ -1020,8 +1087,8 @@ static int lp_target_set(const char *val, const struct kernel_param *kp)
+@@ -1118,8 +1185,8 @@ static int lp_target_set(const char *val, const struct kernel_param *kp)
  		clk_put(point.parent);
  	}
  
@@ -347,7 +347,7 @@ index 7d7303ddc237afb814e246eab0250082a4d36114..1a2bb663a3305067d371ed3366c0b352
  	return 0;
  }
  
-@@ -1029,8 +1096,8 @@ static const struct kernel_param_ops lp_target_ops = {
+@@ -1127,8 +1194,8 @@ static const struct kernel_param_ops lp_target_ops = {
  	.set = lp_target_set,
  	.get = param_get_uint,
  };

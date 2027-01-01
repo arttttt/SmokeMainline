@@ -10,7 +10,7 @@ import unittest
 
 
 def function(source, name):
-    start = re.search(r"^(?:static )?(?:int|void) " + name + r"\(", source, re.M).start()
+    start = re.search(r"^(?:static )?(?:int|void|bool) " + name + r"\(", source, re.M).start()
     return source[start:source.index("\n}", start) + 2] + "\n"
 
 
@@ -158,7 +158,8 @@ int main(void)
 
     def test_lp(self):
         lp = (self.kernel / "arch/arm/mach-tegra/cluster-tegra124.c").read_text()
-        self.exercise(r"""
+        withdrawn = lp[lp.index("#define LP_WITHDRAWN"):lp.index("static unsigned int lp_mode")]
+        self.exercise(withdrawn + r"""
 static struct { int level, uv; } lp_point = { 850000, 950000 };
 static int confirm_error;
 static int tegra124_pmc_core_confirm(int uv)
@@ -170,7 +171,8 @@ static struct device *lp_core = &client;
 static jmp_buf fatal;
 static int stop, entry, back, attempts, trips, power_error;
 static int other = 800000; /* EMC 68 MHz */
-#define lp_must_stop(unused) stop
+#define pr_err(...) ((void)0)
+#define lp_stop_reason() (stop ? LP_WITHDRAWN : 0)
 #define lp_dfll_stop() 0
 #define lp_dog(ms) ((void)0)
 #define lp_sensors_on() ((void)0)
@@ -212,7 +214,7 @@ static int lp_with_clocks(void)
     trips++;
     return lp_run();
 }
-""" + function(lp, "lp_with_core") + r"""
+""" + function(lp, "lp_retry") + function(lp, "lp_unwind") + function(lp, "lp_with_core") + r"""
 int main(void)
 {
     ready = false;
@@ -227,10 +229,12 @@ int main(void)
     assert(lp_with_core() == -ERANGE && !trips && !held);
     confirm_error = 0;
     stop = 1;
-    assert(lp_with_core() == -ECANCELED && !trips && !held);
+    assert(lp_with_core() == LP_WITHDRAWN && !trips && !held);
     stop = 0;
     entry = -EAGAIN;
-    assert(lp_with_core() == -ECANCELED && !on_lp && !held);
+    assert(lp_with_core() == LP_WITHDRAWN && !on_lp && !held);
+    failed_vote = requests + 2;
+    assert(lp_with_core() == -EIO && held == 850000);
     stop = entry = 0;
     back = -EAGAIN;
     assert(!lp_with_core() && attempts == 3 && !held);

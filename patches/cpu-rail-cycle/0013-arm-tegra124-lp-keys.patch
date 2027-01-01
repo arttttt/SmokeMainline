@@ -9,8 +9,8 @@ Watch keys and switches, and go back to G at the first event.
 Assisted-by: LLM
 ---
  arch/arm/mach-tegra/Kconfig            |  2 +-
- arch/arm/mach-tegra/cluster-tegra124.c | 80 +++++++++++++++++++++++++++++++---
- 2 files changed, 75 insertions(+), 7 deletions(-)
+ arch/arm/mach-tegra/cluster-tegra124.c | 78 +++++++++++++++++++++++++++++++---
+ 2 files changed, 74 insertions(+), 6 deletions(-)
 
 diff --git a/arch/arm/mach-tegra/Kconfig b/arch/arm/mach-tegra/Kconfig
 index a2b80df..b5e92f7 100644
@@ -26,7 +26,7 @@ index a2b80df..b5e92f7 100644
  	depends on TICK_ONESHOT
  	help
 diff --git a/arch/arm/mach-tegra/cluster-tegra124.c b/arch/arm/mach-tegra/cluster-tegra124.c
-index b930ad3..3d0b079 100644
+index 4012748..42a7e07 100644
 --- a/arch/arm/mach-tegra/cluster-tegra124.c
 +++ b/arch/arm/mach-tegra/cluster-tegra124.c
 @@ -5,7 +5,7 @@
@@ -43,10 +43,10 @@ index b930ad3..3d0b079 100644
  #include <linux/hrtimer.h>
  #include <linux/init.h>
 +#include <linux/input.h>
+ #include <linux/jiffies.h>
  #include <linux/kthread.h>
  #include <linux/math64.h>
- #include <linux/moduleparam.h>
-@@ -25,6 +26,7 @@
+@@ -26,6 +27,7 @@
  #include <linux/platform_device.h>
  #include <linux/pm_qos.h>
  #include <linux/reboot.h>
@@ -54,8 +54,8 @@ index b930ad3..3d0b079 100644
  #include <linux/suspend.h>
  #include <linux/syscalls.h>
  #include <linux/thermal.h>
-@@ -126,6 +128,66 @@ static void lp_leave(void *unused)
- 	lp_ask(LP_STOP_LEAVE);
+@@ -144,6 +146,66 @@ static void lp_leave(void *unused)
+ 	lp_ask(LP_STOP_RESOURCE);
  }
  
 +/* A key most likely lights the screen, and LP takes seconds for that. */
@@ -121,16 +121,7 @@ index b930ad3..3d0b079 100644
  /* Busy share of all CPUs since the last call, @scale for one busy CPU. */
  static unsigned int lp_load(unsigned int scale)
  {
-@@ -353,8 +415,6 @@ static int lp_alone(void)
- 
- 	if (num_online_cpus() != 1)
- 		return -EBUSY;
--	/* Only a hold can ask to leave, so this one is from the last trip. */
--	clear_bit(LP_STOP_LEAVE, &lp_stop);
- 	err = tegra124_cpufreq_lp_hold(lp_leave, NULL);
- 	if (err)
- 		return err;
-@@ -413,12 +473,12 @@ static int lp_trip(void)
+@@ -476,12 +538,12 @@ put:
  }
  
  /* Little work on average while the screen was dark for LP_ENTER_WINDOWS. */
@@ -145,26 +136,33 @@ index b930ad3..3d0b079 100644
  		windows = 0;
  	if (windows && windows < LP_ENTER_WINDOWS) {
  		windows++;
-@@ -442,6 +502,7 @@ static int lp_thread(void *unused)
- {
- 	unsigned long pause = LP_G_POLL;
+@@ -506,6 +568,7 @@ static int lp_thread(void *unused)
+ 	unsigned long pause = LP_G_POLL, delay;
  	unsigned int errors = 0, mode;
+ 	u64 retry = 0, now;
 +	bool disturbed;
  	int err;
  
  	/* Under load a normal thread gets the CPU too late for the time limits. */
-@@ -452,7 +513,9 @@ static int lp_thread(void *unused)
+@@ -514,7 +577,7 @@ static int lp_thread(void *unused)
+ 		wait_event_idle(lp_wait, lp_enabled());
+ 		/* Acknowledge old events only before starting a fresh sample. */
+ 		clear_bit(LP_STOP_RESOURCE, &lp_stop);
+-		test_and_clear_bit(LP_STOP_LEAVE, &lp_stop);
++		disturbed = test_and_clear_bit(LP_STOP_LEAVE, &lp_stop);
  		mode = READ_ONCE(lp_mode);
  		if (mode == LP_MODE_OFF)
  			continue;
--		if (mode == LP_MODE_AUTO && !lp_quiet()) {
-+		/* Meant for the last trip or a sign that the next has to wait. */
-+		disturbed = test_and_clear_bit(LP_STOP_LEAVE, &lp_stop);
-+		if (mode == LP_MODE_AUTO && !lp_quiet(disturbed)) {
- 			pause = LP_G_POLL;
+@@ -526,7 +589,7 @@ static int lp_thread(void *unused)
+ 			delay = retry - now;
+ 		if (wait_event_idle_timeout(lp_wait, READ_ONCE(lp_stop), delay))
  			continue;
- 		}
-@@ -599,11 +662,16 @@ static int __init tegra124_lp_init(void)
+-		if (mode == LP_MODE_AUTO && !lp_quiet())
++		if (mode == LP_MODE_AUTO && !lp_quiet(disturbed))
+ 			continue;
+ 
+ 		/* Pairs with lp_wait_idle(). */
+@@ -685,11 +748,16 @@ static int __init tegra124_lp_init(void)
  	err = register_reboot_notifier(&lp_reboot_nb);
  	if (err)
  		goto pm;

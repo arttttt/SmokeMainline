@@ -55,7 +55,7 @@ Assisted-by: LLM
 ---
  arch/arm/mach-tegra/Kconfig                   |   1 +
  arch/arm/mach-tegra/cclk-tegra124.c           |  15 +-
- arch/arm/mach-tegra/cluster-tegra124.c        | 142 ++++++-
+ arch/arm/mach-tegra/cluster-tegra124.c        | 140 ++++++-
  drivers/clk/tegra/clk-tegra124-emc.c          |  14 +
  drivers/cpufreq/tegra124-cpufreq.c            |  59 ++-
  drivers/devfreq/devfreq.c                     |  19 +
@@ -68,7 +68,7 @@ Assisted-by: LLM
  include/linux/devfreq.h                       |   5 +
  include/soc/tegra/cpufreq.h                   |  32 +-
  include/soc/tegra/mc.h                        |   3 +
- 15 files changed, 780 insertions(+), 53 deletions(-)
+ 15 files changed, 778 insertions(+), 53 deletions(-)
 
 diff --git a/arch/arm/mach-tegra/Kconfig b/arch/arm/mach-tegra/Kconfig
 index b5e92f7a0080d8280826822cefc439bc06cf4117..e0f82e26cb591288ddda647ee23d9ce5180164ba 100644
@@ -109,10 +109,10 @@ index e000fe48883edd336c51c9ea42a81f188bb12b10..e062d6fa4d39635a816ca79d7f6659a1
  		return err ?: -EIO;
  
 diff --git a/arch/arm/mach-tegra/cluster-tegra124.c b/arch/arm/mach-tegra/cluster-tegra124.c
-index 1a2bb663a3305067d371ed3366c0b3521c9789d1..eb95d89b0ff2c20b90ab43ca783d5f69589623b5 100644
+index 90c21727a1723ff5f1d047a0cb329c05364e0959..19d7b44f97a3676cbb3047d7ed2556aa56aa158d 100644
 --- a/arch/arm/mach-tegra/cluster-tegra124.c
 +++ b/arch/arm/mach-tegra/cluster-tegra124.c
-@@ -43,6 +43,7 @@
+@@ -44,6 +44,7 @@
  #include <soc/tegra/cpufreq.h>
  #include <soc/tegra/cpuidle.h>
  #include <soc/tegra/fuse.h>
@@ -120,7 +120,7 @@ index 1a2bb663a3305067d371ed3366c0b3521c9789d1..eb95d89b0ff2c20b90ab43ca783d5f69
  #include <soc/tegra/pmc.h>
  #include <soc/tegra/thermal.h>
  
-@@ -71,6 +72,8 @@
+@@ -72,6 +73,8 @@
  #define LP_PAUSE_MAX		(60 * HZ)
  #define LP_ERRORS_MAX		3
  
@@ -129,7 +129,7 @@ index 1a2bb663a3305067d371ed3366c0b3521c9789d1..eb95d89b0ff2c20b90ab43ca783d5f69
  /* Allow a runtime PM transition inside the LP sensor polling budget. */
  #define LP_GPU_WAIT_MS		25
  /* Longest single step, tegra124_soctherm_cpu_on() included. */
-@@ -160,13 +163,13 @@ static void lp_leave(void)
+@@ -178,13 +181,13 @@ static void lp_leave(void)
   * A diagnostic floor is effective only in forced mode and cannot make
   * an unsupported request fit. Zero sends the owner back to G.
   */
@@ -145,7 +145,7 @@ index 1a2bb663a3305067d371ed3366c0b3521c9789d1..eb95d89b0ff2c20b90ab43ca783d5f69
  
  	if (!strict && READ_ONCE(lp_mode) == LP_MODE_ALWAYS)
  		khz = max(khz, READ_ONCE(lp_override));
-@@ -188,7 +191,7 @@ static bool lp_request(unsigned int khz, bool strict, bool limits_only)
+@@ -206,7 +209,7 @@ static bool lp_request(unsigned int khz, bool strict, bool limits_only)
  		wake_up_all(&lp_wait);
  	}
  
@@ -154,7 +154,7 @@ index 1a2bb663a3305067d371ed3366c0b3521c9789d1..eb95d89b0ff2c20b90ab43ca783d5f69
  }
  
  /* A key most likely lights the screen, and LP takes seconds for that. */
-@@ -444,9 +447,9 @@ static int lp_gpu_sample(struct device *gpu)
+@@ -465,9 +468,9 @@ static int lp_gpu_sample(struct device *gpu)
  	err = -ENODEV;
  	if (!gpu->driver || !dev_get_drvdata(gpu))
  		goto unlock;
@@ -166,7 +166,7 @@ index 1a2bb663a3305067d371ed3366c0b3521c9789d1..eb95d89b0ff2c20b90ab43ca783d5f69
  		goto unlock;
  
  	active = pm_runtime_get_if_active(gpu);
-@@ -454,7 +457,7 @@ static int lp_gpu_sample(struct device *gpu)
+@@ -475,7 +478,7 @@ static int lp_gpu_sample(struct device *gpu)
  		err = active ?: (pm_runtime_suspended(gpu) ? 0 : -EAGAIN);
  		goto unlock;
  	}
@@ -175,16 +175,7 @@ index 1a2bb663a3305067d371ed3366c0b3521c9789d1..eb95d89b0ff2c20b90ab43ca783d5f69
  	pm_runtime_put(gpu);
  	if (!err && (!hz || hz > LP_GPU_MAX_KHZ * 1000UL))
  		err = -EAGAIN;
-@@ -472,6 +475,8 @@ static int lp_gpu_check(ktime_t deadline)
- 	if (deadline && ktime_before(deadline, end))
- 		end = deadline;
- 	for (;;) {
-+		if (lp_must_stop(NULL))
-+			return -ECANCELED;
- 		if (!ktime_before(ktime_get(), end))
- 			return -ETIMEDOUT;
- 		if (!gpu || !lp_gpu_limits(gpu))
-@@ -487,22 +492,114 @@ static int lp_gpu_check(ktime_t deadline)
+@@ -514,23 +517,115 @@ static int lp_gpu_check(ktime_t deadline)
  	}
  }
  
@@ -195,16 +186,18 @@ index 1a2bb663a3305067d371ed3366c0b3521c9789d1..eb95d89b0ff2c20b90ab43ca783d5f69
 -
 +	if (!ktime_before(ktime_get(), deadline))
 +		return -ETIMEDOUT;
-+	if (lp_must_stop(NULL) || READ_ONCE(lp_mode) == LP_MODE_OFF ||
-+	    (khz && !tegra124_cpufreq_lp_allowed(khz)) ||
-+	    (retry && READ_ONCE(lp_target) != lp_point.khz))
-+		return -ECANCELED;
  	if (tegra124_cpu_therm_control_pending() || !tegra124_lp_ref_valid())
  		return -EIO;
 -	if (!ktime_before(ktime_get(), *deadline))
 -		return -ETIMEDOUT;
+-	err = tegra124_soctherm_lp_check(starting, deadline);
++	if ((khz && !tegra124_cpufreq_lp_allowed(khz)) ||
++	    (retry && READ_ONCE(lp_target) != lp_point.khz))
++		return -ECANCELED;
++	if (READ_ONCE(lp_mode) == LP_MODE_OFF)
++		return LP_WITHDRAWN;
 +
-+	return 0;
++	return lp_stop_reason();
 +}
 +
 +/*
@@ -247,11 +240,15 @@ index 1a2bb663a3305067d371ed3366c0b3521c9789d1..eb95d89b0ff2c20b90ab43ca783d5f69
 +		}
 +		waiting = true;
 +	}
-+	if (err)
-+		return err;
+ 	if (err)
+ 		return err;
+-	if (!ktime_before(ktime_get(), *deadline))
+-		return -ETIMEDOUT;
+-	err = lp_stop_reason();
 +	err = lp_guard_status(khz, deadline, pending || waiting);
-+	if (err)
-+		return err;
+ 	if (err)
+ 		return err;
+-	err = tegra124_pmc_core_confirm(lp_point.uv);
 +
 +	return tegra124_pmc_core_confirm(max(uv, lp_point.uv));
 +}
@@ -289,14 +286,9 @@ index 1a2bb663a3305067d371ed3366c0b3521c9789d1..eb95d89b0ff2c20b90ab43ca783d5f69
 +	err = lp_guard_status(khz, *deadline, pending);
 +	if (err)
 +		return err;
- 	err = tegra124_soctherm_lp_check(starting, deadline);
- 	if (err)
- 		return err;
--	if (!ktime_before(ktime_get(), *deadline))
--		return -ETIMEDOUT;
--	if (lp_must_stop(NULL))
--		return -ECANCELED;
--	err = tegra124_pmc_core_confirm(lp_point.uv);
++	err = tegra124_soctherm_lp_check(starting, deadline);
++	if (err)
++		return err;
 +
 +	/*
 +	 * Only the successful sensor scan renews the deadline. On a running
@@ -309,7 +301,7 @@ index 1a2bb663a3305067d371ed3366c0b3521c9789d1..eb95d89b0ff2c20b90ab43ca783d5f69
  	if (err)
  		return err;
  	err = lp_gpu_check(*deadline);
-@@ -582,7 +679,7 @@ static int lp_set_rate(unsigned int khz, ktime_t *deadline)
+@@ -610,7 +705,7 @@ static int lp_set_rate(unsigned int khz, ktime_t *deadline)
  	if (!err)
  		err = lp_step(khz, *deadline);
  	if (!err)
@@ -318,15 +310,15 @@ index 1a2bb663a3305067d371ed3366c0b3521c9789d1..eb95d89b0ff2c20b90ab43ca783d5f69
  	if (!err)
  		err = lp_step(khz, *deadline);
  	if (!err)
-@@ -603,6 +700,7 @@ static bool lp_wake(unsigned int khz)
- static int lp_stay(ktime_t deadline)
+@@ -632,6 +727,7 @@ static int lp_stay(ktime_t deadline)
  {
  	unsigned int busy = 0, khz = 0;
+ 	bool ran = false;
 +	ktime_t delay = 0;
  	int err = 0;
  
- 	while (!lp_must_stop(NULL)) {
-@@ -640,8 +738,12 @@ static int lp_stay(ktime_t deadline)
+ 	while (!lp_stop_reason()) {
+@@ -670,8 +766,12 @@ static int lp_stay(ktime_t deadline)
  				cpu_latency_qos_update_request(&lp_idle_qos, PM_QOS_DEFAULT_VALUE);
  		}
  		lp_dog(LP_STEP_MS);
@@ -341,13 +333,13 @@ index 1a2bb663a3305067d371ed3366c0b3521c9789d1..eb95d89b0ff2c20b90ab43ca783d5f69
  		if (left > LP_POLL_MARGIN_MS)
  			wait_event_idle_timeout(lp_wait, lp_wake(khz),
  						msecs_to_jiffies(left - LP_POLL_MARGIN_MS));
-@@ -663,7 +765,7 @@ static int lp_stay(ktime_t deadline)
+@@ -693,7 +793,7 @@ static int lp_stay(ktime_t deadline)
  			continue;
  		if (!tegra124_cpufreq_lp_allowed(khz))
  			break;
 -		err = lp_guard(false, &deadline);
 +		err = lp_guard(false, &deadline, &delay);
- 		if (err || lp_must_stop(NULL))
+ 		if (err || lp_stop_reason())
  			break;
  		if (READ_ONCE(lp_mode) == LP_MODE_ALWAYS)
 diff --git a/drivers/clk/tegra/clk-tegra124-emc.c b/drivers/clk/tegra/clk-tegra124-emc.c

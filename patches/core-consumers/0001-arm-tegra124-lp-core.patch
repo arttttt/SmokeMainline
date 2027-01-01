@@ -22,11 +22,10 @@ Assisted-by: LLM
  3 files changed, 155 insertions(+), 1 deletion(-)
 
 diff --git a/arch/arm/mach-tegra/cluster-tegra124.c b/arch/arm/mach-tegra/cluster-tegra124.c
-index 3d0b07981409ee27e09b8c9a6298c974937f3976..c9c111ef5fcf926ad08ddff30655b388401d2004 100644
+index 42a7e07abb5cdd19f55cf7c5ea961bc9c19ba468..fd4cc5d91ab68eb62359f66a2cb7458e98b673a6 100644
 --- a/arch/arm/mach-tegra/cluster-tegra124.c
 +++ b/arch/arm/mach-tegra/cluster-tegra124.c
-@@ -23,9 +23,11 @@
- #include <linux/moduleparam.h>
+@@ -25,7 +25,9 @@
  #include <linux/of.h>
  #include <linux/of_platform.h>
  #include <linux/platform_device.h>
@@ -36,9 +35,7 @@ index 3d0b07981409ee27e09b8c9a6298c974937f3976..c9c111ef5fcf926ad08ddff30655b388
  #include <linux/reboot.h>
  #include <linux/slab.h>
  #include <linux/suspend.h>
- #include <linux/syscalls.h>
-@@ -34,15 +36,18 @@
- 
+@@ -36,6 +38,7 @@
  #include <soc/tegra/cpufreq.h>
  #include <soc/tegra/cpuidle.h>
  #include <soc/tegra/fuse.h>
@@ -46,7 +43,7 @@ index 3d0b07981409ee27e09b8c9a6298c974937f3976..c9c111ef5fcf926ad08ddff30655b388
  #include <soc/tegra/thermal.h>
  
  #include "cclk-tegra124.h"
- #include "crail-tegra124.h"
+@@ -43,6 +46,8 @@
  #include "pm.h"
  
  #define LP_KHZ			408000
@@ -55,9 +52,7 @@ index 3d0b07981409ee27e09b8c9a6298c974937f3976..c9c111ef5fcf926ad08ddff30655b388
  #define LP_GPU_MAX_KHZ		708000	/* the LP temperature limits assume it */
  
  /*
-  * The G frequency changes too often to turn its busy time into kHz, so entry
-@@ -72,8 +77,9 @@ static unsigned int lp_mode;
- static unsigned long lp_stop;
+@@ -77,6 +82,7 @@ static unsigned long lp_stop;
  static bool lp_busy;
  static DECLARE_WAIT_QUEUE_HEAD(lp_wait);
  
@@ -65,10 +60,8 @@ index 3d0b07981409ee27e09b8c9a6298c974937f3976..c9c111ef5fcf926ad08ddff30655b388
  static struct tegra124_crail lp_rail;
  static struct pm_qos_request lp_idle_qos;
  static struct dev_pm_qos_request lp_gpu_qos;
- static struct hrtimer lp_dog_timer;
-@@ -408,8 +414,59 @@ rail:
- 
- 	return err ?: put;
+@@ -451,6 +457,57 @@ rail:
+ 	return lp_unwind(err, put);
  }
  
 +/*
@@ -116,18 +109,16 @@ index 3d0b07981409ee27e09b8c9a6298c974937f3976..c9c111ef5fcf926ad08ddff30655b388
 +	if (err)
 +		return err;
 +
-+	err = lp_must_stop(NULL) ? -ECANCELED : lp_with_clocks();
++	err = lp_stop_reason() ?: lp_with_clocks();
 +	put = dev_pm_genpd_set_performance_state(lp_core, 0);
 +
-+	return err ?: put;
++	return lp_unwind(err, put);
 +}
 +
  static int lp_alone(void)
  {
  	int err, put;
- 
-@@ -419,9 +476,9 @@ static int lp_alone(void)
- 	if (err)
+@@ -462,7 +519,7 @@ static int lp_alone(void)
  		return err;
  	/* No deeper idle states while clocks and power domains change. */
  	cpu_latency_qos_update_request(&lp_idle_qos, 0);
@@ -136,9 +127,7 @@ index 3d0b07981409ee27e09b8c9a6298c974937f3976..c9c111ef5fcf926ad08ddff30655b388
  	cpu_latency_qos_update_request(&lp_idle_qos, PM_QOS_DEFAULT_VALUE);
  	put = tegra124_cpufreq_lp_release();
  
- 	return err ?: put;
-@@ -448,8 +505,11 @@ static int lp_trip(void)
- 	int err = 0;
+@@ -502,6 +559,9 @@ static int lp_trip(unsigned int mode)
  
  	if (!lp_cool())
  		return -ERANGE;
@@ -146,9 +135,8 @@ index 3d0b07981409ee27e09b8c9a6298c974937f3976..c9c111ef5fcf926ad08ddff30655b388
 +	if (err)
 +		return err;
  	cpumask_clear(&removed);
- 	dev_pm_qos_update_request(&lp_gpu_qos, LP_GPU_MAX_KHZ);
- 	for_each_present_cpu(cpu) {
- 		if (!cpu || !cpu_online(cpu))
+ 	err = dev_pm_qos_update_request(&lp_gpu_qos, LP_GPU_MAX_KHZ);
+ 	if (err < 0)
 diff --git a/drivers/soc/tegra/pmc.c b/drivers/soc/tegra/pmc.c
 index de33dae7f983322434c1e0e399556bdc19eec15c..c68452a1dbbb1ef3fcc35f83675065926abf982b 100644
 --- a/drivers/soc/tegra/pmc.c

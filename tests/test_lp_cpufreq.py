@@ -250,7 +250,7 @@ static void refresh_frequency_limits(struct cpufreq_policy *policy)
 static unsigned lp_target, lp_override, lp_mode, wakes;
 static bool lp_slow, lp_fast;
 static unsigned lp_stop;
-#define LP_MODE_ALWAYS 2
+#define lp_screen_off() true
 #define LP_PLLP_KHZ 408000
 #define LP_PLLX_DIV2_KHZ 312000
 #define wake_up_all(q) (++wakes)
@@ -452,7 +452,7 @@ int main(int argc, char **argv)
     p.strict_target = false;
     unsigned before = begin;
     assert(!ask(204000) && lp_target == 408000 && begin == before);
-    assert(!ask(510000) && !lp_target && lp_must_stop(NULL));
+    assert(!ask(510000) && !lp_target && lp_stop_reason() == -ECANCELED);
     /* A request for policy->cur cancels the queued high target. */
     assert(!ask(408000) && lp_target == 408000 && begin == before);
     assert(!release() && cpu.rate == 408000);
@@ -491,7 +491,7 @@ int main(int argc, char **argv)
     assert(!ask(306000) && lp_target == 408000);
     assert(!choose(408000));
     p.constraints[0] = 510000;
-    assert(!ask(510000) && !lp_target && lp_must_stop(NULL));
+    assert(!ask(510000) && !lp_target && lp_stop_reason() == -ECANCELED);
     p.constraints[1] = 204000;
     cclk_g_moved = true;
     assert(tegra124_cclk_leave() == -EBUSY && !connected);
@@ -522,7 +522,7 @@ int main(int argc, char **argv)
     assert(!release() && cpu.rate == 306000);
     p.max = p.constraints[1] = 510000;
     assert(!hold(true) && !choose(312000));
-    assert(!ask(510000) && !lp_target && lp_must_stop(NULL));
+    assert(!ask(510000) && !lp_target && lp_stop_reason() == -ECANCELED);
     throttle = 204000;
     assert(!release() && cpu.rate == 204000 && p.cur == 204000);
     p.max = p.constraints[1] = 510000;
@@ -560,7 +560,7 @@ int main(int argc, char **argv)
     /* Independent policy work can run even before the first LP selection. */
     assert(!ask(204000) && !hold(false) && !ask(510000));
     update_limits(306000, 510000);
-    assert(!lp_target && lp_hold.target == 510000 && lp_must_stop(NULL));
+    assert(!lp_target && lp_hold.target == 510000 && lp_stop_reason() == -ECANCELED);
     assert(!release() && cpu.rate == 510000 && p.cur == 510000);
     update_limits(204000, 408000);
     assert(p.cur == 408000 && cpu.rate == 408000);
@@ -740,13 +740,13 @@ int main(int argc, char **argv)
     lp_point.khz = 408000;
     for (unsigned mask=1; mask<16; mask+=2) {
         online = mask;
-        assert(!lp_trip() && online == mask && !blocked);
+        assert(!lp_trip(lp_mode) && online == mask && !blocked);
         bad_lp = true;
-        assert(lp_trip() == -EIO && online == mask && !blocked);
+        assert(lp_trip(lp_mode) == -EIO && online == mask && !blocked);
         bad_lp = false;
     }
     fail_remove = 2;
-    assert(lp_trip() == -EBUSY && online == 15 && !blocked);
+    assert(lp_trip(lp_mode) == -EBUSY && online == 15 && !blocked);
     assert(begin == end && !refs && !lp_lock && !p.rwsem && wakes);
 #ifdef CONFIG_CPU_FREQ_STAT
     assert(stats.state_num == 5);
@@ -799,8 +799,9 @@ class LpCpuFreq(unittest.TestCase):
                 + "#endif\n" + OWNER
                 + functions((self.kernel / "arch/arm/mach-tegra/cclk-tegra124.c").read_text(),
                             "tegra124_cclk_leave")
-                + functions(cluster, "lp_must_stop", "lp_leave", "lp_request", "lp_step", "lp_select",
-                            "lp_alone", "lp_add_cpus", "lp_trip") + CASES)
+                + cluster[cluster.index("enum lp_mode"):cluster.index("static unsigned int lp_mode")]
+                + functions(cluster, "lp_stop_reason", "lp_leave", "lp_request", "lp_step", "lp_select",
+                            "lp_retry", "lp_unwind", "lp_alone", "lp_add_cpus", "lp_cancelled", "lp_trip") + CASES)
         with tempfile.TemporaryDirectory() as tmp:
             binary = Path(tmp) / "policy"
             for stats_on in (False, True):

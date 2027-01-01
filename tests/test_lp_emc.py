@@ -244,7 +244,8 @@ static struct { unsigned uv, khz; } lp_point = {950000,408000};
 #define lp_target 408000
 #define lp_mode 1
 #define LP_MODE_OFF 0
-#define lp_must_stop(p) false
+#define LP_WITHDRAWN 1
+#define lp_stop_reason() 0
 #define tegra124_cpufreq_lp_allowed(khz) true
 #define tegra124_cpu_therm_control_pending() false
 #define tegra124_lp_ref_valid() true

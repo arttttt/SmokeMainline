@@ -11,6 +11,11 @@ for a load that lasts 1.5 seconds. A frequency request, system sleep, heat or
 a lit screen bring G back at once. If that fails, restart, since G must not
 run from a rail or a clock in doubt.
 
+Wait for a fresh interval after a mode change and check the request
+before each hotplug operation. Keep the retry deadline across mode
+changes. Account for a withdrawn request separately, so only a failed
+attempt or a failed return increases the retry interval.
+
 The switch uses the DFLL helpers from TLK C0NC, which needs a one-shot
 tick for the wake timer. Require TICK_ONESHOT for the LP CPU too.
 
@@ -21,10 +26,10 @@ Assisted-by: LLM
  arch/arm/configs/mocha_defconfig       |    2 
  arch/arm/mach-tegra/Kconfig            |   12 +
  arch/arm/mach-tegra/Makefile           |    1 
- arch/arm/mach-tegra/cluster-tegra124.c |  610 ++++++++++++++++++++++++++++++++
+ arch/arm/mach-tegra/cluster-tegra124.c |  696 ++++++++++++++++++++++++++++++++
  arch/arm/mach-tegra/pm.c               |  121 ++++++
  arch/arm/mach-tegra/pm.h               |    2 
- 6 files changed, 748 insertions(+)
+ 6 files changed, 834 insertions(+)
 
 diff --git a/arch/arm/configs/mocha_defconfig b/arch/arm/configs/mocha_defconfig
 index f5320f571db0..69887310fe5b 100644
@@ -73,10 +78,10 @@ index 05ef3e2b0f26..e165be91ca74 100644
  obj-$(CONFIG_PM_SLEEP)			+= wb0.o
 diff --git a/arch/arm/mach-tegra/cluster-tegra124.c b/arch/arm/mach-tegra/cluster-tegra124.c
 new file mode 100644
-index 000000000000..1391474346b4
+index 0000..c60c
 --- /dev/null
 +++ b/arch/arm/mach-tegra/cluster-tegra124.c
-@@ -0,0 +1,610 @@
+@@ -0,0 +1,696 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Run Linux from the LP CPU while there is little to do, with the rail of the
@@ -96,6 +101,7 @@ index 000000000000..1391474346b4
 +#include <linux/delay.h>
 +#include <linux/hrtimer.h>
 +#include <linux/init.h>
++#include <linux/jiffies.h>
 +#include <linux/kthread.h>
 +#include <linux/math64.h>
 +#include <linux/moduleparam.h>
@@ -143,7 +149,10 @@ index 000000000000..1391474346b4
 +enum lp_mode { LP_MODE_OFF, LP_MODE_AUTO, LP_MODE_ALWAYS };
 +
 +/* Reasons to stay on G or to return to it. */
-+enum { LP_STOP_LEAVE, LP_STOP_SLEEP, LP_STOP_REBOOT };
++enum { LP_STOP_LEAVE, LP_STOP_SLEEP, LP_STOP_REBOOT, LP_STOP_RESOURCE };
++
++/* Private trip result. No driver errno denotes a voluntary return. */
++#define LP_WITHDRAWN		1
 +
 +static unsigned int lp_mode;
 +static unsigned long lp_stop;
@@ -186,15 +195,29 @@ index 000000000000..1391474346b4
 +		cpu_relax();
 +}
 +
-+static bool lp_must_stop(void *unused)
++static int lp_stop_reason(void)
 +{
-+	return READ_ONCE(lp_stop);
++	unsigned long stop = READ_ONCE(lp_stop);
++
++	if (stop & BIT(LP_STOP_RESOURCE))
++		return -ECANCELED;
++	return stop ? LP_WITHDRAWN : 0;
++}
++
++static bool lp_veto(void *data)
++{
++	int *reason = data;
++
++	*reason = lp_stop_reason();
++	return *reason != 0;
 +}
 +
 +static void lp_ask(unsigned int reason)
 +{
 +	if (!READ_ONCE(lp_stop))
 +		WRITE_ONCE(lp_stats.asked, ktime_get());
++	/* Publish mode before the owner acknowledges this request. */
++	smp_mb__before_atomic();
 +	set_bit(reason, &lp_stop);
 +	wake_up_all(&lp_wait);
 +}
@@ -202,7 +225,7 @@ index 000000000000..1391474346b4
 +/* Called with the CPUFreq policy locked, must not wait. */
 +static void lp_leave(void *unused)
 +{
-+	lp_ask(LP_STOP_LEAVE);
++	lp_ask(LP_STOP_RESOURCE);
 +}
 +
 +/* Busy share of all CPUs since the last call, @scale for one busy CPU. */
@@ -247,11 +270,14 @@ index 000000000000..1391474346b4
 +	int err;
 +
 +	for (i = 0; i < (lp ? 20 : 1000); i++) {
++		if (lp) {
++			err = lp_stop_reason();
++			if (err)
++				return err;
++		}
 +		err = tegra124_switch_cluster(lp);
 +		if (err != -EAGAIN)
 +			return err;
-+		if (lp && lp_must_stop(NULL))
-+			return -ECANCELED;
 +		usleep_range(200, 500);
 +	}
 +
@@ -303,10 +329,10 @@ index 000000000000..1391474346b4
 +	lp_load(LP_KHZ);
 +	for (;;) {
 +		err = tegra124_soctherm_lp_check();
-+		if (err || lp_must_stop(NULL))
++		if (err || lp_stop_reason())
 +			break;
 +		lp_dog(LP_STEP_MS);
-+		wait_event_idle_timeout(lp_wait, lp_must_stop(NULL), LP_POLL);
++		wait_event_idle_timeout(lp_wait, lp_stop_reason(), LP_POLL);
 +		if (READ_ONCE(lp_mode) == LP_MODE_OFF)
 +			break;
 +		if (READ_ONCE(lp_mode) == LP_MODE_ALWAYS)
@@ -315,7 +341,7 @@ index 000000000000..1391474346b4
 +		if (busy == LP_LEAVE_WINDOWS || !lp_screen_off())
 +			break;
 +	}
-+	if (!lp_must_stop(NULL))
++	if (!lp_stop_reason())
 +		WRITE_ONCE(lp_stats.asked, ktime_get());
 +slow:
 +	/* G can only take over on the common clock. */
@@ -329,9 +355,11 @@ index 000000000000..1391474346b4
 +{
 +	unsigned int i = 0;
 +	ktime_t start;
-+	int err, on;
++	int err, on, veto = 0;
 +
-+	err = tegra124_crail_off(&lp_rail, lp_must_stop, NULL);
++	err = tegra124_crail_off(&lp_rail, lp_veto, &veto);
++	if (err == -ECANCELED && veto)
++		err = veto;
 +	start = ktime_get();
 +	if (!err) {
 +		lp_stats.trips++;
@@ -399,6 +427,25 @@ index 000000000000..1391474346b4
 +	return err;
 +}
 +
++/* Nothing is broken, the moment was wrong. */
++static bool lp_retry(int err)
++{
++	return err == -EBUSY || err == -EAGAIN || err == -ERANGE || err == -ECANCELED;
++}
++
++/* A failed unwind must survive a withdrawal or a retryable entry error. */
++static int lp_unwind(int err, int put)
++{
++	if (!put)
++		return err;
++	if (err < 0) {
++		pr_err("release failed with %d after %d\n", put, err);
++		if (!lp_retry(err))
++			return err;
++	}
++	return put;
++}
++
 +static int lp_with_clocks(void)
 +{
 +	int err, put;
@@ -416,11 +463,11 @@ index 000000000000..1391474346b4
 +	put = tegra124_cclk_put();
 +	if (put == -EBUSY)
 +		lp_fatal("clock release", put);
-+	err = err ?: put;
++	err = lp_unwind(err, put);
 +rail:
 +	put = tegra124_crail_put(&lp_rail);
 +
-+	return err ?: put;
++	return lp_unwind(err, put);
 +}
 +
 +static int lp_alone(void)
@@ -429,8 +476,6 @@ index 000000000000..1391474346b4
 +
 +	if (num_online_cpus() != 1)
 +		return -EBUSY;
-+	/* Only a hold can ask to leave, so this one is from the last trip. */
-+	clear_bit(LP_STOP_LEAVE, &lp_stop);
 +	err = tegra124_cpufreq_lp_hold(lp_leave, NULL);
 +	if (err)
 +		return err;
@@ -440,50 +485,73 @@ index 000000000000..1391474346b4
 +	cpu_latency_qos_update_request(&lp_idle_qos, PM_QOS_DEFAULT_VALUE);
 +	put = tegra124_cpufreq_lp_release();
 +
-+	return err ?: put;
++	return lp_unwind(err, put);
 +}
 +
-+static void lp_add_cpus(const struct cpumask *cpus)
++static int lp_add_cpus(const struct cpumask *cpus)
 +{
 +	unsigned int cpu, i;
++	int err = 0;
 +
 +	for_each_cpu(cpu, cpus) {
 +		for (i = 0; i < 100 && !cpu_online(cpu); i++) {
 +			if (add_cpu(cpu))
 +				msleep(20);
 +		}
-+		if (!cpu_online(cpu))
++		if (!cpu_online(cpu)) {
 +			pr_err("CPU%u did not come back\n", cpu);
++			err = -EIO;
++		}
 +	}
++	return err;
 +}
 +
-+static int lp_trip(void)
++/* Mode writes also latch LEAVE, including an off/on pair with the same mode. */
++static bool lp_cancelled(unsigned int mode)
++{
++	return (mode == LP_MODE_AUTO && !lp_screen_off()) ||
++	       READ_ONCE(lp_mode) != mode || READ_ONCE(lp_stop);
++}
++
++static int lp_trip(unsigned int mode)
 +{
 +	static struct cpumask removed;
 +	unsigned int cpu;
-+	int err = 0;
++	int err, put;
 +
 +	if (!lp_cool())
 +		return -ERANGE;
 +	cpumask_clear(&removed);
-+	dev_pm_qos_update_request(&lp_gpu_qos, LP_GPU_MAX_KHZ);
++	err = dev_pm_qos_update_request(&lp_gpu_qos, LP_GPU_MAX_KHZ);
++	if (err < 0)
++		goto put;
++	err = 0;
 +	for_each_present_cpu(cpu) {
 +		if (!cpu || !cpu_online(cpu))
 +			continue;
++		if (lp_cancelled(mode)) {
++			err = LP_WITHDRAWN;
++			break;
++		}
 +		err = remove_cpu(cpu);
 +		if (err < 0)
 +			break;
-+		cpumask_set_cpu(cpu, &removed);
++		if (!err)
++			cpumask_set_cpu(cpu, &removed);
 +		err = 0;
 +	}
 +	if (!err) {
 +		cpu_hotplug_disable();
-+		err = lp_alone();
++		err = lp_cancelled(mode) ? LP_WITHDRAWN : lp_alone();
 +		cpu_hotplug_enable();
 +	}
-+	lp_stats.back_ms = ktime_ms_delta(ktime_get(), READ_ONCE(lp_stats.asked));
-+	lp_add_cpus(&removed);
-+	dev_pm_qos_update_request(&lp_gpu_qos, PM_QOS_MAX_FREQUENCY_DEFAULT_VALUE);
++	if (!err)
++		lp_stats.back_ms = ktime_ms_delta(ktime_get(), READ_ONCE(lp_stats.asked));
++	err = lp_unwind(err, lp_add_cpus(&removed));
++put:
++	put = dev_pm_qos_update_request(&lp_gpu_qos, PM_QOS_MAX_FREQUENCY_DEFAULT_VALUE);
++	if (put < 0)
++		err = lp_unwind(err, put);
 +
 +	return err;
 +}
@@ -508,48 +576,62 @@ index 000000000000..1391474346b4
 +	return quiet;
 +}
 +
-+/* Nothing is broken, the moment was wrong. */
-+static bool lp_retry(int err)
++static bool lp_enabled(void)
 +{
-+	return err == -EBUSY || err == -EAGAIN || err == -ERANGE || err == -ECANCELED;
++	return READ_ONCE(lp_mode) != LP_MODE_OFF &&
++	       !(READ_ONCE(lp_stop) & (BIT(LP_STOP_SLEEP) | BIT(LP_STOP_REBOOT)));
 +}
 +
 +static int lp_thread(void *unused)
 +{
-+	unsigned long pause = LP_G_POLL;
++	unsigned long pause = LP_G_POLL, delay;
 +	unsigned int errors = 0, mode;
++	u64 retry = 0, now;
 +	int err;
 +
 +	/* Under load a normal thread gets the CPU too late for the time limits. */
 +	sched_set_fifo_low(current);
 +	for (;;) {
-+		wait_event_idle(lp_wait, READ_ONCE(lp_mode) != LP_MODE_OFF);
-+		schedule_timeout_idle(pause);
++		wait_event_idle(lp_wait, lp_enabled());
++		/* Acknowledge old events only before starting a fresh sample. */
++		clear_bit(LP_STOP_RESOURCE, &lp_stop);
++		test_and_clear_bit(LP_STOP_LEAVE, &lp_stop);
 +		mode = READ_ONCE(lp_mode);
 +		if (mode == LP_MODE_OFF)
 +			continue;
-+		if (mode == LP_MODE_AUTO && !lp_quiet()) {
-+			pause = LP_G_POLL;
++
++		/* Keep the failure deadline across mode changes. */
++		now = get_jiffies_64();
++		delay = LP_G_POLL;
++		if (retry > now + delay)
++			delay = retry - now;
++		if (wait_event_idle_timeout(lp_wait, READ_ONCE(lp_stop), delay))
 +			continue;
-+		}
++		if (mode == LP_MODE_AUTO && !lp_quiet())
++			continue;
 +
 +		/* Pairs with lp_wait_idle(). */
 +		smp_store_mb(lp_busy, true);
-+		err = -ECANCELED;
-+		if (!(READ_ONCE(lp_stop) & (BIT(LP_STOP_SLEEP) | BIT(LP_STOP_REBOOT))))
-+			err = lp_trip();
++		err = lp_cancelled(mode) ? LP_WITHDRAWN : lp_trip(mode);
++		if (err != LP_WITHDRAWN) {
++			lp_stats.error = err;
++			if (err)
++				lp_stats.aborted++;
++			else
++				lp_stats.back_max_ms = max(lp_stats.back_max_ms, lp_stats.back_ms);
++		}
 +		smp_store_release(&lp_busy, false);
 +		wake_up_all(&lp_wait);
 +
-+		lp_stats.error = err;
++		if (err == LP_WITHDRAWN)
++			continue;
 +		if (!err) {
-+			lp_stats.back_max_ms = max(lp_stats.back_max_ms, lp_stats.back_ms);
 +			errors = 0;
 +			pause = LP_G_POLL;
 +			continue;
 +		}
-+		lp_stats.aborted++;
 +		pause = min(2 * pause, LP_PAUSE_MAX);
++		retry = get_jiffies_64() + pause;
 +		if (lp_retry(err))
 +			continue;
 +		pr_err("trip ended with %d\n", err);
@@ -572,6 +654,15 @@ index 000000000000..1391474346b4
 +	return wait_event_timeout(lp_wait, !smp_load_acquire(&lp_busy), timeout);
 +}
 +
++static void lp_resume(void)
++{
++	set_bit(LP_STOP_LEAVE, &lp_stop);
++	/* Invalidate the old wait before allowing another attempt. */
++	smp_mb__before_atomic();
++	clear_bit(LP_STOP_SLEEP, &lp_stop);
++	wake_up_all(&lp_wait);
++}
++
 +/* Before tasks are frozen and while CPUs can still be added. */
 +static int lp_pm_event(struct notifier_block *nb, unsigned long event, void *data)
 +{
@@ -581,12 +672,12 @@ index 000000000000..1391474346b4
 +	case PM_RESTORE_PREPARE:
 +		if (lp_wait_idle(LP_STOP_SLEEP, 10 * HZ))
 +			break;
-+		clear_bit(LP_STOP_SLEEP, &lp_stop);
++		lp_resume();
 +		return notifier_from_errno(-EBUSY);
 +	case PM_POST_HIBERNATION:
 +	case PM_POST_SUSPEND:
 +	case PM_POST_RESTORE:
-+		clear_bit(LP_STOP_SLEEP, &lp_stop);
++		lp_resume();
 +		break;
 +	}
 +

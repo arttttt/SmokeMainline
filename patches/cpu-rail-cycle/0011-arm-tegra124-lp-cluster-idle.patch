@@ -15,10 +15,10 @@ Assisted-by: LLM
  2 files changed, 36 insertions(+), 20 deletions(-)
 
 diff --git a/arch/arm/mach-tegra/cluster-tegra124.c b/arch/arm/mach-tegra/cluster-tegra124.c
-index 1391474346b4..b930ad381b09 100644
+index c60c2b3f98d9..4012748f04a2 100644
 --- a/arch/arm/mach-tegra/cluster-tegra124.c
 +++ b/arch/arm/mach-tegra/cluster-tegra124.c
-@@ -222,6 +222,8 @@ static int lp_stay(void)
+@@ -243,6 +243,8 @@ static int lp_stay(void)
  	if (err)
  		goto slow;
  	lp_load(LP_KHZ);
@@ -26,16 +26,16 @@ index 1391474346b4..b930ad381b09 100644
 +	cpu_latency_qos_update_request(&lp_idle_qos, PM_QOS_DEFAULT_VALUE);
  	for (;;) {
  		err = tegra124_soctherm_lp_check();
- 		if (err || lp_must_stop(NULL))
-@@ -236,6 +238,7 @@ static int lp_stay(void)
+ 		if (err || lp_stop_reason())
+@@ -257,6 +259,7 @@ static int lp_stay(void)
  		if (busy == LP_LEAVE_WINDOWS || !lp_screen_off())
  			break;
  	}
 +	cpu_latency_qos_update_request(&lp_idle_qos, 0);
- 	if (!lp_must_stop(NULL))
+ 	if (!lp_stop_reason())
  		WRITE_ONCE(lp_stats.asked, ktime_get());
  slow:
-@@ -355,7 +358,7 @@ static int lp_alone(void)
+@@ -395,7 +398,7 @@ static int lp_alone(void)
  	err = tegra124_cpufreq_lp_hold(lp_leave, NULL);
  	if (err)
  		return err;
