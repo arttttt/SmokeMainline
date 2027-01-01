@@ -590,3 +590,5 @@ patches/lp-cpufreq/0002-cpufreq-tegra124-running-cluster.patch
 patches/devfreq-sleep/0001-devfreq-balance-system-sleep.patch
 
 patches/emc-cpu-floor/0002-tegra124-running-cpu.patch
+
+patches/lp-auto/0001-arm-tegra124-lp-auto-policy.patch

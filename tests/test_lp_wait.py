@@ -27,6 +27,11 @@ COMMON = r"""
 typedef uint64_t u64, ktime_t;
 typedef int64_t s64;
 static u64 ticks;
+#define DEFINE_SPINLOCK(name) int name
+#define lp_because(why) ((void)0)
+#define trace_tegra124_lp_trip(...) ((void)0)
+#define jiffies_to_msecs(j) (j)
+static struct task_struct *const current;
 #ifndef EUCLEAN
 #define EUCLEAN 117
 #endif
@@ -130,6 +135,13 @@ static bool lp_cool(void)
     return result[nr-1] != -ERANGE;
 }
 static unsigned lp_load(unsigned scale) { return 0; }
+/* test_lp_auto.py runs the policy with work to do. */
+#define lp_probe(mode,samples) 0
+#define lp_work_reset() ((void)0)
+#define lp_display_get() ((void)lp_work, (void)lp_heads, (void)lp_cause_lock)
+#define lp_display_put() ((void)0)
+#define lp_dark() lp_screen_off()
+#define clamp(v,l,h) min(max(v,l),h)
 #define MSEC_PER_SEC 1000
 #define lp_screen_off() (!screen_on)
 #define lp_core_init() 0
@@ -379,7 +391,9 @@ class LpWait(unittest.TestCase):
         if not hasattr(self, "kernel"):
             self.skipTest("supply the path to the applied kernel")
         src = (self.kernel / "arch/arm/mach-tegra/cluster-tegra124.c").read_text()
-        code = (COMMON + src[src.index("#define LP_PLLP_KHZ"):src.index("struct lp_point {")]
+        why = (self.kernel / "include/trace/events/tegra124_lp.h").read_text()
+        why = why[why.index("enum tegra124_lp_why {"):why.index("};") + 3]
+        code = (COMMON + why + src[src.index("#define LP_PLLP_KHZ"):src.index("struct lp_point {")]
                 + "static unsigned int lp_target;\n"
                 + src[src.index("static struct {\n\tunsigned int trips"):src.index("/* Until G runs")]
                 + functions(src, "lp_stop_reason", "lp_veto", "lp_ask", "lp_leave",
@@ -387,7 +401,7 @@ class LpWait(unittest.TestCase):
                 + MODEL + functions(src, "lp_gpu_status", "lp_gpu_check", "lp_retry", "lp_step", "lp_park",
                                     "lp_wake", "lp_stay", "lp_power_off", "lp_unwind",
                                     "lp_with_clocks", "lp_with_core", "lp_alone", "lp_add_cpus",
-                                    "lp_cancelled", "lp_trip", "lp_quiet", "lp_enabled", "lp_thread")
+                                    "lp_cancelled", "lp_trip", "lp_quiet", "lp_paid", "lp_enabled", "lp_thread")
                 + CASES)
         with tempfile.TemporaryDirectory() as tmp:
             binary = Path(tmp) / "thread"

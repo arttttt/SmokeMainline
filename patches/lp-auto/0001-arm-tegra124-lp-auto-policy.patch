@@ -1,0 +1,760 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Fri, 1 Jan 2027 16:49:50 +0200
+Subject: [PATCH] ARM: tegra124: Judge LP by unfinished work in automatic mode
+
+With the screen off and no limit on the CPU rate the automatic mode
+took CPU1-3 offline, tried the LP CPU and returned at once. Two
+requests of ondemand caused that. Hotplug restarts the governor, whose
+first sample asks for the highest rate. On LP it maps busy time to the
+range of G, so 14% of a 20 ms sample already asks for more than 408 MHz.
+
+Check limits and recent work before the first CPU goes offline. Wait
+for one quiet sample after the last one, for five at most. A skipped
+attempt takes no CPU offline and does not delay the next one.
+
+On LP count the work that waits. Busy time adds to the backlog for each
+runnable thread and idle time reduces it. Return to G once the backlog
+reaches the measured time of such a return. Strict governors, frequency
+limits, keys, sleep and sensor checks still act at once. So does a display
+controller that resumes, well before the backlight comes on. The latest
+request is replayed on G as before.
+
+Do not count a long stay that ends with work for G as a failure. Keep
+backing off after short ones. Forced mode treats requests as before.
+
+Report each attempt in one trace event with its result, the cause, the
+request of CPUFreq, measured load and the delay before a retry.
+
+Assisted-by: LLM
+---
+ arch/arm/mach-tegra/cluster-tegra124.c | 342 ++++++++++++++++++++++++++++++---
+ drivers/cpufreq/tegra124-cpufreq.c     |  27 +++
+ include/soc/tegra/cpufreq.h            |   6 +
+ include/trace/events/tegra124_lp.h     |  89 +++++++++
+ 4 files changed, 434 insertions(+), 30 deletions(-)
+ create mode 100644 include/trace/events/tegra124_lp.h
+
+diff --git a/arch/arm/mach-tegra/cluster-tegra124.c b/arch/arm/mach-tegra/cluster-tegra124.c
+index b9072e5a45f2ce2e6567509cd1fb5cdb034d708e..bb651b1fb7dd7f60dc99a649c782a37b51ac2be7 100644
+--- a/arch/arm/mach-tegra/cluster-tegra124.c
++++ b/arch/arm/mach-tegra/cluster-tegra124.c
+@@ -35,6 +35,8 @@
+ #include <linux/pm_qos.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/reboot.h>
++#include <linux/sched/cputime.h>
++#include <linux/sched/stat.h>
+ #include <linux/slab.h>
+ #include <linux/suspend.h>
+ #include <linux/syscalls.h>
+@@ -52,6 +54,9 @@
+ #include "crail-tegra124.h"
+ #include "pm.h"
+ 
++#define CREATE_TRACE_POINTS
++#include <trace/events/tegra124_lp.h>
++
+ #define LP_PLLP_KHZ		408000
+ #define LP_PLLX_DIV2_KHZ	312000
+ /* Below this voltage the vendor driver stops GPU and MEM sensors. */
+@@ -68,6 +73,24 @@
+ #define LP_ENTER_WINDOWS	5
+ #define LP_LEAVE_WINDOWS	10
+ 
++/*
++ * Taking CPUs offline restarts the governor and creates work of its own.
++ * Look for lasting work in short samples before and after that. Half of
++ * the LP rate has to remain free, the same share that lets a backlog on
++ * LP drain.
++ */
++#define LP_ENTER_LOAD		(LP_PLLP_KHZ / 2)
++#define LP_SAMPLE_MS		20
++#define LP_SETTLE_SAMPLES	5
++/* CPU0 does not respond to interrupts while it changes the cluster. */
++#define LP_SWITCH_US		2500
++/* Limits for the measured time of a return to G, and the first guess. */
++#define LP_BACK_MIN_MS		40
++#define LP_BACK_MAX_MS		200
++#define LP_BACK_MS		100
++/* Hotplug and the switch draw about that many times more than LP saves. */
++#define LP_GAIN			16
++
+ #define LP_G_POLL		HZ
+ #define LP_POLL_MARGIN_MS	100	/* Leave time for wakeup and clock checks. */
+ #define LP_PAUSE_MAX		(60 * HZ)
+@@ -89,6 +112,8 @@ enum { LP_STOP_LEAVE, LP_STOP_SLEEP, LP_STOP_REBOOT, LP_STOP_RESOURCE };
+ /* Keep withdrawals and superseded OPPs distinct from driver errors. */
+ #define LP_WITHDRAWN		1
+ #define LP_RETARGET		2
++/* There was work to do before any CPU went offline. */
++#define LP_SKIPPED		3
+ 
+ static unsigned int lp_mode;
+ static unsigned long lp_stop;
+@@ -119,8 +144,37 @@ static struct {
+ 	ktime_t asked;
+ 	unsigned int back_ms, back_max_ms;
+ 	int error;
++	unsigned int skipped;
+ } lp_stats;
+ 
++/* Why the last attempt ended and what CPUFreq wanted at that moment. */
++struct lp_cause {
++	enum tegra124_lp_why why;
++	unsigned int khz;	/* request of the governor */
++	unsigned int load;	/* measured work, kHz */
++	unsigned int waiting;	/* runnable threads */
++	unsigned int backlog_ms;
++};
++
++static DEFINE_SPINLOCK(lp_cause_lock);
++static struct lp_cause lp_cause;
++
++struct lp_sample {
++	u64 idle, wall;
++};
++
++/* Work on LP since CPUFreq was taken over, without the trip thread. */
++static struct {
++	struct lp_sample seen;
++	u64 own, backlog;	/* us */
++} lp_work;
++
++static struct task_struct *lp_task;
++static struct device *lp_heads[2];
++static unsigned int lp_cost_ms = LP_BACK_MS;
++static unsigned int lp_stay_ms;
++static bool lp_ran;
++
+ /* Until G runs again a stuck thread leaves nobody to restore it. */
+ static enum hrtimer_restart lp_dog_expired(struct hrtimer *timer)
+ {
+@@ -161,6 +215,23 @@ static bool lp_veto(void *data)
+ 	return *reason != 0;
+ }
+ 
++/* Keep the first cause, unless it was a request that has been replaced. */
++static void lp_note(const struct lp_cause *cause)
++{
++	guard(spinlock_irqsave)(&lp_cause_lock);
++	if (!READ_ONCE(lp_busy))
++		return;
++	if (!lp_cause.why || (lp_cause.why <= TEGRA124_LP_LIMITS && READ_ONCE(lp_target)))
++		lp_cause = *cause;
++}
++
++static void lp_because(enum tegra124_lp_why why)
++{
++	struct lp_cause cause = { .why = why };
++
++	lp_note(&cause);
++}
++
+ static void lp_ask(unsigned int reason)
+ {
+ 	if (!READ_ONCE(lp_stop))
+@@ -174,16 +245,112 @@ static void lp_ask(unsigned int reason)
+ /* CPUFreq callbacks cannot wait for the trip thread. */
+ static void lp_leave(void)
+ {
++	lp_because(TEGRA124_LP_RESOURCE);
+ 	lp_ask(LP_STOP_RESOURCE);
+ }
+ 
++static bool lp_screen_off(void)
++{
++	struct backlight_device *bl = backlight_device_get_by_type(BACKLIGHT_PLATFORM);
++
++	return bl && backlight_is_blank(bl);
++}
++
++/*
++ * The backlight comes on last. Watch for a display controller that was
++ * suspended before the trip and is in use again.
++ */
++static void lp_display_get(void)
++{
++	struct device_node *np;
++	unsigned int i = 0;
++
++	for_each_compatible_node(np, NULL, "nvidia,tegra124-dc") {
++		struct platform_device *pdev = of_find_device_by_node(np);
++
++		if (!pdev)
++			continue;
++		if (i < ARRAY_SIZE(lp_heads) && pm_runtime_suspended(&pdev->dev))
++			lp_heads[i++] = &pdev->dev;
++		else
++			put_device(&pdev->dev);
++	}
++}
++
++static void lp_display_put(void)
++{
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(lp_heads); i++) {
++		put_device(lp_heads[i]);
++		lp_heads[i] = NULL;
++	}
++}
++
++static bool lp_dark(void)
++{
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(lp_heads); i++) {
++		if (lp_heads[i] && !pm_runtime_suspended(lp_heads[i]))
++			return false;
++	}
++
++	return lp_screen_off();
++}
++
++static void lp_work_reset(void)
++{
++	lp_work.seen.idle = get_cpu_idle_time(0, &lp_work.seen.wall, 0);
++	lp_work.own = div_u64(task_sched_runtime(lp_task), NSEC_PER_USEC);
++	lp_work.backlog = 0;
++}
++
++/*
++ * Ondemand maps a share of busy time to the range of G. A task that keeps
++ * LP busy for 14% of a sample asks for 510 MHz and is finished by then.
++ * After a long idle period the governor also repeats an old load.
++ *
++ * So measure what LP has not caught up with. Busy time counts once for
++ * each thread that waits, idle time pays it back. Staying is worth it
++ * until the delay reaches the time that a return to G takes. The request
++ * itself is kept and applies to G if the trip ends.
++ *
++ * Called from the governor worker, which is one of the running threads.
++ */
++static bool lp_covers(struct lp_cause *cause)
++{
++	u64 wall, idle = get_cpu_idle_time(0, &wall, 0);
++	u64 own = div_u64(task_sched_runtime(lp_task), NSEC_PER_USEC);
++	u64 span = wall - lp_work.seen.wall;
++	u64 rest = min(idle - lp_work.seen.idle, span);
++	u64 busy = span - rest - min(own - lp_work.own, span - rest);
++	unsigned int waiting = nr_running();
++
++	waiting = clamp(waiting, 2U, num_present_cpus() + 1) - 1;
++	lp_work.seen = (struct lp_sample) { .idle = idle, .wall = wall };
++	lp_work.own = own;
++	lp_work.backlog += busy * waiting;
++	lp_work.backlog -= min(lp_work.backlog, rest);
++
++	cause->load = span ? div64_u64(busy * LP_PLLP_KHZ, span) : 0;
++	cause->waiting = waiting;
++	cause->backlog_ms = div_u64(lp_work.backlog, USEC_PER_MSEC);
++
++	return lp_work.backlog < lp_cost_ms * USEC_PER_MSEC;
++}
++
+ /*
+  * Use single-CPU kHz directly. Only a non-strict request may round up.
+  * A diagnostic floor is effective only in forced mode and cannot make
+  * an unsupported request fit. Zero sends the owner back to G.
++ *
++ * In automatic mode a load estimate above the LP rate has to be confirmed
++ * by a backlog. Limits and strict requests are never questioned.
+  */
+ static unsigned int lp_request(unsigned int khz, bool strict, bool limits_only)
+ {
++	struct lp_cause cause = { .why = TEGRA124_LP_LIMITS, .khz = khz };
+ 	unsigned int target = 0;
+ 
+ 	/* Only a new request can cancel a pending return to G. */
+@@ -203,6 +370,22 @@ static unsigned int lp_request(unsigned int khz, bool strict, bool limits_only)
+ 	if (strict && target != khz)
+ 		target = 0;
+ 
++	if (!target && !strict && lp_fast && READ_ONCE(lp_mode) == LP_MODE_AUTO &&
++	    tegra124_cpufreq_lp_allowed(LP_PLLP_KHZ)) {
++		cause.why = TEGRA124_LP_DEMAND;
++		if (!lp_dark()) {
++			/* A withdrawal. It must not delay the next attempt. */
++			lp_because(TEGRA124_LP_SCREEN);
++			lp_ask(LP_STOP_LEAVE);
++			target = LP_PLLP_KHZ;
++		} else if (limits_only || lp_covers(&cause)) {
++			/* New limits are no new sample. The last decision stands. */
++			target = LP_PLLP_KHZ;
++		}
++	}
++	if (!target)
++		lp_note(&cause);
++
+ 	if (target != READ_ONCE(lp_target)) {
+ 		if (!target && !READ_ONCE(lp_stop))
+ 			WRITE_ONCE(lp_stats.asked, ktime_get());
+@@ -217,8 +400,10 @@ static unsigned int lp_request(unsigned int khz, bool strict, bool limits_only)
+ static void lp_input_event(struct input_handle *handle, unsigned int type,
+ 			   unsigned int code, int value)
+ {
+-	if (type == EV_KEY || type == EV_SW)
++	if (type == EV_KEY || type == EV_SW) {
++		lp_because(TEGRA124_LP_INPUT);
+ 		lp_ask(LP_STOP_LEAVE);
++	}
+ }
+ 
+ static int lp_input_connect(struct input_handler *handler, struct input_dev *dev,
+@@ -274,9 +459,8 @@ static struct input_handler lp_input = {
+ };
+ 
+ /* Busy share of all CPUs since the last call, @scale for one busy CPU. */
+-static unsigned int lp_load(unsigned int scale)
++static unsigned int lp_share(struct lp_sample *seen, unsigned int scale)
+ {
+-	static struct { u64 idle, wall; } seen[NR_CPUS];
+ 	unsigned int cpu, load = 0;
+ 
+ 	for_each_online_cpu(cpu) {
+@@ -292,11 +476,11 @@ static unsigned int lp_load(unsigned int scale)
+ 	return load;
+ }
+ 
+-static bool lp_screen_off(void)
++static unsigned int lp_load(unsigned int scale)
+ {
+-	struct backlight_device *bl = backlight_device_get_by_type(BACKLIGHT_PLATFORM);
++	static struct lp_sample seen[NR_CPUS];
+ 
+-	return bl && backlight_is_blank(bl);
++	return lp_share(seen, scale);
+ }
+ 
+ static bool lp_cool(void)
+@@ -841,7 +1025,7 @@ static int lp_stay(ktime_t deadline)
+ {
+ 	unsigned int busy = 0, khz = 0;
+ 	bool ran = false;
+-	ktime_t delay = 0;
++	ktime_t delay = 0, since = 0;
+ 	int err, stop, park;
+ 
+ 	for (;;) {
+@@ -860,6 +1044,8 @@ static int lp_stay(ktime_t deadline)
+ 			khz = requested;
+ 			err = lp_set_rate(khz, &deadline);
+ 			if (!err) {
++				if (!ran)
++					since = ktime_get();
+ 				ran = true;
+ 				busy = 0;
+ 				lp_load(khz);
+@@ -922,8 +1108,18 @@ static int lp_stay(ktime_t deadline)
+ 		if (READ_ONCE(lp_mode) == LP_MODE_ALWAYS)
+ 			continue;
+ 		busy = lp_load(khz) > LP_LEAVE_LOAD ? busy + 1 : 0;
+-		if (busy == LP_LEAVE_WINDOWS || !lp_screen_off())
++		if (!lp_dark()) {
++			lp_because(TEGRA124_LP_SCREEN);
++			break;
++		}
++		if (busy == LP_LEAVE_WINDOWS) {
++			lp_because(TEGRA124_LP_LOAD);
+ 			break;
++		}
++	}
++	if (ran) {
++		lp_stay_ms = ktime_ms_delta(ktime_get(), since);
++		lp_ran = true;
+ 	}
+ 	cpu_latency_qos_update_request(&lp_idle_qos, 0);
+ 	stop = lp_stop_reason();
+@@ -1133,6 +1329,7 @@ static int lp_alone(void)
+ 	/* The point structures can swap while a request arrives. */
+ 	lp_slow = lp_point.khz == LP_PLLX_DIV2_KHZ || lp_other.khz == LP_PLLX_DIV2_KHZ;
+ 	lp_fast = lp_point.khz == LP_PLLP_KHZ || lp_other.khz == LP_PLLP_KHZ;
++	lp_work_reset();
+ 	err = tegra124_cpufreq_lp_hold(lp_request, lp_leave, lp_slow ? LP_PLLX_DIV2_KHZ : 0);
+ 	if (err)
+ 		return err;
+@@ -1166,8 +1363,46 @@ static int lp_add_cpus(const struct cpumask *cpus)
+ /* Mode writes also latch LEAVE, including an off/on pair with the same mode. */
+ static bool lp_cancelled(unsigned int mode)
+ {
+-	return (mode == LP_MODE_AUTO && !lp_screen_off()) ||
+-	       READ_ONCE(lp_mode) != mode || READ_ONCE(lp_stop);
++	if (mode == LP_MODE_AUTO && !lp_dark()) {
++		lp_because(TEGRA124_LP_SCREEN);
++		return true;
++	}
++
++	return READ_ONCE(lp_mode) != mode || READ_ONCE(lp_stop);
++}
++
++/*
++ * Wait for one quiet sample. The product of busy time and the last G rate
++ * covers a rate that is still high after short work. A new task may not
++ * have raised it yet, so count at least the LP rate.
++ */
++static int lp_probe(unsigned int mode, unsigned int samples)
++{
++	static struct lp_sample seen[NR_CPUS];
++	struct lp_cause cause = { .why = TEGRA124_LP_LIMITS };
++
++	while (samples--) {
++		lp_share(seen, 0);
++		/* One more jiffy, the current one has already started. */
++		wait_event_idle_timeout(lp_wait, READ_ONCE(lp_stop),
++					msecs_to_jiffies(LP_SAMPLE_MS) + 1);
++		if (lp_cancelled(mode))
++			return LP_WITHDRAWN;
++		/* Our own request is not active here. */
++		if (!tegra124_cpufreq_lp_fits(LP_PLLP_KHZ, &cause.khz) ||
++		    cpu_latency_qos_limit() < LP_SWITCH_US) {
++			lp_note(&cause);
++			return -EBUSY;
++		}
++		cause.load = lp_share(seen, max(cause.khz, LP_PLLP_KHZ));
++		if (cause.load <= LP_ENTER_LOAD)
++			return 0;
++	}
++	cause.why = TEGRA124_LP_DEMAND;
++	cause.waiting = nr_running();
++	lp_note(&cause);
++
++	return -EBUSY;
+ }
+ 
+ static int lp_trip(unsigned int mode)
+@@ -1178,6 +1413,11 @@ static int lp_trip(unsigned int mode)
+ 
+ 	if (!lp_cool())
+ 		return -ERANGE;
++	if (mode == LP_MODE_AUTO) {
++		err = lp_probe(mode, 1);
++		if (err)
++			return err == -EBUSY ? LP_SKIPPED : err;
++	}
+ 	err = lp_core_init();
+ 	if (err)
+ 		return err;
+@@ -1207,13 +1447,17 @@ static int lp_trip(unsigned int mode)
+ 			cpumask_set_cpu(cpu, &removed);
+ 		err = 0;
+ 	}
++	if (!err && mode == LP_MODE_AUTO)
++		err = lp_probe(mode, LP_SETTLE_SAMPLES);
+ 	if (!err) {
+ 		cpu_hotplug_disable();
+ 		err = lp_cancelled(mode) ? LP_WITHDRAWN : lp_alone();
+ 		cpu_hotplug_enable();
+ 	}
+-	if (!err)
++	if (lp_ran) {
+ 		lp_stats.back_ms = ktime_ms_delta(ktime_get(), READ_ONCE(lp_stats.asked));
++		lp_cost_ms = clamp(lp_stats.back_ms, LP_BACK_MIN_MS, LP_BACK_MAX_MS);
++	}
+ 	err = lp_unwind(err, lp_add_cpus(&removed));
+ put:
+ 	put = dev_pm_qos_update_request(&lp_gpu_qos, PM_QOS_MAX_FREQUENCY_DEFAULT_VALUE);
+@@ -1225,24 +1469,38 @@ put:
+ 	return err;
+ }
+ 
+-/* Little work on average while the screen was dark for LP_ENTER_WINDOWS. */
++/*
++ * Little work on average while the screen was dark for LP_ENTER_WINDOWS,
++ * and in the last of them. A skipped attempt keeps the older windows.
++ */
+ static bool lp_quiet(bool disturbed)
+ {
+-	static unsigned int windows;
+-	bool quiet;
++	static unsigned int load[LP_ENTER_WINDOWS], count;
++	/* This also starts the next measurement. */
++	unsigned int i, sum = 0, last = lp_load(MSEC_PER_SEC);
+ 
+-	if (disturbed || !lp_screen_off())
+-		windows = 0;
+-	if (windows && windows < LP_ENTER_WINDOWS) {
+-		windows++;
++	if (disturbed || !lp_screen_off()) {
++		count = 0;
+ 		return false;
+ 	}
++	load[count++ % LP_ENTER_WINDOWS] = last;
++	if (count < LP_ENTER_WINDOWS)
++		return false;
++	for (i = 0; i < LP_ENTER_WINDOWS; i++)
++		sum += load[i];
+ 
+-	/* This also starts the next measurement. */
+-	quiet = lp_load(MSEC_PER_SEC) <= LP_ENTER_BUSY_MS && windows;
+-	windows = !quiet;
++	return last <= LP_ENTER_BUSY_MS && sum <= LP_ENTER_WINDOWS * LP_ENTER_BUSY_MS;
++}
+ 
+-	return quiet;
++/*
++ * A long stay that ends with work for G has paid for the trip. Limits can
++ * also end it before CPUFreq passes them on, without a cause.
++ */
++static bool lp_paid(unsigned int ms)
++{
++	unsigned int cost = max(ms - min(ms, lp_stay_ms), LP_BACK_MIN_MS);
++
++	return lp_ran && lp_cause.why <= TEGRA124_LP_LIMITS && lp_stay_ms >= LP_GAIN * cost;
+ }
+ 
+ static bool lp_enabled(void)
+@@ -1256,9 +1514,11 @@ static int lp_thread(void *unused)
+ 	unsigned long pause = LP_G_POLL, delay;
+ 	unsigned int errors = 0, mode;
+ 	u64 retry = 0, now;
+-	bool disturbed = false;
++	bool disturbed = true;
++	ktime_t start;
+ 	int err;
+ 
++	lp_task = current;
+ 	/* Under load a normal thread gets the CPU too late for the time limits. */
+ 	sched_set_fifo_low(current);
+ 	for (;;) {
+@@ -1286,27 +1546,46 @@ static int lp_thread(void *unused)
+ 				continue;
+ 		}
+ 
++		lp_cause = (struct lp_cause) {};
++		lp_ran = false;
++		lp_stay_ms = 0;
+ 		/* Pairs with lp_wait_idle(). */
+ 		smp_store_mb(lp_busy, true);
++		start = ktime_get();
++		lp_display_get();
+ 		err = lp_cancelled(mode) ? LP_WITHDRAWN : lp_trip(mode);
+-		if (err != LP_WITHDRAWN) {
++		lp_display_put();
++		delay = ktime_ms_delta(ktime_get(), start);
++		if (err == -ECANCELED && mode == LP_MODE_AUTO && lp_paid(delay))
++			err = 0;
++		if (err == LP_SKIPPED) {
++			lp_stats.skipped++;
++		} else if (err != LP_WITHDRAWN) {
+ 			lp_stats.error = err;
+ 			if (err)
+ 				lp_stats.aborted++;
+ 			else
+ 				lp_stats.back_max_ms = max(lp_stats.back_max_ms, lp_stats.back_ms);
+ 		}
++		if (!err)
++			pause = LP_G_POLL;
++		else if (err < 0)
++			pause = min(2 * pause, LP_PAUSE_MAX);
++		trace_tegra124_lp_trip(err, lp_cause.why, lp_cause.khz, lp_cause.load,
++				       lp_cause.waiting, lp_cause.backlog_ms, lp_stay_ms, delay,
++				       lp_ran ? lp_stats.back_ms : 0,
++				       err < 0 ? jiffies_to_msecs(pause) : 0);
+ 		smp_store_release(&lp_busy, false);
+ 		wake_up_all(&lp_wait);
+ 
+-		if (err == LP_WITHDRAWN)
++		/* Only a skipped attempt leaves the load samples intact. */
++		disturbed = err != LP_SKIPPED;
++		if (err > 0)
+ 			continue;
+ 		if (!err) {
+ 			errors = 0;
+-			pause = LP_G_POLL;
+ 			continue;
+ 		}
+-		pause = min(2 * pause, LP_PAUSE_MAX);
+ 		retry = get_jiffies_64() + pause;
+ 		if (lp_retry(err))
+ 			continue;
+@@ -1323,6 +1602,7 @@ static int lp_thread(void *unused)
+ 
+ static bool lp_wait_idle(unsigned int reason, unsigned long timeout)
+ {
++	lp_because(TEGRA124_LP_SLEEP);
+ 	lp_ask(reason);
+ 	/* Pairs with the store of lp_busy in lp_thread(). */
+ 	smp_mb();
+@@ -1382,8 +1662,10 @@ static int lp_mode_set(const char *val, const struct kernel_param *kp)
+ {
+ 	int err = param_set_uint_minmax(val, kp, LP_MODE_OFF, LP_MODE_ALWAYS);
+ 
+-	if (!err)
++	if (!err) {
++		lp_because(TEGRA124_LP_MODE);
+ 		lp_ask(LP_STOP_LEAVE);
++	}
+ 
+ 	return err;
+ }
+@@ -1433,10 +1715,10 @@ MODULE_PARM_DESC(running_khz, "Last verified LP rate, zero outside a running poi
+ 
+ static int lp_stats_get(char *buf, const struct kernel_param *kp)
+ {
+-	return sysfs_emit(buf, "active %d\ntrips %u\naborted %u\nerror %d\noff_ms %llu\nback_ms %u\nback_max_ms %u\n",
++	return sysfs_emit(buf, "active %d\ntrips %u\naborted %u\nerror %d\noff_ms %llu\nback_ms %u\nback_max_ms %u\nskipped %u\n",
+ 			  READ_ONCE(lp_busy), lp_stats.trips, lp_stats.aborted, lp_stats.error,
+ 			  div_u64(lp_stats.off_ns, NSEC_PER_MSEC), lp_stats.back_ms,
+-			  lp_stats.back_max_ms);
++			  lp_stats.back_max_ms, lp_stats.skipped);
+ }
+ 
+ static const struct kernel_param_ops lp_stats_ops = {
+diff --git a/drivers/cpufreq/tegra124-cpufreq.c b/drivers/cpufreq/tegra124-cpufreq.c
+index 61ed7a95f11ae2811880f87cc87cd0be9e6c130d..20b9ff30cfba9a746fbc72c7b460f4038fa08d31 100644
+--- a/drivers/cpufreq/tegra124-cpufreq.c
++++ b/drivers/cpufreq/tegra124-cpufreq.c
+@@ -223,6 +223,33 @@ static const struct cpufreq_dt_platform_data tegra124_cpufreq_dt_data = {
+ };
+ 
+ #ifndef MODULE
++/*
++ * Look at the limits while all CPUs are still online. Report the current
++ * G rate too. The governor can leave it high long after the work is done.
++ */
++bool tegra124_cpufreq_lp_fits(unsigned int khz, unsigned int *cur)
++{
++	struct cpufreq_policy *policy = cpufreq_cpu_get(0);
++	unsigned int floor;
++	bool fits;
++
++	*cur = 0;
++	if (!policy)
++		return false;
++
++	down_write(&policy->rwsem);
++	floor = freq_qos_read_value(&policy->constraints, FREQ_QOS_MIN);
++	*cur = policy->cur;
++	fits = !policy_is_inactive(policy) && !policy->suspended && policy->governor &&
++	       max(policy->min, floor) <= policy->cpuinfo.min_freq &&
++	       khz <= tegra124_max(policy) &&
++	       (!policy->strict_target || policy->cur == khz);
++	up_write(&policy->rwsem);
++	cpufreq_cpu_put(policy);
++
++	return fits;
++}
++
+ /* Called only while the trip owns the clocks. Check both sets of limits. */
+ bool tegra124_cpufreq_lp_allowed(unsigned int khz)
+ {
+diff --git a/include/soc/tegra/cpufreq.h b/include/soc/tegra/cpufreq.h
+index 5a4dac225f6b5c6cb46d4599601fee72127d8c94..1266d0dd15d6fef76525ed5607e1e1cd20a227b5 100644
+--- a/include/soc/tegra/cpufreq.h
++++ b/include/soc/tegra/cpufreq.h
+@@ -35,6 +35,7 @@ static inline int tegra124_actmon_release(void)
+ #endif
+ 
+ #if IS_BUILTIN(CONFIG_ARM_TEGRA124_CPUFREQ)
++bool tegra124_cpufreq_lp_fits(unsigned int khz, unsigned int *cur);
+ bool tegra124_cpufreq_lp_allowed(unsigned int khz);
+ bool tegra124_cpufreq_lp_parked(unsigned long hz);
+ void tegra124_cpufreq_lp_bridge(void);
+@@ -45,6 +46,11 @@ int tegra124_cpufreq_lp_hold(unsigned int (*request)(unsigned int, bool, bool),
+ 			     void (*leave)(void), unsigned int extra);
+ int tegra124_cpufreq_lp_release(void);
+ #else
++static inline bool tegra124_cpufreq_lp_fits(unsigned int khz, unsigned int *cur)
++{
++	return false;
++}
++
+ static inline bool tegra124_cpufreq_lp_allowed(unsigned int khz)
+ {
+ 	return false;
+diff --git a/include/trace/events/tegra124_lp.h b/include/trace/events/tegra124_lp.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..c34f5de09d63e5c46b929fae0bcbc00055892332
+--- /dev/null
++++ b/include/trace/events/tegra124_lp.h
+@@ -0,0 +1,89 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#undef TRACE_SYSTEM
++#define TRACE_SYSTEM tegra124_lp
++
++#if !defined(_TRACE_TEGRA124_LP_H) || defined(TRACE_HEADER_MULTI_READ)
++#define _TRACE_TEGRA124_LP_H
++
++#include <linux/tracepoint.h>
++
++#ifndef _TEGRA124_LP_WHY
++#define _TEGRA124_LP_WHY
++enum tegra124_lp_why {
++	TEGRA124_LP_NONE,
++	TEGRA124_LP_DEMAND,	/* work that LP cannot finish in time */
++	TEGRA124_LP_LIMITS,	/* CPUFreq or latency limits, a strict request */
++	TEGRA124_LP_LOAD,	/* a steady load on LP */
++	TEGRA124_LP_SCREEN,
++	TEGRA124_LP_INPUT,
++	TEGRA124_LP_MODE,
++	TEGRA124_LP_SLEEP,	/* also restart */
++	TEGRA124_LP_RESOURCE,	/* memory or CPUFreq revoked LP */
++};
++#endif
++
++TRACE_DEFINE_ENUM(TEGRA124_LP_NONE);
++TRACE_DEFINE_ENUM(TEGRA124_LP_DEMAND);
++TRACE_DEFINE_ENUM(TEGRA124_LP_LIMITS);
++TRACE_DEFINE_ENUM(TEGRA124_LP_LOAD);
++TRACE_DEFINE_ENUM(TEGRA124_LP_SCREEN);
++TRACE_DEFINE_ENUM(TEGRA124_LP_INPUT);
++TRACE_DEFINE_ENUM(TEGRA124_LP_MODE);
++TRACE_DEFINE_ENUM(TEGRA124_LP_SLEEP);
++TRACE_DEFINE_ENUM(TEGRA124_LP_RESOURCE);
++
++/*
++ * One event per attempt. A positive result is an attempt that was withdrawn
++ * (1) or skipped before CPU hotplug (3). The request, load, waiting threads
++ * and backlog are those at the moment of the decision to end it.
++ */
++TRACE_EVENT(tegra124_lp_trip,
++	TP_PROTO(int result, int why, unsigned int request, unsigned int load,
++		 unsigned int waiting, unsigned int backlog, unsigned int stay,
++		 unsigned int total, unsigned int back, unsigned int retry),
++	TP_ARGS(result, why, request, load, waiting, backlog, stay, total, back, retry),
++
++	TP_STRUCT__entry(
++		__field(int, result)
++		__field(int, why)
++		__field(unsigned int, request)
++		__field(unsigned int, load)
++		__field(unsigned int, waiting)
++		__field(unsigned int, backlog)
++		__field(unsigned int, stay)
++		__field(unsigned int, total)
++		__field(unsigned int, back)
++		__field(unsigned int, retry)
++	),
++
++	TP_fast_assign(
++		__entry->result = result;
++		__entry->why = why;
++		__entry->request = request;
++		__entry->load = load;
++		__entry->waiting = waiting;
++		__entry->backlog = backlog;
++		__entry->stay = stay;
++		__entry->total = total;
++		__entry->back = back;
++		__entry->retry = retry;
++	),
++
++	TP_printk("result=%d why=%s request_khz=%u load_khz=%u waiting=%u backlog_ms=%u stay_ms=%u total_ms=%u back_ms=%u retry_ms=%u",
++		  __entry->result,
++		  __print_symbolic(__entry->why,
++				   { TEGRA124_LP_NONE, "none" },
++				   { TEGRA124_LP_DEMAND, "demand" },
++				   { TEGRA124_LP_LIMITS, "limits" },
++				   { TEGRA124_LP_LOAD, "load" },
++				   { TEGRA124_LP_SCREEN, "screen" },
++				   { TEGRA124_LP_INPUT, "input" },
++				   { TEGRA124_LP_MODE, "mode" },
++				   { TEGRA124_LP_SLEEP, "sleep" },
++				   { TEGRA124_LP_RESOURCE, "resource" }),
++		  __entry->request, __entry->load, __entry->waiting, __entry->backlog,
++		  __entry->stay, __entry->total, __entry->back, __entry->retry)
++);
++#endif
++
++#include <trace/define_trace.h>

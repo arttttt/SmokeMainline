@@ -250,7 +250,14 @@ static void refresh_frequency_limits(struct cpufreq_policy *policy)
 static unsigned lp_target, lp_override, lp_mode, wakes;
 static bool lp_slow, lp_fast;
 static unsigned lp_stop;
-#define lp_screen_off() true
+#define lp_dark() true
+#define lp_covers(cause) ((cause)->load)
+#define lp_note(cause) ((void)(cause))
+#define lp_because(why) ((void)0)
+#define lp_work_reset() ((void)0)
+#define lp_probe(mode,samples) ((void)(mode), 0)
+static bool lp_ran;
+static unsigned lp_cost_ms;
 #define LP_PLLP_KHZ 408000
 #define LP_PLLX_DIV2_KHZ 312000
 #define wake_up_all(q) (++wakes)
@@ -681,6 +688,22 @@ int main(int argc, char **argv)
     assert(!ask(510000) && cpu.rate == 510000 && online == 1);
     assert(!ask(408000));
     p.strict_target = false;
+    /* The check before hotplug agrees with the one that takes CPUFreq over. */
+    for (unsigned i = 0; i < 6; i++) {
+        unsigned seen_khz;
+        bool fits;
+
+        if (i == 1) p.constraints[0] = 306000;
+        if (i == 2) p.min = 306000;
+        if (i == 3) p.constraints[1] = 306000;
+        if (i == 4) p.suspended = true;
+        if (i == 5) p.strict_target = true;
+        fits = tegra124_cpufreq_lp_fits(i == 5 ? 306000 : 408000, &seen_khz);
+        assert(fits == !i && seen_khz == 408000 && !refs && !p.rwsem);
+        p.min = p.constraints[0] = 204000;
+        p.constraints[1] = 510000;
+        p.suspended = p.strict_target = false;
+    }
     /* A failed entry leaves G untouched. Selection failures do not publish LP. */
     fail_emc = 408000;
     calls = attempts;
@@ -771,6 +794,7 @@ class LpCpuFreq(unittest.TestCase):
         tg = (drivers / "tegra124-cpufreq.c").read_text()
         stats = (drivers / "cpufreq_stats.c").read_text()
         cluster = (self.kernel / "arch/arm/mach-tegra/cluster-tegra124.c").read_text()
+        why = (self.kernel / "include/trace/events/tegra124_lp.h").read_text()
         self.assertIn("policy->apply_limits = priv->pdata ? priv->pdata->apply_limits : NULL", dt)
         self.assertIn("dt_cpufreq_driver.flags |= data->flags", dt)
         self.assertIn("data->get ? data->get : cpufreq_generic_get", dt)
@@ -799,6 +823,9 @@ class LpCpuFreq(unittest.TestCase):
                 + "#endif\n" + OWNER
                 + functions((self.kernel / "arch/arm/mach-tegra/cclk-tegra124.c").read_text(),
                             "tegra124_cclk_leave")
+                + why[why.index("enum tegra124_lp_why {"):why.index("};") + 3]
+                + cluster[cluster.index("struct lp_cause {"):cluster.index("static DEFINE_SPINLOCK")]
+                + cluster[cluster.index("#define LP_BACK_MIN_MS"):cluster.index("#define LP_BACK_MS")]
                 + cluster[cluster.index("enum lp_mode"):cluster.index("static unsigned int lp_mode")]
                 + functions(cluster, "lp_stop_reason", "lp_leave", "lp_request", "lp_step", "lp_select",
                             "lp_retry", "lp_unwind", "lp_alone", "lp_add_cpus", "lp_cancelled", "lp_trip") + CASES)

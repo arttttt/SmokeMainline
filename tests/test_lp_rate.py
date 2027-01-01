@@ -851,7 +851,10 @@ static unsigned int lp_load(unsigned int scale)
     (void)scale;
     return 0;
 }
-#define lp_screen_off() false
+#define lp_dark() false
+#define lp_because(why) ((void)0)
+static unsigned int lp_stay_ms;
+static bool lp_ran;
 #define lp_dog(ms) ((void)0)
 #define cpu_latency_qos_update_request(req,v) do { \
     if (fault == LATE_QOS && polls && lp_running && !lp_stop) ms += 110; \
