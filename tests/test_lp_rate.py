@@ -89,7 +89,7 @@ enum fault { OK, BUSY, BAD_CCF, SET_FAIL, IGNORED, TIMEOUT, NO_LOCK,
              LOOKUP, LATE_ENTRY, LATE_QOS, LATE_PARK, LATE_VOTE, LATE_CONFIRM, LATE_PREPARE, LATE_LOCK,
              INNER_LOCK, EXACT_LOCK, FIRST_READ, STALE_LOCK, LAST_CODE, LAST_READ, EXACT_READ, VALID_CODE,
              CPU_OK, CPU_EDGE, CPU_LOCK, CPU_CODE, CPU_READ, CPU_GROUP, CPU_FAIL,
-             LATE_X, LATE_ENABLE, CANCEL_PARK, CANCEL_VOTE, LATE_CANCEL, LATE_STOP, SUPERSEDE, MAX_AT_MUX,
+             LATE_X, LATE_ENABLE, CANCEL_PARK, CANCEL_VOTE, LATE_CANCEL, LATE_STOP, SUPERSEDE, MAX_AT_MUX, NO_EMC, LOST_EMC, LATE_EMC,
              LAST_STATE, LAST_PLLP };
 static enum fault fault;
 static unsigned int held, checks, polls, lookups, samples, votes;
@@ -117,6 +117,22 @@ static void writel(u32 value, void *p)
 
 CLOCKS = r"""
 static unsigned ceiling;
+#define tegra124_actmon_lp_valid(khz) true
+static bool emc_locked;
+static int tegra124_actmon_lock(unsigned khz, bool lp)
+{
+    assert(lp && !emc_locked);
+    if (fault == NO_EMC) return -EBUSY;
+    if (fault == LATE_EMC) ms += 300;
+    emc_locked = true;
+    return 0;
+}
+static bool tegra124_actmon_unlock(void)
+{
+    assert(emc_locked);
+    emc_locked = false;
+    return fault != LOST_EMC;
+}
 #define tegra124_cpufreq_lp_allowed(khz) ((khz) <= ceiling)
 #define tegra124_cpufreq_lp_bridge() ((void)0)
 static bool selecting;
@@ -285,7 +301,7 @@ static int clk_set_parent(struct clk *c, struct clk *p)
     }
     if (p != &bridge) {
         parked();
-        assert(checks >= 2 && !stop);
+        assert(emc_locked && checks >= 2 && !stop);
         assert(ms - last_thermal < TEGRA124_LP_CHECK_MS);
         selections++;
         if (fault == MAX_AT_MUX)
@@ -378,6 +394,7 @@ static int tegra124_pmc_core_confirm(unsigned uv)
         ms += 240;
     return fault == LOW && polls ? -EIO : 0;
 }
+#define tegra124_emc_lp_guard(uv) tegra124_pmc_core_confirm(uv)
 #define tegra124_pmc_core_ready() true
 static unsigned reads, changes;
 static bool locked, powered;
@@ -649,7 +666,7 @@ static int trip(enum fault f, unsigned khz)
     assert(!lp_get_points(khz));
     int err = lp_with_core();
     parked();
-    assert(!lp_running && !held && !exclusive && !on && !latency);
+    assert(!lp_running && !held && !exclusive && !on && !latency && !emc_locked);
     assert(*CAR(0x368) == 0x20008858 && !locked && !powered);
     if (fault == DROP_OFF || fault == DROP_TIMEOUT || fault == DROP_IDDQ) {
         assert(err == -EUCLEAN && *CAR(0x518) == 0);
@@ -725,6 +742,9 @@ int main(void)
     *CAR(0x518) = 8;
     *CAR(0x548) = *CAR(0x550) = 1;
 
+    assert(trip(NO_EMC, 408000) == -EBUSY && !selections && !polls);
+    assert(trip(LATE_EMC, 408000) == -ETIMEDOUT && !selections && !polls);
+    assert(trip(LOST_EMC, 408000) == -ECANCELED && selections == 1 && !polls);
     assert(trip(MAX_AT_MUX, 408000) == -ECANCELED && selections == 1 && !polls);
     assert(!trip(STOP, 408000));
     assert(lp_get_point(312000, &lp_point));

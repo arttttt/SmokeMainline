@@ -16,12 +16,12 @@ floor to forced mode. Do not enable any additional operating points.
 
 Assisted-by: LLM
 ---
- arch/arm/mach-tegra/cclk-tegra124.c    |  22 +-
+ arch/arm/mach-tegra/cclk-tegra124.c    |  22 ++-
  arch/arm/mach-tegra/cclk-tegra124.h    |   3 +-
- arch/arm/mach-tegra/cluster-tegra124.c | 104 ++++++--
- drivers/cpufreq/tegra124-cpufreq.c     | 334 +++++++++++++++++--------
- include/soc/tegra/cpufreq.h            |  38 ++-
- 5 files changed, 367 insertions(+), 134 deletions(-)
+ arch/arm/mach-tegra/cluster-tegra124.c |  99 ++++++++--
+ drivers/cpufreq/tegra124-cpufreq.c     | 334 +++++++++++++++++++++++----------
+ include/soc/tegra/cpufreq.h            |  38 +++-
+ 5 files changed, 366 insertions(+), 130 deletions(-)
 
 diff --git a/arch/arm/mach-tegra/cclk-tegra124.c b/arch/arm/mach-tegra/cclk-tegra124.c
 index e88d2770da220c30562796d2094a4a7c74d4b268..e000fe48883edd336c51c9ea42a81f188bb12b10 100644
@@ -134,7 +134,7 @@ index 97c02cf59326eb606b6a105d65a59f34e71e81d7..99d33760cdf79cdb4fb2fb188d4fa8b9
  bool tegra124_cclk_ready(void);
  int tegra124_cclk_leave(void);
 diff --git a/arch/arm/mach-tegra/cluster-tegra124.c b/arch/arm/mach-tegra/cluster-tegra124.c
-index c9999e039155eed49597dc132f516fbff7fc6153..1584ce8508287c6d3768e41359aebc33e1079937 100644
+index 7d7303ddc237afb814e246eab0250082a4d36114..1a2bb663a3305067d371ed3366c0b3521c9789d1 100644
 --- a/arch/arm/mach-tegra/cluster-tegra124.c
 +++ b/arch/arm/mach-tegra/cluster-tegra124.c
 @@ -4,7 +4,7 @@
@@ -146,19 +146,7 @@ index c9999e039155eed49597dc132f516fbff7fc6153..1584ce8508287c6d3768e41359aebc33
   * system sleep, heat, load, a key or a lit screen bring everything back in the
   * opposite order. If G cannot be brought back in a proven state only a restart
   * is left.
-@@ -56,10 +56,7 @@
- #define LP_TSENSE_MIN_UV	900000
- #define LP_GPU_MAX_KHZ		708000	/* the LP temperature limits assume it */
- 
--/*
-- * CPUFreq shows the parked rate of G, so the CPU floor in devfreq has no effect
-- * on LP. Of the measured rates this is the highest without extra idle current.
-- */
-+/* Highest measured EMC floor without extra idle current on LP. */
- #define LP_EMC_MIN_KHZ		68000
- 
- /*
-@@ -104,6 +101,8 @@ static unsigned int lp_target = LP_PLLP_KHZ;
+@@ -98,6 +98,8 @@ static unsigned int lp_target = LP_PLLP_KHZ;
  static unsigned int lp_running;
  static struct lp_point lp_point, lp_other;
  static struct device *lp_core;
@@ -167,7 +155,7 @@ index c9999e039155eed49597dc132f516fbff7fc6153..1584ce8508287c6d3768e41359aebc33
  static struct tegra124_crail lp_rail;
  static struct pm_qos_request lp_idle_qos;
  static struct dev_pm_qos_request lp_gpu_qos;
-@@ -143,7 +142,7 @@ static void __noreturn lp_fatal(const char *what, int err)
+@@ -136,7 +138,7 @@ static void __noreturn lp_fatal(const char *what, int err)
  
  static bool lp_must_stop(void *unused)
  {
@@ -176,7 +164,7 @@ index c9999e039155eed49597dc132f516fbff7fc6153..1584ce8508287c6d3768e41359aebc33
  }
  
  static void lp_ask(unsigned int reason)
-@@ -154,12 +153,48 @@ static void lp_ask(unsigned int reason)
+@@ -147,12 +149,48 @@ static void lp_ask(unsigned int reason)
  	wake_up_all(&lp_wait);
  }
  
@@ -227,7 +215,7 @@ index c9999e039155eed49597dc132f516fbff7fc6153..1584ce8508287c6d3768e41359aebc33
  /* A key most likely lights the screen, and LP takes seconds for that. */
  static void lp_input_event(struct input_handle *handle, unsigned int type,
  			   unsigned int code, int value)
-@@ -485,7 +520,10 @@ static int lp_guard(bool starting, ktime_t *deadline)
+@@ -478,7 +516,10 @@ static int lp_guard(bool starting, ktime_t *deadline)
  
  static int lp_park(void)
  {
@@ -239,7 +227,7 @@ index c9999e039155eed49597dc132f516fbff7fc6153..1584ce8508287c6d3768e41359aebc33
  
  	if (err && err != -EUCLEAN)
  		lp_fatal("LP clock", err);
-@@ -498,12 +536,20 @@ static int lp_step(unsigned int khz, ktime_t deadline)
+@@ -491,12 +532,20 @@ static int lp_step(unsigned int khz, ktime_t deadline)
  {
  	if (!ktime_before(ktime_get(), deadline))
  		return -ETIMEDOUT;
@@ -261,7 +249,7 @@ index c9999e039155eed49597dc132f516fbff7fc6153..1584ce8508287c6d3768e41359aebc33
  /* Only the trip thread touches clocks and votes, with deep idle blocked. */
  static int lp_set_rate(unsigned int khz, ktime_t *deadline)
  {
-@@ -544,7 +590,7 @@ static int lp_set_rate(unsigned int khz, ktime_t *deadline)
+@@ -537,7 +586,7 @@ static int lp_set_rate(unsigned int khz, ktime_t *deadline)
  	if (!err)
  		err = lp_step(khz, *deadline);
  	if (!err)
@@ -270,7 +258,7 @@ index c9999e039155eed49597dc132f516fbff7fc6153..1584ce8508287c6d3768e41359aebc33
  	if (!err)
  		err = lp_step(khz, *deadline);
  	if (!err)
-@@ -571,10 +617,21 @@ static int lp_stay(ktime_t deadline)
+@@ -564,10 +613,21 @@ static int lp_stay(ktime_t deadline)
  			err = -ETIMEDOUT;
  			break;
  		}
@@ -292,7 +280,7 @@ index c9999e039155eed49597dc132f516fbff7fc6153..1584ce8508287c6d3768e41359aebc33
  			if (err)
  				break;
  			busy = 0;
-@@ -608,6 +665,8 @@ static int lp_stay(ktime_t deadline)
+@@ -601,6 +661,8 @@ static int lp_stay(ktime_t deadline)
  		}
  		if (khz != READ_ONCE(lp_target))
  			continue;
@@ -301,7 +289,7 @@ index c9999e039155eed49597dc132f516fbff7fc6153..1584ce8508287c6d3768e41359aebc33
  		err = lp_guard(false, &deadline);
  		if (err || lp_must_stop(NULL))
  			break;
-@@ -791,12 +850,15 @@ static int lp_alone(void)
+@@ -784,12 +846,15 @@ static int lp_alone(void)
  
  	if (num_online_cpus() != 1)
  		return -EBUSY;
@@ -319,7 +307,7 @@ index c9999e039155eed49597dc132f516fbff7fc6153..1584ce8508287c6d3768e41359aebc33
  	cpu_latency_qos_update_request(&lp_idle_qos, PM_QOS_DEFAULT_VALUE);
  	put = tegra124_cpufreq_lp_release();
  
-@@ -835,7 +897,9 @@ static int lp_trip(void)
+@@ -821,7 +886,9 @@ static int lp_trip(void)
  	err = lp_core_init();
  	if (err)
  		return err;
@@ -330,7 +318,7 @@ index c9999e039155eed49597dc132f516fbff7fc6153..1584ce8508287c6d3768e41359aebc33
  	if (err)
  		return err;
  	cpumask_clear(&removed);
-@@ -1014,7 +1078,7 @@ static const struct kernel_param_ops lp_mode_ops = {
+@@ -998,7 +1065,7 @@ static const struct kernel_param_ops lp_mode_ops = {
  module_param_cb(mode, &lp_mode_ops, &lp_mode, 0644);
  MODULE_PARM_DESC(mode, "0 never use LP, 1 when idle with the screen off, 2 always (for tests)");
  
@@ -339,7 +327,7 @@ index c9999e039155eed49597dc132f516fbff7fc6153..1584ce8508287c6d3768e41359aebc33
  static int lp_target_set(const char *val, const struct kernel_param *kp)
  {
  	struct lp_point point;
-@@ -1024,7 +1088,7 @@ static int lp_target_set(const char *val, const struct kernel_param *kp)
+@@ -1008,7 +1075,7 @@ static int lp_target_set(const char *val, const struct kernel_param *kp)
  	err = kstrtouint(val, 0, &khz);
  	if (err)
  		return err;
@@ -348,7 +336,7 @@ index c9999e039155eed49597dc132f516fbff7fc6153..1584ce8508287c6d3768e41359aebc33
  		if (khz != LP_PLLX_DIV2_KHZ || system_state != SYSTEM_RUNNING)
  			return -ERANGE;
  		err = lp_core_init();
-@@ -1036,8 +1100,8 @@ static int lp_target_set(const char *val, const struct kernel_param *kp)
+@@ -1020,8 +1087,8 @@ static int lp_target_set(const char *val, const struct kernel_param *kp)
  		clk_put(point.parent);
  	}
  
@@ -359,7 +347,7 @@ index c9999e039155eed49597dc132f516fbff7fc6153..1584ce8508287c6d3768e41359aebc33
  	return 0;
  }
  
-@@ -1045,8 +1109,8 @@ static const struct kernel_param_ops lp_target_ops = {
+@@ -1029,8 +1096,8 @@ static const struct kernel_param_ops lp_target_ops = {
  	.set = lp_target_set,
  	.get = param_get_uint,
  };

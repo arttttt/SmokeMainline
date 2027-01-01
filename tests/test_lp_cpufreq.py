@@ -53,7 +53,13 @@ static int *lock(int *p) { mutex_lock(p); return p; }
 #define kfree free
 #define FREQ_QOS_MIN 0
 #define FREQ_QOS_MAX 1
-#define freq_qos_read_value(p,i) ((*(p))[i])
+static unsigned attempts, last_max_read;
+static unsigned freq_qos_read_value(unsigned (*limits)[2], unsigned i)
+{
+    if (i == FREQ_QOS_MAX)
+        last_max_read = attempts;
+    return (*limits)[i];
+}
 #define CPUFREQ_RELATION_E 4
 #define cpufreq_disabled() false
 struct device { unsigned rate; } cpu;
@@ -90,7 +96,41 @@ struct private_data {
 };
 static unsigned refs, begin, end, writes, throttle, selected;
 static bool bad_g, bad_lp, bad_source, stop, fail_once, bad_probe;
-static unsigned late_min, late_max, next_max, third_max, attempts, traces;
+static unsigned emc_khz, fail_emc, emc_cap, park_failures;
+static bool emc_lp, emc_locked, emc_late;
+static int tegra124_actmon_lock(unsigned khz, bool lp)
+{
+    emc_khz = khz;
+    emc_lp = lp;
+    if (emc_cap) {
+        p.constraints[1] = emc_cap;
+        emc_cap = 0;
+    }
+    if (fail_emc == khz) return -EIO;
+    assert(!emc_locked);
+    emc_locked = true;
+    return 0;
+}
+static bool tegra124_actmon_unlock(void)
+{
+    assert(emc_locked);
+    emc_locked = false;
+    return !emc_late;
+}
+static int tegra124_actmon_prepare(unsigned khz, void (*leave)(void))
+{
+    int err = tegra124_actmon_lock(khz,true);
+    if (!err) assert(tegra124_actmon_unlock());
+    return err;
+}
+static int tegra124_actmon_release(void)
+{
+    assert(p.cur == cpu.rate && !emc_locked);
+    emc_khz = 0;
+    emc_lp = false;
+    return 0;
+}
+static unsigned late_min, late_max, next_max, third_max, traces;
 #define get_cpu_device(i) (&cpu)
 #define cpufreq_cpu_get(i) (++refs, &p)
 #define cpufreq_cpu_put(policy) assert(refs--)
@@ -104,7 +144,13 @@ static int dev_pm_opp_set_rate(struct device *d, unsigned long hz)
 {
     assert(d == &cpu && begin == end + 1);
     assert(hz / 1000 <= p.constraints[1] && hz / 1000 != 312000);
+    if (emc_khz && hz / 1000 > p.cur)
+        assert(emc_locked && !emc_lp && emc_khz == hz / 1000);
     attempts++;
+    if (park_failures && hz / 1000 == p.cpuinfo.min_freq && p.cur > p.cpuinfo.min_freq) {
+        park_failures--;
+        return -EIO;
+    }
     if (bad_g || fail_once) {
         fail_once = false;
         return -EIO;
@@ -236,8 +282,12 @@ static int tegra124_cclk_lp_select(void *parent, unsigned hz, ktime_t deadline, 
 {
     assert(hz/1000 <= p.constraints[1] && !tegra124_get(0));
     if (bad_probe) return -EIO;
+    int err = tegra124_actmon_lock(hz/1000,true);
+    if (err) return err;
+    assert(emc_lp && emc_khz == hz / 1000);
     *attempted = true;
     selected++;
+    assert(tegra124_actmon_unlock());
     if (bad_lp) return -EIO;
     return 0;
 }
@@ -258,7 +308,6 @@ struct point { unsigned khz; void *parent; } lp_point, lp_other;
 #define cpu_latency_qos_update_request(req,v) ((void)0)
 #define dev_pm_qos_update_request(req,v) qos()
 static int qos(void) { return 0; }
-#define lp_emc_min(khz) ((void)0)
 #define ktime_ms_delta(t,b) 0
 #define clk_put(c) ((void)0)
 #define msleep(t) ((void)0)
@@ -288,6 +337,7 @@ static int choose(unsigned khz)
 static int lp_with_core(void)
 {
     assert(blocked && online == 1 && lp_target == 408000);
+    assert(emc_lp && emc_khz == lp_target);
     assert(add_cpu(1) == -EBUSY);
     int err = choose(lp_target);
     tegra124_cpufreq_lp_bridge();
@@ -303,7 +353,7 @@ static int release(void)
 {
     tegra124_cpufreq_lp_bridge();
     int err = tegra124_cpufreq_lp_release();
-    assert(!p.rwsem && !lp_lock && !refs && !lp_hold.policy);
+    assert(!p.rwsem && !lp_lock && !refs && !lp_hold.policy && !emc_khz);
     assert(tegra124_get(0) == cpu.rate && begin == end);
     return err;
 }
@@ -631,6 +681,61 @@ int main(int argc, char **argv)
     assert(!ask(510000) && cpu.rate == 510000 && online == 1);
     assert(!ask(408000));
     p.strict_target = false;
+    /* A failed entry leaves G untouched. Selection failures do not publish LP. */
+    fail_emc = 408000;
+    calls = attempts;
+    assert(hold(false) == -EIO && !emc_khz && attempts == calls && !refs);
+    fail_emc = 0;
+    assert(!hold(true) && emc_lp && emc_khz == 408000);
+    assert(!ask(306000) && lp_target == 312000);
+    fail_emc = 312000;
+    before = selected;
+    assert(choose(312000) == -EIO && selected == before && !tegra124_get(0));
+    assert(!release() && cpu.rate == 306000);
+    fail_emc = 0;
+    assert(!hold(true) && emc_lp && emc_khz == 312000 && !choose(312000));
+    assert(!ask(408000) && !choose(408000) && emc_khz == 408000 && emc_lp);
+    assert(!ask(510000));
+    fail_emc = 510000;
+    calls = attempts;
+    assert(release() == -EIO && attempts == calls && cpu.rate == 204000);
+    fail_emc = 0;
+    assert(!hold(false) && !choose(408000) && !ask(510000));
+    emc_late = true;
+    calls = attempts;
+    assert(release() == -ERANGE && attempts == calls + 4 && cpu.rate == 204000);
+    emc_late = false;
+    /* Losing EMC confirmation after the write requires parking even without a CPU cap. */
+    for (unsigned cap = 0; cap < 2; cap++) {
+        assert(!hold(false) && !choose(408000) && !ask(510000));
+        emc_late = true;
+        park_failures = 1;
+        late_max = cap ? 306000 : 0;
+        calls = attempts;
+        assert(release() == -EIO && attempts == calls + 3 && !park_failures);
+        assert(last_max_read == attempts);
+        assert(cpu.rate == 204000 && p.cur == cpu.rate && scale_is(204000));
+        assert(p.constraints[1] == (cap ? 306000 : 510000) && p.cur <= p.constraints[1]);
+        emc_late = false;
+        update_limits(204000, 510000);
+    }
+    /* A persistent parking failure must not spin in release. */
+    assert(!hold(false) && !choose(408000) && !ask(510000));
+    emc_late = true;
+    park_failures = 3;
+    calls = attempts;
+    assert(release() == -EIO && attempts == calls + 3 && park_failures == 1);
+    assert(last_max_read == attempts && p.cur == cpu.rate && cpu.rate == 510000);
+    park_failures = 0;
+    emc_late = false;
+    assert(!ask(204000));
+    assert(!hold(false) && !choose(408000) && !ask(510000));
+    emc_cap = 204000;
+    calls = attempts;
+    assert(!release() && attempts == calls && cpu.rate == 204000);
+    update_limits(204000, 510000);
+    assert(!ask(408000));
+
     /* Restore precisely the CPUs removed by the trip, also on failure. */
     lp_point.khz = 408000;
     for (unsigned mask=1; mask<16; mask+=2) {
@@ -670,6 +775,7 @@ class LpCpuFreq(unittest.TestCase):
         self.assertIn("dt_cpufreq_driver.flags |= data->flags", dt)
         self.assertIn("data->get ? data->get : cpufreq_generic_get", dt)
         self.assertNotIn("cpufreq_stop_governor", tg)
+        self.assertNotIn("lp_emc", cluster)
         code = (COMMON + pdata[pdata.index("struct cpufreq_dt_platform_data {"):pdata.index("\n};")+3]
                 + "\n#define BIT(i) (1U << (i))\n"
                 + "".join(re.findall(r"^#define CPUFREQ_(?:ASYNC_NOTIFICATION|ALWAYS_TARGET).*\n",

@@ -387,7 +387,7 @@ index 0ab34117ecf76147d14dcc995f4610f9afa1c9e9..97c02cf59326eb606b6a105d65a59f34
  bool tegra124_cclk_ready(void);
  int tegra124_cclk_leave(void);
 diff --git a/arch/arm/mach-tegra/cluster-tegra124.c b/arch/arm/mach-tegra/cluster-tegra124.c
-index 4f584e84b343e254bf4f3ebf9d79564035b83be6..c9999e039155eed49597dc132f516fbff7fc6153 100644
+index c9c111ef5fcf926ad08ddff30655b388401d2004..7d7303ddc237afb814e246eab0250082a4d36114 100644
 --- a/arch/arm/mach-tegra/cluster-tegra124.c
 +++ b/arch/arm/mach-tegra/cluster-tegra124.c
 @@ -12,19 +12,25 @@
@@ -416,7 +416,7 @@ index 4f584e84b343e254bf4f3ebf9d79564035b83be6..c9999e039155eed49597dc132f516fbf
  #include <linux/pm_qos.h>
  #include <linux/pm_runtime.h>
  #include <linux/reboot.h>
-@@ -44,9 +50,10 @@
+@@ -44,15 +50,16 @@
  #include "crail-tegra124.h"
  #include "pm.h"
  
@@ -430,9 +430,6 @@ index 4f584e84b343e254bf4f3ebf9d79564035b83be6..c9999e039155eed49597dc132f516fbf
  #define LP_GPU_MAX_KHZ		708000	/* the LP temperature limits assume it */
  
  /*
-@@ -57,8 +64,8 @@
- 
- /*
   * The G frequency changes too often to turn its busy time into kHz, so entry
 - * looks at the time alone: 10% of one CPU. LP stays at one rate. Nobody waits
 - * for work that is done in the dark, so only a long load is worth a return to G.
@@ -441,7 +438,7 @@ index 4f584e84b343e254bf4f3ebf9d79564035b83be6..c9999e039155eed49597dc132f516fbf
   */
  #define LP_ENTER_BUSY_MS	100	/* per second, all CPUs together */
  #define LP_LEAVE_LOAD		240000	/* kHz */
-@@ -66,10 +73,12 @@
+@@ -60,10 +67,12 @@
  #define LP_LEAVE_WINDOWS	10
  
  #define LP_G_POLL		HZ
@@ -455,7 +452,7 @@ index 4f584e84b343e254bf4f3ebf9d79564035b83be6..c9999e039155eed49597dc132f516fbf
  /* Longest single step, tegra124_soctherm_cpu_on() included. */
  #define LP_STEP_MS		2000
  #define LP_RESTART_MS		10000
-@@ -84,6 +93,16 @@ static unsigned long lp_stop;
+@@ -78,6 +87,16 @@ static unsigned long lp_stop;
  static bool lp_busy;
  static DECLARE_WAIT_QUEUE_HEAD(lp_wait);
  
@@ -472,7 +469,7 @@ index 4f584e84b343e254bf4f3ebf9d79564035b83be6..c9999e039155eed49597dc132f516fbf
  static struct device *lp_core;
  static struct tegra124_crail lp_rail;
  static struct pm_qos_request lp_idle_qos;
-@@ -288,43 +307,324 @@ static void lp_dfll_start(void)
+@@ -281,43 +300,324 @@ static void lp_dfll_start(void)
  		lp_fatal("G clock", err);
  }
  
@@ -816,7 +813,7 @@ index 4f584e84b343e254bf4f3ebf9d79564035b83be6..c9999e039155eed49597dc132f516fbf
  {
  	unsigned int i = 0;
  	ktime_t start;
-@@ -334,7 +634,7 @@ static int lp_power_off(void)
+@@ -327,7 +627,7 @@ static int lp_power_off(void)
  	start = ktime_get();
  	if (!err) {
  		lp_stats.trips++;
@@ -825,7 +822,7 @@ index 4f584e84b343e254bf4f3ebf9d79564035b83be6..c9999e039155eed49597dc132f516fbf
  	}
  	lp_dog(LP_STEP_MS);
  	/* This sends one command. Further calls only look for its result. */
-@@ -363,7 +663,7 @@ static void lp_sensors_on(void)
+@@ -356,7 +656,7 @@ static void lp_sensors_on(void)
  		if (err != -EAGAIN)
  			break;
  		/* Too warm is no reason to give up, G has to come back. */
@@ -834,7 +831,7 @@ index 4f584e84b343e254bf4f3ebf9d79564035b83be6..c9999e039155eed49597dc132f516fbf
  		if (err && err != -ERANGE)
  			break;
  		usleep_range(10000, 11000);
-@@ -374,6 +674,7 @@ static void lp_sensors_on(void)
+@@ -367,6 +667,7 @@ static void lp_sensors_on(void)
  /* G runs from the common clock, before and after. */
  static int lp_run(void)
  {
@@ -842,7 +839,7 @@ index 4f584e84b343e254bf4f3ebf9d79564035b83be6..c9999e039155eed49597dc132f516fbf
  	int err, back;
  
  	err = lp_dfll_stop();
-@@ -384,9 +685,9 @@ static int lp_run(void)
+@@ -377,9 +678,9 @@ static int lp_run(void)
  		return err;
  
  	lp_dog(LP_STEP_MS);
@@ -854,7 +851,7 @@ index 4f584e84b343e254bf4f3ebf9d79564035b83be6..c9999e039155eed49597dc132f516fbf
  		lp_sensors_on();
  	}
  	lp_dog(LP_STEP_MS);
-@@ -422,28 +723,41 @@ rail:
+@@ -415,28 +716,41 @@ rail:
  	return err ?: put;
  }
  
@@ -901,7 +898,7 @@ index 4f584e84b343e254bf4f3ebf9d79564035b83be6..c9999e039155eed49597dc132f516fbf
  		root_device_unregister(dev);
  		return err;
  	}
-@@ -452,22 +766,20 @@ static int lp_core_init(void)
+@@ -445,22 +759,20 @@ static int lp_core_init(void)
  	return 0;
  }
  
@@ -929,7 +926,7 @@ index 4f584e84b343e254bf4f3ebf9d79564035b83be6..c9999e039155eed49597dc132f516fbf
  	put = dev_pm_genpd_set_performance_state(lp_core, 0);
  
  	return err ?: put;
-@@ -521,10 +833,18 @@ static int lp_trip(void)
+@@ -507,10 +819,18 @@ static int lp_trip(void)
  	if (!lp_cool())
  		return -ERANGE;
  	err = lp_core_init();
@@ -946,13 +943,13 @@ index 4f584e84b343e254bf4f3ebf9d79564035b83be6..c9999e039155eed49597dc132f516fbf
 +	err = lp_gpu_check(0);
 +	if (err)
 +		goto put;
- 	lp_emc_min(LP_EMC_MIN_KHZ);
  	for_each_present_cpu(cpu) {
  		if (!cpu || !cpu_online(cpu))
-@@ -543,7 +863,10 @@ static int lp_trip(void)
+ 			continue;
+@@ -527,7 +847,10 @@ static int lp_trip(void)
+ 	}
  	lp_stats.back_ms = ktime_ms_delta(ktime_get(), READ_ONCE(lp_stats.asked));
  	lp_add_cpus(&removed);
- 	lp_emc_min(PM_QOS_MIN_FREQUENCY_DEFAULT_VALUE);
 +put:
  	dev_pm_qos_update_request(&lp_gpu_qos, PM_QOS_MAX_FREQUENCY_DEFAULT_VALUE);
 +	clk_put(lp_other.parent);
@@ -960,7 +957,7 @@ index 4f584e84b343e254bf4f3ebf9d79564035b83be6..c9999e039155eed49597dc132f516fbf
  
  	return err;
  }
-@@ -691,6 +1014,42 @@ static const struct kernel_param_ops lp_mode_ops = {
+@@ -675,6 +998,42 @@ static const struct kernel_param_ops lp_mode_ops = {
  module_param_cb(mode, &lp_mode_ops, &lp_mode, 0644);
  MODULE_PARM_DESC(mode, "0 never use LP, 1 when idle with the screen off, 2 always (for tests)");
  

@@ -22,7 +22,7 @@ Assisted-by: LLM
  3 files changed, 155 insertions(+), 1 deletion(-)
 
 diff --git a/arch/arm/mach-tegra/cluster-tegra124.c b/arch/arm/mach-tegra/cluster-tegra124.c
-index ccdcc600b2a80c3ebe03d1f329722b482284982b..4f584e84b343e254bf4f3ebf9d79564035b83be6 100644
+index 3d0b07981409ee27e09b8c9a6298c974937f3976..c9c111ef5fcf926ad08ddff30655b388401d2004 100644
 --- a/arch/arm/mach-tegra/cluster-tegra124.c
 +++ b/arch/arm/mach-tegra/cluster-tegra124.c
 @@ -23,9 +23,11 @@
@@ -55,8 +55,8 @@ index ccdcc600b2a80c3ebe03d1f329722b482284982b..4f584e84b343e254bf4f3ebf9d795640
  #define LP_GPU_MAX_KHZ		708000	/* the LP temperature limits assume it */
  
  /*
-  * CPUFreq shows the parked rate of G, so the CPU floor in devfreq has no effect
-@@ -78,8 +83,9 @@ static unsigned int lp_mode;
+  * The G frequency changes too often to turn its busy time into kHz, so entry
+@@ -72,8 +77,9 @@ static unsigned int lp_mode;
  static unsigned long lp_stop;
  static bool lp_busy;
  static DECLARE_WAIT_QUEUE_HEAD(lp_wait);
@@ -65,8 +65,8 @@ index ccdcc600b2a80c3ebe03d1f329722b482284982b..4f584e84b343e254bf4f3ebf9d795640
  static struct tegra124_crail lp_rail;
  static struct pm_qos_request lp_idle_qos;
  static struct dev_pm_qos_request lp_gpu_qos;
- static struct dev_pm_qos_request lp_emc_qos;
-@@ -415,8 +421,59 @@ rail:
+ static struct hrtimer lp_dog_timer;
+@@ -408,8 +414,59 @@ rail:
  
  	return err ?: put;
  }
@@ -126,7 +126,7 @@ index ccdcc600b2a80c3ebe03d1f329722b482284982b..4f584e84b343e254bf4f3ebf9d795640
  {
  	int err, put;
  
-@@ -426,9 +483,9 @@ static int lp_alone(void)
+@@ -419,9 +476,9 @@ static int lp_alone(void)
  	if (err)
  		return err;
  	/* No deeper idle states while clocks and power domains change. */
@@ -137,7 +137,7 @@ index ccdcc600b2a80c3ebe03d1f329722b482284982b..4f584e84b343e254bf4f3ebf9d795640
  	put = tegra124_cpufreq_lp_release();
  
  	return err ?: put;
-@@ -462,8 +519,11 @@ static int lp_trip(void)
+@@ -448,8 +505,11 @@ static int lp_trip(void)
  	int err = 0;
  
  	if (!lp_cool())
@@ -147,8 +147,8 @@ index ccdcc600b2a80c3ebe03d1f329722b482284982b..4f584e84b343e254bf4f3ebf9d795640
 +		return err;
  	cpumask_clear(&removed);
  	dev_pm_qos_update_request(&lp_gpu_qos, LP_GPU_MAX_KHZ);
- 	lp_emc_min(LP_EMC_MIN_KHZ);
  	for_each_present_cpu(cpu) {
+ 		if (!cpu || !cpu_online(cpu))
 diff --git a/drivers/soc/tegra/pmc.c b/drivers/soc/tegra/pmc.c
 index de33dae7f983322434c1e0e399556bdc19eec15c..c68452a1dbbb1ef3fcc35f83675065926abf982b 100644
 --- a/drivers/soc/tegra/pmc.c

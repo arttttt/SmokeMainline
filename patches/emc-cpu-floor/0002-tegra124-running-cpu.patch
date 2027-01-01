@@ -1,0 +1,1047 @@
+From e2ac7c2c97704df0f79464669b75652f3284a531 Mon Sep 17 00:00:00 2001
+From: arttttt <artem-bambalov@yandex.ru>
+Date: Fri, 1 Jan 2027 06:39:29 +0200
+Subject: [PATCH] PM / devfreq: tegra30: Follow the running Tegra124 CPU
+ through LP
+
+CPUFreq parks G at its lowest OPP before handing the clock to LP.
+The delayed POSTCHANGE work can run on either side of the handoff.
+Let ACTMON use the selected LP point instead of the published CPU
+rate from before parking until G has replayed the last request.
+Keep the same governor and ICC path through aborts and retries.
+
+On a Mi Pad with the display off, random access took 4.5 to 32 s
+at 12.75 MHz and 2.4 to 2.5 s at 68 MHz. Idle current was 140 and
+139 mA respectively. Keep the 68 MHz minimum at 312 and 408 MHz.
+Use the first MCCPU upper watermark to request at least 204 MHz
+only while the CPU boost is active. Leave its decay unchanged.
+
+Apply the floor synchronously before selecting LP and accelerating
+G on return. Respect other minima and caps even between OPPs. A
+completed devfreq update alone cannot prove that the shared EMC
+clock and CORE supply are ready. Check the ICC vote, live timing,
+clock source and supply under the memory driver's rate mutex.
+
+Serialize the final CPU clock write against ACTMON and EMC changes.
+While the CPU sensors are off, only try the locks and recheck hardware
+without another devfreq transaction. Include the EMC vote in the
+existing CORE readback. Wake the LP thread before a conflicting cap,
+a pause or driver removal. Keep ICC bound until the thread returns
+to G, without holding the locks while waiting for it.
+
+Serialize governor events through the full ACTMON restart so removal
+cannot miss a partially enabled monitor. If the EMC cap changes during
+an upward G write and parking fails, retry the lowest OPP once and
+check the latest CPU cap before handing the floor back.
+
+Assisted-by: LLM
+---
+ arch/arm/mach-tegra/Kconfig            |   1 +
+ arch/arm/mach-tegra/cclk-tegra124.c    |  15 +-
+ arch/arm/mach-tegra/cluster-tegra124.c |  11 +-
+ drivers/clk/tegra/clk-tegra124-emc.c   |  14 +
+ drivers/cpufreq/tegra124-cpufreq.c     |  59 +++-
+ drivers/devfreq/tegra30-devfreq.c      | 380 +++++++++++++++++++++++--
+ drivers/memory/tegra/tegra124-emc.c    |  85 +++++-
+ include/linux/clk/tegra.h              |   1 +
+ include/soc/tegra/cpufreq.h            |  32 ++-
+ include/soc/tegra/mc.h                 |   3 +
+ 10 files changed, 564 insertions(+), 37 deletions(-)
+
+diff --git a/arch/arm/mach-tegra/Kconfig b/arch/arm/mach-tegra/Kconfig
+index b5e92f7a0080d8280826822cefc439bc06cf4117..e0f82e26cb591288ddda647ee23d9ce5180164ba 100644
+--- a/arch/arm/mach-tegra/Kconfig
++++ b/arch/arm/mach-tegra/Kconfig
+@@ -31,6 +31,7 @@ config TEGRA124_LP_CLUSTER
+ 	bool "Use the Tegra124 LP CPU when the system is idle"
+ 	depends on TEGRA124_CRAIL_OFF && SMP && HOTPLUG_CPU && PM_SLEEP
+ 	depends on ARM_TEGRA124_CPUFREQ=y && TEGRA_SOCTHERM=y
++	depends on ARM_TEGRA_DEVFREQ=y && TEGRA124_EMC=y && TEGRA_IOMMU_SMMU=y
+ 	depends on BACKLIGHT_CLASS_DEVICE=y && INPUT=y && ARM_PSCI_CPUIDLE
+ 	depends on TEGRA_CLK_DFLL && TEGRA_TIMER && !THUMB2_KERNEL
+ 	depends on TICK_ONESHOT
+diff --git a/arch/arm/mach-tegra/cclk-tegra124.c b/arch/arm/mach-tegra/cclk-tegra124.c
+index e000fe48883edd336c51c9ea42a81f188bb12b10..e062d6fa4d39635a816ca79d7f6659a1e02b030e 100644
+--- a/arch/arm/mach-tegra/cclk-tegra124.c
++++ b/arch/arm/mach-tegra/cclk-tegra124.c
+@@ -527,9 +527,18 @@ int tegra124_cclk_lp_select(struct clk *parent, unsigned long rate, ktime_t dead
+ 	/* The CCF checks above can sleep behind another clock user. */
+ 	if (!ktime_before(ktime_get(), deadline))
+ 		return -ETIMEDOUT;
+-	if (!tegra124_cpufreq_lp_allowed(rate / 1000))
+-		return -ECANCELED;
+-	err = cclk_set_lp(parent, cclk_x ? CCLKLP_PLLX : CCLKLP_PLLP, rate, attempted);
++	/* Reuse the confirmed vote only while the live EMC cannot change. */
++	err = tegra124_actmon_lock(rate / 1000, true);
++	if (err)
++		return err;
++	if (!ktime_before(ktime_get(), deadline))
++		err = -ETIMEDOUT;
++	else if (!tegra124_cpufreq_lp_allowed(rate / 1000))
++		err = -ECANCELED;
++	else
++		err = cclk_set_lp(parent, cclk_x ? CCLKLP_PLLX : CCLKLP_PLLP, rate, attempted);
++	if (!tegra124_actmon_unlock() && !err)
++		err = -ECANCELED;
+ 	if (err || !tegra124_cclk_lp_valid(parent, rate))
+ 		return err ?: -EIO;
+ 
+diff --git a/arch/arm/mach-tegra/cluster-tegra124.c b/arch/arm/mach-tegra/cluster-tegra124.c
+index 1a2bb663a3305067d371ed3366c0b3521c9789d1..b1df1f3b689945342d6a006c0702bc05722975c7 100644
+--- a/arch/arm/mach-tegra/cluster-tegra124.c
++++ b/arch/arm/mach-tegra/cluster-tegra124.c
+@@ -43,6 +43,7 @@
+ #include <soc/tegra/cpufreq.h>
+ #include <soc/tegra/cpuidle.h>
+ #include <soc/tegra/fuse.h>
++#include <soc/tegra/mc.h>
+ #include <soc/tegra/pmc.h>
+ #include <soc/tegra/thermal.h>
+ 
+@@ -160,13 +161,13 @@ static void lp_leave(void)
+  * A diagnostic floor is effective only in forced mode and cannot make
+  * an unsupported request fit. Zero sends the owner back to G.
+  */
+-static bool lp_request(unsigned int khz, bool strict, bool limits_only)
++static unsigned int lp_request(unsigned int khz, bool strict, bool limits_only)
+ {
+ 	unsigned int target = 0;
+ 
+ 	/* Only a new request can cancel a pending return to G. */
+ 	if (limits_only && !READ_ONCE(lp_target))
+-		return false;
++		return 0;
+ 
+ 	if (!strict && READ_ONCE(lp_mode) == LP_MODE_ALWAYS)
+ 		khz = max(khz, READ_ONCE(lp_override));
+@@ -188,7 +189,7 @@ static bool lp_request(unsigned int khz, bool strict, bool limits_only)
+ 		wake_up_all(&lp_wait);
+ 	}
+ 
+-	return target != 0;
++	return target;
+ }
+ 
+ /* A key most likely lights the screen, and LP takes seconds for that. */
+@@ -502,7 +503,7 @@ static int lp_guard(bool starting, ktime_t *deadline)
+ 		return -ETIMEDOUT;
+ 	if (lp_must_stop(NULL))
+ 		return -ECANCELED;
+-	err = tegra124_pmc_core_confirm(lp_point.uv);
++	err = tegra124_emc_lp_guard(lp_point.uv);
+ 	if (err)
+ 		return err;
+ 	err = lp_gpu_check(*deadline);
+@@ -661,7 +662,7 @@ static int lp_stay(ktime_t deadline)
+ 		}
+ 		if (khz != READ_ONCE(lp_target))
+ 			continue;
+-		if (!tegra124_cpufreq_lp_allowed(khz))
++		if (!tegra124_cpufreq_lp_allowed(khz) || !tegra124_actmon_lp_valid(khz))
+ 			break;
+ 		err = lp_guard(false, &deadline);
+ 		if (err || lp_must_stop(NULL))
+diff --git a/drivers/clk/tegra/clk-tegra124-emc.c b/drivers/clk/tegra/clk-tegra124-emc.c
+index 557d37b8af3d861a540111e1703f9a776750fa2e..85fd3c37d87fc91df24a6225e9a43a5523977fee 100644
+--- a/drivers/clk/tegra/clk-tegra124-emc.c
++++ b/drivers/clk/tegra/clk-tegra124-emc.c
+@@ -243,6 +243,20 @@ static bool emc_parent_ready(struct tegra_clk_emc *tegra,
+ 	       tegra124_emc_parent_ready(timing->parent_index, timing->parent_rate_actual);
+ }
+ 
++#ifdef CONFIG_TEGRA124_LP_CLUSTER
++/* The CPU sensor deadline rules out waiting for the CCF prepare lock. */
++bool tegra124_clk_emc_hw_matches(struct clk *clk, unsigned long rate)
++{
++	struct tegra_clk_emc *tegra = container_of(__clk_get_hw(clk),
++						  struct tegra_clk_emc, hw);
++	struct emc_timing *timing = emc_find_timing(tegra, rate);
++
++	return timing && tegra->check_route &&
++	       emc_timing_selected(readl(tegra->clk_regs + CLK_SOURCE_EMC), timing) &&
++	       emc_parent_ready(tegra, timing);
++}
++#endif
++
+ /* Called with the memory driver's rate requests serialized. */
+ bool tegra124_clk_emc_matches(struct clk *clk, unsigned long rate,
+ 			     struct tegra124_emc_readback *state)
+diff --git a/drivers/cpufreq/tegra124-cpufreq.c b/drivers/cpufreq/tegra124-cpufreq.c
+index 9123e7992768283b4c3b41baa79f964e4f9ae8aa..61ed7a95f11ae2811880f87cc87cd0be9e6c130d 100644
+--- a/drivers/cpufreq/tegra124-cpufreq.c
++++ b/drivers/cpufreq/tegra124-cpufreq.c
+@@ -103,7 +103,7 @@ static struct {
+ 	struct cpufreq_policy *policy;
+ 	unsigned int target;	/* last request in the G table */
+ 	unsigned int actual;	/* zero while crossing the bridge */
+-	bool (*request)(unsigned int khz, bool strict, bool limits_only);
++	unsigned int (*request)(unsigned int khz, bool strict, bool limits_only);
+ 	void (*leave)(void);
+ } lp_hold;
+ 
+@@ -128,6 +128,8 @@ static int tegra124_set_g(struct cpufreq_policy *policy, struct device *dev,
+ 			  unsigned int khz)
+ {
+ 	struct cpufreq_freqs freqs = { .old = policy->cur, .new = khz };
++	bool replay = lp_hold.policy && khz > freqs.old;
++	bool valid = true;
+ 	int err;
+ 
+ 	if (khz == policy->cur)
+@@ -136,13 +138,28 @@ static int tegra124_set_g(struct cpufreq_policy *policy, struct device *dev,
+ 		return -EAGAIN;
+ 
+ 	cpufreq_freq_transition_begin(policy, &freqs);
+-	/* A PRECHANGE notifier may itself have lowered the ceiling. */
++	/* Serialize an upward replay against ACTMON changes and teardown. */
++	if (replay) {
++		err = tegra124_actmon_lock(khz, false);
++		if (err) {
++			cpufreq_freq_transition_cancel(policy, &freqs);
++			return err;
++		}
++	}
++	/* Both PRECHANGE and the bandwidth change may race a lower MAX. */
+ 	if (khz > tegra124_max(policy)) {
++		if (replay)
++			tegra124_actmon_unlock();
+ 		cpufreq_freq_transition_cancel(policy, &freqs);
+ 		return -EAGAIN;
+ 	}
+ 	err = dev_pm_opp_set_rate(dev, khz * 1000UL);
++	if (replay)
++		valid = tegra124_actmon_unlock();
+ 	cpufreq_freq_transition_end(policy, &freqs, err);
++	/* Publish a completed write even if a new cap now requires rollback. */
++	if (!err && !valid)
++		return -ERANGE;
+ 
+ 	return err;
+ }
+@@ -274,6 +291,7 @@ static int tegra124_replay(struct cpufreq_policy *policy)
+ {
+ 	struct device *dev = get_cpu_device(0);
+ 	unsigned int khz, attempt, floor;
++	bool retry_park = false;
+ 	int ret;
+ 
+ 	/* Allow two successive cooling votes, but only one retry on error. */
+@@ -284,6 +302,16 @@ static int tegra124_replay(struct cpufreq_policy *policy)
+ 
+ 		khz = clamp(lp_hold.target, policy->min, policy->max);
+ 		ret = tegra124_set_g(policy, dev, khz);
++		if (ret && policy->cur == khz) {
++			/* A cap raced the OPP write. Retry only from parked G. */
++			int err = tegra124_set_g(policy, dev, policy->cpuinfo.min_freq);
++
++			if (err) {
++				ret = err;
++				retry_park = true;
++				break;
++			}
++		}
+ 		if (ret && attempt)
+ 			break;
+ 		floor = freq_qos_read_value(&policy->constraints, FREQ_QOS_MIN);
+@@ -293,10 +321,11 @@ static int tegra124_replay(struct cpufreq_policy *policy)
+ 	}
+ 
+ 	/* A continuing race or failed correction must not mask a lower MAX. */
+-	if (policy->cur > tegra124_max(policy)) {
++	if (policy->cur > tegra124_max(policy) || retry_park) {
+ 		int err;
+ 
+-		khz = policy->min;
++		/* Without EMC confirmation retry the lowest G OPP once. */
++		khz = retry_park ? policy->cpuinfo.min_freq : policy->min;
+ 		if (khz > tegra124_max(policy))
+ 			khz = policy->cpuinfo.min_freq;
+ 		err = tegra124_set_g(policy, dev, khz);
+@@ -311,11 +340,11 @@ static int tegra124_replay(struct cpufreq_policy *policy)
+ }
+ 
+ /* CPU hotplug is excluded until release. Keep the same governor running. */
+-int tegra124_cpufreq_lp_hold(bool (*request)(unsigned int, bool, bool),
++int tegra124_cpufreq_lp_hold(unsigned int (*request)(unsigned int, bool, bool),
+ 			     void (*leave)(void), unsigned int extra)
+ {
+ 	struct cpufreq_policy *policy = cpufreq_cpu_get(0);
+-	unsigned int freq;
++	unsigned int freq, lp_khz;
+ 	int ret = -EBUSY;
+ 
+ 	if (!policy)
+@@ -341,10 +370,14 @@ int tegra124_cpufreq_lp_hold(bool (*request)(unsigned int, bool, bool),
+ 	lp_hold.actual = 0;
+ 	smp_store_release(&lp_hold.policy, policy);
+ 	/* Do not disturb G when even the initial request cannot fit. */
+-	if (!request(lp_hold.target, policy->strict_target, false)) {
++	lp_khz = request(lp_hold.target, policy->strict_target, false);
++	if (!lp_khz) {
+ 		ret = -EBUSY;
+ 	} else {
+-		ret = tegra124_set_g(policy, get_cpu_device(0), freq);
++		/* Install the LP floor before parking can publish a low G rate. */
++		ret = tegra124_actmon_prepare(lp_khz, leave);
++		if (!ret)
++			ret = tegra124_set_g(policy, get_cpu_device(0), freq);
+ 		if (!ret && (clk_get_rate(policy->clk) != freq * 1000UL ||
+ 			     !tegra124_cclkg_source_matches(true))) {
+ 			if (tegra124_replay(policy))
+@@ -352,8 +385,11 @@ int tegra124_cpufreq_lp_hold(bool (*request)(unsigned int, bool, bool),
+ 			ret = -EIO;
+ 		}
+ 	}
+-	if (ret)
++	if (ret) {
++		if (lp_khz && tegra124_actmon_release())
++			pr_err("Failed to restore the G memory floor\n");
+ 		WRITE_ONCE(lp_hold.policy, NULL);
++	}
+ 
+ unlock:
+ 	mutex_unlock(&lp_lock);
+@@ -369,7 +405,7 @@ int tegra124_cpufreq_lp_release(void)
+ {
+ 	struct cpufreq_policy *policy = lp_hold.policy;
+ 	struct cpufreq_freqs freqs = {};
+-	int ret = 0;
++	int err, ret = 0;
+ 
+ 	down_write(&policy->rwsem);
+ 	if (!policy_is_inactive(policy) && !policy->suspended) {
+@@ -384,6 +420,9 @@ int tegra124_cpufreq_lp_release(void)
+ 	mutex_lock(&lp_lock);
+ 	if (!policy_is_inactive(policy) && !policy->suspended)
+ 		ret = tegra124_replay(policy);
++	/* Even a failed replay has a final G rate. Drop the override now. */
++	err = tegra124_actmon_release();
++	ret = ret ?: err;
+ 	WRITE_ONCE(lp_hold.policy, NULL);
+ 	mutex_unlock(&lp_lock);
+ 	up_write(&policy->rwsem);
+diff --git a/drivers/devfreq/tegra30-devfreq.c b/drivers/devfreq/tegra30-devfreq.c
+index 4107b2d4de17e5e703862acc5c771f19c17f7899..09fb9e75232755890b790c0059c5c62a5b8dd71c 100644
+--- a/drivers/devfreq/tegra30-devfreq.c
++++ b/drivers/devfreq/tegra30-devfreq.c
+@@ -15,13 +15,18 @@
+ #include <linux/irq.h>
+ #include <linux/minmax.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_opp.h>
++#include <linux/pm_qos.h>
+ #include <linux/reset.h>
++#include <linux/wait.h>
+ #include <linux/workqueue.h>
+ 
++#include <soc/tegra/cpufreq.h>
+ #include <soc/tegra/fuse.h>
++#include <soc/tegra/mc.h>
+ 
+ #define ACTMON_GLB_STATUS					0x0
+ #define ACTMON_GLB_PERIOD_CTRL					0x4
+@@ -190,6 +195,8 @@ struct tegra_devfreq_soc_data {
+ 
+ struct tegra_devfreq {
+ 	struct devfreq		*devfreq;
++	struct mutex		event_lock;
++	bool			stopped;
+ 
+ 	struct reset_control	*reset;
+ 	struct clk		*clock;
+@@ -200,6 +207,16 @@ struct tegra_devfreq {
+ 	unsigned long		cur_freq;
+ 	struct notifier_block	clk_rate_change_nb;
+ 
++	/* Under devfreq->lock. Zero follows the published CPUFreq rate. */
++	unsigned int		trip_khz;
++	unsigned long		rounded_hz;
++	void			(*leave)(void);
++	bool			trip_lp;
++	bool			restore_pending;
++	bool			detaching;
++	bool			monitoring;
++	bool			lp_cluster;
++
+ 	struct delayed_work	cpufreq_update_work;
+ 	struct notifier_block	cpu_rate_change_nb;
+ 
+@@ -352,6 +369,15 @@ static unsigned long actmon_cpu_to_emc_rate(struct tegra_devfreq *tegra,
+ 	return 0;
+ }
+ 
++static unsigned long actmon_cpu_floor(struct tegra_devfreq *tegra)
++{
++	unsigned int khz = tegra->trip_khz ?: cpufreq_quick_get(0);
++	unsigned long floor = actmon_cpu_to_emc_rate(tegra, khz);
++
++	/* Both qualified LP points need at least the measured idle floor. */
++	return tegra->trip_lp ? max(floor, 68000UL) : floor;
++}
++
+ static unsigned long actmon_device_target_freq(struct tegra_devfreq *tegra,
+ 					       struct tegra_devfreq_device *dev)
+ {
+@@ -380,20 +406,19 @@ static bool actmon_cpu_freq_matters(struct tegra_devfreq *tegra,
+ static void actmon_update_target(struct tegra_devfreq *tegra,
+ 				 struct tegra_devfreq_device *dev)
+ {
+-	unsigned long cpu_freq = 0;
+-	unsigned long static_cpu_emc_freq = 0;
++	bool cpu;
+ 
+ 	dev->target_freq = actmon_device_target_freq(tegra, dev);
+ 
+-	if (actmon_cpu_freq_matters(tegra, dev, dev->target_freq)) {
+-		cpu_freq = cpufreq_quick_get(0);
+-		static_cpu_emc_freq = actmon_cpu_to_emc_rate(tegra, cpu_freq);
++	cpu = actmon_cpu_freq_matters(tegra, dev, dev->target_freq);
++	dev->target_freq += dev->boost_freq;
++	if (cpu)
++		dev->target_freq = max(dev->target_freq, actmon_cpu_floor(tegra));
+ 
+-		dev->target_freq += dev->boost_freq;
+-		dev->target_freq = max(dev->target_freq, static_cpu_emc_freq);
+-	} else {
+-		dev->target_freq += dev->boost_freq;
+-	}
++	/* The first MCCPU burst adds just 16 MHz, often hidden by the floor. */
++	if (tegra->trip_lp && dev == &tegra->devices[MCCPU] &&
++	    dev->boost_freq >= ACTMON_BOOST_FREQ_STEP)
++		dev->target_freq = max(dev->target_freq, 204000UL);
+ }
+ 
+ static irqreturn_t actmon_thread_isr(int irq, void *data)
+@@ -492,6 +517,11 @@ static int tegra_actmon_cpu_notify_cb(struct notifier_block *nb,
+ 	 * at all, without blocking CPUFreq's core.
+ 	 */
+ 	if (mutex_trylock(&tegra->devfreq->lock)) {
++		/* The trip owner will synchronously hand back the final G rate. */
++		if (tegra->trip_khz || !tegra->devfreq->profile->polling_ms) {
++			mutex_unlock(&tegra->devfreq->lock);
++			return NOTIFY_OK;
++		}
+ 		old = tegra_actmon_cpufreq_contribution(tegra, freqs->old);
+ 		new = tegra_actmon_cpufreq_contribution(tegra, freqs->new);
+ 		mutex_unlock(&tegra->devfreq->lock);
+@@ -564,6 +594,24 @@ static void tegra_actmon_stop_devices(struct tegra_devfreq *tegra)
+ 	}
+ }
+ 
++/* Wake the owner before changing the vote or taking the monitor offline. */
++static void tegra_actmon_abort_lp(struct tegra_devfreq *tegra)
++{
++	lockdep_assert_held(&tegra->devfreq->lock);
++	if (tegra->trip_lp && tegra->leave) {
++		tegra->leave();
++		tegra->leave = NULL;
++	}
++}
++
++static void tegra_actmon_monitoring(struct tegra_devfreq *tegra, bool active)
++{
++	guard(mutex)(&tegra->devfreq->lock);
++	tegra->monitoring = active;
++	if (!active)
++		tegra_actmon_abort_lp(tegra);
++}
++
+ static int tegra_actmon_resume(struct tegra_devfreq *tegra)
+ {
+ 	unsigned int i;
+@@ -609,6 +657,7 @@ static int tegra_actmon_resume(struct tegra_devfreq *tegra)
+ 	}
+ 
+ 	enable_irq(tegra->irq);
++	tegra_actmon_monitoring(tegra, true);
+ 
+ 	return 0;
+ 
+@@ -637,9 +686,10 @@ static int tegra_actmon_start(struct tegra_devfreq *tegra)
+ 
+ static void tegra_actmon_pause(struct tegra_devfreq *tegra)
+ {
+-	if (!tegra->devfreq->profile->polling_ms || !tegra->started)
++	if (!tegra->monitoring)
+ 		return;
+ 
++	tegra_actmon_monitoring(tegra, false);
+ 	disable_irq(tegra->irq);
+ 
+ 	cpufreq_unregister_notifier(&tegra->cpu_rate_change_nb,
+@@ -658,21 +708,76 @@ static void tegra_actmon_stop(struct tegra_devfreq *tegra)
+ 	tegra->started = false;
+ }
+ 
++/* Check raw constraints too. The effective range clips conflicting minima. */
++static unsigned long tegra_actmon_min(struct tegra_devfreq *tegra,
++				      unsigned long freq, unsigned long rounded)
++{
++	struct devfreq *df = tegra->devfreq;
++	struct device *dev = df->dev.parent;
++	unsigned long low, high;
++
++	devfreq_get_freq_range(df, &low, &high);
++	low = max(low, actmon_cpu_floor(tegra) * KHZ);
++	if (freq < low || freq > high || rounded < low || rounded > high ||
++	    low / KHZ < dev_pm_qos_read_value(dev, DEV_PM_QOS_MIN_FREQUENCY) ||
++	    rounded / KHZ > dev_pm_qos_read_value(dev, DEV_PM_QOS_MAX_FREQUENCY))
++		return 0;
++
++	return low;
++}
++
+ static int tegra_devfreq_target(struct device *dev, unsigned long *freq,
+ 				u32 flags)
+ {
++	struct tegra_devfreq *tegra = dev_get_drvdata(dev);
+ 	struct dev_pm_opp *opp;
++	long rounded = 0;
+ 	int ret;
+ 
+ 	opp = devfreq_recommended_opp(dev, freq, flags);
+ 	if (IS_ERR(opp)) {
+ 		dev_err(dev, "Failed to find opp for %lu Hz\n", *freq);
+-		return PTR_ERR(opp);
++		ret = PTR_ERR(opp);
++		goto fail;
++	}
++
++	/*
++	 * Neither the ACTMON OPP nor its own contribution after EMC rounding
++	 * may exceed MAX. Other ICC clients can still require a faster clock.
++	 */
++	if (tegra->lp_cluster) {
++		unsigned long low, high;
++
++		devfreq_get_freq_range(tegra->devfreq, &low, &high);
++		for (;;) {
++			rounded = clk_round_rate(tegra->emc_clock, *freq);
++			if (rounded <= 0) {
++				dev_pm_opp_put(opp);
++				ret = rounded ?: -EINVAL;
++				goto fail;
++			}
++			if (*freq <= high && rounded <= high)
++				break;
++			dev_pm_opp_put(opp);
++			*freq = min(high, *freq - 1);
++			opp = dev_pm_opp_find_freq_floor(dev, freq);
++			if (IS_ERR(opp)) {
++				ret = PTR_ERR(opp);
++				goto fail;
++			}
++		}
++		if (tegra->trip_lp && !tegra_actmon_min(tegra, *freq, rounded))
++			tegra_actmon_abort_lp(tegra);
+ 	}
+ 
+ 	ret = dev_pm_opp_set_opp(dev, opp);
+ 	dev_pm_opp_put(opp);
+-
++	if (!ret) {
++		tegra->rounded_hz = rounded;
++		return 0;
++	}
++fail:
++	tegra_actmon_abort_lp(tegra);
+ 	return ret;
+ }
+ 
+@@ -732,6 +837,14 @@ static int tegra_governor_get_target(struct devfreq *devfreq,
+ 
+ 	tegra = stat->private_data;
+ 
++	/* Even with sampling stopped, a trip must be able to hand back G. */
++	if (!devfreq->profile->polling_ms || (tegra->lp_cluster && !tegra->monitoring)) {
++		if (!tegra->lp_cluster)
++			return -EAGAIN;
++		*freq = actmon_cpu_floor(tegra) * KHZ;
++		return 0;
++	}
++
+ 	for (i = 0; i < ARRAY_SIZE(tegra->devices); i++) {
+ 		dev = &tegra->devices[i];
+ 
+@@ -750,6 +863,35 @@ static int tegra_governor_get_target(struct devfreq *devfreq,
+ 	return 0;
+ }
+ 
++static int tegra_actmon_restore(struct tegra_devfreq *tegra)
++{
++	struct devfreq *df = tegra->devfreq;
++	int err;
++
++	lockdep_assert_held(&df->lock);
++	tegra->restore_pending = true;
++	if (atomic_read(&df->suspend_count))
++		return -EAGAIN;
++
++	/* IRQ-driven ACTMON may never get another sample. Retry once here. */
++	err = update_devfreq(df);
++	if (err)
++		err = update_devfreq(df);
++	if (err)
++		dev_err_ratelimited(df->dev.parent, "Failed to release LP bandwidth: %d\n", err);
++	else
++		tegra->restore_pending = false;
++
++	return err;
++}
++
++static void tegra_actmon_restore_pending(struct tegra_devfreq *tegra)
++{
++	guard(mutex)(&tegra->devfreq->lock);
++	if (tegra->restore_pending && !tegra->trip_khz)
++		tegra_actmon_restore(tegra);
++}
++
+ static int tegra_governor_event_handler(struct devfreq *devfreq,
+ 					unsigned int event, void *data)
+ {
+@@ -758,18 +900,25 @@ static int tegra_governor_event_handler(struct devfreq *devfreq,
+ 	int ret = 0;
+ 
+ 	/*
+-	 * Couple devfreq-device with the governor early because it is
+-	 * needed at the moment of governor's start (used by ISR).
++	 * Removal can send STOP without devfreq_list_lock. Serialize the
++	 * whole restart, but leave devfreq->lock available to the IRQ
++	 * thread and delayed work while draining them.
+ 	 */
+-	tegra->devfreq = devfreq;
++	guard(mutex)(&tegra->event_lock);
++	if (tegra->stopped && event != DEVFREQ_GOV_START)
++		return 0;
+ 
+ 	switch (event) {
+ 	case DEVFREQ_GOV_START:
++		/* The IRQ handler needs this before the monitor starts. */
++		tegra->devfreq = devfreq;
++		tegra->stopped = false;
+ 		devfreq_monitor_start(devfreq);
+ 		ret = tegra_actmon_start(tegra);
+ 		break;
+ 
+ 	case DEVFREQ_GOV_STOP:
++		tegra->stopped = true;
+ 		tegra_actmon_stop(tegra);
+ 		devfreq_monitor_stop(devfreq);
+ 		break;
+@@ -796,6 +945,8 @@ static int tegra_governor_event_handler(struct devfreq *devfreq,
+ 
+ 	case DEVFREQ_GOV_RESUME:
+ 		devfreq_monitor_resume(devfreq);
++		if (tegra->lp_cluster)
++			tegra_actmon_restore_pending(tegra);
+ 		ret = tegra_actmon_start(tegra);
+ 		break;
+ 	}
+@@ -854,6 +1005,190 @@ static int tegra_devfreq_config_clks_nop(struct device *dev,
+ 	return 0;
+ }
+ 
++#ifdef CONFIG_TEGRA124_LP_CLUSTER
++/* Lock order for a CPU clock write: instance, devfreq, EMC rate. */
++static DEFINE_MUTEX(actmon_lock);
++static DECLARE_WAIT_QUEUE_HEAD(actmon_wait);
++static struct tegra_devfreq *cpu_actmon;
++
++static void tegra124_actmon_detach(void *data)
++{
++	struct tegra_devfreq *tegra = data;
++
++	/* Do not let OPP teardown withdraw ICC until the trip has ended. */
++	mutex_lock(&tegra->devfreq->lock);
++	tegra->detaching = true;
++	tegra_actmon_abort_lp(tegra);
++	mutex_unlock(&tegra->devfreq->lock);
++
++	wait_event(actmon_wait, !READ_ONCE(tegra->trip_khz));
++	guard(mutex)(&actmon_lock);
++	cpu_actmon = NULL;
++}
++
++static bool tegra124_actmon_ready(struct tegra_devfreq *tegra)
++{
++	struct devfreq *df = tegra->devfreq;
++
++	lockdep_assert_held(&df->lock);
++	return !tegra->detaching && tegra->monitoring && tegra->started &&
++	       df->profile->polling_ms && !atomic_read(&df->suspend_count);
++}
++
++static unsigned long tegra124_actmon_min(struct tegra_devfreq *tegra)
++{
++	if (!tegra124_actmon_ready(tegra) || (tegra->trip_lp && !tegra->leave))
++		return 0;
++
++	return tegra_actmon_min(tegra, tegra->devfreq->previous_freq, tegra->rounded_hz);
++}
++
++/* The slow path runs only on G, outside the CPU sensor deadline. */
++static int tegra124_actmon_pin(struct tegra_devfreq *tegra, bool fast)
++{
++	unsigned long low;
++	int err;
++
++	if (!fast) {
++		err = update_devfreq(tegra->devfreq);
++		if (err)
++			return err;
++	}
++	low = tegra124_actmon_min(tegra);
++	if (!low)
++		return -ERANGE;
++
++	err = tegra124_emc_lock(low, fast);
++	if (err)
++		return err;
++
++	/* The QoS aggregate can change before its notifier acquires df->lock. */
++	if (tegra124_actmon_min(tegra) != low) {
++		tegra124_emc_unlock();
++		return -EAGAIN;
++	}
++
++	return 0;
++}
++
++/* Install the LP point before the parked G rate can reach ACTMON. */
++int tegra124_actmon_prepare(unsigned int khz, void (*leave)(void))
++{
++	int err;
++
++	guard(mutex)(&actmon_lock);
++	if (!cpu_actmon)
++		return -ENODEV;
++
++	guard(mutex)(&cpu_actmon->devfreq->lock);
++	if (!tegra124_actmon_ready(cpu_actmon))
++		return -EAGAIN;
++
++	cpu_actmon->leave = leave;
++	cpu_actmon->trip_lp = true;
++	WRITE_ONCE(cpu_actmon->trip_khz, khz);
++	err = tegra124_actmon_pin(cpu_actmon, false);
++	if (!err)
++		tegra124_emc_unlock();
++
++	return err;
++}
++
++/* Never wait behind a clock change, interval update or unbind on LP. */
++int tegra124_actmon_lock(unsigned int khz, bool lp)
++{
++	struct tegra_devfreq *tegra;
++	int err = -EBUSY;
++
++	if (lp) {
++		if (!mutex_trylock(&actmon_lock))
++			return -EBUSY;
++	} else {
++		mutex_lock(&actmon_lock);
++	}
++
++	tegra = cpu_actmon;
++	if (!tegra) {
++		err = -ENODEV;
++		goto out;
++	}
++	if (lp) {
++		if (!mutex_trylock(&tegra->devfreq->lock))
++			goto out;
++	} else {
++		mutex_lock(&tegra->devfreq->lock);
++	}
++
++	err = -EAGAIN;
++	if (!tegra->trip_khz || !tegra124_actmon_ready(tegra) ||
++	    (lp && (!tegra->trip_lp || !tegra->leave)))
++		goto unlock;
++
++	tegra->trip_lp = lp;
++	WRITE_ONCE(tegra->trip_khz, khz);
++	err = tegra124_actmon_pin(tegra, lp);
++	if (!err)
++		return 0;
++unlock:
++	mutex_unlock(&tegra->devfreq->lock);
++out:
++	mutex_unlock(&actmon_lock);
++	return err;
++}
++
++bool tegra124_actmon_unlock(void)
++{
++	struct tegra_devfreq *tegra = cpu_actmon;
++	bool valid = tegra124_actmon_min(tegra);
++
++	if (!valid)
++		tegra_actmon_abort_lp(tegra);
++	tegra124_emc_unlock();
++	mutex_unlock(&tegra->devfreq->lock);
++	mutex_unlock(&actmon_lock);
++
++	return valid;
++}
++
++int tegra124_actmon_release(void)
++{
++	struct tegra_devfreq *tegra;
++
++	guard(mutex)(&actmon_lock);
++	tegra = cpu_actmon;
++	if (!tegra)
++		return -ENODEV;
++
++	guard(mutex)(&tegra->devfreq->lock);
++	if (!tegra->trip_khz)
++		return 0;
++
++	tegra->leave = NULL;
++	tegra->trip_lp = false;
++	WRITE_ONCE(tegra->trip_khz, 0);
++	wake_up_all(&actmon_wait);
++
++	return tegra_actmon_restore(tegra);
++}
++
++/* Check the live request without starting another transaction on LP. */
++bool tegra124_actmon_lp_valid(unsigned int khz)
++{
++	bool valid = false;
++
++	if (!mutex_trylock(&actmon_lock))
++		return false;
++	if (cpu_actmon && mutex_trylock(&cpu_actmon->devfreq->lock)) {
++		valid = cpu_actmon->trip_lp && cpu_actmon->trip_khz == khz &&
++			tegra124_actmon_min(cpu_actmon);
++		mutex_unlock(&cpu_actmon->devfreq->lock);
++	}
++	mutex_unlock(&actmon_lock);
++
++	return valid;
++}
++#endif
++
+ static int tegra_devfreq_probe(struct platform_device *pdev)
+ {
+ 	u32 hw_version = BIT(tegra_sku_info.soc_speedo_id);
+@@ -875,7 +1210,10 @@ static int tegra_devfreq_probe(struct platform_device *pdev)
+ 	if (!tegra)
+ 		return -ENOMEM;
+ 
++	mutex_init(&tegra->event_lock);
+ 	tegra->soc = of_device_get_match_data(&pdev->dev);
++	tegra->lp_cluster = IS_ENABLED(CONFIG_TEGRA124_LP_CLUSTER) &&
++			    of_machine_is_compatible("xiaomi,mocha");
+ 
+ 	tegra->regs = devm_platform_ioremap_resource(pdev, 0);
+ 	if (IS_ERR(tegra->regs))
+@@ -967,6 +1305,16 @@ static int tegra_devfreq_probe(struct platform_device *pdev)
+ 		return PTR_ERR(devfreq);
+ 	}
+ 
++#ifdef CONFIG_TEGRA124_LP_CLUSTER
++	if (tegra->lp_cluster) {
++		err = devm_add_action_or_reset(&pdev->dev, tegra124_actmon_detach, tegra);
++		if (err)
++			return err;
++		guard(mutex)(&actmon_lock);
++		cpu_actmon = tegra;
++	}
++#endif
++
+ 	return 0;
+ }
+ 
+diff --git a/drivers/memory/tegra/tegra124-emc.c b/drivers/memory/tegra/tegra124-emc.c
+index dc272679a7ccfc6d0abc7035947a7f41cee16390..baaccea53a59e873f42cda1b02677d94ae865fcd 100644
+--- a/drivers/memory/tegra/tegra124-emc.c
++++ b/drivers/memory/tegra/tegra124-emc.c
+@@ -2291,6 +2291,88 @@ static unsigned long tegra124_emc_opp_uv(struct device *dev, unsigned long rate)
+ 	return uv;
+ }
+ 
++#ifdef CONFIG_TEGRA124_LP_CLUSTER
++/* Use the existing LP sensor check to cover both CORE votes. */
++int tegra124_emc_lp_guard(unsigned int lp_uv)
++{
++	struct tegra_emc *emc = lp0_emc;
++	unsigned int uv;
++
++	if (!emc || !mutex_trylock(&emc->reqs.rate_lock))
++		return -EBUSY;
++	uv = READ_ONCE(emc->reqs.rate_error) ? 0 : emc->core_uv;
++	mutex_unlock(&emc->reqs.rate_lock);
++	if (!uv)
++		return -EIO;
++
++	return tegra124_pmc_core_confirm(max(uv, lp_uv));
++}
++
++/* The caller holds rate_lock through the CPU mux or OPP write. */
++static int tegra124_emc_confirm(struct tegra_emc *emc, unsigned long min_hz, bool fast)
++{
++	unsigned long rate = emc->last_timing.rate;
++	unsigned long uv;
++	int err;
++
++	lockdep_assert_held(&emc->reqs.rate_lock);
++	if (READ_ONCE(emc->reqs.rate_error) || rate < min_hz ||
++	    emc->reqs.requested_rate[TEGRA_EMC_RATE_ICC].min_rate < min_hz)
++		return -EIO;
++
++	/*
++	 * LP only reuses a completed vote. Each timing change has already
++	 * raised CORE and checked the new source. Recheck the live hardware
++	 * without an OPP lookup, CCF lock or regulator transaction here.
++	 */
++	if (fast) {
++		if (!emc->core_uv || !tegra124_clk_emc_hw_matches(emc->clk, rate))
++			return -EIO;
++		return emc_check_ready(emc, &emc->last_timing);
++	}
++
++	if (clk_get_rate(emc->clk) != rate || !tegra124_emc_timing_active(emc, rate))
++		return -EIO;
++	err = emc_check_ready(emc, &emc->last_timing);
++	if (err)
++		return err;
++
++	uv = tegra124_emc_opp_uv(emc->dev, rate);
++	if (!uv || emc->core_uv < uv)
++		return -ERANGE;
++
++	return tegra124_pmc_core_confirm(uv);
++}
++
++int tegra124_emc_lock(unsigned long min_hz, bool fast)
++{
++	/* Acquire the fully initialized controller published at probe. */
++	struct tegra_emc *emc = smp_load_acquire(&lp0_emc);
++	int err;
++
++	if (!emc || !emc->reqs.apply_rate)
++		return -ENODEV;
++
++	if (fast) {
++		if (!mutex_trylock(&emc->reqs.rate_lock))
++			return -EBUSY;
++	} else {
++		mutex_lock(&emc->reqs.rate_lock);
++	}
++
++	err = tegra124_emc_confirm(emc, min_hz, fast);
++	if (err)
++		mutex_unlock(&emc->reqs.rate_lock);
++
++	return err;
++}
++
++void tegra124_emc_unlock(void)
++{
++	mutex_unlock(&lp0_emc->reqs.rate_lock);
++}
++#endif
++
+ /* Resolve every timing before entering the clock provider. */
+ static int tegra124_emc_plan(struct tegra_emc *emc, unsigned long old,
+ 			     unsigned long rate, unsigned long *via,
+@@ -2735,7 +2817,8 @@ static int tegra124_emc_probe(struct platform_device *pdev)
+ 
+ #if defined(CONFIG_ARCH_TEGRA_124_SOC) && defined(CONFIG_PM_SLEEP) && \
+ 	defined(CONFIG_TEGRA124_EMC) && defined(CONFIG_TEGRA_IOMMU_SMMU)
+-	lp0_emc = emc;
++	/* Publish the timing table and initial vote to ACTMON. */
++	smp_store_release(&lp0_emc, emc);
+ #endif
+ 
+ 	return 0;
+diff --git a/include/linux/clk/tegra.h b/include/linux/clk/tegra.h
+index db32cb05187ae811b8674a71743fd6abb0728ee5..a9656e6e34bd351b45c46a463aaa9693d5e0860c 100644
+--- a/include/linux/clk/tegra.h
++++ b/include/linux/clk/tegra.h
+@@ -241,6 +241,7 @@ int tegra124_clk_set_emc_callbacks(tegra124_emc_prepare_timing_change_cb *prep_c
+ 				   tegra124_emc_check_route_cb *check_cb);
+ int tegra124_clk_emc_backup_rate(struct clk *clk, unsigned long rate,
+ 				 unsigned long *backup);
++bool tegra124_clk_emc_hw_matches(struct clk *clk, unsigned long rate);
+ bool tegra124_clk_emc_matches(struct clk *clk, unsigned long rate,
+ 			     struct tegra124_emc_readback *state);
+ #else
+diff --git a/include/soc/tegra/cpufreq.h b/include/soc/tegra/cpufreq.h
+index 04e62c380b1abc1e13cda23354376fd5d4d71bd9..4be24e2b2046412a9fc878331af4ab6882f06038 100644
+--- a/include/soc/tegra/cpufreq.h
++++ b/include/soc/tegra/cpufreq.h
+@@ -6,6 +6,34 @@
+ #include <linux/kconfig.h>
+ #include <linux/ktime.h>
+ 
++#ifdef CONFIG_TEGRA124_LP_CLUSTER
++int tegra124_actmon_prepare(unsigned int khz, void (*leave)(void));
++int tegra124_actmon_lock(unsigned int khz, bool lp);
++bool tegra124_actmon_unlock(void);
++int tegra124_actmon_release(void);
++bool tegra124_actmon_lp_valid(unsigned int khz);
++#else
++static inline int tegra124_actmon_prepare(unsigned int khz, void (*leave)(void))
++{
++	return -ENODEV;
++}
++
++static inline bool tegra124_actmon_unlock(void)
++{
++	return false;
++}
++
++static inline int tegra124_actmon_lock(unsigned int khz, bool lp)
++{
++	return -ENODEV;
++}
++
++static inline int tegra124_actmon_release(void)
++{
++	return 0;
++}
++#endif
++
+ #if IS_BUILTIN(CONFIG_ARM_TEGRA124_CPUFREQ)
+ bool tegra124_cpufreq_lp_allowed(unsigned int khz);
+ bool tegra124_cpufreq_lp_parked(unsigned long hz);
+@@ -13,7 +41,7 @@ void tegra124_cpufreq_lp_bridge(void);
+ int tegra124_cpufreq_lp_select(unsigned int khz, ktime_t deadline,
+ 			       int (*select)(unsigned int, ktime_t, bool *));
+ void tegra124_cpufreq_lp_recheck(void);
+-int tegra124_cpufreq_lp_hold(bool (*request)(unsigned int, bool, bool),
++int tegra124_cpufreq_lp_hold(unsigned int (*request)(unsigned int, bool, bool),
+ 			     void (*leave)(void), unsigned int extra);
+ int tegra124_cpufreq_lp_release(void);
+ #else
+@@ -41,7 +69,7 @@ static inline void tegra124_cpufreq_lp_recheck(void)
+ {
+ }
+ 
+-static inline int tegra124_cpufreq_lp_hold(bool (*request)(unsigned int, bool, bool),
++static inline int tegra124_cpufreq_lp_hold(unsigned int (*request)(unsigned int, bool, bool),
+ 					   void (*leave)(void), unsigned int extra)
+ {
+ 	return -ENODEV;
+diff --git a/include/soc/tegra/mc.h b/include/soc/tegra/mc.h
+index ba7384c8fe273cbc1799dfe54da67894884bb328..c3c209ffac4a2265c6e27efbc6f8f12c3edd2e8d 100644
+--- a/include/soc/tegra/mc.h
++++ b/include/soc/tegra/mc.h
+@@ -121,6 +121,9 @@ static inline void tegra_smmu_remove(struct tegra_smmu *smmu)
+ 
+ #if defined(CONFIG_ARCH_TEGRA_124_SOC) && defined(CONFIG_PM_SLEEP) && \
+ 	defined(CONFIG_TEGRA124_EMC) && defined(CONFIG_TEGRA_IOMMU_SMMU)
++int tegra124_emc_lp_guard(unsigned int lp_uv);
++int tegra124_emc_lock(unsigned long min_hz, bool fast);
++void tegra124_emc_unlock(void);
+ int tegra124_emc_prepare_lp0(void);
+ int tegra124_emc_finish_lp0(void);
+ int tegra124_emc_save_context(void);
