@@ -101,7 +101,20 @@ enum fault { OK, BUSY, BAD_CCF, SET_FAIL, IGNORED, TIMEOUT, NO_LOCK,
              IRQ_PM_TRANSITION, IRQ_CANCEL, IRQ_CANCEL_POST,
              PREPARE_BUSY, PREPARE_LATE,
              EMC_ACTIVE, EMC_STUCK, EMC_LATE, EMC_STOP,
-             EMC_CAP, EMC_HOT, EMC_REF, EMC_OVERRUN, EMC_INVALID, CORE_BUSY };
+             EMC_CAP, EMC_HOT, EMC_REF, EMC_OVERRUN, EMC_INVALID, CORE_BUSY, PM_POLL, PM_ENTRY, PM_RATE };
+enum pm_fault { PM_OK, PM_BUSY, PM_STOP, PM_TARGET, PM_CAP, PM_ZERO_TARGET, PM_HOT, PM_REF,
+                PM_QOS, PM_REQUEST, PM_VOTE, PM_EMC, PM_ERROR, PM_DISABLED, PM_LOST, PM_STALE, PM_MARGIN,
+                PM_HIGH, PM_ZERO, PM_READ, PM_CORE, PM_CLOCK, PM_FINAL, PM_AGAIN, PM_LATE,
+                PM_CANCEL_WAIT, PM_CANCEL_EMC, PM_CANCEL, PM_CANCEL_READ,
+                PM_GAP_MIN, PM_GAP_REQUEST };
+static enum pm_fault event;
+static int pm_start, pm_duration, pm_ready, pm_wakeup;
+static bool pm_mutex, pm_suspend, pm_irq_after;
+static unsigned changes, pm_attempts, pm_probes, pm_memory, pm_delay, pm_before, pm_irq;
+static ktime_t pm_elapsed(void)
+{
+    return ms - last_thermal;
+}
 static enum fault fault;
 static unsigned int held, checks, polls, lookups, samples, votes;
 static bool delayed;
@@ -337,7 +350,17 @@ cache:
 """
 
 POLICY = r"""
-struct device { int driver; struct device *parent; void *driver_data; };
+enum rpm_status { RPM_ACTIVE, RPM_RESUMING, RPM_SUSPENDING, RPM_SUSPENDED };
+struct device {
+    int driver;
+    struct device *parent;
+    void *driver_data;
+    struct {
+        bool lock, disabled;
+        int runtime_error;
+        enum rpm_status runtime_status;
+    } power;
+};
 struct profile { int (*try_get_cur_freq)(struct device *, unsigned long *); };
 struct devfreq { struct device dev; struct profile *profile; };
 struct device_node { unsigned long hz; };
@@ -349,7 +372,7 @@ static unsigned voltage = 950000;
 static bool diagnostic;
 struct nouveau_drm { bool lost, sleeps_off, unplugged; };
 static struct nouveau_drm gpu_drm;
-static struct device client = {.driver = 1, .driver_data = &gpu_drm}, *lp_core = &client;
+static struct device client = {.driver = 1, .driver_data = &gpu_drm}, core_client, *lp_core = &core_client;
 #define dev_to_genpd_dev(d) (d)
 #define dev_pm_opp_find_freq_exact(d,hz,avail) \
     ((hz) == 408000000 ? &high : (hz) == 312000000 && diagnostic && (avail) ? &low : NULL)
@@ -412,6 +435,13 @@ static int tegra124_pmc_core_confirm(unsigned uv)
         ms += 170;
     if ((fault == LATE_GPU || fault == RETRY_GPU) && checks == 2)
         ms += 240;
+    if (fault == PM_POLL && polls && checks == 3) ms += pm_before;
+    if (fault == PM_POLL && checks == 4) {
+        if (event == PM_CORE) return -EIO;
+        if (event == PM_CLOCK) *CAR(0x370) ^= 1;
+        if (event == PM_FINAL) changes++;
+        if (event == PM_LATE) ms += 250;
+    }
     if (fault == CORE_BUSY && polls) return -EBUSY;
     return fault == LOW && polls ? -EIO : 0;
 }
@@ -448,6 +478,23 @@ static unsigned irq_duration = 113;
 static int tegra124_actmon_lp_check(unsigned khz, unsigned *uv)
 {
     assert(khz == lp_running);
+    if (fault == PM_POLL) {
+        if (!uv) {
+            ms += pm_delay;
+        } else if (pm_attempts && pm_elapsed() < pm_start + pm_duration) {
+            pm_probes++;
+            if (event == PM_CANCEL_EMC && pm_elapsed() >= 32) {
+                request_stop();
+                return -EIO;
+            }
+            if (event == PM_VOTE && pm_elapsed() >= 32) return -EAGAIN;
+            if (event == PM_EMC && pm_elapsed() >= 32) return -EIO;
+            if (pm_elapsed() < pm_irq) return -EBUSY;
+        } else {
+            pm_memory++;
+            if (pm_elapsed() < pm_irq && (!pm_irq_after || pm_memory > 1)) return -EBUSY;
+        }
+    }
     if (fault >= IRQ_ACTIVE && fault <= IRQ_CANCEL_POST) {
         if (!uv) {
             assert(!contention && samples == polls);
@@ -475,7 +522,8 @@ static int tegra124_actmon_lp_check(unsigned khz, unsigned *uv)
     return uv ? tegra124_emc_lp_voltage(uv) : 0;
 }
 #define tegra124_pmc_core_ready() true
-static unsigned reads, changes;
+static struct { struct device *dev; } lp_gpu_qos = {&client};
+static unsigned reads;
 static bool locked, powered;
 static unsigned gpu_stop, gpu_attempts, busy_ms;
 static bool gpu_sleeping(void)
@@ -484,7 +532,29 @@ static bool gpu_sleeping(void)
 }
 static void sleep_range(unsigned hi)
 {
+    assert(!locked && !powered && !client.power.lock && !emc_locked);
     ms += hi / 1000;
+    if (fault == PM_POLL && hi == 1500 && (pm_elapsed() == 60 || pm_elapsed() == 90)) {
+        if (event == PM_GAP_MIN) changes = pm_elapsed() == 60;
+        if (event == PM_GAP_REQUEST) lp_gpu_qos.dev = pm_elapsed() == 60 ? NULL : &client;
+    }
+    if (fault == PM_POLL && hi == 1500 && pm_wakeup && pm_elapsed() == 24)
+        ms = last_thermal + pm_wakeup;
+    if (fault == PM_POLL && hi == 1500 && pm_elapsed() == 32) {
+        if (event == PM_CANCEL_WAIT) request_stop();
+        if (event == PM_STOP) lp_stop = BIT(LP_STOP_RESOURCE);
+        if (event == PM_TARGET) lp_target = lp_running == 408000 ? 312000 : 408000;
+        if (event == PM_CAP) ceiling = 204000;
+        if (event == PM_ZERO_TARGET) lp_target = 0;
+        if (event == PM_HOT) fault = THROTTLE;
+        if (event == PM_REF) *CAR(0x50) = 0;
+        if (event == PM_QOS) changes++;
+        if (event == PM_REQUEST) lp_gpu_qos.dev = NULL;
+        if (event == PM_ERROR) client.power.runtime_error = -EIO;
+        if (event == PM_DISABLED) client.power.disabled = true;
+        if (event == PM_STALE) ms += 250;
+        if (event == PM_MARGIN) ms = last_thermal + 150;
+    }
     if (hi != 1500 || !contention)
         return;
     if (gpu_stop && ms - last_thermal == gpu_stop) lp_stop = BIT(LP_STOP_LEAVE);
@@ -500,14 +570,37 @@ static void sleep_range(unsigned hi)
     if (fault == EMC_OVERRUN) ms += 249;
 }
 #define usleep_range(lo,hi) sleep_range(hi)
-#define pm_runtime_suspended(d) (gpu_sleeping() && locked)
-#define dev_get_drvdata(d) ((d)->driver_data)
+#undef spin_lock_irqsave
+#undef spin_unlock_irqrestore
+#define spin_lock_irqsave(l,f) do { assert(!*(l)); *(l) = true; (f) = 1; } while (0)
+#define spin_unlock_irqrestore(l,f) do { assert(*(l) && (f)); *(l) = false; } while (0)
+#define pm_runtime_enabled(d) (assert((d)->power.lock), !(d)->power.disabled)
+#define pm_runtime_suspended(d) ((d) != lp_core && (assert((d)->power.lock && locked), \
+                                 (d)->power.runtime_status == RPM_SUSPENDED))
+#define dev_get_drvdata(d) (assert(locked), (d)->driver_data)
 #define device_lock_assert(d) assert(locked && (d) == &client)
 #define drm_dev_is_unplugged(dev) (drm->unplugged)
 static bool device_trylock(struct device *d)
 {
     assert(!locked);
+    d->power.runtime_status = gpu_sleeping() ? RPM_SUSPENDED : RPM_ACTIVE;
     locked = fault != GPU_BUSY;
+    if ((contention && fault == IRQ_PM_TRANSITION) || fault == PM_ENTRY ||
+        (fault == PM_RATE && polls))
+        d->power.runtime_status = RPM_RESUMING;
+    if (fault == PM_POLL && lp_running) {
+        assert(samples == 2 && !d->power.lock);
+        pm_attempts++;
+        if (pm_elapsed() >= pm_start && pm_elapsed() < pm_start + pm_duration) {
+            d->power.runtime_status = pm_suspend ? RPM_SUSPENDING : RPM_RESUMING;
+            locked = !pm_mutex;
+        } else if (pm_elapsed() >= pm_start + pm_duration) {
+            if (pm_suspend || event == PM_LOST) d->power.runtime_status = RPM_SUSPENDED;
+            if (event == PM_LOST) gpu_drm.lost = true;
+            if ((event == PM_BUSY && (!pm_ready || pm_elapsed() < pm_ready)) ||
+                (event == PM_AGAIN && checks == 4)) locked = false;
+        }
+    }
     return locked;
 }
 static void device_unlock(struct device *d)
@@ -519,8 +612,8 @@ static int pm_runtime_get_if_active(struct device *d)
 {
     assert(locked && !powered);
     if (contention && fault == IRQ_PM_DISABLED) return -EINVAL;
-    if (contention && fault == IRQ_PM_TRANSITION) return 0;
-    powered = !gpu_sleeping();
+    if (d->power.disabled) return -EINVAL;
+    powered = d->power.runtime_status == RPM_ACTIVE;
     return powered;
 }
 static void pm_runtime_put(struct device *d)
@@ -568,6 +661,15 @@ static int nvkm_clk_read(struct nvkm_clk *base, int src)
     if (fault == IRQ_ICC && contention && ms - last_thermal < irq_duration)
         assert(gd.lock.held && ms == last_thermal);
     reads++;
+    if (fault == PM_POLL && lp_running) {
+        assert(ms - last_thermal >= pm_start + pm_duration);
+        if (event == PM_CANCEL || event == PM_CANCEL_READ) request_stop();
+        if (event == PM_READ || event == PM_CANCEL_READ) return -EIO;
+        if (!pm_ready || pm_elapsed() < pm_ready) {
+            if (event == PM_HIGH) return 852000;
+            if (event == PM_ZERO) return 0;
+        }
+    }
     if (fault == IRQ_BAD_GPU && contention) return -EIO;
     if (fault == IRQ_LATE_GPU && contention && ms - last_thermal >= 113) return -EIO;
     if (fault == LATE_GPU)
@@ -595,11 +697,10 @@ static void *devres_find(struct device *dev, int release, void *match, void *dat
         assert(ms == last_thermal);
     return fault == GPU_MISSING ? NULL : &managed;
 }
-static struct { struct device *dev; } lp_gpu_qos = {&client};
 #define DEV_PM_QOS_MAX_FREQUENCY GPU_MAX
 #define DEV_PM_QOS_MIN_FREQUENCY GPU_MIN
-#define dev_pm_qos_read_value(d,q) (fault == (q) || (changes && (q)==GPU_MIN) ? 852000 : \
-                                   (q)==GPU_MIN ? 0 : 708000)
+#define dev_pm_qos_read_value(d,q) (assert((d) && (d) == lp_gpu_qos.dev), \
+    fault == (q) || (changes && (q)==GPU_MIN) ? 852000 : (q)==GPU_MIN ? 0 : 708000)
 #define tegra124_cpu_therm_control_pending() (fault == THROTTLE || (fault == EMC_HOT && contention))
 #define smp_load_acquire(p) (*(p))
 #define TEGRA124_SOCTHERM_SENSOR_CPU 0
@@ -832,6 +933,8 @@ static int trip(enum fault f, unsigned khz)
     fault = f;
     delayed = false;
     contention = gpu_attempts = 0;
+    pm_attempts = pm_probes = pm_memory = 0;
+    client.power = (__typeof__(client.power)){};
     summary = f == IRQ_SUMMARY || f == IRQ_SUSPENDED;
     gd.lock.held = f == IRQ_ICC;
     ceiling = 408000;
@@ -848,7 +951,7 @@ static int trip(enum fault f, unsigned khz)
     parked();
     assert(!lp_running && !held && !exclusive && !on && !latency && !emc_locked);
     assert(*CAR(0x368) == 0x20008858 && !locked && !powered);
-    assert(!gpc.pll_lock.held && !gd.sample_lock.held);
+    assert(!gpc.pll_lock.held && !gd.sample_lock.held && !client.power.lock);
     assert(gd.lock.held == (f == IRQ_ICC));
     if (fault == DROP_OFF || fault == DROP_TIMEOUT || fault == DROP_IDDQ) {
         assert(err == -EUCLEAN && *CAR(0x518) == 0);
@@ -912,6 +1015,138 @@ static void sensor_limits(unsigned khz, bool keep_rate)
     assert(selections == (keep_rate ? 1 : 3));
     steady = false;
 }
+static void power_retry_limit(unsigned khz)
+{
+    /* A single confirmed PM transition cannot extend ordinary contention. */
+    const enum pm_fault faults[] = {PM_BUSY, PM_HIGH, PM_ZERO};
+    pm_start = 0;
+    pm_duration = 1;
+    for (unsigned i = 0; i < sizeof(faults)/sizeof(*faults); i++) {
+        event = faults[i];
+        pm_ready = 24;
+        assert(!trip(PM_POLL, khz) && checks == 4 && pm_attempts == 26);
+        pm_ready = 25;
+        assert(trip(PM_POLL, khz) == -ETIMEDOUT && ms == 175 && pm_attempts == 25);
+        /* The task due at 24 ms actually wakes at 80 ms. */
+        pm_ready = 24;
+        pm_wakeup = 80;
+        assert(trip(PM_POLL, khz) == -ETIMEDOUT && ms == 230 && pm_attempts == 24);
+        pm_wakeup = 0;
+    }
+    pm_ready = 0;
+    event = PM_OK;
+}
+static void power_vote_gap(unsigned khz)
+{
+    /* The GPU wakes at 54 ms. A conflicting minimum or a lost request
+     * from 60 to 90 ms clears before ACTMON becomes available at 113 ms. */
+    pm_start = 0;
+    pm_duration = 54;
+    pm_irq = 113;
+    for (int after = 0; after < 2; after++) {
+        pm_irq_after = after;
+        event = PM_OK;
+        assert(!trip(PM_POLL, khz) && checks == 3 + after && ms == 300);
+        for (event = PM_GAP_MIN; event <= PM_GAP_REQUEST; event++) {
+            assert(trip(PM_POLL, khz) == -EIO && ms == 210 && polls == 1);
+            assert(checks == 2 + after && reads == 2 + after);
+            lp_gpu_qos.dev = &client;
+        }
+    }
+    pm_irq_after = false;
+    pm_irq = 0;
+    event = PM_OK;
+}
+static void power_transitions(unsigned khz)
+{
+    /* A 54 ms resume began 7 ms before the check. Shift the 82 ms case
+     * across the poll too, both with and without power/control's mutex. */
+    for (int mutex = 0; mutex < 2; mutex++) {
+        pm_mutex = mutex;
+        power_retry_limit(khz);
+        power_vote_gap(khz);
+        const int durations[] = {54, 82};
+        for (unsigned i = 0; i < sizeof(durations)/sizeof(*durations); i++) {
+            pm_duration = durations[i];
+            for (pm_start = 1 - pm_duration; pm_start <= 0; pm_start++) {
+                assert(!trip(PM_POLL, khz));
+                assert(ms == 300 && last_thermal == 150 && samples == 2 && polls == 2);
+                assert(reads == 3 && checks == 4 && pm_memory == 2);
+                assert(pm_probes == pm_duration + pm_start && pm_attempts == pm_probes + 2);
+            }
+        }
+        pm_start = -7;
+        pm_suspend = true;
+        assert(!trip(PM_POLL, khz) && reads == 1 && checks == 4 && ms == 300);
+        pm_suspend = false;
+        for (event = PM_BUSY; event <= PM_LATE; event++) {
+            int err = trip(PM_POLL, khz);
+            assert(samples == 2 && polls == 1);
+            if (event >= PM_STOP && event <= PM_DISABLED) {
+                assert(ms == 182 && reads == 1);
+                if (event <= PM_ZERO_TARGET) assert(err == -ECANCELED);
+                else if (event == PM_VOTE) assert(err == -EAGAIN);
+                else if (event == PM_DISABLED) assert(err == -EINVAL);
+                else assert(err == -EIO);
+            } else if (event == PM_STALE || event == PM_MARGIN || event == PM_LATE) {
+                assert(err == -ETIMEDOUT);
+            } else {
+                assert(ms == 225);
+                if (event == PM_LOST) assert(err == -ENODEV && reads == 1);
+                else if (event == PM_BUSY || event == PM_HIGH || event == PM_ZERO || event == PM_AGAIN)
+                    assert(err == -ETIMEDOUT);
+                else assert(err == -EIO);
+            }
+            *CAR(0x50) = 0x80000011;
+            gpu_drm.lost = false;
+            lp_gpu_qos.dev = &client;
+        }
+        /* Cancel during an ACTMON probe or the first GPC read after PM.
+         * A real driver failure takes priority over each stop reason. */
+        for (cause = LEAVE; cause <= NEW_LEAVE; cause++) {
+            int expected = cause == LEAVE || cause == NEW_LEAVE ? 0 : -ECANCELED;
+            event = PM_CANCEL_WAIT;
+            assert(trip(PM_POLL, khz) == expected && ms == 182 && reads == 1);
+            lp_mode = LP_MODE_ALWAYS;
+            event = PM_CANCEL_EMC;
+            assert(trip(PM_POLL, khz) == -EIO && ms == 182 && reads == 1);
+            lp_mode = LP_MODE_ALWAYS;
+            event = PM_CANCEL;
+            assert(trip(PM_POLL, khz) == expected && ms == 225 && reads == 2);
+            lp_mode = LP_MODE_ALWAYS;
+            event = PM_CANCEL_READ;
+            assert(trip(PM_POLL, khz) == -EIO && ms == 225 && reads == 2);
+            lp_mode = LP_MODE_ALWAYS;
+        }
+        cause = LEAVE;
+        event = PM_OK;
+    }
+    /* The device mutex alone cannot extend the wait, even while suspended. */
+    pm_start = pm_duration = 0;
+    event = PM_BUSY;
+    assert(trip(PM_POLL, khz) == -ETIMEDOUT && ms == 175 && reads == 1);
+    pm_suspend = true;
+    assert(trip(PM_POLL, khz) == -ETIMEDOUT && ms == 175 && reads == 1);
+    pm_suspend = false;
+    event = PM_OK;
+    pm_start = -13;
+    pm_duration = 82;
+    /* A long ACTMON update and a GPU wake share one idle interval. */
+    pm_irq = 113;
+    assert(!trip(PM_POLL, khz) && ms == 300 && checks == 3 && reads == 3);
+    pm_irq = 0;
+    pm_before = 112;
+    pm_delay = 6;
+    pm_start = 105;
+    pm_duration = 54;
+    assert(trip(PM_POLL, khz) == -ETIMEDOUT && ms == 299 && reads == 1);
+    pm_before = pm_delay = 0;
+    assert(trip(PM_ENTRY, khz) == -ETIMEDOUT && ms == 25 && !selections && !reads);
+    steady = false;
+    assert(trip(PM_RATE, khz) == -ETIMEDOUT && ms == 175 && selections == 1);
+    steady = true;
+}
+
 int main(void)
 {
     lp = g = (struct clk){ &bridge, BRIDGE_RATE };
@@ -957,7 +1192,7 @@ int main(void)
     assert(trip(IRQ_HIGH, 408000) == -ETIMEDOUT && ms == 175 && reads == 26);
     assert(trip(IRQ_ZERO, 408000) == -ETIMEDOUT && ms == 175 && reads == 26);
     assert(trip(IRQ_PM_DISABLED, 408000) == -EINVAL && ms == 150 && reads == 1);
-    assert(trip(IRQ_PM_TRANSITION, 408000) == -ETIMEDOUT && ms == 175 && reads == 1);
+    assert(trip(IRQ_PM_TRANSITION, 408000) == -ETIMEDOUT && ms == 299 && reads == 1);
     gd.off = true;
     assert(trip(STOP, 408000) == -ENODEV && !reads);
     gd.off = false;
@@ -1052,6 +1287,7 @@ int main(void)
     for (unsigned i = 0; i < sizeof(rates)/sizeof(*rates); i++) {
         unsigned khz = rates[i];
         steady = true;
+        power_transitions(khz);
         /* Same outcome in the idle wait and during the ACTMON retry. */
         for (cause = LEAVE; cause <= NEW_LEAVE; cause++) {
             int expected = cause == LEAVE || cause == NEW_LEAVE ? 0 : -ECANCELED;
@@ -1261,8 +1497,9 @@ class LpRate(unittest.TestCase):
                 GPU + lookup + functions(therm, "soctherm_lp_wait", "tegra124_soctherm_lp_check",
                                    "soctherm_wait_cpu", "tegra124_soctherm_cpu_on") +
                 functions(cluster, "lp_stop_reason", "lp_get_point", "lp_get_points",
-                          "lp_gpu_limits", "lp_gpu_sample", "lp_gpu_check",
-                          "lp_guard_status", "lp_memory_check", "lp_guard", "lp_park", "lp_step", "lp_select", "lp_set_rate",
+                          "lp_gpu_limits", "lp_gpu_pm", "lp_gpu_sample",
+                          "lp_guard_status", "lp_gpu_status", "lp_gpu_check", "lp_memory_check", "lp_guard",
+                          "lp_park", "lp_step", "lp_select", "lp_set_rate",
                           "lp_retry", "lp_wake", "lp_stay", "lp_sensors_on", "lp_run") +
                 SCENARIOS + functions(cluster, "lp_unwind", "lp_with_core"))
         with tempfile.TemporaryDirectory() as tmp:

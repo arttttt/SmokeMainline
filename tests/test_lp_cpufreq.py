@@ -304,7 +304,7 @@ struct point { unsigned khz; void *parent; } lp_point, lp_other;
 #define lp_cool() true
 #define lp_core_init() 0
 #define lp_get_points(khz) 0
-#define lp_gpu_check(deadline) 0
+#define lp_gpu_check(deadline,end,waited) 0
 #define cpu_latency_qos_update_request(req,v) ((void)0)
 #define dev_pm_qos_update_request(req,v) qos()
 static int qos(void) { return 0; }

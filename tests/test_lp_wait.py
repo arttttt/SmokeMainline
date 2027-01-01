@@ -140,8 +140,11 @@ static unsigned lp_load(unsigned scale) { return 0; }
 struct device { int dummy; } gpu;
 static struct { struct device *dev; } lp_gpu_qos = {&gpu};
 #define lp_gpu_limits(dev) true
-static int lp_gpu_sample(struct device *unused)
+#define lp_guard_status(khz,until,retry) (-EIO)
+#define tegra124_actmon_lp_check(khz,uv) ((void)(uv), -EIO)
+static int lp_gpu_sample(struct device *unused, bool *transition)
 {
+    *transition = false;
     if (fault == GPU_STOP || fault == GPU_ERROR || fault == QOS_PUT)
         mode(OFF);
     return fault == GPU_ERROR ? -EIO : 0;
@@ -381,7 +384,7 @@ class LpWait(unittest.TestCase):
                 + src[src.index("static struct {\n\tunsigned int trips"):src.index("/* Until G runs")]
                 + functions(src, "lp_stop_reason", "lp_veto", "lp_ask", "lp_leave",
                             "lp_mode_set", "lp_resume")
-                + MODEL + functions(src, "lp_gpu_check", "lp_retry", "lp_step", "lp_park",
+                + MODEL + functions(src, "lp_gpu_status", "lp_gpu_check", "lp_retry", "lp_step", "lp_park",
                                     "lp_wake", "lp_stay", "lp_power_off", "lp_unwind",
                                     "lp_with_clocks", "lp_with_core", "lp_alone", "lp_add_cpus",
                                     "lp_cancelled", "lp_trip", "lp_quiet", "lp_enabled", "lp_thread")

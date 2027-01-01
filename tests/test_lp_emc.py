@@ -272,7 +272,10 @@ static int tegra124_soctherm_lp_check(bool starting, ktime_t *deadline)
     *deadline = ++now + 250;
     return 0;
 }
-static int lp_gpu_check(ktime_t deadline)
+#define tegra124_cclk_lp_valid(p,hz) true
+static struct { struct device *dev; } lp_gpu_qos = {&act};
+#define lp_gpu_limits(dev) ((dev) == &act)
+static int lp_gpu_check(ktime_t deadline, ktime_t end, bool *waited)
 {
     assert(scans && now < deadline && !actmon_lock);
     gpu_checks++;
